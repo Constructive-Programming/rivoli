@@ -7,8 +7,10 @@
 use crate::device::DeviceBuf;
 use crate::fetch::asyncfetch::Ticket;
 use crate::glm::MAXROW;
+use crate::glm::mtp::MtpState;
 use crate::glm::pin::GlmPin;
 use crate::routed::ResolvedBatch;
+use crate::seam::Speculate;
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::glm_config::ModelConfig;
@@ -104,6 +106,11 @@ pub struct GlmEngine<'a> {
     /// every batch decodes with this; there is no per-expert format anywhere (the old
     /// tree's format-follows-residency channel, deleted structurally at the pool).
     pub(super) fmt: RoutedFmt,
+    /// Speculative decode's scratch and evidence — `Some` exactly when this run asked to
+    /// speculate AND the pin placed the head. `None` allocates nothing and counts nothing,
+    /// which is what makes "a `--mtp`-off run pays nothing for MTP" structural rather than
+    /// a claim (see [`crate::seam::Speculate`]).
+    pub(super) mtp: Option<super::mtp::MtpState>,
     /// The pool's answer for the current layer: slots + tickets, in union order.
     pub(super) resolved: ResolvedBatch,
     pub(super) descs: Vec<ExpertDesc>,
@@ -127,8 +134,31 @@ pub struct GlmEngine<'a> {
 impl<'a> GlmEngine<'a> {
     /// Build the engine over `pin`: allocate every per-token scratch buffer and the KV
     /// slabs ONCE, so the decode loop allocates nothing.
-    pub fn new(pin: GlmPin<'a>, cfg: &'a ModelConfig, max_ctx: usize) -> Result<Self> {
+    ///
+    /// `speculate` is the SAME value `GlmPin::build` was given, and the two are cross-checked
+    /// below rather than trusted: the pin decides whether the head's weights exist on the
+    /// device and this decides whether there is state to drive them with, so a disagreement
+    /// would surface as a null-pointer read inside `head_entry` rather than as a message.
+    pub fn new(
+        pin: GlmPin<'a>,
+        cfg: &'a ModelConfig,
+        max_ctx: usize,
+        speculate: Speculate,
+    ) -> Result<Self> {
         let layer_major_prefill = !pin.routed.tracing();
+        let mtp = match (speculate, pin.mtp.is_some()) {
+            (Speculate::Mtp { min_conf }, true) => Some(MtpState::new(cfg, min_conf)?),
+            (Speculate::Off, false) => None,
+            (s, placed) => anyhow::bail!(
+                "internal inconsistency: the pin {} the MTP head but the engine was asked to \
+                 {}. `GlmPin::build` and `GlmEngine::new` must be handed the same `Speculate`.",
+                if placed { "placed" } else { "did not place" },
+                match s {
+                    Speculate::Off => "decode sequentially",
+                    Speculate::Mtp { .. } => "speculate",
+                }
+            ),
+        };
         // The MoE block folds the shared expert into the routed batch at a single
         // kernel `inter = moe_inter`. Only valid when the shared expert has the routed
         // width, i.e. n_shared == 1 (GLM-5.2).
@@ -156,13 +186,43 @@ impl<'a> GlmEngine<'a> {
              accumulator cap",
         );
         let n_kv_blocks = kvl / E4M3_BLOCK;
-        let mut kv_latent = Vec::with_capacity(cfg.n_layers);
-        let mut kv_latent_scale = Vec::with_capacity(cfg.n_layers);
-        let mut kv_rope = Vec::with_capacity(cfg.n_layers);
-        for _ in 0..cfg.n_layers {
-            kv_latent.push(DeviceBuf::new(max_ctx * kvl)?); // e4m3 latent (1 byte)
-            kv_latent_scale.push(DeviceBuf::new(max_ctx * n_kv_blocks * 4)?); // f32 block scales
-            kv_rope.push(DeviceBuf::new(max_ctx * rope * 2)?); // bf16 roped key
+        // One KV slab per PLACED layer, which is `n_layers + 1` when the MTP head rides along:
+        // the head attends over its own context, not the model's, and it is checkpoint layer
+        // `n_layers`. Taken off `pin.layers.len()` rather than recomputed from the speculation
+        // flag, so the slab count cannot disagree with the placement.
+        let n_slabs = pin.layers.len();
+        let mut kv_latent = Vec::with_capacity(n_slabs);
+        let mut kv_latent_scale = Vec::with_capacity(n_slabs);
+        let mut kv_rope = Vec::with_capacity(n_slabs);
+        for l in 0..n_slabs {
+            let mut lat = DeviceBuf::new(max_ctx * kvl)?; // e4m3 latent (1 byte)
+            let mut sc = DeviceBuf::new(max_ctx * n_kv_blocks * 4)?; // f32 block scales
+            let mut rp = DeviceBuf::new(max_ctx * rope * 2)?; // bf16 roped key
+            // THE HEAD'S SLAB IS ZEROED AND THE MODEL'S IS NOT, and that asymmetry is a
+            // defect fix rather than caution. The model writes KV row `p` before any pass
+            // attends over it, so every row it reads was written. The head's row 0 is
+            // different: its element at position `p` consumes `(h_{p-1}, emb(t_p))`, so
+            // position 0 has no element at all and no pass ever writes that row — yet
+            // `attend` reads `0..pos+1` uniformly and therefore reads it every single draft.
+            //
+            // `hipMalloc` does not zero, so in `old:` that row was whatever the allocator
+            // handed back. It could not change OUTPUT (the verify pass decides the token; a
+            // draft is only a proposal), which is why it survived a shipped 1.108x — but a
+            // non-finite value there reaches `top1_prob` through the head's logits, and
+            // `argmax_rows` would fail the whole run on it. Zeroing makes the row a defined
+            // constant: latent 0, scale 0, roped key 0, which contributes an attention entry
+            // whose value is zero. Costs one memset of ~200 MB at startup, once.
+            if l == cfg.n_layers {
+                // SAFETY: each buffer owns exactly the length passed, just allocated.
+                unsafe {
+                    fill_u32(lat.ptr_mut(), 0, max_ctx * kvl)?;
+                    fill_u32(sc.ptr_mut(), 0, max_ctx * n_kv_blocks * 4)?;
+                    fill_u32(rp.ptr_mut(), 0, max_ctx * rope * 2)?;
+                }
+            }
+            kv_latent.push(lat);
+            kv_latent_scale.push(sc);
+            kv_rope.push(rp);
         }
         // Layer-major prefill keeps the WHOLE prompt's residual stream live across the
         // model, so `x` has to hold it. `max_ctx` is the honest bound — the server
@@ -236,6 +296,7 @@ impl<'a> GlmEngine<'a> {
             union: Vec::with_capacity(slots),
             codebooks: pin.codebooks(),
             fmt: pin.routed.fmt(),
+            mtp,
             resolved: ResolvedBatch::default(),
             descs: Vec::with_capacity(slots),
             tickets: Vec::with_capacity(slots),

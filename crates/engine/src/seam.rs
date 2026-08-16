@@ -182,6 +182,47 @@ pub struct PoolKnobs<'a> {
     pub trace_path: Option<&'a str>,
 }
 
+/// Whether a GLM run speculates, and on what terms.
+///
+/// **A startup input, not a per-request one**, and that placement is the whole reason this is
+/// its own type rather than a `bool` on [`GenSpec`]. Speculation costs device bytes before a
+/// token exists: the MTP head is checkpoint layer `n_layers`, a full MoE layer whose expert
+/// slab joins the streaming set and whose shared block, four head tensors and own KV slab join
+/// the resident tier. A run that did not ask for it must not pay for it (P6), so the answer has
+/// to be known at `open()` — which is also where `serve` can only answer it once.
+///
+/// The threshold is carried rather than defaulted here: it is `--mtp-min-conf`, and the
+/// recorded command line has to be able to say which value produced a number.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Speculate {
+    /// Sequential greedy decode. No head is placed and no draft is taken.
+    Off,
+    /// Draft with the MTP head and verify two rows in one pass — but only when the head's own
+    /// top-1 probability reaches `min_conf`. Below it the pass runs one row and the draft is
+    /// still SCORED, so the gate never goes blind to the bins it stops speculating on.
+    ///
+    /// Gating is not a tuning knob, it is what makes this pay: a two-row verify launches the
+    /// UNION of both rows' expert picks (~14.5 against 9, measured), so the pass costs ~1.53x
+    /// and break-even sits near 53% acceptance — against a measured 42–54%. `0.0` speculates
+    /// on every draft, which is the ungated arm the reference engine measured at 0.93–0.95x.
+    Mtp { min_conf: f32 },
+}
+
+/// GLM's two startup choices that no other architecture has: which container its routed
+/// experts are stored in, and whether it speculates.
+///
+/// One struct rather than two more positional fields on [`ArchCfg::Glm`]: they are both
+/// "things only this arm can be asked", they are both consumed by the pin, and a bare
+/// `(RoutedFmt, Speculate)` pair at the call site is two values whose order review cannot
+/// check.
+#[derive(Clone, Copy)]
+pub struct GlmSpec {
+    /// `Mode::Hybrid` has no [`RoutedFmt`] at all, which is why `rivoli_core::legality`
+    /// refuses it rather than resolving it to one of the two real formats.
+    pub fmt: RoutedFmt,
+    pub speculate: Speculate,
+}
+
 /// A caller's token sink: called with each token the moment it lands, BEFORE the next forward.
 /// **Returning false stops the run** — `serve` returns false when the client hangs up,
 /// otherwise a closed connection would keep the sole-tenant GPU busy for the rest of the
@@ -210,10 +251,9 @@ pub type TokenSink<'a> = &'a mut dyn FnMut(u32) -> bool;
 /// wrapper around it was Glimmer's, and the wrapper is where `dtype` and
 /// `quantization_config` are asserted. The engine reads `.text` on the other side of this.
 pub enum ArchCfg<'a> {
-    /// The routed format rides HERE and not in [`PoolKnobs`] — see that type for why.
-    /// `Mode::Hybrid` has no [`RoutedFmt`] at all, which is why `rivoli_core::legality`
-    /// refuses it rather than resolving it to one of the two real formats.
-    Glm(&'a ModelConfig, RoutedFmt, PoolKnobs<'a>),
+    /// The routed format and the speculation choice ride in [`GlmSpec`], not in
+    /// [`PoolKnobs`] — see that type for why neither is a pool knob.
+    Glm(&'a ModelConfig, GlmSpec, PoolKnobs<'a>),
     Glimmer(&'a GlimmerConfig),
     V4(&'a V4Config, PoolKnobs<'a>),
     /// Routed like V4 — a pool, no format choice (the checkpoint ships MXFP4) — so the
@@ -277,9 +317,11 @@ impl<'a> Engine<'a> {
         // architecture would look like a residency difference in every log line it produced.
         let capacity = device_budget(spec.max_mem_gib)?;
         match cfg {
-            ArchCfg::Glm(cfg, fmt, knobs) => {
-                let pin = crate::glm::pin::GlmPin::build(dir, cfg, fmt, pin_cfg(capacity, knobs))?;
-                let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx)?;
+            ArchCfg::Glm(cfg, glm, knobs) => {
+                let pin = crate::glm::pin::GlmPin::build(dir, cfg, glm, pin_cfg(capacity, knobs))?;
+                // The SAME `glm.speculate` both halves saw — the constructor cross-checks it
+                // against what the pin actually placed rather than trusting the call site.
+                let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx, glm.speculate)?;
                 Ok(Engine::Glm(e))
             }
             // `open` rather than a pin-then-new pair: Glimmer's floor CHARGES for its KV

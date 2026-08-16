@@ -5,6 +5,8 @@
 
 use super::MAXROW;
 use super::engine::{ARGMAX_BYTES, GlmEngine};
+use super::forward::Span;
+use super::mtp::Draft1;
 use anyhow::{Result, bail, ensure};
 use rivoli_backend::launch_argmax;
 // The request and result shapes live at the seam, not here: neither names anything
@@ -18,7 +20,7 @@ impl GlmEngine<'_> {
     /// kernel reproduces the host fold exactly (strict `>`: ties keep the lowest
     /// index, NaN never wins), returning `logits[best]` so the finiteness bail is the
     /// same `!value.is_finite()` check.
-    fn argmax_rows(&mut self, n: usize) -> Result<[u32; MAXROW]> {
+    pub(super) fn argmax_rows(&mut self, n: usize) -> Result<[u32; MAXROW]> {
         debug_assert!((1..=MAXROW).contains(&n));
         for r in 0..n {
             // SAFETY: logits is MAXROW·vocab device f32 (written + joined); argmax_dev
@@ -92,6 +94,21 @@ impl GlmEngine<'_> {
         } else {
             for &tok in prompt {
                 self.forward(tok, pos).await?;
+                // The head's KV alongside the model's, since a draft attends over it from
+                // position 1 and no pass would otherwise write those rows. Element `i` is
+                // `(h_i, emb(t_{i+1}))` AT POSITION `i+1`, so the prompt supplies every
+                // element but the last, whose successor has not been sampled yet — and
+                // token-major leaves `h_i` in `x` row 0, which is the `x_off` below.
+                //
+                // Unreachable in practice: this branch runs only under `--trace`, and
+                // `--mtp --trace` is refused at the CLI (a draft's routed picks would land in
+                // the capture as if they were a real layer's). Written anyway, because
+                // `prefill` is not the place to encode a refusal that lives elsewhere.
+                if self.speculating()
+                    && let Some(&next) = prompt.get(pos + 1)
+                {
+                    self.mtp_fill(&[next], pos + 1, 0).await?;
+                }
                 pos += 1;
             }
         }
@@ -120,7 +137,8 @@ impl GlmEngine<'_> {
     /// The decode is ONE async flow: prefill (warm-up) then the token loop, driven by a
     /// single current-thread runtime — `forward` awaits the expert stream inline, so
     /// there is no per-layer block_on. The token loop is serial by data dependency
-    /// (T+1 needs T's argmax); this is the shape speculative decode later slots into.
+    /// (T+1 needs T's argmax), except where a draft breaks that dependency — see
+    /// [`GlmEngine::step`] for the three shapes a speculating iteration can take.
     pub fn generate(
         &mut self,
         spec: GenSpec<'_>,
@@ -137,16 +155,140 @@ impl GlmEngine<'_> {
             // Stats describe steady-state DECODE, not the cold prefill.
             let (hit0, miss0) = (self.hits(), self.misses());
             let decode_wall = std::time::Instant::now();
-            // `cur` is the token AT `pos`, decided but not yet fed through the model.
+            // `cur` is the token AT `pos`, decided but not yet fed through the model; `x`
+            // row 0 holds h_{pos-1} and, when speculating, the head's KV is filled through
+            // row pos-1 so `draft` is its prediction for pos+1 made from that same h.
             let mut cur = self.argmax()?;
+            let mut draft = match self.speculating() {
+                true => Some(self.mtp_draft(&[cur], pos).await?),
+                false => None,
+            };
             while emit.offer(cur, on_tok) {
-                self.forward(cur, pos).await?;
+                let here = Step {
+                    cur,
+                    pos,
+                    draft,
+                    stop: false,
+                };
+                let next = self.step(here, &mut emit, &mut *on_tok).await?;
+                // Bound trace loss to one iteration: `Drop` on the sink is not a guarantee
+                // when a run is killed, and a trace costs a sole-tenant GPU tens of minutes.
                 self.flush_trace()?;
-                pos += 1;
-                cur = self.argmax()?;
+                (cur, pos, draft) = (next.cur, next.pos, next.draft);
+                if next.stop {
+                    break;
+                }
             }
             Ok::<_, anyhow::Error>((hit0, miss0, decode_wall.elapsed()))
         })?;
-        Ok(emit.finish(decode_wall, self.hits() - hit0, self.misses() - miss0))
+        let (ids, stats) = emit.finish(decode_wall, self.hits() - hit0, self.misses() - miss0);
+        self.report_mtp(ids.len(), stats.decode_s);
+        Ok((ids, stats))
     }
+
+    /// ONE decode iteration, in whichever of the three shapes this step qualifies for.
+    ///
+    /// **No draft** — `--mtp` off. One row, one token; the sequential loop.
+    ///
+    /// **Gated out** — a draft exists but the head is not confident enough for a verify pass to
+    /// pay for itself, so run one row and take one token. The draft is already computed and is
+    /// SCORED anyway: a plain pass yields the same `t1` the verify pass would have, so the
+    /// histogram stays honest for free. Output is unaffected either way — both paths are
+    /// exact, and the gate moves only which of them pays for the second row.
+    ///
+    /// **The verify pass** — two rows, the real token at `pos` and the draft at `pos + 1`,
+    /// through one read of every weight. Row 0's logits give the TRUE token at pos+1; row 1's
+    /// give the true token at pos+2 — but only if the draft it was computed from was right,
+    /// which is exactly what comparing row 0's answer to the draft tests.
+    ///
+    /// **Rejecting is not advancing `pos`.** Row 1's KV at pos+1 stays where it is and the next
+    /// pass overwrites it: `append_kv` writes by position and `attend` reads `0..nr`, so there
+    /// is nothing to compact. What is NOT rolled back is the expert pool — the rejected row's
+    /// fetched bytes stay cached, which is the favourable direction.
+    async fn step(
+        &mut self,
+        s: Step,
+        emit: &mut Emit<'_>,
+        on_tok: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<Step> {
+        let (cur, pos) = (s.cur, s.pos);
+        let Some(d) = s.draft else {
+            self.forward(cur, pos).await?;
+            return Ok(Step {
+                cur: self.argmax()?,
+                pos: pos + 1,
+                draft: None,
+                ..s
+            });
+        };
+        let min_conf = match &self.mtp {
+            Some(m) => m.min_conf,
+            None => anyhow::bail!("a draft exists but the engine carries no MTP state"),
+        };
+        if d.conf < min_conf {
+            self.forward(cur, pos).await?;
+            let t1 = self.argmax()?;
+            self.score_draft(d.tok == t1, d.conf);
+            // The same call the reject path makes: the head's KV must stay hole-free, and `x`
+            // row 0 holds h_pos for it to consume.
+            let draft = self.mtp_draft(&[t1], pos + 1).await?;
+            return Ok(Step {
+                cur: t1,
+                pos: pos + 1,
+                draft: Some(draft),
+                ..s
+            });
+        }
+        let span = Span::whole(self.cfg.n_layers, 2);
+        self.forward_inner(&[cur, d.tok], pos, span).await?;
+        let rows = self.argmax_rows(2)?;
+        let (t1, t2) = (rows[0], rows[1]);
+        let ok = d.tok == t1;
+        if let Some(m) = &mut self.mtp {
+            m.verify += 1;
+        }
+        self.score_draft(ok, d.conf);
+        // The head's element at pos+1 — needed whether or not the draft held: on a reject it
+        // IS the next draft, and on an accept it is the KV row that pos+2's draft will attend
+        // over. Batched with pos+2's element on an accept, since both inputs are now known
+        // (rows 0 and 1 of `x` are h_pos and h_{pos+1}).
+        let draft = Some(match ok {
+            false => self.mtp_draft(&[t1], pos + 1).await?,
+            true => self.mtp_draft(&[t1, t2], pos + 1).await?,
+        });
+        if !ok {
+            return Ok(Step {
+                cur: t1,
+                pos: pos + 1,
+                draft,
+                ..s
+            });
+        }
+        // pos+1's KV was computed from the right token, so keep it and take pos+2's token for
+        // free. `emit` owns the budget and the stop tokens, so a second emission inside one
+        // iteration cannot overrun `ngen` — but it CAN end the run, which is what `stop` says.
+        Ok(Step {
+            cur: t2,
+            pos: pos + 2,
+            draft,
+            stop: !emit.offer(t1, on_tok),
+        })
+    }
+}
+
+/// One iteration's carried state: the token decided but not yet fed, its position, the head's
+/// prediction for the position after it, and whether the run ended mid-iteration.
+///
+/// A struct rather than a tuple because a speculative iteration returns FOUR things and three
+/// of them are `u32`/`usize` — `(cur, pos)` swapped would compile, and a `..s` update in the
+/// three arms below is how each says "this shape changes only these fields".
+#[derive(Clone, Copy)]
+struct Step {
+    cur: u32,
+    pos: usize,
+    draft: Option<Draft1>,
+    /// Set only by the accept arm, which is the one shape that emits a token from INSIDE the
+    /// iteration and can therefore hit the budget or a stop token before the loop's own
+    /// `offer` runs again.
+    stop: bool,
 }

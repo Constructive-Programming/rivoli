@@ -1,7 +1,7 @@
 ---
 status: data
 scope: engine
-verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record).
+verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do.
 ---
 
 # M0 gate red proofs
@@ -115,3 +115,123 @@ deny` failed the rebuild, and the build's exit code had been eaten by `| tail` /
 with the WRONG failure (row 1 reddened the partition test, not the logits). Debug the
 harness before the tree: check the build's exit UNPIPED, and read WHICH test failed, not
 just that one did.
+## 7. M12 — GLM speculative decode (MTP), 2026-08-17
+
+Run on `wave/m12-glm-chain`, base `rw/main` @ `264758c`, dev profile,
+`CARGO_TARGET_DIR=/var/cache/users/rhansen/cargo-target-wave-m12`. **Four of the six gates
+this milestone adds are proven red below; the two that need the device are OWED and named at
+the bottom** — a gate whose red proof is owed is listed as owed, not implied.
+
+Two of the four fired **unplanted**, during the work itself, which is the stronger form: they
+caught something nobody believed they had written.
+
+### 7a. The legality row pin — unplanted
+
+`crates/core/src/legality/tests.rs` pins GLM's whole row cell by cell, so that flipping one is
+an edit somebody has to make twice. Flipping `Flag::Mtp` from `Refuse` to `Support` in
+`legality.rs` reddened it before the assertion was touched:
+
+```
+test legality::tests::glm_row_is_the_m6_truth ... FAILED
+  panicked at crates/core/src/legality/tests.rs:137:5
+test result: FAILED. 31 passed; 1 failed
+```
+
+The assertion then moved to `assert_eq!(glm(Flag::Mtp), Outcome::Support)` and the test was
+renamed `glm_row_is_the_m12_truth`, in this commit. This is exactly the change-detector the
+test's own doc describes, doing its job on the first cell to flip since M6.
+
+### 7b. jscpd, zero-clone — unplanted
+
+The new CLI pairing tests need the same `Explicit` set `main` derives, and deriving it a
+second time is what the gate reported on the next `cargo test --no-run`:
+
+```
+jscpd found duplicated Rust. Duplicates are FORBIDDEN here, not budgeted
+Clone found (rust):
+ - crates/cli/src/main.rs [662:2 - 668:17] (6 lines, 73 tokens)
+   crates/cli/src/main.rs [233:2 - 239:2]
+Found 1 clones.
+```
+
+Fixed by factoring `explicit_of(&ArgMatches) -> Explicit`, which is also the honest answer: a
+test that built the set by hand would be checking its own idea of the invocation rather than
+clap's. Re-run: 0 clones.
+
+### 7c. `-D warnings`, structurally — unplanted
+
+The FIRST attempt at 7d below replaced the pairing predicate with a literal `true`, which left
+`explicit` unread. The workspace lint denied it before the test could even be run:
+
+```
+error: unused variable: `explicit`
+  --> crates/cli/src/main.rs:455:31
+  = note: `-D warnings` implied by `-D unused-variables`
+```
+
+Recorded because it changed the proof: a defect that removes the gate's INPUT is caught by the
+compiler, so the honest plant is one that keeps the input and misreads it — see 7d.
+
+### 7d. The `--mtp-min-conf` / `--mtp` pairing — planted
+
+`clap`'s `requires` is inert in this tree (measured on `--think`, clap 4.6.6), so the pairing
+is hand-written in `check_flag_pairs` and is exactly the kind of rule that can rot to a no-op.
+Planted: a one-character typo in the clap id it reads, `"mtp_minconf"` for `"mtp_min_conf"` —
+the realistic defect, since a renamed field leaves the string behind.
+
+```
+--- tests::mtp_min_conf_needs_mtp_and_mtp_refuses_a_trace stdout ---
+panicked at crates/cli/src/main.rs:699:13:
+["rivoli", "DIR", "--bench", "4", "--mtp-min-conf", "0.5"] was accepted,
+but it spends a flag nothing reads
+test result: FAILED. 0 passed; 1 failed
+```
+
+Reverted → `test result: ok. 1 passed`.
+
+### 7e. Confidence-bin totality — planted
+
+`mtp_bin` maps a top-1 probability in `[0, 1]` onto five bins, and the closed top end is the
+one value a bare `(conf * BINS) as usize` indexes past — which would panic mid-decode on the
+first perfectly-confident draft. Planted: the `.min(MTP_BINS - 1)` clamp removed.
+
+```
+test glm::mtp::tests::every_confidence_in_the_closed_unit_interval_lands_in_a_bin ... FAILED
+  panicked at crates/engine/src/glm/mtp.rs:322:13
+test result: FAILED. 2 passed; 1 failed; 48 filtered out
+```
+
+Reverted → `test result: ok. 3 passed`.
+
+**Note on where these three unit tests run.** They are pure host functions but they live inside
+`crates/engine/src/glm/`, which is `rocm`-gated, so `cargo test --no-default-features` — the
+arm CI builds — does not compile them. That is the status quo for the entire GLM arm and not a
+regression introduced here; it is stated so the green above is not read as a CI green. The
+command that runs them is
+`cargo test -p rivoli-engine --lib glm::mtp::tests -- --test-threads=1`.
+
+### 7f. OWED — the two device gates
+
+Neither has been run: this milestone's host work landed before the GPU was available, and the
+coordinator holds the device.
+
+| gate | where | planted defect that must redden it |
+|---|---|---|
+| greedy ids byte-identical with and without `--mtp` | `tests/smoke-glm.sh`, cell `mtp` | drop the verify-mismatch truncation: take `t2` unconditionally in `GlmEngine::step`'s accept arm, i.e. delete the `let ok = d.tok == t1` branch. The ids must then diverge. |
+| the run actually speculated (histogram non-vacuity) | `tests/smoke-glm.sh`, cell `mtp: the run actually speculated` | set `--mtp-min-conf 1.0`, which gates every draft out: `MTP gate: 0/N speculated`. The losslessness cell would still pass, which is precisely why this second cell exists. |
+
+**And one PRECONDITION that is not a red proof but blocks believing either green.** The
+losslessness gate compares two runs' ids. It is meaningful only if plain greedy decode is
+reproducible run to run, and on this artifact that is an open question: the M10 track measured
+GLM teacher-forced scoring twice with identical flags and got 555 of 762 NLL positions
+different (PPL 5.200080 vs 5.209284, hit 78.2643% vs 78.2352%), while the same harness on
+Glimmer — fully resident, nothing streamed — came back byte-identical (PPL 7.008490 twice),
+and DeepSeek-V4 at 97% hit produced byte-identical `--dump-ids`. So the kernels, the reduction
+orders, the toolchain and the harness are reproducible, and the wobble is confined to what GLM
+does and Glimmer does not: the expert-streaming path. The split between arena relocation and
+the MoE kernels is NOT made by that evidence and is not claimed here.
+
+The first device command of this milestone is therefore the control, not a measurement: two
+`--bench 32 --dump-ids` runs at identical flags, at the same `--max-mem` the economics arms
+will use, compared with `cmp`. If they differ, the losslessness gate needs re-specifying and
+that is a coordinator decision.

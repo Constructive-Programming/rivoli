@@ -36,4 +36,7 @@ pub mod v4;
 // The seam's vocabulary, hoisted to the crate root: `rivoli_engine::Engine` is what a
 // consumer programs against, and making it name the module the enum happens to live in is
 // one more detail the second consumer could get wrong.
-pub use seam::{ArchCfg, DecodeStats, Decoded, Engine, GenSpec, OpenSpec, PoolKnobs, TokenSink};
+pub use seam::{
+    ArchCfg, DecodeStats, Decoded, Engine, GenSpec, GlmSpec, OpenSpec, PoolKnobs, Speculate,
+    TokenSink,
+};

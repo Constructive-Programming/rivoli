@@ -116,15 +116,20 @@ fn all_three_verdicts_have_a_live_cell() {
     );
 }
 
-/// GLM's row, cell by cell, as of M6.
+/// GLM's row, cell by cell, as of M12.
 ///
 /// A deliberate change-detector: the checks above prove the table is TOTAL and not
 /// VACUOUS, and neither of them would notice a cell being flipped — which is the one
 /// edit that changes what the engine accepts. Pinning the row makes flipping one a
 /// decision someone has to record here, next to the argument for it, rather than a
 /// diff nothing reads. Update it in the same commit that lands the arm.
+///
+/// **`--mtp` flipped `Refuse` → `Support` on 2026-08-17 (M12)**, which is exactly the edit
+/// this test exists to make loud: the assertion below had to be rewritten by hand, in the
+/// commit that landed the head, the verify pass and the confidence gate. The gate went red
+/// first (this test failed on the flip before the assertion moved) — that is its red proof.
 #[test]
-fn glm_row_is_the_m6_truth() {
+fn glm_row_is_the_m12_truth() {
     let glm = |f| decide(Arch::GlmMoeDsa, f);
     let refused = |f| matches!(glm(f), Outcome::Refuse(_));
     // The two single-format modes decode; hybrid returns as a FormatPlan.
@@ -134,7 +139,10 @@ fn glm_row_is_the_m6_truth() {
     // Dense attention only; the three sparse selections are the post-dense increment.
     assert_eq!(glm(Flag::Attn(AttnKind::Dense)), Outcome::Support);
     sparse_selections_refuse(Arch::GlmMoeDsa);
-    assert!(refused(Flag::Mtp), "speculative decode must refuse");
+    // Speculative decode: the MTP head is checkpoint layer 78, it rides the routed pool like
+    // any other MoE layer, and the two-row verify pass is the shape `MAXROW` was always sized
+    // for. Landed M12.
+    assert_eq!(glm(Flag::Mtp), Outcome::Support);
     // --trace is the one degrade-and-say-so cell.
     assert!(matches!(glm(Flag::Trace), Outcome::FallbackLoudly(_)));
     for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
@@ -143,7 +151,7 @@ fn glm_row_is_the_m6_truth() {
 }
 
 /// Muse Glimmer's row, cell by cell, as of M7 — the same change-detector as
-/// [`glm_row_is_the_m6_truth`] and for the same reason: the total and anti-vacuity
+/// [`glm_row_is_the_m12_truth`] and for the same reason: the total and anti-vacuity
 /// checks above would not notice a cell being flipped, which is the one edit that
 /// changes what the engine accepts.
 ///

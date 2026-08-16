@@ -23,6 +23,7 @@ use crate::resident::{
     Batch, PinCfg, PoolPlan, dims2, place_f32, place_fp8, safetensors_bytes, stream_units,
 };
 use crate::routed::{ExpertSlot, RoutedGeom, RoutedPool, slot_at};
+use crate::seam::{GlmSpec, Speculate};
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::{
     Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, load_codebooks,
@@ -57,6 +58,32 @@ pub enum LayerMlp {
     },
 }
 
+/// The MTP (multi-token prediction) head's OWN weights — the four tensors it has on top of
+/// the ordinary [`LayerPin`] it is otherwise stored as.
+///
+/// The checkpoint numbers the head one past the last real layer (`model.layers.78` at
+/// `n_layers == 78`) and it IS a full MoE layer in every other respect: its own attention
+/// projections, its own router gate and correction bias, its own 256 routed experts in
+/// `L78.<fmt>`. That is why it rides `layers[n_layers]` and the routed pool rather than
+/// getting a placement path of its own.
+///
+/// What is not an ordinary layer is its ENTRY and its EXIT. It consumes the main model's last
+/// hidden state `h` together with the embedding of the token just sampled —
+/// `eh_proj·[enorm(emb) ‖ hnorm(h)]` is its residual-stream input — and `shared_head.norm`
+/// replaces `model.norm` before the lm_head, which is SHARED with the main model (the
+/// checkpoint ships no `shared_head.head.weight`).
+#[derive(Clone, Copy)]
+pub struct MtpPin {
+    /// `[hidden, 2·hidden]` f32 — the projection down from the concatenated pair.
+    pub eh_proj: *const f32,
+    /// `[hidden]` — the norm on the EMBEDDING half.
+    pub enorm: *const f32,
+    /// `[hidden]` — the norm on the HIDDEN-STATE half.
+    pub hnorm: *const f32,
+    /// `[hidden]` — `shared_head.norm`, the head's final norm before the shared lm_head.
+    pub shared_norm: *const f32,
+}
+
 /// One layer's resolved always-resident weights. No indexer at M4 (dense attention
 /// first — the DSA weights join when `--attn dsa` does).
 pub struct LayerPin {
@@ -82,7 +109,12 @@ pub struct GlmPin<'a> {
     pub embed: Int8Weight,
     pub lm_head: Int8Weight,
     pub final_norm: *const f32,
+    /// `n_layers` entries, or `n_layers + 1` when the MTP head was placed — see
+    /// [`MtpPin`] for why the head is stored as an ordinary layer.
     pub layers: Vec<LayerPin>,
+    /// The MTP head's four extra tensors, `Some` exactly when this run asked to speculate
+    /// AND the artifact carries the head. Its ordinary layer weights are `layers[n_layers]`.
+    pub mtp: Option<MtpPin>,
     /// Router correction bias per MoE layer, kept HOST-side (the sigmoid/bias/top-k
     /// routing runs on the CPU). `moe_bias[layer - dense_layers]`, len n_experts.
     moe_bias: Vec<Vec<f32>>,
@@ -127,14 +159,24 @@ fn place_dense_mlp(
 }
 
 /// Device bytes the always-resident set occupies — everything read every token EXCEPT
-/// the routed experts.
+/// the routed experts. `n_pin` is how many layers are actually placed: `cfg.n_layers`, or one
+/// more when the MTP head rides along.
 ///
 /// The file total and its bias are [`safetensors_bytes`]'s; `indexer.safetensors` is the
 /// `skip` it takes, which IS the per-tensor `.indexer` filter (the old converter writes
 /// nothing else into it) and M4 places no indexer. What is GLM's own, and therefore here:
-/// one shared expert block per MoE layer (carved from the routed slab, which no safetensors
-/// holds) and, under VQ, the three fp16 codebooks.
-fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt) -> Result<usize> {
+/// one shared expert block per placed MoE layer (carved from the routed slab, which no
+/// safetensors holds) and, under VQ, the three fp16 codebooks.
+///
+/// **Known over-reservation, named rather than fixed here (M12, 2026-08-17).** `total` is the
+/// WHOLE of `resident.safetensors`, and that file carries the MTP head's tensors whether or
+/// not this run places them — ~465 MiB on this artifact, dominated by `eh_proj`'s
+/// `[6144, 12288]` f32. A `--mtp`-off run therefore reserves tier bytes it never writes, and
+/// [`DeviceTier::new`] does allocate them, so they come out of the pool. Making the total
+/// per-tensor would move the partition of EVERY existing GLM run, which is a baseline change
+/// and does not belong inside a feature commit; it belongs in its own, measured against
+/// `docs/measurement/baseline-2026-08-16.md`.
+fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt, n_pin: usize) -> Result<usize> {
     let total = safetensors_bytes(dir, Some("indexer.safetensors"))?;
     let shared = expert_bytes(cfg, fmt)?;
     let cbs = if fmt == RoutedFmt::Vq3 {
@@ -142,7 +184,7 @@ fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt) -> Result<usize>
     } else {
         0
     };
-    Ok(total + (cfg.n_layers - cfg.dense_layers) * shared + cbs)
+    Ok(total + (n_pin - cfg.dense_layers) * shared + cbs)
 }
 
 /// One expert block's bytes in `fmt` — the routed unit size and the shared expert's.
@@ -172,22 +214,57 @@ fn expert_bytes(cfg: &ModelConfig, fmt: RoutedFmt) -> Result<usize> {
 /// The construction is [`stream_units`]'s and the ORDER is this function's, which is the
 /// whole split: GLM's list skips the dense layers and V4's spans the artifact's own range,
 /// and neither fact belongs in a shared helper.
-fn expert_units(cfg: &ModelConfig, unit: usize) -> Vec<Unit> {
-    stream_units((cfg.n_layers - cfg.dense_layers) * cfg.n_experts, unit)
+///
+/// The MTP head's 256 experts are the TAIL of this list when it is placed, which is the
+/// favourable end: layer-major order means a pinned prefix reaches them last, so a run that
+/// speculates does not evict a real layer's experts to keep the head's resident.
+fn expert_units(cfg: &ModelConfig, n_pin: usize, unit: usize) -> Vec<Unit> {
+    stream_units((n_pin - cfg.dense_layers) * cfg.n_experts, unit)
 }
 
 impl<'a> GlmPin<'a> {
     /// Build the resident set from the artifact directory `dir`, placing by
     /// `partition()`. See the module doc for the split of authorship.
-    pub fn build(dir: &str, cfg: &'a ModelConfig, fmt: RoutedFmt, pin: PinCfg<'_>) -> Result<Self> {
+    pub fn build(dir: &str, cfg: &'a ModelConfig, glm: GlmSpec, pin: PinCfg<'_>) -> Result<Self> {
         // Open the artifact: format meta (fp8 block), the resident safetensors,
         // codebooks, and the one streaming source. `open_dir` merges every
         // *.safetensors; the routed slab files are not safetensors and are ignored.
+        let fmt = glm.fmt;
         let fmt_meta = FormatMeta::load(dir)?;
         let block = fmt_meta.fp8_block;
         let st = Safetensors::open_dir(dir)?;
+        // Layers this pin PLACES. The MTP head is checkpoint layer `n_layers`, so asking to
+        // speculate is asking for one more layer of everything: safetensors tensors, a shared
+        // expert block, a routed slab file, and (in `GlmEngine::new`) a KV slab.
+        //
+        // Refused at the door with the artifact's own vocabulary rather than deferred to
+        // whichever of the two loads happens to fail first: `open_routed` below would report
+        // a missing `L78.<ext>` as an open error naming a path, which is true but does not
+        // say that re-running the converter is the fix.
+        let want_mtp = glm.speculate != Speculate::Off;
+        if want_mtp {
+            ensure!(
+                st.has(&format!("model.layers.{}.eh_proj.weight", cfg.n_layers)),
+                "--mtp: this artifact carries no MTP head. `resident.safetensors` has no \
+                 `model.layers.{}.eh_proj.weight`, so there is nothing to draft with — \
+                 reconvert with a converter that keeps `num_nextn_predict_layers` layers, \
+                 or drop --mtp",
+                cfg.n_layers,
+            );
+            ensure!(
+                std::fs::metadata(format!("{dir}/L{:02}.{}", cfg.n_layers, fmt.ext())).is_ok(),
+                "--mtp: the MTP head's expert slab `L{:02}.{}` is missing. The head is a full \
+                 MoE layer and streams its 8 picks like any other, so it needs a slab in the \
+                 format this run decodes in — re-run the requantizer for layer {}, or decode \
+                 in the format whose slab exists",
+                cfg.n_layers,
+                fmt.ext(),
+                cfg.n_layers,
+            );
+        }
+        let n_pin = cfg.n_layers + usize::from(want_mtp);
         let dims = SetDims::new(
-            cfg.dense_layers..cfg.n_layers,
+            cfg.dense_layers..n_pin,
             cfg.n_experts,
             cfg.hidden,
             cfg.moe_inter,
@@ -199,10 +276,10 @@ impl<'a> GlmPin<'a> {
         // allocation. The tier's SLACK is per-reservation alignment padding, which
         // `DeviceTier::place` charges at 256 B a placement.
         const SLACK: usize = 256 << 20; // 256 MiB
-        let resident = resident_bytes(dir, cfg, fmt)?;
+        let resident = resident_bytes(dir, cfg, fmt, n_pin)?;
         let tier_cap = resident + SLACK;
         let unit = src.expert_slot();
-        let units = expert_units(cfg, unit);
+        let units = expert_units(cfg, n_pin, unit);
         // A batched forward submits the UNION of every token row's picks, and folds the ONE
         // routed-format shared expert in beside them — so the scratch bound is
         // `top_k * MAXROW + n_shared` and not one row's picks. `Batch::union` is where that
@@ -229,7 +306,32 @@ impl<'a> GlmPin<'a> {
         let embed = place_i8(&mut tier, &st, "model.embed_tokens.weight")?;
         let lm_head = place_i8(&mut tier, &st, "lm_head.weight")?;
         let final_norm = place_f32(&mut tier, &st, "model.norm.weight")?;
-        let (layers, moe_bias) = place_layers(&mut tier, &st, cfg, &src, block)?;
+        let (layers, moe_bias) = place_layers(&mut tier, &st, cfg, LayerSrc { src: &src, block })?;
+        // The head's own four tensors, AFTER the layer loop that already placed its ordinary
+        // ones at `layers[n_layers]`.
+        let mtp = match want_mtp {
+            false => None,
+            true => {
+                let lb = format!("model.layers.{}", cfg.n_layers);
+                Some(MtpPin {
+                    eh_proj: place_f32(&mut tier, &st, &format!("{lb}.eh_proj.weight"))?,
+                    enorm: place_f32(&mut tier, &st, &format!("{lb}.enorm.weight"))?,
+                    hnorm: place_f32(&mut tier, &st, &format!("{lb}.hnorm.weight"))?,
+                    shared_norm: place_f32(
+                        &mut tier,
+                        &st,
+                        &format!("{lb}.shared_head.norm.weight"),
+                    )?,
+                })
+            }
+        };
+        tracing::info!(
+            "MTP head: {}",
+            match want_mtp {
+                true => "placed (layer 78 rides the routed pool like any other)",
+                false => "not placed (no --mtp)",
+            }
+        );
 
         let routed = RoutedPool::new(pool, geom)?;
 
@@ -240,6 +342,7 @@ impl<'a> GlmPin<'a> {
             lm_head,
             final_norm,
             layers,
+            mtp,
             moe_bias,
             codebooks,
             src,
@@ -258,20 +361,35 @@ impl<'a> GlmPin<'a> {
     }
 }
 
+/// The routed slab the shared blocks are carved from, plus the fp8 block size — the two
+/// arguments that are neither the tier nor the config, bundled so [`place_layers`] keeps four
+/// parameters. They travel together because both describe how a layer's weights are STORED.
+#[derive(Clone, Copy)]
+struct LayerSrc<'a> {
+    src: &'a ExpertSet,
+    block: usize,
+}
+
 /// Place every layer's always-resident weights. `l` indexes both the weight-name
 /// `format!`s and the dense/MoE split. Returns the layers and the host-side router
 /// bias, which accrete together because both are per-MoE-layer.
+///
+/// **How many layers is the SLAB's question, not the config's.** The loop bound comes off
+/// `src.layers().end`, which is `n_layers` or — when the run speculates — `n_layers + 1`. The
+/// alternative was to pass `n_pin` alongside a set opened over the same range, i.e. the same
+/// number twice with nothing checking they agree.
 fn place_layers(
     tier: &mut DeviceTier,
     st: &Safetensors,
     cfg: &ModelConfig,
-    src: &ExpertSet,
-    block: usize,
+    ls: LayerSrc<'_>,
 ) -> Result<(Vec<LayerPin>, Vec<Vec<f32>>)> {
+    let (src, block) = (ls.src, ls.block);
+    let n_pin = src.layers().end;
     let off = src.slot_offsets();
-    let mut layers = Vec::with_capacity(cfg.n_layers);
+    let mut layers = Vec::with_capacity(n_pin);
     let mut moe_bias = Vec::new();
-    for l in 0..cfg.n_layers {
+    for l in 0..n_pin {
         let lb = format!("model.layers.{l}");
         let a = format!("{lb}.self_attn");
         let mlp = if l < cfg.dense_layers {

@@ -70,11 +70,14 @@ pub struct Opts {
     pub think: bool,
 }
 
-// NOTE on what `Opts` does NOT carry. The reference server passed `mtp`/`mtp_min_conf`
-// through to every decode; here `GenSpec` has no speculative knob and
-// `rivoli_core::legality` refuses `--mtp` on the only architecture with a decode path. A
-// field kept against the day it returns would be a second authority on whether speculative
-// decode exists, and the seam is the first.
+// NOTE on what `Opts` does NOT carry, RESTATED at M12 when GLM's `--mtp` cell flipped to
+// Support. The reference server passed `mtp`/`mtp_min_conf` through to every decode. Here
+// they are `Engine::open`'s inputs, not a request's: speculation costs device bytes (the head
+// is a whole extra layer of resident weights, KV slab and streamed experts), so the answer has
+// to be fixed before the first request arrives — and a per-request override could not change
+// it without re-pinning. A served process therefore speculates for every request or for none,
+// exactly as its command line said, and `GenSpec` still has no speculative knob because there
+// is no per-request question to ask. The seam remains the one authority.
 
 /// Token budget for a request that does not name one. OpenAI's own default is "until
 /// the context runs out", which at this engine's speed is a ~45-minute answer to a

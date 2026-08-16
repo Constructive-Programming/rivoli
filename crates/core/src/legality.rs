@@ -334,9 +334,13 @@ const SPARSE_ATTN_DEFERRED: &str = "only --attn dense decodes today. Sparse row 
      (streaming sinks+window, the trained-in DSA indexer, MISA) is the first post-dense \
      increment — the indexer weights are not even placed in the resident pin yet";
 
-const MTP_DEFERRED: &str = "speculative decode is deferred past parity: the draft head is \
-     not loaded and the verify pass is not built. The 2-row batch shape it rides is \
-     already designed in (MAXROW), so this is a decode-loop increment, not a re-architecture";
+const GLIMMER_MTP_NEEDS_A_DRAFTER: &str = "speculative decode on this architecture needs a \
+     SEPARATE model, and none is loaded. Glimmer is dense and ships no multi-token-prediction \
+     head in its checkpoint — the first-party speculator is DFlash, a 2.556B block drafter \
+     that lives in its own `Muse-Glimmer-30B-assistant` directory and is not converted, not \
+     pinned, and has no block-attend kernel here yet. Its economics also differ from a MoE \
+     arm's: a dense verify pass reads the same weights whatever the row count, so break-even \
+     is above one accepted token rather than GLM's ~53% draft acceptance";
 
 const TRACE_IS_TOKEN_MAJOR: &str = "--trace forces the prefill back to TOKEN-MAJOR. A v2 \
      trace carries no token delimiter and recovers one from the layer id descending, which \
@@ -469,7 +473,12 @@ fn glm(flag: Flag) -> Outcome {
         Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
             Outcome::Refuse(SPARSE_ATTN_DEFERRED)
         }
-        Flag::Mtp => Outcome::Refuse(MTP_DEFERRED),
+        // Landed M12 (2026-08-17): the head is checkpoint layer 78, it rides the routed pool
+        // like any other MoE layer, and the verify pass is the two-row shape `MAXROW` was
+        // sized for from day one. `--mtp-min-conf` is deliberately NOT a row of its own — it
+        // is answered exactly as this cell is on every architecture, which is the rule this
+        // table's header states for when a flag earns a row.
+        Flag::Mtp => Outcome::Support,
         // The engine already DOES this fallback (`GlmEngine::new` reads
         // `RoutedPool::tracing()`); the table is what makes it something the user is
         // TOLD rather than something buried in an info line.
@@ -521,7 +530,12 @@ fn muse_glimmer(flag: Flag) -> Outcome {
         }
         Flag::CachePolicy => Outcome::Refuse(DENSE_CACHE_POLICY_IS_ONE_ANSWER),
         Flag::Trace => Outcome::Refuse(DENSE_HAS_NO_EXPERT_TRACE),
-        Flag::Mtp => Outcome::Refuse(MTP_DEFERRED),
+        // Split off the shared `MTP_DEFERRED` when GLM's cell flipped (M12, 2026-08-17). That
+        // const said "the head is not loaded and the verify pass is not built", which was one
+        // sentence describing two different arms' situations; here the blocker is that there
+        // is no head IN THE CHECKPOINT to load, and quoting a deferral that has since been
+        // resolved elsewhere would tell a user to wait for something that already arrived.
+        Flag::Mtp => Outcome::Refuse(GLIMMER_MTP_NEEDS_A_DRAFTER),
         // `--max-mem` is the knob that decides how many of the 52 layers are pinned, and
         // `--ctx` sizes a KV cache this arm's floor CHARGES for (unlike GLM's, which
         // budgets weights only) — so both are not merely accepted here, they are the two
@@ -563,10 +577,10 @@ fn deepseek_v4(flag: Flag) -> Outcome {
         // set — and `--ctx` sizes both the KV ring and the compressed region.
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
         Flag::Trace => Outcome::FallbackLoudly(V4_TRACE_PREFILL_IS_ONE_PASS),
-        // NOT the shared `MTP_DEFERRED`: that one says the head is not loaded and the verify
-        // pass is not built, and describes a decode-loop increment on a batch shape already
-        // designed in. Here the blocker is one instantiation lower down and no other arm
-        // shares it, so quoting GLM's wording would tell a user to wait for the wrong thing.
+        // Its own const, and the reason is sharper now that GLM's cell is `Support` (M12):
+        // GLM's blocker was a decode loop, and it is gone. Here the blocker is one
+        // instantiation lower down — `moe.hip` at R=1 — and no other arm shares it, so
+        // quoting anyone else's wording would tell a user to wait for the wrong thing.
         Flag::Mtp => Outcome::Refuse(V4_MTP_NEEDS_A_KERNEL),
     }
 }

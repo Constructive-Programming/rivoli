@@ -48,7 +48,11 @@ refuse() { # $1 cell name, $2 expected stderr fragment, rest = args
 refuse hybrid "FormatPlan" --mode hybrid --bench 1
 refuse dsa "only --attn dense decodes today" --attn dsa --bench 1
 refuse streaming "only --attn dense decodes today" --attn streaming --bench 1
-refuse mtp "deferred past parity" --mtp --bench 1
+# `--mtp` LEFT this list at M12 — its run cell is at the bottom of the file. What stays
+# here are the two pairings around it, which are hand-checked in `main` rather than by
+# clap (`requires` is inert in this tree) and are therefore the ones that can rot silently.
+refuse mtp-conf-needs-mtp "was given without --mtp" --mtp-min-conf 0.5 --bench 1
+refuse mtp-vs-trace "cannot be combined with --trace" --mtp --trace "$SCRATCH/t.trace" --bench 1
 # clap-level exclusivity — the `requires` spelling was measured inert (clap 4.6.6),
 # so these cells watch the conflicts_with replacement stay alive.
 refuse bench-vs-port "cannot be used with" --bench 1 --port "$PORT"
@@ -67,6 +71,57 @@ GOT=$(grep -vE '^#' "$SCRATCH/bench.ids" | tr '\n' ' ')
 [ "$GOT" = "13041 1052 0 358 " ] ||
     red bench "ids [$GOT] != recorded [13041 1052 0 358]"
 ok "4/4 ids match the recorded reference decode"
+
+# --- mtp cell (M12): the losslessness claim, run as a cell rather than asserted in prose --
+# Speculative decode DECIDES nothing — the verify pass produces the same argmax the
+# sequential pass would have, so the ids must be the ids above, byte for byte. That is the
+# whole claim, and it is the one a two-token bench cannot make: at --bench 4 an accepted
+# draft has somewhere to land. 32 tokens, so the histogram has counts in it.
+#
+# The header line is deliberately EXCLUDED from the comparison (`grep -vE '^#'`) because it
+# is the one line that MUST differ — `mtp=off` against `mtp=0.8`. A diff of whole files
+# would be red on every run and would therefore never be believed.
+bench32() { # $1 arm name, rest = extra args
+    local arm=$1
+    shift
+    local rc=0
+    flock "$LOCK" "$BIN" "$ARTIFACT" --mode int3-vq --attn dense --max-mem "$MEM" \
+        --prompt "Hi" --bench 32 --dump-ids "$SCRATCH/mtp-$arm.ids" "$@" \
+        >"$SCRATCH/mtp-$arm.out" 2>"$SCRATCH/mtp-$arm.err" || rc=$?
+    [ "$rc" -eq 0 ] || red mtp "arm '$arm' failed rc=$rc — see mtp-$arm.err"
+    grep -vE '^#' "$SCRATCH/mtp-$arm.ids" >"$SCRATCH/mtp-$arm.body"
+}
+
+cell "mtp: greedy ids byte-identical with and without --mtp"
+bench32 off
+bench32 on --mtp --mtp-min-conf 0.8
+cmp -s "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-on.body" ||
+    red mtp "SPECULATIVE DECODE IS NOT LOSSLESS: ids differ with and without --mtp. \
+diff: $(diff "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-on.body" | head -5 | tr '\n' ' ')"
+[ "$(wc -l <"$SCRATCH/mtp-on.body")" -ge 2 ] ||
+    red mtp "the --mtp arm emitted <2 tokens, so 'identical' is vacuous"
+ok "$(wc -l <"$SCRATCH/mtp-on.body") ids identical across --mtp off/on"
+
+# ANTI-VACUITY for the cell above. Identical ids prove nothing if the head never drafted:
+# a `--mtp` run that silently fell back to sequential decode would pass `cmp` perfectly.
+# The stats line is what says speculation actually ran, and the histogram is what says the
+# gate read a real signal rather than an all-zero column.
+cell "mtp: the run actually speculated"
+grep -q "MTP: .* drafts accepted" "$SCRATCH/mtp-on.err" ||
+    red mtp-stats "no MTP stats line — the run did not draft, so the losslessness cell is vacuous"
+grep -q "MTP accept by draft confidence:.*n=" "$SCRATCH/mtp-on.err" ||
+    red mtp-stats "the confidence histogram has no populated bin (every bin printed '-')"
+grep -q "MTP gate: .* at min_conf 0.8" "$SCRATCH/mtp-on.err" ||
+    red mtp-stats "the gate line does not report min_conf 0.8 — --mtp-min-conf was not spent"
+# An `if`, not `grep && red`: under `set -e` an AND-list whose first command fails is the
+# usual idiom, but this file's whole job is being trusted when it says green, and an idiom
+# that depends on the shell's -e cornercase is not worth the two saved lines.
+if grep -q "MTP: 0/" "$SCRATCH/mtp-on.err"; then
+    red mtp-stats "0 drafts accepted over the whole run — the head is drafting garbage. \
+The reference engine measured 53.5% with the eh_proj concat in [embedding ‖ hidden] order \
+and 0.0% swapped, so that order is the first thing to check."
+fi
+ok "$(grep -o 'MTP: .*' "$SCRATCH/mtp-on.err" | head -1)"
 
 # --- serve cell: readiness contract + all three endpoints over a live decode --------
 cell "serve"

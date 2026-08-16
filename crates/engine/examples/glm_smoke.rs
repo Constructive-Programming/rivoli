@@ -32,12 +32,18 @@ fn main() -> Result<()> {
         .map(|s| s.parse::<u32>().context("token id"))
         .collect::<Result<_>>()?;
     let cfg = rivoli_artifact::glm_config::ModelConfig::load(dir)?;
-    // The routed FORMAT is GLM's own argument and the three pool knobs are the shared
-    // `PinCfg` — see `rivoli_engine::PoolKnobs` for why V4 has the second and not the first.
+    // The routed FORMAT and the speculation choice are GLM's own arguments (`GlmSpec`); the
+    // three pool knobs are the shared `PinCfg` — see `rivoli_engine::PoolKnobs` for why V4 has
+    // the second and not the first. This smoke stays SEQUENTIAL: it exists to reproduce the
+    // pinned reference ids, and speculation is a separate arm with its own gate.
+    let glm = rivoli_engine::GlmSpec {
+        fmt: rivoli_artifact::format::RoutedFmt::Vq3,
+        speculate: rivoli_engine::Speculate::Off,
+    };
     let pin = rivoli_engine::glm::pin::GlmPin::build(
         dir,
         &cfg,
-        rivoli_artifact::format::RoutedFmt::Vq3,
+        glm,
         rivoli_engine::resident::PinCfg {
             capacity,
             cache_policy: "2q",
@@ -45,7 +51,7 @@ fn main() -> Result<()> {
             trace_path: None,
         },
     )?;
-    let mut eng = rivoli_engine::glm::engine::GlmEngine::new(pin, &cfg, 4096)?;
+    let mut eng = rivoli_engine::glm::engine::GlmEngine::new(pin, &cfg, 4096, glm.speculate)?;
     let (out, stats) = eng.generate(
         rivoli_engine::GenSpec {
             prompt: &prompt,
