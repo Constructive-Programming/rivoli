@@ -16,6 +16,8 @@
 //! binary; those are pinned by `crates/cli/src/tests.rs` instead. The census below is what stops
 //! that scoping from silently becoming "covers nothing".
 
+#![allow(clippy::expect_used)] // tests: panic-on-failure is the idiom (core/legality/tests.rs)
+
 use rivoli_core::legality::{ATTNS, Arch, Flag, MODES, Outcome, decide, parse_in};
 
 /// One parsed `refuse <name> "<fragment>" <args...>` line.
@@ -39,7 +41,9 @@ fn table_cells() -> Vec<Cell> {
             continue;
         };
         // `refuse <name> "<fragment>" <args...>` — the fragment is the one quoted field.
-        let (name, rest) = rest.split_once(" \"").expect("a refuse line quotes its fragment");
+        let (name, rest) = rest
+            .split_once(" \"")
+            .expect("a refuse line quotes its fragment");
         let (fragment, args) = rest.split_once('"').expect("the fragment closes its quote");
         let words: Vec<&str> = args.split_whitespace().collect();
         // `.windows(2)` and not `position`: the value belongs to the flag before it, and a bare

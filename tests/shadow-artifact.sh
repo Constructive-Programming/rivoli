@@ -50,7 +50,10 @@ fi
 mkdir -p "$DEST"
 # Absolute source paths, so the shadow keeps working from any cwd.
 SRCABS=$(cd "$SRC" && pwd)
-for f in "$SRCABS"/*; do
+# `find -mindepth 1 -maxdepth 1` and not `"$SRCABS"/*`: an unquoted glob omits dotfiles (dotglob
+# is off by default), so the header's "every file" would have been a lie the moment an artifact
+# grew one — and a shadow missing a file the engine reads fails somewhere far from here.
+find "$SRCABS" -mindepth 1 -maxdepth 1 -print0 | while IFS= read -r -d '' f; do
     b=$(basename "$f")
     # An `if`, not `[ ... ] && continue`: bash does not exit on a failing AND-list, but this
     # script's job is being trusted, and an idiom that leans on that cornercase is not worth two

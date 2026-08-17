@@ -522,34 +522,22 @@ fn place_layers(
             let shared = unsafe { slot_at(dst, &off) };
             LayerMlp::Moe { gate_w, shared }
         };
-        // The indexer LAST in the layer's placement order, which keeps the M13 promise that
-        // no existing resident address moves: every pointer above is placed in the same order
-        // and at the same offset a dense run places it, so `tests/parity-glm.sh` is comparing
-        // the same arithmetic. (Alignment padding is per-placement, charged at 256 B, so an
-        // appended placement cannot shift an earlier one.)
-        // INLINE rather than a `place_indexer(tier, st, base, block)` helper, which is how it
-        // was first written: rustfmt explodes that four-parameter signature into the same shape
-        // `v4/pin.rs::place_compressor` already has, and `build.rs`'s duplication gate reported
-        // the 41-token clone on the next build. One caller, so the helper bought nothing but
-        // the collision.
+        // A LOCAL FIRST, then the indexer, then the push — and that order is the point, not an
+        // accident of style.
         //
-        // The weights live in `indexer.safetensors` (209 MB, 147 tensors), which
-        // `Safetensors::open_dir` already merged — there is no second opener, and the only
-        // difference between a dense run and a dsa run is whether this arm is taken.
-        let indexer = match full.get(l).copied().unwrap_or(false) {
-            false => None,
-            true => {
-                let ix = format!("{a}.indexer");
-                Some(IndexerPin {
-                    wk: place_fp8(tier, st, &format!("{ix}.wk"), block)?,
-                    wq_b: place_fp8(tier, st, &format!("{ix}.wq_b"), block)?,
-                    weights_proj: place_f32(tier, st, &format!("{ix}.weights_proj.weight"))?,
-                    k_norm_w: place_f32(tier, st, &format!("{ix}.k_norm.weight"))?,
-                    k_norm_b: place_f32(tier, st, &format!("{ix}.k_norm.bias"))?,
-                })
-            }
-        };
-        layers.push(LayerPin {
+        // The promise M13 makes is that a dsa run places every weight a dense run places at the
+        // SAME tier offset, so `tests/parity-glm.sh` compares the same arithmetic and the smoke's
+        // `dsa == dense` cell cannot be green for a reason nobody meant. `DeviceTier::place` is a
+        // bump allocator, so that promise is exactly "the indexer's five placements come after
+        // this layer's nine".
+        //
+        // Written the obvious way — `let indexer = ...;` above a struct literal — it was
+        // BACKWARDS: Rust runs the statement before the literal's fields, so the indexer landed
+        // FIRST and shifted every ordinary weight on every full layer. Nothing downstream
+        // noticed, because a kernel result does not depend on a device address and the 256 B
+        // alignment is unconditional — which is exactly why this needed a reviewer and not a
+        // test: the guarantee was false and every gate stayed green. Found 2026-08-17.
+        let mut lp = LayerPin {
             input_ln: place_f32(tier, st, &format!("{lb}.input_layernorm.weight"))?,
             post_ln: place_f32(tier, st, &format!("{lb}.post_attention_layernorm.weight"))?,
             q_a: place_fp8(tier, st, &format!("{a}.q_a_proj"), block)?,
@@ -560,8 +548,53 @@ fn place_layers(
             kv_b: place_fp8(tier, st, &format!("{a}.kv_b_proj"), block)?,
             o_proj: place_fp8(tier, st, &format!("{a}.o_proj"), block)?,
             mlp,
-            indexer,
-        });
+            indexer: None,
+        };
+        // INLINE rather than a `place_indexer(tier, st, base, block)` helper, which is how this
+        // was first written: rustfmt explodes that four-parameter signature into the same shape
+        // `v4/pin.rs::place_compressor` already has, and `build.rs`'s duplication gate reported
+        // the 41-token clone on the next build. One caller, so the helper bought only the
+        // collision.
+        //
+        // The weights live in `indexer.safetensors` (209 MB, 147 tensors = 21 full layers x 7),
+        // which `Safetensors::open_dir` already merged — there is no second opener, and the only
+        // difference between a dense run and a dsa run is whether this arm is taken.
+        //
+        // The dims are confronted against the config HERE, at startup, once. `dsa.rs` sizes its
+        // scratch from `cfg.index_n_heads`/`index_head_dim` while the GEMVs launch at the
+        // TENSOR's own extents — two authorities with nothing between them, so a checkpoint whose
+        // `wq_b` had more rows than `nh * hd` would write past `DeviceIndexer::q`. `place_fp8`
+        // already confronts the scale grid against the weight shape for this same class of
+        // defect; this is the other half of it.
+        if full.get(l).copied().unwrap_or(false) {
+            let ix = format!("{a}.indexer");
+            let ip = IndexerPin {
+                wk: place_fp8(tier, st, &format!("{ix}.wk"), block)?,
+                wq_b: place_fp8(tier, st, &format!("{ix}.wq_b"), block)?,
+                weights_proj: place_f32(tier, st, &format!("{ix}.weights_proj.weight"))?,
+                k_norm_w: place_f32(tier, st, &format!("{ix}.k_norm.weight"))?,
+                k_norm_b: place_f32(tier, st, &format!("{ix}.k_norm.bias"))?,
+            };
+            let (nh, hd) = (cfg.index_n_heads, cfg.index_head_dim);
+            for (what, got, want) in [
+                ("wk rows", ip.wk.o_dim, hd),
+                ("wk cols", ip.wk.i_dim, cfg.hidden),
+                ("wq_b rows", ip.wq_b.o_dim, nh * hd),
+                ("wq_b cols", ip.wq_b.i_dim, cfg.q_lora_rank),
+            ] {
+                ensure!(
+                    got == want,
+                    "layer {l} indexer {what} is {got} but the config says {want} \
+                     (index_n_heads {nh} x index_head_dim {hd}, hidden {}, q_lora_rank {}) — the \
+                     selection scratch is sized from the config and the GEMV writes at the \
+                     tensor's width, so a mismatch writes past it",
+                    cfg.hidden,
+                    cfg.q_lora_rank,
+                );
+            }
+            lp.indexer = Some(ip);
+        }
+        layers.push(lp);
     }
     Ok((layers, moe_bias))
 }

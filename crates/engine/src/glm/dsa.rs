@@ -1,7 +1,19 @@
 //! DSA row selection: the trained-in lightning indexer, on device, per token row.
 //!
-//! Ported from `old:src/gpu.rs::dsa_select_layer` (M13) minus MISA's head router and minus
-//! `--stale-sel`, both of which return with their own flags. What a selection IS: for each
+//! Ported from `old:src/gpu.rs::dsa_select_layer` (M13) minus three things, all named because an
+//! unstated omission in a port is indistinguishable from an oversight: MISA's head router and
+//! `--stale-sel`, both of which return with their own flags, and the reference's per-layer HIP
+//! EVENT BRACKET with its `scored_nt`-gated mid-layer `device_sync`.
+//!
+//! Dropping the bracket is sound — every launch here is on `NULL_STREAM`, so the attend that
+//! consumes a selection is already ordered behind it, and the reference's own comment prices that
+//! join at −2.5 ms/token with cross-run comparability as its only surviving reason. What it costs
+//! is TELEMETRY: `ProfileSummary::idx_gpu_ms` and `idx_layers_per_tok` have no writer in this
+//! tree, so `telemetry::report_indexer` cannot fire, and that function's doc still says it is
+//! silent only when the indexer never scored. **That doc is now wrong and the fix is not this
+//! milestone's**: `ProfileSummary` belongs to the measurement spine (M10). Reported rather than
+//! edited across the track boundary; `report_dsa` below is what this arm reports instead, and it
+//! is counts rather than nanoseconds. What a selection IS: for each
 //! token row, score every cached position with the indexer's own small query/key heads and keep
 //! the top `index_topk` — so the attend reads `index_topk` rows instead of `pos + 1`.
 //!
@@ -18,8 +30,7 @@
 //! why a gate that only ever runs short is measuring the dense path. `tests/smoke-glm.sh` says
 //! so at its cell.
 //!
-//! *Selection is PER ROW inside ONE event bracket per layer.* A two-row verify pass has rows one
-//! position apart, so the lower row can still be dense while the upper has just crossed the
+//! *Selection is PER ROW.* A two-row verify pass has rows one position apart, so the lower row can still be dense while the upper has just crossed the
 //! threshold — they cannot share a row set. The reference engine hit a panic here and fixed it
 //! by batching selection per row rather than per pass; this is that form, so `--mtp --attn dsa`
 //! works the day it lands rather than after a second retrofit.
@@ -69,16 +80,8 @@ pub(super) struct DeviceIndexer {
     /// one can be dense while the other selects.
     nr: Vec<usize>,
     dense: Vec<bool>,
-    /// Is a slot an absolute POSITION, or a row index within the current pass?
-    ///
-    /// Position under layer-major prefill, and it has to be: that schedule runs layer `l` for a
-    /// row-chunk, then the NEXT chunk of the same layer, and only later layer `l + 1` for chunk
-    /// 0 again. Keyed by row index, chunk 1 would overwrite chunk 0's selection before the
-    /// shared layer above it ever read it. Keyed by position, every row keeps its own.
-    ///
-    /// Row index otherwise, which costs `MAXROW` slots instead of `max_ctx` — 33 MB at
-    /// `--ctx 4096, index_topk 2048` — and is correct because a token-major pass runs every
-    /// layer for the same rows before moving on.
+    /// Is a slot an absolute POSITION, or a row index within the current pass? See [`slot_of`],
+    /// which is the rule and carries the argument for it.
     by_pos: bool,
     /// Row-selections that actually SCORED, and rows that took the dense fast path instead.
     ///
@@ -92,6 +95,13 @@ pub(super) struct DeviceIndexer {
     /// Two `u64` increments per row on a path that already launches five kernels, so this is not
     /// an instrument in CLAUDE.md's sense — it changes nothing it measures, and it is the
     /// evidence the gate is decided on rather than optional telemetry.
+    ///
+    /// **Cumulative over the ENGINE, reported as a per-`generate` DELTA.** They were first read
+    /// raw, which is correct for `--bench` (one `generate` per process) and wrong for `serve`: a
+    /// request whose every row took the fast path would print the previous request's `scored`, so
+    /// the run that computed the dense arithmetic exactly would be reported as having selected —
+    /// the misreading these counters exist to prevent, inverted. `hits`/`misses` already take a
+    /// delta at the top of `generate` for the same reason; [`DeviceIndexer::mark`] is this one's.
     scored: u64,
     fast: u64,
 }
@@ -154,7 +164,20 @@ impl DeviceIndexer {
     }
 }
 
+impl DeviceIndexer {
+    /// The counter pair as of now — the baseline a `generate` subtracts to report its own work.
+    pub(super) fn mark(&self) -> (u64, u64) {
+        (self.scored, self.fast)
+    }
+}
+
 impl GlmEngine<'_> {
+    /// This engine's selection counters, for a caller that wants a baseline. `None` in a dense
+    /// run, which is also the answer `report_dsa` gives.
+    pub(super) fn dsa_mark(&self) -> Option<(u64, u64)> {
+        self.dsa.as_ref().map(DeviceIndexer::mark)
+    }
+
     /// Does this run select rows? False in a dense run, where `attend` takes the null fast path
     /// over the whole prefix.
     pub(super) fn selecting(&self) -> bool {
@@ -189,11 +212,9 @@ impl GlmEngine<'_> {
         };
         // Bound as a closure over a plain `bool` BEFORE `self.dsa` is borrowed: which slot a row
         // owns is the ENGINE's decision (it owns the prefill schedule) and the state it indexes
-        // is the indexer's.
-        let slot_of = move |r: usize| match by_pos {
-            true => rows.pos + r,
-            false => r,
-        };
+        // is the indexer's. The rule itself is [`slot_of`], which is a free function so the
+        // property it has to satisfy is testable without a device.
+        let slot_of = move |r: usize| slot_of(by_pos, rows.pos, r);
         let ip = self.pin.layers[l].indexer;
         let Some(d) = &mut self.dsa else {
             anyhow::bail!("select_rows without device indexer state")
@@ -373,21 +394,24 @@ impl GlmEngine<'_> {
     /// stayed under `index_topk`, so the run decoded the dense arithmetic exactly and a
     /// `dsa == dense` comparison proved only that the fast path is the dense path. Reported as
     /// its own sentence rather than left to arithmetic on two numbers.
-    pub(super) fn report_dsa(&self) {
+    pub(super) fn report_dsa(&self, since: Option<(u64, u64)>) {
         let Some(d) = &self.dsa else { return };
-        let total = d.scored + d.fast;
+        // The DELTA over this call, not the engine's life — see the counters' own doc.
+        let (s0, f0) = since.unwrap_or((0, 0));
+        let (scored, fast) = (d.scored - s0, d.fast - f0);
+        let total = scored + fast;
         if total == 0 {
             return;
         }
         tracing::info!(
             "DSA: {} row-selections scored, {} took the dense fast path ({:.1}% scored) — \
              index_topk {}",
-            d.scored,
-            d.fast,
-            100.0 * d.scored as f64 / total as f64,
+            scored,
+            fast,
+            100.0 * scored as f64 / total as f64,
             self.cfg.index_topk,
         );
-        if d.scored == 0 {
+        if scored == 0 {
             tracing::info!(
                 "  DSA SELECTED NOTHING: every row was at or below index_topk ({}), so this run \
                  computed the DENSE arithmetic exactly. Any dsa-vs-dense comparison over it is \
@@ -395,6 +419,29 @@ impl GlmEngine<'_> {
                 self.cfg.index_topk,
             );
         }
+    }
+}
+
+/// Which selection slot row `r` of a pass at `pos` owns.
+///
+/// **The whole correctness argument of the shared-layer path, in one line, so it can be tested.**
+/// A shared layer reuses the nearest preceding FULL layer's selection for the same token — so the
+/// slot a full layer writes has to be the slot the shared layer above it reads, and it has to
+/// still be there when that read happens.
+///
+/// `by_pos` (layer-major prefill) makes a slot the absolute POSITION. That is forced by the
+/// schedule: layer-major runs layer L for row-chunk 0, then chunk 1, then layer L+1 for chunk 0
+/// again. Keyed by row index, chunk 1 overwrites chunk 0's selection before the shared layer ever
+/// reads it — every prompt token past the first `MAXROW` would attend over another token's rows.
+/// Keyed by position, each row keeps its own.
+///
+/// `!by_pos` makes it the row index, which costs `MAXROW` slots instead of `max_ctx` — 33 MB at
+/// `--ctx 4096, index_topk 2048` — and is correct because a token-major pass runs EVERY layer for
+/// the same rows before advancing.
+pub(super) fn slot_of(by_pos: bool, pos: usize, r: usize) -> usize {
+    match by_pos {
+        true => pos + r,
+        false => r,
     }
 }
 
@@ -406,4 +453,113 @@ struct Operands {
     xn: *const f32,
     q_lora: *const f32,
     ip: IndexerPin,
+}
+
+#[cfg(test)]
+mod slot_tests {
+    #![allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
+
+    use super::super::MAXROW;
+    use super::super::forward::layer_major_schedule;
+    use super::slot_of;
+    use std::collections::HashMap;
+
+    /// GLM-5.2's own shape: layer 0 full, then a full layer roughly every fourth. Only the
+    /// full/shared PATTERN matters here, not the exact layout.
+    fn table(n_layers: usize) -> Vec<bool> {
+        (0..n_layers).map(|l| l % 4 == 0).collect()
+    }
+
+    /// THE PROPERTY, walked over the real layer-major schedule: every shared layer reads the
+    /// selection the nearest preceding FULL layer wrote FOR THAT SAME TOKEN.
+    ///
+    /// Simulated by storing the (layer, position) that last wrote each slot and asserting the
+    /// reader finds its own position. That is what makes this test able to fail: a scheme that
+    /// merely "finds something in the slot" passes on the wrong token's rows, which is exactly
+    /// the defect a row-keyed slot produces and which no output check would localise (a selection
+    /// from a neighbouring token still decodes, just worse).
+    #[test]
+    fn a_shared_layer_reads_the_selection_written_for_its_own_token() {
+        let (n, n_layers) = (7usize, 12usize);
+        let full = table(n_layers);
+        // slot -> (layer that wrote it, the position it was written FOR)
+        let mut slot: HashMap<usize, (usize, usize)> = HashMap::new();
+        let mut reads = 0usize;
+        for (l, lo, nrow, _) in layer_major_schedule(n, n_layers, MAXROW) {
+            for r in 0..nrow {
+                let s = slot_of(true, lo, r);
+                let pos = lo + r;
+                match full[l] {
+                    true => {
+                        slot.insert(s, (l, pos));
+                    }
+                    false => {
+                        let (wl, wpos) = *slot.get(&s).unwrap_or_else(|| {
+                            panic!("shared layer {l} row {pos}: slot {s} empty")
+                        });
+                        assert_eq!(
+                            wpos, pos,
+                            "shared layer {l} at position {pos} read slot {s}, which was written \
+                             by layer {wl} for position {wpos} — a DIFFERENT token's rows"
+                        );
+                        assert!(
+                            wl < l,
+                            "the writer must be a preceding layer, got {wl} >= {l}"
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+        }
+        // Anti-vacuity: the walk must actually have exercised shared layers.
+        assert_eq!(
+            reads,
+            n * full.iter().filter(|&&f| !f).count(),
+            "every shared layer x row must have been read"
+        );
+    }
+
+    /// AND THE OTHER HALF: keying by ROW INDEX under the same schedule collides, which is why
+    /// `by_pos` exists. Without this the test above would pass for a `slot_of` that ignored
+    /// `by_pos` entirely.
+    #[test]
+    fn keying_by_row_index_under_layer_major_reads_another_tokens_selection() {
+        let (n, n_layers) = (7usize, 12usize);
+        let full = table(n_layers);
+        let mut slot: HashMap<usize, usize> = HashMap::new(); // slot -> position written for
+        let mut wrong = 0usize;
+        for (l, lo, nrow, _) in layer_major_schedule(n, n_layers, MAXROW) {
+            for r in 0..nrow {
+                let s = slot_of(false, lo, r); // the DEFECT: row index under layer-major
+                let pos = lo + r;
+                match full[l] {
+                    true => {
+                        slot.insert(s, pos);
+                    }
+                    false => {
+                        if slot.get(&s) != Some(&pos) {
+                            wrong += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong > 0,
+            "row-keyed slots must mis-serve at least one shared-layer read under layer-major \
+             prefill — if they never do, `by_pos` is buying nothing and should go"
+        );
+    }
+
+    /// A token-major pass (`by_pos == false`) is the case row-keying is FOR: one pass carries
+    /// every layer for the same rows, so the slot is just the row and `MAXROW` of them suffice.
+    #[test]
+    fn token_major_slots_are_row_indices_and_fit_in_maxrow() {
+        for pos in [0usize, 1, 4095] {
+            for r in 0..MAXROW {
+                assert_eq!(slot_of(false, pos, r), r);
+                assert!(slot_of(false, pos, r) < MAXROW);
+            }
+        }
+    }
 }

@@ -139,10 +139,20 @@ pub const MODES: [(&str, Mode); 3] = [
     ("hybrid", Mode::Hybrid),
 ];
 
-/// `--attn`'s accepted spellings, in variant order. There is deliberately no `auto`: the
-/// old tree's `auto` resolved to `dsa` when the artifact carried indexer weights, and
-/// with only the dense path built it could resolve to exactly one thing — a value whose
-/// whole purpose is to choose, that cannot choose, is a value that lies.
+/// `--attn`'s accepted spellings, in variant order.
+///
+/// **There is deliberately no `auto`, and at M13 the reason CHANGED rather than went away.** It
+/// used to be that only the dense path was built, so an `auto` could resolve to exactly one thing
+/// — a value whose whole purpose is to choose, that cannot choose, is a value that lies. Since
+/// 2026-08-17 both `dense` and `dsa` decode, so that argument is spent.
+///
+/// What replaces it is the reference engine's own receipt. Its `auto` resolved to `dsa` on any
+/// artifact carrying indexer weights, and speculative decode then asked the MTP head — checkpoint
+/// layer 78, which ships no indexer of its own — to select, which PANICKED on the DEFAULT flags
+/// ("len is 78 but the index is 78", 2026-08-01). `crates/engine/src/glm/dsa.rs` memorialises it
+/// at the branch that now routes the head dense. An `auto` is a second authority on a choice the
+/// recorded command line ought to carry itself, and the one time this codebase had one it
+/// silently selected a configuration that could not run.
 pub const ATTNS: [(&str, AttnKind); 4] = [
     ("dense", AttnKind::Dense),
     ("streaming", AttnKind::Streaming),

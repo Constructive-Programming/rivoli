@@ -160,10 +160,13 @@ impl GlmEngine<'_> {
         // shape: one `block_on` around the whole flow, because `forward` awaits the expert
         // stream inline and a per-layer `block_on` is what that avoids.
         let mut emit = Emit::new(&spec);
-        let (hit0, miss0, decode_wall) = rivoli_backend::block_on(async {
+        let (hit0, miss0, dsa0, decode_wall) = rivoli_backend::block_on(async {
             let mut pos = self.prefill(spec.prompt).await?;
             // Stats describe steady-state DECODE, not the cold prefill.
             let (hit0, miss0) = (self.hits(), self.misses());
+            // Same reason as hit0/miss0 one line up: what this CALL selected, not what the
+            // process has selected since it started. A served engine answers many requests.
+            let dsa0 = self.dsa_mark();
             let decode_wall = std::time::Instant::now();
             // `cur` is the token AT `pos`, decided but not yet fed through the model; `x`
             // row 0 holds h_{pos-1} and, when speculating, the head's KV is filled through
@@ -189,11 +192,11 @@ impl GlmEngine<'_> {
                     break;
                 }
             }
-            Ok::<_, anyhow::Error>((hit0, miss0, decode_wall.elapsed()))
+            Ok::<_, anyhow::Error>((hit0, miss0, dsa0, decode_wall.elapsed()))
         })?;
         let (ids, stats) = emit.finish(decode_wall, self.hits() - hit0, self.misses() - miss0);
         self.report_mtp(ids.len(), stats.decode_s);
-        self.report_dsa();
+        self.report_dsa(dsa0);
         Ok((ids, stats))
     }
 

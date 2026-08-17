@@ -48,15 +48,25 @@ impl GlmEngine<'_> {
     pub(super) fn attention(&mut self, l: usize, rows: Rows, x: ResidualBase) -> Result<()> {
         let p = self.attn_ptrs(l, x);
         self.qkv_project(l, rows, p)?;
-        // ROW SELECTION sits HERE and nowhere else: the indexer's query comes off the q-LoRA
-        // residual `qkv_project` just produced and normalized, so it cannot be hoisted to the
-        // top of the pass the way a dense or streaming row set can. Dense runs skip it and take
-        // the attend kernel's null-pointer fast path.
+        // ROW SELECTION sits INSIDE the sublayer and cannot be hoisted: the indexer's query
+        // comes off the q-LoRA residual `qkv_project` just produced and normalized, unlike a
+        // dense or streaming row set, which is a pure function of position and could be computed
+        // once per pass. Dense runs skip it and take the attend kernel's null-pointer fast path.
         //
-        // Computed BEFORE `cache_and_absorb`, which is the reference's order too and is not
-        // arbitrary: the absorb overwrites nothing the scorer reads, but `cache_and_absorb`
-        // ropes `q` IN PLACE, and the indexer must not see an already-roped query — it applies
-        // its own rope at its own head_dim.
+        // **This is NOT the reference engine's order, and the two are equivalent.** `old:` selects
+        // after the WHOLE of phase 1 — norms, the four fp8 GEMVs, the key/query ropes, append_kv,
+        // the absorb and the gather — and only then calls `dsa_select_layer`. Here it runs before
+        // `cache_and_absorb`. That is safe because `cache_and_absorb` writes `compressed_kv`,
+        // `q`, the KV slabs, `qabsp` and `qropep`, and the scorer reads `xn` and `q_lora`: two
+        // disjoint sets. Placing it earlier keeps the selector adjacent to the phase that
+        // produces its inputs.
+        //
+        // CORRECTED 2026-08-17: this comment claimed both that the order was the reference's and
+        // that it mattered because `cache_and_absorb` ropes `q` in place "and the indexer must
+        // not see an already-roped query". Both false — the reference does the opposite, and the
+        // indexer reads `q_lora`, a different buffer from `q`, so that rope could never reach it
+        // from either side. The behaviour was right and the reasons were invented; a later port
+        // would have inherited the reasons.
         let sel = match self.selecting() {
             true => self.select_rows(l, rows, p.xn as *const f32, p.q_lora as *const f32)?,
             false => std::array::from_fn(|r| (std::ptr::null(), rows.pos + r + 1)),
