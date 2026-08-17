@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: M12 GLM speculative decode WORKS AND IS MEASURED, and its headline gate is BLOCKED rather than failing. On device 2026-08-17 at --bench 512: 238/337 drafts accepted = 70.6% against a ~53% break-even, 1.519 tokens/pass, the confidence gate separating cleanly (p0.8+ accepts 89% of n=195, the bins below it 35-56%), draft cost 24.7 ms = 3.4% of a 720.9 ms pass. Losslessness is byte-identical AT 32 GENERATED TOKENS and UNPROVABLE AT 512 -- not because of MTP: two no-MTP runs at 512 also differ from each other (496/512, first at position 13) and the outlier is a speculation-OFF run, so no ids-identical gate can pass at that length; owner has accepted GLM determinism as a hard blocking requirement and a separate agent owns it. The >=1.05x half of owner decision Q4 is UNMEASURED (every timing arm was contaminated: two identical runs at 1.27 and 0.48 tok/s), so --mtp ships OPT-IN and the default flip is a named follow-up. Predicted ~1.12x from the measured g and d plus old:'s unverified c=1.53, written down to be falsified. The head rides checkpoint layer 78 through the ordinary MoE path and the two-row verify pass cost the MAXROW dimension nothing. Three port findings: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves 451.5 MiB on EVERY run (eh_proj is 288.0 MiB of it), named here and deliberately not fixed inside a feature commit. Review caught a HIGH defect inherited verbatim from old: -- the accept arm's two-row draft needs one KV row more than the verify pass that fed it, so a run at --ctx == prompt+ngen aborted after a full decode. The standing lesson: a GLM byte-identity claim must state its token count and carry an A-vs-A control arm in the same cell.
+verdict: M12 GLM speculative decode WORKS AND IS MEASURED, and its headline gate is BLOCKED rather than failing. On device 2026-08-17 at --bench 512: 238/337 drafts accepted = 70.6% against a ~53% break-even, 1.519 tokens/pass, the confidence gate separating cleanly (p0.8+ accepts 89% of n=195, the bins below it 35-56%), draft cost 24.7 ms = 3.4% of a 720.9 ms pass. Losslessness is byte-identical AT 32 GENERATED TOKENS and UNPROVABLE AT 512 -- not because of MTP: two no-MTP runs at 512 also differ from each other (496/512, first at position 13) and the outlier is a speculation-OFF run, so no ids-identical gate can pass at that length; owner has accepted GLM determinism as a hard blocking requirement and a separate agent owns it. The >=1.05x half of owner decision Q4 is UNMEASURED (every timing arm was contaminated: two identical runs at 1.27 and 0.48 tok/s), so --mtp ships OPT-IN and the default flip is a named follow-up. Predicted ~1.12x from the measured g and d plus old:'s unverified c=1.53, written down to be falsified. The head rides checkpoint layer 78 through the ordinary MoE path and the two-row verify pass cost the MAXROW dimension nothing. Three port findings: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves 451.5 MiB on EVERY run (eh_proj is 288.0 MiB of it), named here and deliberately not fixed inside a feature commit. Review caught a HIGH defect inherited verbatim from old: -- the accept arm's two-row draft needs one KV row more than the verify pass that fed it, so a run at --ctx == prompt+ngen aborted after a full decode. The standing lesson: a GLM byte-identity claim must state its token count and carry an A-vs-A control arm in the same cell. M13 GLM DSA sparse attention is HOST-COMPLETE the same day: the 209 MB indexer is placed per full layer (21 of 78) and appended LAST in each layer so no dense-run address moves, the budget's skip is conditional so a dense partition is unchanged, and selection is batched PER ROW from the start -- which is what M12-before-M13 bought, since a two-row verify pass has its rows one position apart and cannot share a row set. The gate design is the interesting part: dsa has an EXACT dense fast path below index_topk=2048, so every short dsa==dense comparison is green for free, and running past 2049 is closed twice (hours of GPU per arm, and GLM does not reproduce itself at 512). tests/shadow-artifact.sh symlinks all 158 entries of the 660 GB artifact and rewrites index_topk to 8, making selection real at a length where the engine IS reproducible; it refuses a field not already present, so a typo cannot yield a shadow identical to the original. Three cells at three setups, each with an A-vs-A control FIRST and its token count in its name, and a new scored/fast counter greps by LEADING DIGIT because 'DSA: 0 row-selections scored' matches any grep for the line. THE QUALITY HALF IS BLOCKED and is not substituted: paired dNLL over positions 2049+ needs M10's --ppl, so no quality claim is made for --attn dsa. SPARSE_ATTN_DEFERRED split three ways -- streaming is a PERMANENT refusal whose const now says why (vacuous below ~8.2k, and no run that long exists here), misa is a named next increment, and Glimmer's cell was never a deferral at all.
 ---
 
 # Post-rewrite feature wave (M10-M19)
@@ -192,3 +192,75 @@ See `docs/measurement/gate-red-proofs.md` §7 for the gates proven red. What rem
 decode must state the token count it was measured at AND carry an A-vs-A control arm in the same
 cell. This round spent a GPU session discovering that; M13's `dsa ≡ dense` cell is written that
 way from the start.
+
+## M13 — GLM DSA sparse attention, host-complete 2026-08-17
+
+**What it is.** `--attn dsa` selects the rows attention reads using the checkpoint's own trained
+lightning indexer, instead of reading the whole causal prefix. The weights were on disk the
+whole time (`indexer.safetensors`, 209 MB, 147 tensors = 21 full layers x 7), the kernels
+survived the rewrite oracle-scored, and `glm/pin.rs` deliberately `skip`ped them. The plug point
+was one `std::ptr::null()` — the attend kernel's dense fast path — in `glm/attn.rs`.
+
+### The one design decision worth arguing
+
+**Selection is batched PER ROW inside one layer, and that is why M12 came first.** A two-row
+speculative verify pass carries positions `pos` and `pos+1`, so the lower row can still be at or
+below `index_topk` while the upper has just crossed it. They cannot share a row set. The
+reference engine met this as a panic and fixed it by selecting per row; porting it in that form
+means `--mtp --attn dsa` works the day dsa lands rather than after a second retrofit. The plan
+predicted this ordering would pay and it did — nothing in `mtp.rs` changed for M13.
+
+### The trap, and what was built to get around it
+
+`--attn dsa` has an **exact** dense fast path at `nt <= index_topk`: selecting `topk` of
+`nt <= topk` positions is every position, so the engine attends the whole prefix and the
+arithmetic is bit-for-bit the dense arithmetic. `index_topk` is **2048** on this checkpoint.
+
+So every short dsa run measures the dense path, and every short `dsa == dense` comparison is
+green for free. And the obvious fix — run past 2049 — is closed twice over: GLM decodes at a few
+tokens per second, so it is hours of sole-tenant GPU per arm, **and** GLM decode does not
+reproduce itself run to run at 512 tokens (see M12 above), so an ids-identity gate is unprovable
+at any length that long whatever the row set does.
+
+`tests/shadow-artifact.sh` is the way through: symlink all 158 entries of the 660 GB artifact,
+rewrite ONE manifest field (`index_topk` 2048 → 8), and selection becomes real at 32 tokens —
+which is a length where the engine *is* reproducible. Both arms share every weight byte, so
+their id dumps are comparable by construction. The script resolves `manifest.json`/`config.json`
+with the same precedence the engine does, and **refuses a field that is not already present**:
+a typo'd name would otherwise produce a shadow identical to the original and a cell that tests
+nothing. Verified — only `index_topk` differs, and `index_topkk` exits 1.
+
+What a shadow does NOT gate: quality. It changes the model's own selection width, so a dNLL off
+a shadow is about the shadow. It gates MECHANISM — that selection engages, that it survives
+batching, and that MTP over it is lossless.
+
+### Three cells, three setups, each with its control and its token count
+
+| cell | artifact | claim | what makes it non-vacuous |
+|---|---|---|---|
+| 1 | real (`topk` 2048) | `dsa ≡ dense` at 32 tokens | asserts the engine SAYS it selected nothing, so the identity cannot be misread as "selection is lossless" — it is the entry risk, that placing 209 MB and running the key projection every token perturbs the dense path nowhere |
+| 2 | shadow (`topk` 8) | selection ENGAGES at 32 tokens | greps a LEADING DIGIT (`DSA: [1-9][0-9]* row-selections scored`), not the line — `DSA: 0 …` matches any grep for the line itself, which is the exact false-green M12's gate was caught on this round |
+| 3 | shadow | `--mtp --attn dsa ≡ --attn dsa` at 32 tokens | both arms asserted demonstrably active: gate speculated > 0 AND selections scored > 0 |
+
+Every one runs an **A-vs-A control first**. That is the M12 lesson applied before it could cost
+anything: a cell that cannot tell "the change moved the ids" from "the engine moved the ids" is
+not a gate.
+
+### What is BLOCKED, and it is the quality half
+
+`dsa` above `index_topk` is an approximation, so the honest gate there is **paired dNLL over
+positions 2049+**, and that needs M10's `--ppl` teacher-forcing path, which is not in this tree.
+Reported blocked rather than substituted: a shadow-artifact dNLL would be a number about a model
+with an 8-row selection width, and an ids comparison above the threshold would be measuring
+GLM's non-determinism. No quality claim is made for `--attn dsa` in this milestone.
+
+### Also landed
+
+`SPARSE_ATTN_DEFERRED` is gone, split three ways because it was one sentence describing three
+different situations, and two of them became false the moment dsa landed. `--attn streaming`
+stays **permanently refused** (owner Q3) and its const now says *why* it is permanent rather
+than calling it deferred: the selection is vacuous below sinks+window (~8.2k tokens), so a
+shorter run passes for free and a longer one does not exist on this box. `--attn misa` is an
+ordinary next increment and says so. Glimmer got its own const: 39 of its 52 layers already
+select with the model's own trained window, and both indexer selections score against weights
+its checkpoint does not ship — so it was never a deferral at all.

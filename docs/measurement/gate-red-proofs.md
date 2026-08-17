@@ -1,7 +1,7 @@
 ---
 status: data
 scope: engine
-verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do. M12's REVIEW ROUND is recorded beside them as evidence of the same kind: three read-only reviewers reddened a HIGH context-ceiling abort in the accept arm (a faithful port of an unguarded call in old:), a comment claiming argmax_rows guarantees a finite logit row when it checks only the maximum, and an anti-vacuity cell that could not detect the gate never opening -- all three fixed, and the FIRST owed device recipe was itself re-specified because it reddened on the wrong assertion. A defect the M12 work itself introduced is recorded beside them: splitting main.rs's inline mod tests into its own file to get back under the 800-line soft cap silently DROPPED one test, and nothing failed -- libtest reports a deleted test exactly as it reports one that never existed, by saying nothing. M12's device gates were RUN 2026-08-17: the losslessness cell is green at 32 generated tokens and BLOCKED at 512 -- the control says two no-MTP runs at 512 differ from each other (496/512, first at position 13) with the speculation-OFF run as the outlier, so no ids-identity gate can pass there for any change; the gate is NOT weakened to make it pass. The economics gate is still owed on a quiet box (two identical timing runs returned 1.27 and 0.48 tok/s). STANDING LESSON, paid for with a GPU session: a GLM byte-identity gate must state its token count and run an A-vs-A control arm in the same cell, or it cannot tell 'the change moved the ids' from 'the engine moved the ids'.
+verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do. M12's REVIEW ROUND is recorded beside them as evidence of the same kind: three read-only reviewers reddened a HIGH context-ceiling abort in the accept arm (a faithful port of an unguarded call in old:), a comment claiming argmax_rows guarantees a finite logit row when it checks only the maximum, and an anti-vacuity cell that could not detect the gate never opening -- all three fixed, and the FIRST owed device recipe was itself re-specified because it reddened on the wrong assertion. A defect the M12 work itself introduced is recorded beside them: splitting main.rs's inline mod tests into its own file to get back under the 800-line soft cap silently DROPPED one test, and nothing failed -- libtest reports a deleted test exactly as it reports one that never existed, by saying nothing. M12's device gates were RUN 2026-08-17: the losslessness cell is green at 32 generated tokens and BLOCKED at 512 -- the control says two no-MTP runs at 512 differ from each other (496/512, first at position 13) with the speculation-OFF run as the outlier, so no ids-identity gate can pass there for any change; the gate is NOT weakened to make it pass. The economics gate is still owed on a quiet box (two identical timing runs returned 1.27 and 0.48 tok/s). STANDING LESSON, paid for with a GPU session: a GLM byte-identity gate must state its token count and run an A-vs-A control arm in the same cell, or it cannot tell 'the change moved the ids' from 'the engine moved the ids'. M13's gates are ALL device gates and ALL OWED, with the runbook and a reddening mutation written for each: the design half had to come first because dsa is EXACT below index_topk=2048, so a short dsa==dense cell is green for free, and running past 2049 is blocked both by cost and by GLM's own non-determinism. tests/shadow-artifact.sh moves the threshold instead of the length and was verified deviceless (one field differs, 158 entries both sides, a typo'd field exits 1). The quality half needs M10's --ppl and is reported blocked, not substituted.
 ---
 
 # M0 gate red proofs
@@ -369,3 +369,49 @@ The first device command of this milestone is therefore the control, not a measu
 `--bench 32 --dump-ids` runs at identical flags, at the same `--max-mem` the economics arms
 will use, compared with `cmp`. If they differ, the losslessness gate needs re-specifying and
 that is a coordinator decision.
+
+## 8. M13 — GLM DSA row selection, 2026-08-17
+
+Host-complete; **every gate is a device gate and all of them are OWED.** No selection has run on
+silicon. What is recorded here is the design that makes each one able to fail, which is the half
+that had to exist first.
+
+### 8a. Why every cell needs a setup, not just a flag
+
+`--attn dsa` is EXACT at or below `index_topk` (2048 on this checkpoint): selecting `topk` of
+`nt <= topk` positions is every position, so the attend takes a null rows pointer and computes
+bit-for-bit the dense arithmetic. **A short `dsa == dense` cell is therefore green for free**, and
+that is not a hypothetical — it is the recorded trap this repo has now met twice (once as
+"a dsa A/B under 2048 tokens covers nothing", once here).
+
+Running past 2049 does not fix it. Two independent blocks: GLM decodes at a few tokens per
+second, so it is hours of sole-tenant GPU per arm; and GLM decode does not reproduce itself run
+to run at 512 tokens (§7g), so an ids-identity gate cannot pass at any length that long whatever
+the row set does.
+
+`tests/shadow-artifact.sh` moves the THRESHOLD instead of the length: all 158 entries of the
+660 GB artifact symlinked, one manifest field rewritten (`index_topk` 2048 → 8). Selection then
+engages at 32 tokens, which is a length where the engine reproduces itself. Verified deviceless
+on 2026-08-17: exactly one field differs (`index_topk: 2048 → 8`), 158 entries on both sides, and
+a typo'd field name (`index_topkk`) exits 1 with `has no field 'index_topkk' — nothing would
+change` — because a shadow identical to its original is a cell that tests nothing.
+
+### 8b. The runbook, and the mutation that must redden each cell
+
+Order matters: cell 1 is the entry gate and the other two are pointless if it is red.
+
+| # | cell | mutation that must redden it |
+|---|---|---|
+| 0 | `tests/parity-glm.sh`, `--attn dense`, indexer PLACED | (entry gate, no mutation) — it fails if placing the indexer moved a resident address, which is the M13 risk-4 the append-last ordering is supposed to prevent. |
+| 1 | `dsa ≡ dense`, real artifact, 32 tok | invert the fast-path guard to `if nt < topk`, so the crossing row scores instead of taking the exact path. Ids must then diverge from dense. |
+| 1b | the same cell's `DSA SELECTED NOTHING` assertion | lower `index_topk` on the REAL path (i.e. run cell 1 against the shadow): the sentence disappears and the cell reddens, proving it distinguishes fast-path identity from selection. |
+| 2 | selection ENGAGES, shadow, 32 tok | point the shadow at a field the manifest does not carry — the script exits 1 before any GPU work, which is the cheap half; then, for the assertion itself, restore `index_topk` to 2048 in the shadow so `scored` is 0 and the leading-digit grep fails. |
+| 3 | `--mtp --attn dsa ≡ --attn dsa`, shadow, 32 tok | make row 1 of a verify pass reuse row 0's selection (hoist `select_rows` out of the per-row loop). This is the reference engine's own historical defect and the reason selection is batched per row. |
+
+### 8c. Blocked, and NOT substituted
+
+The quality half — paired dNLL over positions 2049+, `dsa` against `dense` — needs M10's `--ppl`
+teacher-forcing path, which is not in this tree. It is reported blocked. A shadow-artifact dNLL
+would be a number about a model with an 8-row selection width, and an ids comparison above the
+real threshold would be measuring GLM's non-determinism; neither is the claim. **No quality
+claim is made for `--attn dsa` in this milestone.**
