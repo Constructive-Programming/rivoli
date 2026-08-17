@@ -39,6 +39,9 @@ fn main() -> Result<()> {
     let glm = rivoli_engine::GlmSpec {
         fmt: rivoli_artifact::format::RoutedFmt::Vq3,
         speculate: rivoli_engine::Speculate::Off,
+        // Dense: this smoke reproduces the pinned reference ids, and row selection is a
+        // separate arm with its own gate.
+        attn: rivoli_core::legality::AttnKind::Dense,
     };
     let pin = rivoli_engine::glm::pin::GlmPin::build(
         dir,

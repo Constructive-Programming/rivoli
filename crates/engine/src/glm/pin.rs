@@ -30,6 +30,7 @@ use rivoli_artifact::format::{
 };
 use rivoli_artifact::glm_config::ModelConfig;
 use rivoli_artifact::quant::vq::{VQ_DIM, VQ_K};
+use rivoli_core::legality::AttnKind;
 use rivoli_core::residency::Unit;
 
 /// `Fp8Weight` and `Fp8Mlp` moved to [`crate::resident`] when the V4 arm needed the same
@@ -93,8 +94,30 @@ pub struct MtpPin {
     pub min_conf: f32,
 }
 
-/// One layer's resolved always-resident weights. No indexer at M4 (dense attention
-/// first — the DSA weights join when `--attn dsa` does).
+/// One full layer's DSA lightning-indexer weights — the trained-in scorer `--attn dsa` selects
+/// rows with. `None` on a SHARED layer, which reuses the nearest preceding full layer's
+/// selection verbatim rather than scoring its own (`indexer_types` in the config says which).
+///
+/// **`k_norm` ships a BIAS, unlike every RMSNorm in this model**, which is why it is a
+/// LayerNorm here and carries its own epsilon (`crate::indexer::K_NORM_EPS`, 1e-6, distinct
+/// from `cfg.rms_norm_eps`). Using the model's norm or its eps would be a defect that still
+/// decodes and only shows up as worse selection.
+#[derive(Clone, Copy)]
+pub struct IndexerPin {
+    /// `[index_head_dim, hidden]` fp8 — the key projection, run on EVERY token so the key
+    /// cache is warm when the run crosses `index_topk`.
+    pub wk: Fp8Weight,
+    /// `[index_n_heads * index_head_dim, q_lora_rank]` fp8 — the query heads, off the
+    /// mid-attention q-LoRA residual (which is why selection cannot be hoisted out of the
+    /// attention sublayer).
+    pub wq_b: Fp8Weight,
+    /// `[index_n_heads, hidden]` f32 — the per-head gate the scorer weights heads by.
+    pub weights_proj: *const f32,
+    pub k_norm_w: *const f32,
+    pub k_norm_b: *const f32,
+}
+
+/// One layer's resolved always-resident weights.
 pub struct LayerPin {
     pub input_ln: *const f32,
     pub post_ln: *const f32,
@@ -106,6 +129,10 @@ pub struct LayerPin {
     pub kv_b: Fp8Weight,
     pub o_proj: Fp8Weight,
     pub mlp: LayerMlp,
+    /// The DSA indexer weights — `Some` on a FULL layer when this run selects, `None` on a
+    /// shared layer and on every layer of a dense run. The MTP head (layer `n_layers`) is
+    /// always `None`: it ships no indexer weights of its own, so it attends dense.
+    pub indexer: Option<IndexerPin>,
 }
 
 /// The GLM resident weight set + cold-expert streaming pool.
@@ -171,11 +198,15 @@ fn place_dense_mlp(
 /// the routed experts. `n_pin` is how many layers are actually placed: `cfg.n_layers`, or one
 /// more when the MTP head rides along.
 ///
-/// The file total and its bias are [`safetensors_bytes`]'s; `indexer.safetensors` is the
-/// `skip` it takes, which IS the per-tensor `.indexer` filter (the old converter writes
-/// nothing else into it) and M4 places no indexer. What is GLM's own, and therefore here:
-/// one shared expert block per placed MoE layer (carved from the routed slab, which no
-/// safetensors holds) and, under VQ, the three fp16 codebooks.
+/// The file total and its bias are [`safetensors_bytes`]'s. `indexer.safetensors` is the `skip`
+/// it takes — which IS the per-tensor `.indexer` filter, since the converter writes nothing
+/// else into that file — and since M13 the skip is CONDITIONAL: a dense run places no indexer
+/// and must not budget 209 MB for one, a dsa run places every full layer's and must. Passing
+/// the flag rather than always counting it is what keeps a dense run's partition exactly where
+/// it was (P4/P6: the same artifact and the same `--max-mem` must give the same pin).
+///
+/// What is GLM's own, and therefore here: one shared expert block per placed MoE layer (carved
+/// from the routed slab, which no safetensors holds) and, under VQ, the three fp16 codebooks.
 ///
 /// **Known over-reservation, named rather than fixed here (M12, 2026-08-17).** `total` is the
 /// WHOLE of `resident.safetensors`, and that file carries checkpoint layer 78 — the MTP head —
@@ -186,15 +217,30 @@ fn place_dense_mlp(
 /// Making the total per-tensor would move the partition of EVERY existing GLM run, which is a
 /// baseline change and does not belong inside a feature commit; it belongs in its own,
 /// measured against `docs/measurement/baseline-2026-08-16.md`.
-fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt, n_pin: usize) -> Result<usize> {
-    let total = safetensors_bytes(dir, Some("indexer.safetensors"))?;
+fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt, plan: PinPlan) -> Result<usize> {
+    let skip = (!plan.selects).then_some("indexer.safetensors");
+    let total = safetensors_bytes(dir, skip)?;
     let shared = expert_bytes(cfg, fmt)?;
     let cbs = if fmt == RoutedFmt::Vq3 {
         3 * VQ_K * VQ_DIM * 2
     } else {
         0
     };
-    Ok(total + (n_pin - cfg.dense_layers) * shared + cbs)
+    Ok(total + (plan.n_pin - cfg.dense_layers) * shared + cbs)
+}
+
+/// The two placement facts that are not the artifact's and not the budget's: how many layers
+/// this run pins, and whether it places indexer weights. Both come off the run's flags.
+///
+/// A struct so [`resident_bytes`] keeps four parameters, and because they belong together: they
+/// are the entire difference between one run's resident set and another's on the same artifact.
+#[derive(Clone, Copy)]
+struct PinPlan {
+    /// `cfg.n_layers`, or one more when the MTP head rides along.
+    n_pin: usize,
+    /// Does attention select rows (`dsa`/`misa`)? Dense does not, and must not budget for an
+    /// indexer it will not place.
+    selects: bool,
 }
 
 /// One expert block's bytes in `fmt` — the routed unit size and the shared expert's.
@@ -273,6 +319,32 @@ impl<'a> GlmPin<'a> {
             );
         }
         let n_pin = cfg.n_layers + usize::from(want_mtp);
+        // Row selection: which layers own an indexer, or EMPTY on a dense run. `indexer_layout`
+        // is the validator — it refuses a snapshot whose config predates the indexer dims, and
+        // it refuses a layer-0 "shared" (there is no preceding full layer to reuse) — so a dsa
+        // run that gets past this line has a table it can trust for every layer.
+        //
+        // Called ONLY under a selecting mode, deliberately: a dense run must keep working on an
+        // artifact with no indexer fields at all, which is the shape `indexer_layout`'s own doc
+        // describes. `Streaming` never arrives (legality refuses it) and `Misa` is refused too,
+        // but both are written into the match rather than swept into `_`: when misa lands it
+        // must be a compile error here, not a silent dense fallback.
+        let selects = matches!(glm.attn, AttnKind::Dsa | AttnKind::Misa);
+        let full: Vec<bool> = match selects {
+            true => cfg.indexer_layout()?,
+            false => Vec::new(),
+        };
+        if selects {
+            tracing::info!(
+                "DSA indexer: {} full layers of {} own scoring weights, {} shared (reusing the \
+                 nearest preceding full layer's selection); index_topk {}",
+                full.iter().filter(|&&f| f).count(),
+                full.len(),
+                full.iter().filter(|&&f| !f).count(),
+                cfg.index_topk,
+            );
+        }
+        let plan = PinPlan { n_pin, selects };
         let dims = SetDims::new(
             cfg.dense_layers..n_pin,
             cfg.n_experts,
@@ -286,7 +358,7 @@ impl<'a> GlmPin<'a> {
         // allocation. The tier's SLACK is per-reservation alignment padding, which
         // `DeviceTier::place` charges at 256 B a placement.
         const SLACK: usize = 256 << 20; // 256 MiB
-        let resident = resident_bytes(dir, cfg, fmt, n_pin)?;
+        let resident = resident_bytes(dir, cfg, fmt, plan)?;
         let tier_cap = resident + SLACK;
         let unit = src.expert_slot();
         let units = expert_units(cfg, n_pin, unit);
@@ -316,7 +388,16 @@ impl<'a> GlmPin<'a> {
         let embed = place_i8(&mut tier, &st, "model.embed_tokens.weight")?;
         let lm_head = place_i8(&mut tier, &st, "lm_head.weight")?;
         let final_norm = place_f32(&mut tier, &st, "model.norm.weight")?;
-        let (layers, moe_bias) = place_layers(&mut tier, &st, cfg, LayerSrc { src: &src, block })?;
+        let (layers, moe_bias) = place_layers(
+            &mut tier,
+            &st,
+            cfg,
+            LayerSrc {
+                src: &src,
+                block,
+                full: &full,
+            },
+        )?;
         // The head's own four tensors, AFTER the layer loop that already placed its ordinary
         // ones at `layers[n_layers]`.
         let mtp = match glm.speculate {
@@ -379,6 +460,11 @@ impl<'a> GlmPin<'a> {
 struct LayerSrc<'a> {
     src: &'a ExpertSet,
     block: usize,
+    /// Per-layer "this layer owns an indexer" flags from `cfg.indexer_layout()`, or EMPTY on a
+    /// dense run. Empty rather than `Option<&[bool]>` because the read below is
+    /// `full.get(l).copied().unwrap_or(false)` either way — a dense run and a layer past the
+    /// end of the table are the same answer, and the MTP head is exactly that second case.
+    full: &'a [bool],
 }
 
 /// Place every layer's always-resident weights. `l` indexes both the weight-name
@@ -394,7 +480,7 @@ fn place_layers(
     tier: &mut DeviceTier,
     st: &Safetensors,
     cfg: &ModelConfig,
-    LayerSrc { src, block }: LayerSrc<'_>,
+    LayerSrc { src, block, full }: LayerSrc<'_>,
 ) -> Result<(Vec<LayerPin>, Vec<Vec<f32>>)> {
     let n_pin = src.layers().end;
     let off = src.slot_offsets();
@@ -428,6 +514,33 @@ fn place_layers(
             let shared = unsafe { slot_at(dst, &off) };
             LayerMlp::Moe { gate_w, shared }
         };
+        // The indexer LAST in the layer's placement order, which keeps the M13 promise that
+        // no existing resident address moves: every pointer above is placed in the same order
+        // and at the same offset a dense run places it, so `tests/parity-glm.sh` is comparing
+        // the same arithmetic. (Alignment padding is per-placement, charged at 256 B, so an
+        // appended placement cannot shift an earlier one.)
+        // INLINE rather than a `place_indexer(tier, st, base, block)` helper, which is how it
+        // was first written: rustfmt explodes that four-parameter signature into the same shape
+        // `v4/pin.rs::place_compressor` already has, and `build.rs`'s duplication gate reported
+        // the 41-token clone on the next build. One caller, so the helper bought nothing but
+        // the collision.
+        //
+        // The weights live in `indexer.safetensors` (209 MB, 147 tensors), which
+        // `Safetensors::open_dir` already merged — there is no second opener, and the only
+        // difference between a dense run and a dsa run is whether this arm is taken.
+        let indexer = match full.get(l).copied().unwrap_or(false) {
+            false => None,
+            true => {
+                let ix = format!("{a}.indexer");
+                Some(IndexerPin {
+                    wk: place_fp8(tier, st, &format!("{ix}.wk"), block)?,
+                    wq_b: place_fp8(tier, st, &format!("{ix}.wq_b"), block)?,
+                    weights_proj: place_f32(tier, st, &format!("{ix}.weights_proj.weight"))?,
+                    k_norm_w: place_f32(tier, st, &format!("{ix}.k_norm.weight"))?,
+                    k_norm_b: place_f32(tier, st, &format!("{ix}.k_norm.bias"))?,
+                })
+            }
+        };
         layers.push(LayerPin {
             input_ln: place_f32(tier, st, &format!("{lb}.input_layernorm.weight"))?,
             post_ln: place_f32(tier, st, &format!("{lb}.post_attention_layernorm.weight"))?,
@@ -439,6 +552,7 @@ fn place_layers(
             kv_b: place_fp8(tier, st, &format!("{a}.kv_b_proj"), block)?,
             o_proj: place_fp8(tier, st, &format!("{a}.o_proj"), block)?,
             mlp,
+            indexer,
         });
     }
     Ok((layers, moe_bias))

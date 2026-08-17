@@ -330,9 +330,27 @@ const HYBRID_IS_A_PLAN: &str = "int4 for hot experts and vq3 for cold ones retur
      makes that unwriteable (rivoli-core cannot name a weight format) and the mixed-format \
      run comes back once the plan is the thing being chosen. Use int3-vq or int4";
 
-const SPARSE_ATTN_DEFERRED: &str = "only --attn dense decodes today. Sparse row selection \
-     (streaming sinks+window, the trained-in DSA indexer, MISA) is the first post-dense \
-     increment — the indexer weights are not even placed in the resident pin yet";
+const GLIMMER_ATTENTION_IS_ALREADY_SPARSE: &str = "--attn names how attention SELECTS the rows \
+     it reads, and on this architecture 39 of 52 layers ALREADY select: they are sliding-window \
+     layers with the model's own trained window, and the other 13 are full by design. There is \
+     nothing to add and nothing to choose — a streaming sinks+window selection would be a \
+     second, untrained window laid over a trained one, and neither the DSA indexer nor MISA \
+     exists in this checkpoint to select with (both score against weights it does not ship)";
+
+const GLM_STREAMING_IS_UNTESTABLE_HERE: &str = "streaming sinks+window is not deferred for want \
+     of code — it is refused because nothing on this box can tell whether it works. The \
+     selection is VACUOUS below sinks+window (~8.2k tokens): every position attends the whole \
+     prefix, so a run shorter than that measures the dense path and passes for free. A run long \
+     enough to test it does not exist here: GLM decodes at a few tokens per second, so 8.2k \
+     tokens is hours of sole-tenant GPU, and the arm it would be compared against is `dsa`, \
+     which is trained-in and selects at 2k. Owner decision (Q3, 2026-08-16): skip permanently. \
+     Use --attn dsa or --attn misa, which this architecture was trained with";
+
+const MISA_IS_THE_NEXT_INCREMENT: &str = "MISA is a head-router laid over the DSA indexer's \
+     block pool, and it lands one increment after dsa: the pool_push and head_route kernels are \
+     ported and oracle-scored, but the router that spends them is not wired and there is no \
+     --misa-heads to size it. Use --attn dsa, which selects with the same trained weights over \
+     every head instead of a routed subset";
 
 const GLIMMER_MTP_NEEDS_A_DRAFTER: &str = "speculative decode on this architecture needs a \
      SEPARATE model, and none is loaded. Glimmer is dense and ships no multi-token-prediction \
@@ -469,10 +487,17 @@ fn glm(flag: Flag) -> Outcome {
     match flag {
         Flag::Mode(Mode::Int3Vq | Mode::Int4) => Outcome::Support,
         Flag::Mode(Mode::Hybrid) => Outcome::Refuse(HYBRID_IS_A_PLAN),
-        Flag::Attn(AttnKind::Dense) => Outcome::Support,
-        Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
-            Outcome::Refuse(SPARSE_ATTN_DEFERRED)
-        }
+        // Dense and dsa BOTH decode: dsa is what this checkpoint was trained with (the
+        // indexer weights ship in `indexer.safetensors`), and dense is the exact path its
+        // own fast path falls back to below `index_topk`. M13, 2026-08-17.
+        Flag::Attn(AttnKind::Dense | AttnKind::Dsa) => Outcome::Support,
+        // Two DIFFERENT refusals where there was one. `streaming` is a permanent owner
+        // decision with a measurement behind it; `misa` is an ordinary next increment. The
+        // shared const said "the first post-dense increment" and "the indexer weights are not
+        // even placed" — both false the moment dsa landed, and quoting either at a user would
+        // point them at the wrong thing to wait for.
+        Flag::Attn(AttnKind::Streaming) => Outcome::Refuse(GLM_STREAMING_IS_UNTESTABLE_HERE),
+        Flag::Attn(AttnKind::Misa) => Outcome::Refuse(MISA_IS_THE_NEXT_INCREMENT),
         // Landed M12 (2026-08-17): the head is checkpoint layer 78, it rides the routed pool
         // like any other MoE layer, and the verify pass is the two-row shape `MAXROW` was
         // sized for from day one. `--mtp-min-conf` is deliberately NOT a row of its own — it
@@ -522,11 +547,13 @@ fn muse_glimmer(flag: Flag) -> Outcome {
             Outcome::FallbackLoudly(DENSE_HAS_NO_ROUTED_FORMAT)
         }
         Flag::Attn(AttnKind::Dense) => Outcome::Support,
-        // The three sparse selections are GLM-shaped in different ways — `dsa` names a
-        // trained-in indexer this checkpoint does not ship at all — but the deferral is the
-        // same one, so it quotes the same reason rather than inventing a second wording.
+        // Its OWN const since the M13 split: the shared one said sparse selection was "the
+        // first post-dense increment" with weights "not even placed in the resident pin", which
+        // described GLM's situation and never this one. Here the model is already sparse where
+        // it was trained to be, and the two indexer selections score against weights this
+        // checkpoint does not ship — so this is not a deferral at all.
         Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
-            Outcome::Refuse(SPARSE_ATTN_DEFERRED)
+            Outcome::Refuse(GLIMMER_ATTENTION_IS_ALREADY_SPARSE)
         }
         Flag::CachePolicy => Outcome::Refuse(DENSE_CACHE_POLICY_IS_ONE_ANSWER),
         Flag::Trace => Outcome::Refuse(DENSE_HAS_NO_EXPERT_TRACE),

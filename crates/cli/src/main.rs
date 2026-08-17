@@ -475,7 +475,11 @@ fn glm_spec(a: &Args) -> Result<GlmSpec> {
         },
         false => Speculate::Off,
     };
-    Ok(GlmSpec { fmt, speculate })
+    Ok(GlmSpec {
+        fmt,
+        speculate,
+        attn: a.attn,
+    })
 }
 
 /// `--mtp-min-conf` without `--mtp` is a knob nothing spends, which is the exact lie

@@ -27,6 +27,7 @@ use rivoli_artifact::glm_config::ModelConfig;
 use rivoli_artifact::k3_config::K3Config;
 use rivoli_artifact::v4_config::V4Config;
 use rivoli_core::cache::TwoQSplit;
+use rivoli_core::legality::AttnKind;
 
 /// One generation request. Bundled (like the pool's `PoolCfg`) so `generate`'s signature
 /// stays readable and a new knob cannot push it past the argument budget.
@@ -221,6 +222,11 @@ pub struct GlmSpec {
     /// refuses it rather than resolving it to one of the two real formats.
     pub fmt: RoutedFmt,
     pub speculate: Speculate,
+    /// How attention SELECTS the rows it reads. A startup input for the same reason
+    /// [`Speculate`] is: `dsa`/`misa` place 209 MB of indexer weights and one key cache per
+    /// full layer, so the answer has to be known before the pin runs. `AttnKind::Streaming` is
+    /// refused by `rivoli_core::legality` and never reaches here.
+    pub attn: AttnKind,
 }
 
 /// A caller's token sink: called with each token the moment it lands, BEFORE the next forward.

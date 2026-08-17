@@ -138,7 +138,29 @@ fn glm_row_is_the_m12_truth() {
     assert!(refused(Flag::Mode(Mode::Hybrid)), "hybrid must refuse");
     // Dense attention only; the three sparse selections are the post-dense increment.
     assert_eq!(glm(Flag::Attn(AttnKind::Dense)), Outcome::Support);
-    sparse_selections_refuse(Arch::GlmMoeDsa);
+    // dsa DECODES since M13: the indexer weights are in the artifact and are what this
+    // checkpoint was trained to select with. The other two refuse for DIFFERENT reasons, and
+    // asserting them separately is the point of the split — `sparse_selections_refuse` would
+    // now be wrong here, and its remaining callers are the architectures where all three
+    // genuinely stand or fall together.
+    assert_eq!(glm(Flag::Attn(AttnKind::Dsa)), Outcome::Support);
+    assert!(
+        refused(Flag::Attn(AttnKind::Streaming)),
+        "streaming: owner Q3"
+    );
+    assert!(
+        refused(Flag::Attn(AttnKind::Misa)),
+        "misa: the next increment"
+    );
+    // The two refusals must not quote the SAME const — that collapse is exactly what the M13
+    // split undid, and nothing else would notice it coming back.
+    let (Outcome::Refuse(st), Outcome::Refuse(mi)) = (
+        glm(Flag::Attn(AttnKind::Streaming)),
+        glm(Flag::Attn(AttnKind::Misa)),
+    ) else {
+        panic!("both must be refusals")
+    };
+    assert_ne!(st, mi, "streaming and misa must not share one reason");
     // Speculative decode: the MTP head is checkpoint layer 78, it rides the routed pool like
     // any other MoE layer, and the two-row verify pass is the shape `MAXROW` was always sized
     // for. Landed M12.
