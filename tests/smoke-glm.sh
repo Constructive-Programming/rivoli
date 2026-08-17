@@ -49,8 +49,15 @@ refuse hybrid "FormatPlan" --mode hybrid --bench 1
 # `--attn dsa` LEFT this list at M13 — its run cells are below. The other two stayed and now
 # quote DIFFERENT consts, which is what the split was for: a single fragment matching both
 # would let them silently collapse back into one reason.
-refuse streaming "deferred for want" --attn streaming --bench 1
-refuse misa "next increment" --attn misa --bench 1
+#
+# THESE TWO FRAGMENTS ARE GATED DEVICELESS by `crates/cli/tests/smoke_fragments.rs`, which
+# parses the `refuse` lines below and confronts each --attn/--mode fragment with the message
+# `legality::decide` actually produces. It exists because the first cut of the misa cell grepped
+# "next increment" — a phrase that appears only in the const's NAME and in a comment, never in
+# its text — so the cell reddened on a correct tree, in seconds, before any GPU work. A fragment
+# is a coupling between a shell string and a Rust const, and nothing but a gate watches it.
+refuse streaming "skip permanently" --attn streaming --bench 1
+refuse misa "head-router laid over" --attn misa --bench 1
 # `--mtp` LEFT this list at M12 — its run cell is at the bottom of the file. What stays
 # here are the two pairings around it, which are hand-checked in `main` rather than by
 # clap (`requires` is inert in this tree) and are therefore the ones that can rot silently.
