@@ -111,6 +111,10 @@ pub struct GlmEngine<'a> {
     /// which is what makes "a `--mtp`-off run pays nothing for MTP" structural rather than
     /// a claim (see [`crate::seam::Speculate`]).
     pub(super) mtp: Option<super::mtp::MtpState>,
+    /// DSA row-selection state — `Some` exactly when `--attn dsa` placed the indexer weights.
+    /// `None` allocates no key cache and no selection slots, so "a dense run pays nothing for
+    /// selection" is structural (see `dsa.rs`).
+    pub(super) dsa: Option<super::dsa::DeviceIndexer>,
     /// The pool's answer for the current layer: slots + tickets, in union order.
     pub(super) resolved: ResolvedBatch,
     pub(super) descs: Vec<ExpertDesc>,
@@ -142,6 +146,22 @@ impl<'a> GlmEngine<'a> {
     pub fn new(pin: GlmPin<'a>, cfg: &'a ModelConfig, max_ctx: usize) -> Result<Self> {
         let layer_major_prefill = !pin.routed.tracing();
         let mtp = pin.mtp.map(|head| MtpState::new(cfg, head)).transpose()?;
+        // Row selection, sized off the SAME table the pin placed weights from — `pin.full` is
+        // what `GlmPin::build` validated and used, so the slab table and the placed weights
+        // cannot disagree about which layers are full.
+        //
+        // `by_pos` is `layer_major_prefill`: under that schedule a token's layers are split
+        // across passes, so a selection has to be keyed by position to survive until the shared
+        // layer above it reads it. See `DeviceIndexer::by_pos`.
+        let dsa = match pin.full.is_empty() {
+            true => None,
+            false => Some(super::dsa::DeviceIndexer::new(
+                cfg,
+                max_ctx,
+                &pin.full,
+                layer_major_prefill,
+            )?),
+        };
         // The MoE block folds the shared expert into the routed batch at a single
         // kernel `inter = moe_inter`. Only valid when the shared expert has the routed
         // width, i.e. n_shared == 1 (GLM-5.2).
@@ -294,6 +314,7 @@ impl<'a> GlmEngine<'a> {
             codebooks: pin.codebooks(),
             fmt: pin.routed.fmt(),
             mtp,
+            dsa,
             resolved: ResolvedBatch::default(),
             descs: Vec::with_capacity(slots),
             tickets: Vec::with_capacity(slots),

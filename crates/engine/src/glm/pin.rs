@@ -151,6 +151,13 @@ pub struct GlmPin<'a> {
     /// The MTP head's four extra tensors, `Some` exactly when this run asked to speculate
     /// AND the artifact carries the head. Its ordinary layer weights are `layers[n_layers]`.
     pub mtp: Option<MtpPin>,
+    /// Per MODEL layer: does it own indexer weights (`indexer_types == "full"`)? EMPTY in a
+    /// dense run, which is how the engine learns not to allocate a key cache.
+    ///
+    /// Held rather than recomputed because `GlmPin::build` already validated it and PLACED from
+    /// it: recomputing in the engine would be a second authority on which layers are full, and
+    /// a disagreement would read a slab that holds no weights.
+    pub full: Vec<bool>,
     /// Router correction bias per MoE layer, kept HOST-side (the sigmoid/bias/top-k
     /// routing runs on the CPU). `moe_bias[layer - dense_layers]`, len n_experts.
     moe_bias: Vec<Vec<f32>>,
@@ -435,6 +442,7 @@ impl<'a> GlmPin<'a> {
             final_norm,
             layers,
             mtp,
+            full,
             moe_bias,
             codebooks,
             src,

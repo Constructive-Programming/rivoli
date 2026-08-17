@@ -1,0 +1,358 @@
+//! DSA row selection: the trained-in lightning indexer, on device, per token row.
+//!
+//! Ported from `old:src/gpu.rs::dsa_select_layer` (M13) minus MISA's head router and minus
+//! `--stale-sel`, both of which return with their own flags. What a selection IS: for each
+//! token row, score every cached position with the indexer's own small query/key heads and keep
+//! the top `index_topk` — so the attend reads `index_topk` rows instead of `pos + 1`.
+//!
+//! **Three things about the shape, each of which is load-bearing.**
+//!
+//! *It cannot be hoisted out of the layer.* The indexer's query comes off the mid-attention
+//! q-LoRA residual, so unlike a dense or streaming row set (which is a pure function of
+//! position and is computed once per pass) this runs inside the attention sublayer, after the
+//! projections and before the attend.
+//!
+//! *There is a DENSE FAST PATH at `nt <= index_topk`, and it is not an optimization.* Selecting
+//! `topk` of `nt <= topk` rows is the whole prefix, so the exact computation and the selected
+//! one are the same thing — which is why `dsa ≡ dense` byte-identically below 2048 tokens, and
+//! why a gate that only ever runs short is measuring the dense path. `tests/smoke-glm.sh` says
+//! so at its cell.
+//!
+//! *Selection is PER ROW inside ONE event bracket per layer.* A two-row verify pass has rows one
+//! position apart, so the lower row can still be dense while the upper has just crossed the
+//! threshold — they cannot share a row set. The reference engine hit a panic here and fixed it
+//! by batching selection per row rather than per pass; this is that form, so `--mtp --attn dsa`
+//! works the day it lands rather than after a second retrofit.
+
+use super::MAXROW;
+use super::engine::GlmEngine;
+use super::pin::IndexerPin;
+use crate::device::DeviceBuf;
+use crate::indexer::K_NORM_EPS;
+use anyhow::{Context, Result};
+use rivoli_artifact::glm_config::ModelConfig;
+use rivoli_backend::{
+    NULL_STREAM, launch_gemv_f32, launch_gemv_fp8, launch_index_append, launch_index_score,
+    launch_index_topk, launch_layernorm, launch_rope_interleave,
+};
+
+/// One token row's attend row set: `(rows, nr)`. A null pointer is the attend kernel's DENSE
+/// fast path over `nr` positions — which is what the sub-threshold rows and the MTP head both
+/// take — and a non-null one points at `nr` ascending u32 indices.
+///
+/// A type alias and not a struct because this is exactly the pair `launch_attend` takes, in that
+/// order, and naming it is about the ARRAY below being readable rather than about the pair.
+pub(super) type RowSet = (*const u32, usize);
+
+/// Device state for row selection. Absent (`None` on the engine) in a dense run, which is what
+/// makes "a dense run allocates no key cache" structural rather than a claim.
+pub(super) struct DeviceIndexer {
+    /// Per MODEL layer: `Some(slab)` for a full layer that scores its own selection, `None` for
+    /// a shared layer that reuses the nearest preceding full layer's. Length `n_layers` — NOT
+    /// `n_pin`, so the MTP head at index `n_layers` is off the end and `get()` returns `None`,
+    /// which is how the caller learns to route it dense.
+    slab_of: Vec<Option<usize>>,
+    /// Per full layer, the bf16 indexer key cache (`max_ctx * index_head_dim` u16).
+    kc: Vec<DeviceBuf>,
+    k: DeviceBuf,      // index_head_dim f32 — one key, pre-cache
+    q: DeviceBuf,      // index_n_heads * index_head_dim f32
+    w: DeviceBuf,      // index_n_heads f32 — the per-head gate
+    scores: DeviceBuf, // max_ctx f32 — one score per cached position
+    /// The selections: `slots` slots of `index_topk` u32, written in place by `index_topk` and
+    /// read by `attend` — and read AGAIN by every shared layer that reuses the slot, which is
+    /// why they have to survive the pass that produced them.
+    sel: DeviceBuf,
+    /// What the most recent full layer selected, per slot, so a shared layer can reuse it:
+    /// `dense[s]` means the whole causal prefix (null rows) over `nr[s]` positions.
+    ///
+    /// Per SLOT and not per layer because a verify pass's two rows sit one position apart, so
+    /// one can be dense while the other selects.
+    nr: Vec<usize>,
+    dense: Vec<bool>,
+    /// Is a slot an absolute POSITION, or a row index within the current pass?
+    ///
+    /// Position under layer-major prefill, and it has to be: that schedule runs layer `l` for a
+    /// row-chunk, then the NEXT chunk of the same layer, and only later layer `l + 1` for chunk
+    /// 0 again. Keyed by row index, chunk 1 would overwrite chunk 0's selection before the
+    /// shared layer above it ever read it. Keyed by position, every row keeps its own.
+    ///
+    /// Row index otherwise, which costs `MAXROW` slots instead of `max_ctx` — 33 MB at
+    /// `--ctx 4096, index_topk 2048` — and is correct because a token-major pass runs every
+    /// layer for the same rows before moving on.
+    by_pos: bool,
+}
+
+impl DeviceIndexer {
+    /// Allocate the key caches and scratch. `full` is `cfg.indexer_layout()`'s per-layer
+    /// full/shared table, already validated by it.
+    pub(super) fn new(
+        cfg: &ModelConfig,
+        max_ctx: usize,
+        full: &[bool],
+        by_pos: bool,
+    ) -> Result<Self> {
+        let (nh, hd, topk) = (cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk);
+        // A slab per FULL layer only. `scan` rather than `enumerate().filter()` because the
+        // slab index must be the running count of full layers, not the layer id.
+        let mut n_slabs = 0usize;
+        let slab_of: Vec<Option<usize>> = full
+            .iter()
+            .map(|&f| {
+                f.then(|| {
+                    n_slabs += 1;
+                    n_slabs - 1
+                })
+            })
+            .collect();
+        let mut kc = Vec::with_capacity(n_slabs);
+        for _ in 0..n_slabs {
+            kc.push(DeviceBuf::new(max_ctx * hd * 2)?); // bf16 key
+        }
+        let slots = match by_pos {
+            true => max_ctx,
+            false => MAXROW,
+        };
+        tracing::info!(
+            "DSA state: {n_slabs} key caches ({:.1} MB), {slots} selection slots x {topk} rows \
+             ({:.1} MB){}",
+            (n_slabs * max_ctx * hd * 2) as f64 / 1e6,
+            (slots * topk * 4) as f64 / 1e6,
+            match by_pos {
+                true => " — slots are POSITIONS (layer-major prefill)",
+                false => " — slots are pass rows",
+            }
+        );
+        let f = |n: usize| DeviceBuf::new(n * 4);
+        Ok(Self {
+            slab_of,
+            kc,
+            k: f(hd)?,
+            q: f(nh * hd)?,
+            w: f(nh)?,
+            scores: f(max_ctx)?,
+            sel: DeviceBuf::new(slots * topk * 4)?,
+            nr: vec![0; slots],
+            dense: vec![true; slots],
+            by_pos,
+        })
+    }
+}
+
+impl GlmEngine<'_> {
+    /// Does this run select rows? False in a dense run, where `attend` takes the null fast path
+    /// over the whole prefix.
+    pub(super) fn selecting(&self) -> bool {
+        self.dsa.is_some()
+    }
+
+    /// The row set each of this pass's rows attends over, for layer `l`.
+    ///
+    /// `xn` is the layer input (post input_layernorm) and `q_lora` the NORMALIZED q-LoRA
+    /// residual — the same buffer the model's own `q_b` reads, which is what the reference's
+    /// indexer reads too. Both are row-minor `MAXROW`-row scratch produced by phase 1.
+    pub(super) fn select_rows(
+        &mut self,
+        l: usize,
+        rows: super::forward::Rows,
+        xn: *const f32,
+        q_lora: *const f32,
+    ) -> Result<[RowSet; MAXROW]> {
+        // The MTP head attends DENSE over its own KV slab. The checkpoint ships no indexer for
+        // it, and asking for its slab is what panicked the reference engine on default flags
+        // before 2026-08-01 — `--attn auto` chose dsa on any artifact with indexer weights and
+        // speculation then asked layer 78 to select. Here the head is simply past the end of
+        // `slab_of`, and this branch is the one that names why.
+        if l >= self.cfg.n_layers {
+            return Ok(std::array::from_fn(|r| {
+                (std::ptr::null(), rows.pos + r + 1)
+            }));
+        }
+        let by_pos = match &self.dsa {
+            Some(d) => d.by_pos,
+            None => anyhow::bail!("select_rows on a dense run — the caller must check `selecting`"),
+        };
+        // Bound as a closure over a plain `bool` BEFORE `self.dsa` is borrowed: which slot a row
+        // owns is the ENGINE's decision (it owns the prefill schedule) and the state it indexes
+        // is the indexer's.
+        let slot_of = move |r: usize| match by_pos {
+            true => rows.pos + r,
+            false => r,
+        };
+        let ip = self.pin.layers[l].indexer;
+        let Some(d) = &mut self.dsa else {
+            anyhow::bail!("select_rows without device indexer state")
+        };
+        let Some(slab) = *d.slab_of.get(l).with_context(|| {
+            format!(
+                "row selection asked for layer {l}, but the indexer has slabs for the model's \
+                 layers only"
+            )
+        })?
+        else {
+            // SHARED layer: reuse each row's own last full-layer selection verbatim — the
+            // slot's, which is this token's however the passes were sliced.
+            let base = d.sel.ptr() as *const u32;
+            let topk = self.cfg.index_topk;
+            let mut out = [(std::ptr::null(), 0usize); MAXROW];
+            // `take(nrow)` and not `from_fn` over all MAXROW: a slot is an absolute position
+            // under layer-major, so row 1 of a one-row pass at the last context position would
+            // index one past the slot table.
+            for (r, o) in out.iter_mut().enumerate().take(rows.nrow) {
+                let s = slot_of(r);
+                *o = match d.dense[s] {
+                    true => (std::ptr::null(), d.nr[s]),
+                    // SAFETY: `sel` holds `slots` slots of `topk` u32 and the caller's
+                    // `pos + nrow <= max_ctx` bounds every slot this pass touches.
+                    false => (unsafe { base.add(s * topk) }, d.nr[s]),
+                };
+            }
+            return Ok(out);
+        };
+        let ip = ip.with_context(|| format!("full layer {l} has no resident indexer weights"))?;
+        self.score_layer(slab, rows, Operands { xn, q_lora, ip }, slot_of)
+    }
+
+    /// Score and select for every row of one pass over one FULL layer.
+    ///
+    /// Split from [`Self::select_rows`], which is the dispatch (head / shared / full); this is
+    /// the arithmetic. The split also keeps both under the arity gate.
+    fn score_layer(
+        &mut self,
+        slab: usize,
+        rows: super::forward::Rows,
+        op: Operands,
+        slot_of: impl Fn(usize) -> usize,
+    ) -> Result<[RowSet; MAXROW]> {
+        let cfg = self.cfg;
+        let (nh, hd, topk) = (cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk);
+        let (rope, theta) = (cfg.qk_rope_head_dim, cfg.rope_theta());
+        // 1/sqrt over the two fan-ins the scorer reduces along: heads for the gate, head_dim
+        // for the dot product. Both are the reference's.
+        let (wscale, dscale) = (1.0 / (nh as f32).sqrt(), 1.0 / (hd as f32).sqrt());
+        let Some(d) = &mut self.dsa else {
+            anyhow::bail!("score_layer without device indexer state")
+        };
+        let kcp = d.kc[slab].ptr_mut() as *mut u16;
+        let (kp, iqp, iwp) = (
+            d.k.ptr_mut() as *mut f32,
+            d.q.ptr_mut() as *mut f32,
+            d.w.ptr_mut() as *mut f32,
+        );
+        let scp = d.scores.ptr_mut() as *mut f32;
+        let sel_base = d.sel.ptr_mut() as *mut u32;
+        let ip = op.ip;
+        let mut out = [(std::ptr::null(), 0usize); MAXROW];
+        for (r, slot) in out.iter_mut().take(rows.nrow).enumerate() {
+            let s = slot_of(r);
+            let pos = rows.pos + r;
+            let nt = pos + 1;
+            // SAFETY: xn/q_lora are row-minor MAXROW-row scratch and r < nrow <= MAXROW.
+            let (xnr, qr) = unsafe {
+                (
+                    op.xn.add(r * cfg.hidden),
+                    op.q_lora.add(r * cfg.q_lora_rank),
+                )
+            };
+            // KEY, every token, whether or not this row selects: `wk·xn` → LayerNorm(k_norm) →
+            // RoPE over the first `rope` dims → append. Running it unconditionally is what makes
+            // the cache complete when the run crosses the threshold — skip it below `topk` and
+            // every later score reads positions that were never written.
+            //
+            // `k_norm` is a LAYERNORM with a BIAS and its own eps, unlike every RMSNorm in this
+            // model. Substituting the model's norm still decodes and only shows up as worse
+            // selection, which is why `IndexerPin` says so at the weights too.
+            //
+            // SAFETY: indexer weights resident; kp/kcp live device buffers; every launch's input
+            // is produced by a prior launch on the same (null) stream, so program order holds.
+            unsafe {
+                launch_gemv_fp8(
+                    xnr,
+                    ip.wk.packed,
+                    ip.wk.scale,
+                    ip.wk.o_dim,
+                    ip.wk.i_dim,
+                    ip.wk.block,
+                    1,
+                    kp,
+                )?;
+                launch_layernorm(kp, ip.k_norm_w, ip.k_norm_b, hd, K_NORM_EPS, kp)?;
+                launch_rope_interleave(kp, 1, rope, rope, pos, theta)?;
+                launch_index_append(kp, kcp, pos, hd)?;
+            }
+            // THE DENSE FAST PATH. `topk` of `nt <= topk` positions is every position, so
+            // selecting here would compute the same row set the null pointer already means —
+            // and the null pointer is cheaper AND exact. This is why `dsa ≡ dense` is a
+            // byte-identity claim below `index_topk` rather than an approximation.
+            if nt <= topk {
+                d.dense[s] = true;
+                d.nr[s] = nt;
+                *slot = (std::ptr::null(), nt);
+                continue;
+            }
+            // `min` and not `topk`, even though the guard above makes them equal: it matches
+            // `rivoli_index_topk`'s own clamp of `k` to `nt`, so this line survives a change to
+            // the guard rather than silently over-reporting the attend's row count.
+            let nr = topk.min(nt);
+            // QUERY heads (`wq_b·q_lora`, roped per head) and the per-head GATE
+            // (`weights_proj·xn`), then score every cached position and pick the top-k — both
+            // on device, no D2H anywhere on this path. The selection is consumed by `attend` on
+            // the same stream, so program order is the whole synchronisation requirement.
+            //
+            // SAFETY: as above; iqp is nh·hd f32 and iwp nh f32 of live scratch.
+            unsafe {
+                launch_gemv_fp8(
+                    qr,
+                    ip.wq_b.packed,
+                    ip.wq_b.scale,
+                    ip.wq_b.o_dim,
+                    ip.wq_b.i_dim,
+                    ip.wq_b.block,
+                    1,
+                    iqp,
+                )?;
+                // Per head: stride hd, roped segment `rope` — the indexer's heads are roped
+                // like the model's, over the same leading dims.
+                launch_rope_interleave(iqp, nh, hd, rope, pos, theta)?;
+                // weights_proj is f32 [n_heads, hidden] — a plain f32 GEMV, not the fp8 path.
+                launch_gemv_f32(xnr, ip.weights_proj, nh, cfg.hidden, 1, iwp, NULL_STREAM)?;
+            }
+            // SAFETY: iqp/iwp/kcp hold this row's just-written query, gate and the slab's `nt`
+            // cached keys; scp is max_ctx f32 and the kernel writes `nt`. A null `heads` pointer
+            // is the all-heads path (MISA's routed subset is the only caller that passes one).
+            unsafe {
+                launch_index_score(
+                    iqp,
+                    iwp,
+                    kcp as *const u16,
+                    std::ptr::null(),
+                    nt,
+                    nh,
+                    nh,
+                    hd,
+                    wscale,
+                    dscale,
+                    scp,
+                )?;
+            }
+            // SAFETY: `scp` holds `nt` scores from the launch above on the same stream; this
+            // slot's slice is `topk` u32 at element `s * topk`, and the kernel writes exactly
+            // `min(topk, nt)` of them — which the dense guard makes exactly `topk`.
+            let rowp = unsafe { sel_base.add(s * topk) };
+            unsafe { launch_index_topk(scp as *const f32, nt, topk, rowp)? };
+            d.dense[s] = false;
+            d.nr[s] = nr;
+            *slot = (rowp as *const u32, nr);
+        }
+        Ok(out)
+    }
+}
+
+/// What one layer's scoring reads: the layer input, the normalized q-LoRA residual, and the
+/// layer's own indexer weights. Bundled so [`GlmEngine::score_layer`] stays inside the arity
+/// gate, and because all three are "the inputs phase 1 left for the scorer".
+#[derive(Clone, Copy)]
+struct Operands {
+    xn: *const f32,
+    q_lora: *const f32,
+    ip: IndexerPin,
+}

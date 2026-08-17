@@ -10,6 +10,8 @@
 //! their scalar arguments (`pos`) or strides differ per row and each is a microsecond
 //! kernel over ≤6144 floats.
 
+use super::MAXROW;
+use super::dsa::RowSet;
 use super::engine::GlmEngine;
 use super::forward::{ResidualBase, RowNorm, Rows};
 use anyhow::Result;
@@ -46,8 +48,21 @@ impl GlmEngine<'_> {
     pub(super) fn attention(&mut self, l: usize, rows: Rows, x: ResidualBase) -> Result<()> {
         let p = self.attn_ptrs(l, x);
         self.qkv_project(l, rows, p)?;
+        // ROW SELECTION sits HERE and nowhere else: the indexer's query comes off the q-LoRA
+        // residual `qkv_project` just produced and normalized, so it cannot be hoisted to the
+        // top of the pass the way a dense or streaming row set can. Dense runs skip it and take
+        // the attend kernel's null-pointer fast path.
+        //
+        // Computed BEFORE `cache_and_absorb`, which is the reference's order too and is not
+        // arbitrary: the absorb overwrites nothing the scorer reads, but `cache_and_absorb`
+        // ropes `q` IN PLACE, and the indexer must not see an already-roped query — it applies
+        // its own rope at its own head_dim.
+        let sel = match self.selecting() {
+            true => self.select_rows(l, rows, p.xn as *const f32, p.q_lora as *const f32)?,
+            false => std::array::from_fn(|r| (std::ptr::null(), rows.pos + r + 1)),
+        };
         self.cache_and_absorb(l, rows, p)?;
-        self.attend_rows(rows, p)?;
+        self.attend_rows(rows, p, sel)?;
         self.output_project(l, rows, p)
     }
 
@@ -185,8 +200,15 @@ impl GlmEngine<'_> {
         Ok(())
     }
 
-    /// Phase 3: dense flash attend, one launch per row over its own `pos + r + 1` rows.
-    fn attend_rows(&mut self, rows: Rows, p: AttnPtrs) -> Result<()> {
+    /// Phase 3: flash attend, one launch per row over the rows that row selected.
+    ///
+    /// `sel[r]` is `(rows_ptr, nr)`. A null pointer is the kernel's DENSE fast path over `nr`
+    /// positions — which every row of a dense run takes, and which a `dsa` row below
+    /// `index_topk` also takes because selecting `topk` of `nt <= topk` positions IS the whole
+    /// prefix. The differing per-row `nr` is what makes the causal mask: row `r` sees the rows
+    /// the earlier rows of this same pass appended, because append and attend sit on the null
+    /// stream in order.
+    fn attend_rows(&mut self, rows: Rows, p: AttnPtrs, sel: [RowSet; MAXROW]) -> Result<()> {
         let cfg = self.cfg;
         let (h, kvl, rope, nb) = (
             cfg.n_heads,
@@ -196,19 +218,19 @@ impl GlmEngine<'_> {
         );
         let scale = 1.0 / (cfg.qk_head_dim() as f32).sqrt();
         let scratch = rivoli_backend::attend_scratch_floats(h, kvl);
-        // SAFETY: as in `qkv_project`; the null rows pointer is the kernel's dense
-        // fast path.
+        // SAFETY: as in `qkv_project`; `rowp` is null (dense fast path) or `nr` ascending
+        // u32 indices this pass's own `select_rows` just wrote on the same stream.
         unsafe {
-            for r in 0..rows.nrow {
+            for (r, &(rowp, nr)) in sel.iter().enumerate().take(rows.nrow) {
                 launch_attend(
                     p.qabsp.add(r * h * kvl),
                     p.qropep.add(r * h * rope),
                     p.lc8p,
                     p.kv_scale,
                     p.rcp,
-                    std::ptr::null(),
+                    rowp,
                     h,
-                    rows.pos + r + 1,
+                    nr,
                     kvl,
                     rope,
                     nb,

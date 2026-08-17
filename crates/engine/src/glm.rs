@@ -15,6 +15,7 @@
 
 mod attn;
 pub mod decode;
+mod dsa;
 pub mod engine;
 mod forward;
 mod mlp;
