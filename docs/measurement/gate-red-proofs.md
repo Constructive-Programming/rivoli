@@ -1,7 +1,7 @@
 ---
 status: data
 scope: engine
-verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do. M12's REVIEW ROUND is recorded beside them as evidence of the same kind: three read-only reviewers reddened a HIGH context-ceiling abort in the accept arm (a faithful port of an unguarded call in old:), a comment claiming argmax_rows guarantees a finite logit row when it checks only the maximum, and an anti-vacuity cell that could not detect the gate never opening -- all three fixed, and the FIRST owed device recipe was itself re-specified because it reddened on the wrong assertion. A defect the M12 work itself introduced is recorded beside them: splitting main.rs's inline mod tests into its own file to get back under the 800-line soft cap silently DROPPED one test, and nothing failed -- libtest reports a deleted test exactly as it reports one that never existed, by saying nothing.
+verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do. M12's REVIEW ROUND is recorded beside them as evidence of the same kind: three read-only reviewers reddened a HIGH context-ceiling abort in the accept arm (a faithful port of an unguarded call in old:), a comment claiming argmax_rows guarantees a finite logit row when it checks only the maximum, and an anti-vacuity cell that could not detect the gate never opening -- all three fixed, and the FIRST owed device recipe was itself re-specified because it reddened on the wrong assertion. A defect the M12 work itself introduced is recorded beside them: splitting main.rs's inline mod tests into its own file to get back under the 800-line soft cap silently DROPPED one test, and nothing failed -- libtest reports a deleted test exactly as it reports one that never existed, by saying nothing. M12's device gates were RUN 2026-08-17: the losslessness cell is green at 32 generated tokens and BLOCKED at 512 -- the control says two no-MTP runs at 512 differ from each other (496/512, first at position 13) with the speculation-OFF run as the outlier, so no ids-identity gate can pass there for any change; the gate is NOT weakened to make it pass. The economics gate is still owed on a quiet box (two identical timing runs returned 1.27 and 0.48 tok/s). STANDING LESSON, paid for with a GPU session: a GLM byte-identity gate must state its token count and run an A-vs-A control arm in the same cell, or it cannot tell 'the change moved the ids' from 'the engine moved the ids'.
 ---
 
 # M0 gate red proofs
@@ -282,10 +282,51 @@ and two of these were found by reading a claim against the code it described.
 | Four module docs still said MTP was deferred, in the files that now implement it. | LOW | FIXED. |
 | The pin/engine `Speculate` cross-check was a runtime test for a state the type could forbid. | — | REMOVED — `MtpPin` carries `min_conf`, so one `Option` answers both questions and `GlmEngine::new` lost a parameter. |
 
-### 7g. OWED — the two device gates
+### 7g. PAID and BLOCKED — the device gates, run 2026-08-17 by the coordinator
 
-Neither has been run: this milestone's host work landed before the GPU was available, and the
-coordinator holds the device.
+**PAID, at 32 generated tokens:** the losslessness cell and its whole anti-vacuity block went
+green — ids byte-identical with and without `--mtp`, headers `mtp=0.8` against `mtp=off`, and
+the run demonstrably speculated (238/337 drafts accepted = 70.6%, 195/337 verified at
+`min_conf 0.8`, every histogram bin populated). The anti-vacuity assertions this file's §7f
+sharpened are the reason that green is worth anything: without them, `MTP gate: 0/337` would
+have passed every one.
+
+**BLOCKED at 512 generated tokens, and the block is not MTP's.** The 512-token pair differs.
+The control was run before anything was concluded: **two no-MTP runs at 512 differ from each
+other too** — 496 of 512 ids, first divergence at position 13 — and the OUTLIER of the three
+is a run with speculation off. So the gate is unprovable at that length by construction, for
+any change whatsoever. Not a rewrite regression (the old-tree binary diverges too: 247/512,
+first at 265) and not the ROCm upgrade (a quiet box still gives 61/512, first at 452). The
+owner has accepted GLM determinism as a hard blocking requirement; a dedicated agent owns the
+root cause on `wave/fix-glm-determinism`.
+
+**The gate is NOT being weakened to make it pass**, and it is not being averaged, majority-voted
+or restated at 32 tokens as though 32 were the claim. It reads exactly as written, it is green
+at 32, and it is blocked at 512 until decode reproduces itself there.
+
+**THE STANDING LESSON, which cost a GPU session to learn:** a byte-identity claim about GLM
+decode is only meaningful at a length where the engine reproduces itself, and *nothing in the
+cell says which length that is*. Every such gate from here on states its token count and runs
+an **A-vs-A control arm in the same cell** — two runs of the SAME configuration, compared first.
+A cell that cannot tell "the change moved the ids" from "the engine moved the ids" is not a
+gate. M13's `dsa ≡ dense` cell is written that way from the start.
+
+### 7g-bis. STILL OWED — the economics gate
+
+`--mtp` tok/s against no-`--mtp` tok/s, needing a quiet box. Every timing arm of the 2026-08-17
+session was contaminated: two runs with identical flags returned **1.27 and 0.48 tok/s** under
+CPU/NFS contention, a 2.6x spread on the axis being measured. Nothing is claimed from them.
+`--mtp` therefore ships OPT-IN, and owner decision Q4's default flip waits on both halves —
+this measurement, and the determinism fix the losslessness half needs.
+
+The prediction to falsify, from the measured inputs plus one number that is `old:`'s and was
+NOT re-measured (`c = 1.53`, the verify pass's cost multiplier): **≈1.12×**. Derivation is in
+`docs/investigations/feature-wave.md`.
+
+### 7g-ter. The red proofs those device gates still owe
+
+Nothing was planted on device — the session's budget went to the control runs, which was the
+right call. The recipes stand:
 
 | gate | where | planted defect that must redden it |
 |---|---|---|

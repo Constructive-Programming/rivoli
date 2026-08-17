@@ -93,8 +93,28 @@ bench32() { # $1 arm name, rest = extra args
     grep -vE '^#' "$SCRATCH/mtp-$arm.ids" >"$SCRATCH/mtp-$arm.body"
 }
 
-cell "mtp: greedy ids byte-identical with and without --mtp"
+# THE LENGTH IS PART OF THE CLAIM, and 32 is not conservatism. Measured 2026-08-17: GLM decode
+# does not reproduce itself at 512 generated tokens — two runs with speculation OFF and
+# identical flags differed at 496 of 512 ids (first at position 13), on a quiet box at 61/512,
+# and on the old-tree binary at 247/512. At that length NO ids-identity gate can pass, for any
+# change. At 32 it is byte-identical across runs, so this is the longest length at which the
+# cell means anything today. `wave/fix-glm-determinism` owns the root cause; when it lands, the
+# number here goes up and this comment gets a dated correction.
+#
+# THE CONTROL ARM IS FIRST AND IS NOT OPTIONAL. Without it a red cannot distinguish "--mtp
+# changed the ids" from "the engine changed the ids", which is exactly the ambiguity that cost
+# a GPU session. off-vs-off must be identical BEFORE off-vs-on is asked.
+cell "mtp: A-vs-A control — the engine reproduces itself at 32 tokens"
 bench32 off
+bench32 ctl
+cmp -s "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-ctl.body" ||
+    red mtp-control "TWO RUNS OF THE SAME CONFIGURATION DIFFER at 32 tokens. The losslessness \
+cell below is meaningless until this passes, and this is NOT an MTP defect — see \
+docs/investigations/glm-nondeterminism.md. diff: \
+$(diff "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-ctl.body" | head -4 | tr '\n' ' ')"
+ok "off-vs-off byte-identical — an ids-identity claim is meaningful at this length"
+
+cell "mtp: greedy ids byte-identical with and without --mtp (32 tokens)"
 bench32 on --mtp --mtp-min-conf 0.5
 cmp -s "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-on.body" ||
     red mtp "SPECULATIVE DECODE IS NOT LOSSLESS: ids differ with and without --mtp. \

@@ -157,6 +157,14 @@ struct Args {
     ///
     /// GLM only. Every other architecture refuses it at startup with its own reason.
     ///
+    /// **OPT-IN, and the two conditions for that changing are named.** Owner decision Q4 makes
+    /// speculation default-on per arm once byte-losslessness AND >=1.05x are PROVEN in this
+    /// tree. Measured 2026-08-17 at `--bench 512`: 70.6% acceptance (238/337) against a ~53%
+    /// break-even, so the feature works — but losslessness is only provable at 32 generated
+    /// tokens today (GLM decode does not reproduce itself at 512, which is a separate defect
+    /// under its own investigation), and every timing arm of that session was contaminated
+    /// (two identical runs: 1.27 and 0.48 tok/s). Both halves of Q4 are therefore open.
+    ///
     /// COSTS DEVICE MEMORY BEFORE IT SAVES TIME: the draft head is a whole extra checkpoint
     /// layer — resident weights, a KV slab, and 256 more streamed experts — so it raises the
     /// pin's floor. A `--max-mem` that decoded yesterday can be below the floor with this on,

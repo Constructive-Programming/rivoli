@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: M12 GLM speculative decode is HOST-COMPLETE and DEVICE-OWED: the MTP head rides checkpoint layer 78 through the ordinary MoE path, the two-row verify pass cost the MAXROW dimension nothing (not one buffer or kernel changed width), --mtp/--mtp-min-conf are wired, GLM's legality cell is Support and Glimmer's MTP refusal split off into its own DFlash-shaped const. Three findings the port produced: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves ~465 MiB on EVERY run because resident_bytes counts the whole safetensors including the head, which is named here and deliberately not fixed inside a feature commit. Review caught a HIGH defect the port inherited verbatim from old: -- the accept arm's two-row draft needs one KV row more than the verify pass that fed it, so a run at --ctx == prompt+ngen aborted after a full decode; next_draft now declines and a smoke cell drives the exact fit. Four gates proven red, three device gates owed -- and they are blocked behind a precondition, because GLM teacher-forced scoring does not reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do, so 'ids byte-identical with and without --mtp' is not yet a meaningful claim. The 53.5%-vs-0.0% concat order and the R=2-over-R=3 choice are preserved from the reference and NOT re-measured here.
+verdict: M12 GLM speculative decode WORKS AND IS MEASURED, and its headline gate is BLOCKED rather than failing. On device 2026-08-17 at --bench 512: 238/337 drafts accepted = 70.6% against a ~53% break-even, 1.519 tokens/pass, the confidence gate separating cleanly (p0.8+ accepts 89% of n=195, the bins below it 35-56%), draft cost 24.7 ms = 3.4% of a 720.9 ms pass. Losslessness is byte-identical AT 32 GENERATED TOKENS and UNPROVABLE AT 512 -- not because of MTP: two no-MTP runs at 512 also differ from each other (496/512, first at position 13) and the outlier is a speculation-OFF run, so no ids-identical gate can pass at that length; owner has accepted GLM determinism as a hard blocking requirement and a separate agent owns it. The >=1.05x half of owner decision Q4 is UNMEASURED (every timing arm was contaminated: two identical runs at 1.27 and 0.48 tok/s), so --mtp ships OPT-IN and the default flip is a named follow-up. Predicted ~1.12x from the measured g and d plus old:'s unverified c=1.53, written down to be falsified. The head rides checkpoint layer 78 through the ordinary MoE path and the two-row verify pass cost the MAXROW dimension nothing. Three port findings: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves 451.5 MiB on EVERY run (eh_proj is 288.0 MiB of it), named here and deliberately not fixed inside a feature commit. Review caught a HIGH defect inherited verbatim from old: -- the accept arm's two-row draft needs one KV row more than the verify pass that fed it, so a run at --ctx == prompt+ngen aborted after a full decode. The standing lesson: a GLM byte-identity claim must state its token count and carry an A-vs-A control arm in the same cell.
 ---
 
 # Post-rewrite feature wave (M10-M19)
@@ -110,14 +110,85 @@ The simplicity pass removed a parameter and a runtime cross-check by making the 
 `Option` carry the gate threshold: "the head is placed" and "this run speculates" are one
 startup answer, and holding them apart bought only something to check.
 
-### Status: host-complete, device-owed
+### MEASURED ON DEVICE 2026-08-17 (coordinator's run) — every number carries its token count
 
-See `docs/measurement/gate-red-proofs.md` §7 for the four gates proven red and the two that
-are owed. The blocking precondition is not about MTP at all: **GLM's decode may not be
-reproducible run to run.** Teacher-forced scoring twice with identical flags differs at 555 of
-762 NLL positions, while the same harness on Glimmer (fully resident, nothing streamed) is
-byte-identical and DeepSeek-V4 at 97% hit dumps byte-identical ids. The losslessness gate
-compares two runs' ids, so it means nothing until a plain `--bench --dump-ids` control says
-greedy decode reproduces itself at the budget the economics arms will use. Evidence so far
-localises the wobble to the expert-streaming path and no further; the split between arena
-relocation and the MoE kernels is NOT made.
+**The head works, and better than the plan's own hypothesis.** `--bench 512`, `--mode int3-vq`,
+`--attn dense`, `--mtp --mtp-min-conf 0.8`:
+
+| | measured, at 512 generated tokens |
+|---|---|
+| placement | `MTP head placed: layer 78 rides the routed pool like any other MoE layer` |
+| acceptance | **238 / 337 drafts = 70.6%** |
+| tokens per pass | **1.519** over 337 passes (= 512/337, so the count is self-consistent) |
+| drafts speculated | 195 / 337 = 57.9% at `min_conf 0.8` |
+| draft cost `d` | **24.7 ms/draft**, 3.4% of a 720.9 ms pass |
+
+**The gate reads a real signal**, which is the question the histogram exists to answer, and the
+separation is sharper than the reference engine's:
+
+| bin | accept | n |
+|---|---|---|
+| `p0.8+` | **89%** | 195 |
+| `p0.6+` | 56% | 61 |
+| `p0.4+` | 40% | 48 |
+| `p0.2+` | 35% | 31 |
+
+70.6% overall against a ~53% break-even, and 89% in the bin the gate actually speculates on.
+Note what that does to the plan's framing: the *risk register* listed "GLM MTP acceptance below
+break-even on this artifact (42–54% vs 53%)" as risk 3. **On this artifact, at this length, it
+is not below break-even.** The gate is still the shipped configuration, because the bins below
+0.8 sit at 35–56% and would each be a loss.
+
+**Losslessness: PASSES at 32 generated tokens. UNPROVABLE at 512.** The 32-token pair is
+byte-identical with and without `--mtp`, headers correctly recording `mtp=0.8` against
+`mtp=off`. The 512-token pair differs — and the control run says that is not MTP's doing: **two
+no-MTP runs at 512 also differ from each other** (496 of 512 ids, first divergence at position
+13), and the OUTLIER of the three is a run with speculation off. Both the `--mtp` run and the
+second no-MTP run reproduce the 32-token ids at 0 of 32 differences. So GLM decode does not
+reproduce itself at that length, and *no* "identical with and without `--mtp`" gate can pass
+there, whatever `--mtp` does. Not a rewrite regression and not the ROCm upgrade: the old-tree
+binary diverges too (247/512, first at 265), and a quiet box still gives 61/512 (first at 452).
+
+**The 1.108×-class speedup is NOT measured.** Every timing arm of that session was contaminated
+— two runs with identical flags came in at 1.27 and 0.48 tok/s under CPU/NFS contention — so
+the quiet-box measurement is owed and `--mtp` stays OPT-IN. Owner decision Q4 conditions the
+default flip on proven byte-losslessness AND ≥1.05×, and BOTH halves are currently open: the
+first blocked on the determinism fix (`wave/fix-glm-determinism` owns the root cause; the record
+is `glm-nondeterminism.md` on `wave/m10-spine`), the second simply unmeasured.
+
+**What the measured inputs PREDICT, stated as a prediction.** With `g = 195/337 = 0.579` of
+passes verifying, a draft costing 24.7 of 720.9 ms, and the reference engine's measured verify
+multiplier `c = 1.53` — that last number is `old:`'s and was NOT re-measured here — a
+sequential pass works out at 532.8 ms and an MTP pass at 474.6 ms/token, i.e. **≈1.12×**. That
+lands on top of `old:`'s 1.108× from completely different intermediate numbers, which is
+encouraging and is still not a measurement. It is written down so the quiet-box run has
+something to falsify.
+
+### The default-flip commit, prepared and NOT made
+
+Owner decision Q4's flip is one line — `#[arg(long)] mtp: bool` becomes
+`#[arg(long, default_value_t = true)]`, plus its `--no-mtp` counterpart and the legality/smoke
+labels — and it is deliberately not in this branch. Both of its conditions are open (32-token
+losslessness is not 512-token losslessness, and the speedup is unmeasured), and a flip that
+landed on a prediction would make every subsequent recorded command line carry a default
+nobody had evidence for. **The follow-up is named here rather than left implicit: `M12b —
+default-on flip`, gated on (a) `wave/fix-glm-determinism` landing and the losslessness cell
+passing at 512, and (b) a quiet-box tok/s pair showing >=1.05x.**
+
+### Status: host-complete, one gate paid, two owed
+
+See `docs/measurement/gate-red-proofs.md` §7 for the gates proven red. What remains owed:
+
+1. **The 512-token losslessness gate — blocked, not failing.** It cannot pass until GLM decode
+   reproduces itself at that length; the owner has accepted determinism as a hard blocking
+   requirement and a dedicated agent owns the root cause. **The gate is deliberately NOT
+   weakened to make it pass**, and the 32-token green is reported with its token count attached
+   rather than as "losslessness holds".
+2. **The economics gate — unmeasured**, needing a quiet box. `--mtp` ships opt-in until then.
+3. **Two claims with no gate at all** (the pin's artifact-presence refusals, and the head's
+   layer→file mapping in `read_spec`) — see §7h.
+
+**The lesson for every later gate in this wave, cheap now:** a byte-identity claim about GLM
+decode must state the token count it was measured at AND carry an A-vs-A control arm in the same
+cell. This round spent a GPU session discovering that; M13's `dsa ≡ dense` cell is written that
+way from the start.
