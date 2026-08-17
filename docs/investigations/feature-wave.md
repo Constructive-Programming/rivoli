@@ -246,6 +246,28 @@ Every one runs an **A-vs-A control first**. That is the M12 lesson applied befor
 anything: a cell that cannot tell "the change moved the ids" from "the engine moved the ids" is
 not a gate.
 
+### The quality gate, pre-registered now so it is not designed around its own result
+
+M10's `--ppl` producer is merge-ready, so the shape is written down BEFORE the numbers exist —
+copying the one the M10 track's own `p4` cell just ran green:
+
+- **Paired dNLL, `dsa` against `dense`, WITH a control arm** (dense-vs-dense over the same
+  corpus), and the CONFIDENCE INTERVAL reported rather than a point estimate. The precedent:
+  budget CI [-0.00792, +0.00119] against control CI [-0.01017, +0.00167], both containing zero
+  over 762 positions at a 0.00592-nat noise half-width. The control is what says the interval's
+  width is the harness's noise floor and not the feature's effect.
+- **Positions 2049+ only**, on the REAL artifact. A shadow-artifact dNLL is a number about a
+  model with an 8-row selection width, so it cannot answer this; the shadow gates mechanism and
+  says so.
+- **An underpowered null is reported INCONCLUSIVE, not as a pass.** Also the M10 track's
+  precedent, from the same session: its `tf` cell came back SE 0.02300 against a 0.00995-nat bar
+  and correctly refused to call that green, naming the ~1074 tokens it would need. `dsa` is a
+  row-selection approximation, so if its interval straddles zero at low power that is absence of
+  evidence, and `tests/ppl-corpus-5000.txt` is the answer rather than a rounded claim.
+
+Pre-registering it costs nothing today and removes the one degree of freedom that makes a quality
+gate unfalsifiable — choosing the band after seeing the estimate.
+
 ### What is BLOCKED, and it is the quality half
 
 `dsa` above `index_topk` is an approximation, so the honest gate there is **paired dNLL over
