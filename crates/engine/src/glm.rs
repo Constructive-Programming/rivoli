@@ -21,9 +21,15 @@ mod mlp;
 mod mtp;
 pub mod pin;
 
-/// The most token rows one forward pass may carry. 2 is the MTP verify-pass shape; MTP
-/// itself is deferred past parity (M5+), but the pin's batch bound and the loop's
-/// scratch are sized for it NOW because the union of `MAXROW` rows' expert picks is what
+/// The most token rows one forward pass may carry. 2 IS the MTP verify-pass shape, and since
+/// M12 that pass exists: the real token at `pos` plus the head's draft for `pos + 1`, through
+/// one read of every weight. The pin's batch bound and the loop's scratch were sized for it
+/// from M4 because the union of `MAXROW` rows' expert picks is what
 /// [`crate::routed::RoutedPool::submit`] must hold — a bound discovered mid-run is the
 /// failure the pool's startup check exists to move to startup.
+///
+/// **Fixed at 2 by measurement, not taste.** Chained depth-2 drafts land at 4.4% acceptance on
+/// this artifact (GLM-5.2 ships `num_nextn_predict_layers = 1`), so a three-row pass verifies
+/// 1.559 tokens against 1.535 for two — more rows for no tokens. Reference engine's numbers,
+/// not re-measured here.
 pub const MAXROW: usize = 2;

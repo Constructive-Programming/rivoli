@@ -1,7 +1,9 @@
-//! The decode loop: device argmax and greedy generation. Ported from
-//! `old:src/gpu.rs::{argmax_rows, generate}` — greedy only at M4 (MTP deferred past
-//! parity; the `Rows` dimension the verify pass rides is designed in everywhere else,
-//! so nothing is foreclosed).
+//! The decode loop: device argmax, greedy generation, and — since M12 — the three shapes a
+//! speculating iteration can take. Ported from `old:src/gpu.rs::{argmax_rows, generate}` and
+//! its three-arm token loop.
+//!
+//! Greedy either way: the verify pass DECIDES, so a draft only changes which pass pays for the
+//! second row, never which token comes out. The head's own machinery is `mtp.rs`.
 
 use super::MAXROW;
 use super::engine::{ARGMAX_BYTES, GlmEngine};
@@ -130,9 +132,17 @@ impl GlmEngine<'_> {
 
     /// Greedy-decode up to `spec.ngen` tokens continuing `spec.prompt`, stopping on any
     /// `spec.eos`. `on_tok` is called with each token the moment it lands, BEFORE the
-    /// next forward; return false to stop early — server mode streams from it and
+    /// next MODEL forward; return false to stop early — server mode streams from it and
     /// returns false when the client hangs up, otherwise a closed connection would keep
     /// the sole-tenant GPU busy for the rest of the budget.
+    ///
+    /// **"Before the next model forward" is exact, and under `--mtp` it is not "immediately".**
+    /// An ACCEPTED speculative pass resolves two positions at once, and the head's draft for
+    /// the position after them is taken inside the same `step` — so the earlier of the two
+    /// tokens reaches `on_tok` one head pass later than it was decided. That is the reference
+    /// engine's ordering, kept because the draft's inputs (`x` rows 0 and 1) are live only
+    /// until the next pass overwrites them. The cost is that a client which hung up mid-accept
+    /// is noticed one draft late; the alternative is re-running the head to recover the state.
     ///
     /// The decode is ONE async flow: prefill (warm-up) then the token loop, driven by a
     /// single current-thread runtime — `forward` awaits the expert stream inline, so
@@ -160,22 +170,22 @@ impl GlmEngine<'_> {
             // row pos-1 so `draft` is its prediction for pos+1 made from that same h.
             let mut cur = self.argmax()?;
             let mut draft = match self.speculating() {
-                true => Some(self.mtp_draft(&[cur], pos).await?),
+                true => self.next_draft(&[cur], pos).await?,
                 false => None,
             };
             while emit.offer(cur, on_tok) {
-                let here = Step {
-                    cur,
-                    pos,
-                    draft,
-                    stop: false,
-                };
-                let next = self.step(here, &mut emit, &mut *on_tok).await?;
+                let next = self.step(Step::at(cur, pos, draft)).await?;
                 // Bound trace loss to one iteration: `Drop` on the sink is not a guarantee
                 // when a run is killed, and a trace costs a sole-tenant GPU tens of minutes.
                 self.flush_trace()?;
                 (cur, pos, draft) = (next.cur, next.pos, next.draft);
-                if next.stop {
+                // An ACCEPTED draft produced two tokens, and the earlier of them is offered
+                // HERE rather than inside `step` — the emission protocol has one author and it
+                // is this loop. Ordering is the whole point: `extra` sits at `pos`, `cur` at
+                // `pos + 1`, so it must reach `emit` before the next iteration's `offer`.
+                if let Some(t) = next.extra
+                    && !emit.offer(t, on_tok)
+                {
                     break;
                 }
             }
@@ -205,39 +215,27 @@ impl GlmEngine<'_> {
     /// pass overwrites it: `append_kv` writes by position and `attend` reads `0..nr`, so there
     /// is nothing to compact. What is NOT rolled back is the expert pool — the rejected row's
     /// fetched bytes stay cached, which is the favourable direction.
-    async fn step(
-        &mut self,
-        s: Step,
-        emit: &mut Emit<'_>,
-        on_tok: &mut dyn FnMut(u32) -> bool,
-    ) -> Result<Step> {
+    ///
+    /// **This takes no emitter and no sink.** An accepted pass produces a second token, and it
+    /// comes back as [`Step::extra`] for the loop to offer: "is this token output, and may the
+    /// run continue" is `Emit`'s question and `generate`'s to ask, and threading the emitter
+    /// down here would give it a second asker.
+    async fn step(&mut self, s: Step) -> Result<Step> {
         let (cur, pos) = (s.cur, s.pos);
         let Some(d) = s.draft else {
             self.forward(cur, pos).await?;
-            return Ok(Step {
-                cur: self.argmax()?,
-                pos: pos + 1,
-                draft: None,
-                ..s
-            });
+            return Ok(Step::at(self.argmax()?, pos + 1, None));
         };
-        let min_conf = match &self.mtp {
-            Some(m) => m.min_conf,
-            None => anyhow::bail!("a draft exists but the engine carries no MTP state"),
-        };
-        if d.conf < min_conf {
+        // `d` came out of `mtp_draft`, which refuses on an engine with no MTP state, so
+        // `is_some_and` cannot silently gate everything out here.
+        if self.mtp.as_ref().is_some_and(|m| d.conf < m.head.min_conf) {
             self.forward(cur, pos).await?;
             let t1 = self.argmax()?;
             self.score_draft(d.tok == t1, d.conf);
             // The same call the reject path makes: the head's KV must stay hole-free, and `x`
             // row 0 holds h_pos for it to consume.
-            let draft = self.mtp_draft(&[t1], pos + 1).await?;
-            return Ok(Step {
-                cur: t1,
-                pos: pos + 1,
-                draft: Some(draft),
-                ..s
-            });
+            let draft = self.next_draft(&[t1], pos + 1).await?;
+            return Ok(Step::at(t1, pos + 1, draft));
         }
         let span = Span::whole(self.cfg.n_layers, 2);
         self.forward_inner(&[cur, d.tok], pos, span).await?;
@@ -252,43 +250,72 @@ impl GlmEngine<'_> {
         // IS the next draft, and on an accept it is the KV row that pos+2's draft will attend
         // over. Batched with pos+2's element on an accept, since both inputs are now known
         // (rows 0 and 1 of `x` are h_pos and h_{pos+1}).
-        let draft = Some(match ok {
-            false => self.mtp_draft(&[t1], pos + 1).await?,
-            true => self.mtp_draft(&[t1, t2], pos + 1).await?,
-        });
+        let draft = match ok {
+            false => self.next_draft(&[t1], pos + 1).await?,
+            true => self.next_draft(&[t1, t2], pos + 1).await?,
+        };
         if !ok {
-            return Ok(Step {
-                cur: t1,
-                pos: pos + 1,
-                draft,
-                ..s
-            });
+            return Ok(Step::at(t1, pos + 1, draft));
         }
         // pos+1's KV was computed from the right token, so keep it and take pos+2's token for
-        // free. `emit` owns the budget and the stop tokens, so a second emission inside one
-        // iteration cannot overrun `ngen` — but it CAN end the run, which is what `stop` says.
+        // free. `t1` rides back as `extra` for `generate` to offer; `t2` becomes `cur` and is
+        // offered by the next iteration's own `offer`, so the two land in position order.
         Ok(Step {
             cur: t2,
             pos: pos + 2,
             draft,
-            stop: !emit.offer(t1, on_tok),
+            extra: Some(t1),
         })
+    }
+
+    /// The head's next element(s) — or `None` when the KV slabs have no room for them.
+    ///
+    /// **The ceiling check belongs HERE and not at `mtp_draft`, because a draft that does not
+    /// fit is not an error.** It is the ordinary end of a run: the head writes KV rows
+    /// `pos..pos + toks.len()`, and the accept arm's two-row form therefore needs ONE MORE row
+    /// than the verify pass that produced it — so a run whose `--ctx` is exactly
+    /// `prompt + ngen`, which is the value the CLI's own refusal message teaches a user to
+    /// compute, hits `pos + 2 > max_ctx` on its final accepted step. `old:src/gpu.rs:3261` has
+    /// the identical unguarded call; found by review here (2026-08-17) rather than in
+    /// production, because `old:` had no door that admitted the exact-fit case.
+    ///
+    /// Returning `None` rather than shortening to one row is the honest answer: at that point
+    /// the loop has at most one token left in it, the draft could never be spent, and dropping
+    /// it leaves no hole — the two-row form exists to fill the position an ACCEPT skips over,
+    /// and there is no next accept to skip one.
+    async fn next_draft(&mut self, toks: &[u32], pos: usize) -> Result<Option<Draft1>> {
+        match pos + toks.len() <= self.max_ctx {
+            true => Ok(Some(self.mtp_draft(toks, pos).await?)),
+            false => Ok(None),
+        }
     }
 }
 
-/// One iteration's carried state: the token decided but not yet fed, its position, the head's
-/// prediction for the position after it, and whether the run ended mid-iteration.
+/// One iteration's carried state: the token decided but not yet fed, its position, and the
+/// head's prediction for the position after it — plus, on an accepted draft, the EARLIER of
+/// the two tokens the pass produced.
 ///
-/// A struct rather than a tuple because a speculative iteration returns FOUR things and three
-/// of them are `u32`/`usize` — `(cur, pos)` swapped would compile, and a `..s` update in the
-/// three arms below is how each says "this shape changes only these fields".
+/// A struct rather than a tuple because three of the four are `u32`/`usize` and `(cur, pos)`
+/// swapped would compile.
 #[derive(Clone, Copy)]
 struct Step {
     cur: u32,
     pos: usize,
     draft: Option<Draft1>,
-    /// Set only by the accept arm, which is the one shape that emits a token from INSIDE the
-    /// iteration and can therefore hit the budget or a stop token before the loop's own
-    /// `offer` runs again.
-    stop: bool,
+    /// A token that belongs at `pos - 1`, i.e. BEFORE `cur`. `Some` only on the accept arm,
+    /// which is the one shape that resolves two positions in one pass. The loop offers it and
+    /// then offers `cur` on its next turn, which is what keeps emission in position order.
+    extra: Option<u32>,
+}
+
+impl Step {
+    /// The ordinary shape: one token at one position, nothing held over.
+    fn at(cur: u32, pos: usize, draft: Option<Draft1>) -> Self {
+        Self {
+            cur,
+            pos,
+            draft,
+            extra: None,
+        }
+    }
 }

@@ -319,9 +319,10 @@ impl<'a> Engine<'a> {
         match cfg {
             ArchCfg::Glm(cfg, glm, knobs) => {
                 let pin = crate::glm::pin::GlmPin::build(dir, cfg, glm, pin_cfg(capacity, knobs))?;
-                // The SAME `glm.speculate` both halves saw — the constructor cross-checks it
-                // against what the pin actually placed rather than trusting the call site.
-                let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx, glm.speculate)?;
+                // No speculation argument: the pin's `mtp` field IS the answer, and it
+                // carries the gate threshold, so there is nothing here that could disagree
+                // with what was placed.
+                let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx)?;
                 Ok(Engine::Glm(e))
             }
             // `open` rather than a pin-then-new pair: Glimmer's floor CHARGES for its KV

@@ -1,8 +1,9 @@
 //! The GLM engine: device scratch, KV slabs, streams — the state `forward.rs` and
 //! `decode.rs` drive. Ported from `old:src/gpu.rs::GpuEngine` under the M4 narrowings
-//! (dense attention, single routed format, no MTP, no instruments): what remains is the
-//! decode loop's minimum state, and each deferred field returns with the feature that
-//! reads it rather than as dead weight now.
+//! (dense attention, single routed format, no instruments): what remains is the decode loop's
+//! minimum state, and each deferred field returns with the feature that reads it rather than
+//! as dead weight now. **M12 was the first such return** — `mtp` and the head's 79th KV slab
+//! arrived with speculative decode, and nothing else moved.
 
 use crate::device::DeviceBuf;
 use crate::fetch::asyncfetch::Ticket;
@@ -10,7 +11,6 @@ use crate::glm::MAXROW;
 use crate::glm::mtp::MtpState;
 use crate::glm::pin::GlmPin;
 use crate::routed::ResolvedBatch;
-use crate::seam::Speculate;
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::glm_config::ModelConfig;
@@ -135,30 +135,13 @@ impl<'a> GlmEngine<'a> {
     /// Build the engine over `pin`: allocate every per-token scratch buffer and the KV
     /// slabs ONCE, so the decode loop allocates nothing.
     ///
-    /// `speculate` is the SAME value `GlmPin::build` was given, and the two are cross-checked
-    /// below rather than trusted: the pin decides whether the head's weights exist on the
-    /// device and this decides whether there is state to drive them with, so a disagreement
-    /// would surface as a null-pointer read inside `head_entry` rather than as a message.
-    pub fn new(
-        pin: GlmPin<'a>,
-        cfg: &'a ModelConfig,
-        max_ctx: usize,
-        speculate: Speculate,
-    ) -> Result<Self> {
+    /// **Whether this run speculates is the PIN's answer, not a second argument.** `pin.mtp`
+    /// is `Some` exactly when `GlmPin::build` placed the head, and it carries the gate's
+    /// threshold with it, so there is one authority and nothing to cross-check — the same
+    /// argument `n_slabs` below makes about the slab count.
+    pub fn new(pin: GlmPin<'a>, cfg: &'a ModelConfig, max_ctx: usize) -> Result<Self> {
         let layer_major_prefill = !pin.routed.tracing();
-        let mtp = match (speculate, pin.mtp.is_some()) {
-            (Speculate::Mtp { min_conf }, true) => Some(MtpState::new(cfg, min_conf)?),
-            (Speculate::Off, false) => None,
-            (s, placed) => anyhow::bail!(
-                "internal inconsistency: the pin {} the MTP head but the engine was asked to \
-                 {}. `GlmPin::build` and `GlmEngine::new` must be handed the same `Speculate`.",
-                if placed { "placed" } else { "did not place" },
-                match s {
-                    Speculate::Off => "decode sequentially",
-                    Speculate::Mtp { .. } => "speculate",
-                }
-            ),
-        };
+        let mtp = pin.mtp.map(|head| MtpState::new(cfg, head)).transpose()?;
         // The MoE block folds the shared expert into the routed batch at a single
         // kernel `inter = moe_inter`. Only valid when the shared expert has the routed
         // width, i.e. n_shared == 1 (GLM-5.2).
@@ -190,6 +173,12 @@ impl<'a> GlmEngine<'a> {
         // the head attends over its own context, not the model's, and it is checkpoint layer
         // `n_layers`. Taken off `pin.layers.len()` rather than recomputed from the speculation
         // flag, so the slab count cannot disagree with the placement.
+        //
+        // NAMED, because it is a real edge of the P6 contract: these slabs are allocated HERE,
+        // after and outside `partition()`, since GLM's floor budgets WEIGHTS only. That is the
+        // pre-existing shape for all 78 of the model's own slabs; what `--mtp` does is move
+        // the number by one layer (`max_ctx * 656` B), so a run that was already close to the
+        // edge at a tight `--max-mem` has one more slab's worth of pressure on it.
         let n_slabs = pin.layers.len();
         let mut kv_latent = Vec::with_capacity(n_slabs);
         let mut kv_latent_scale = Vec::with_capacity(n_slabs);
@@ -211,8 +200,16 @@ impl<'a> GlmEngine<'a> {
             // non-finite value there reaches `top1_prob` through the head's logits, and
             // `argmax_rows` would fail the whole run on it. Zeroing makes the row a defined
             // constant: latent 0, scale 0, roped key 0, which contributes an attention entry
-            // whose value is zero. Costs one memset of ~200 MB at startup, once.
-            if l == cfg.n_layers {
+            // whose value is zero.
+            //
+            // Cost, derived rather than guessed: one slab set is `kvl` + `kvl/E4M3_BLOCK * 4`
+            // + `rope * 2` = 512 + 16 + 128 = 656 B per token of context, which is the
+            // per-layer share of the ~51 KB/token the CLI quotes across 78 layers. At the
+            // default `--ctx 4096` the memset is 2.6 MiB, once, at startup.
+            //
+            // The head is identified as the LAST placed layer rather than by `cfg.n_layers`,
+            // so "which slab is the head's" is the same fact as "was the head placed".
+            if pin.mtp.is_some() && l + 1 == n_slabs {
                 // SAFETY: each buffer owns exactly the length passed, just allocated.
                 unsafe {
                     fill_u32(lat.ptr_mut(), 0, max_ctx * kvl)?;

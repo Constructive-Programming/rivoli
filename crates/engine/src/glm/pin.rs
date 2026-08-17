@@ -82,6 +82,15 @@ pub struct MtpPin {
     pub hnorm: *const f32,
     /// `[hidden]` — `shared_head.norm`, the head's final norm before the shared lm_head.
     pub shared_norm: *const f32,
+    /// The confidence gate's threshold ([`Speculate::Mtp`]), carried HERE rather than beside
+    /// this struct's `Option`.
+    ///
+    /// "The head's weights are placed" and "this run speculates" are ONE startup answer, and
+    /// holding them in two places means they can disagree — which then needs a cross-check,
+    /// which is a runtime test for a state the type can simply not have. One `Option`, one
+    /// authority, nothing to check. (A threshold is not a weight, so it does look out of place
+    /// in a pointer struct; that is the price, and it is smaller than the check.)
+    pub min_conf: f32,
 }
 
 /// One layer's resolved always-resident weights. No indexer at M4 (dense attention
@@ -169,13 +178,14 @@ fn place_dense_mlp(
 /// safetensors holds) and, under VQ, the three fp16 codebooks.
 ///
 /// **Known over-reservation, named rather than fixed here (M12, 2026-08-17).** `total` is the
-/// WHOLE of `resident.safetensors`, and that file carries the MTP head's tensors whether or
-/// not this run places them — ~465 MiB on this artifact, dominated by `eh_proj`'s
-/// `[6144, 12288]` f32. A `--mtp`-off run therefore reserves tier bytes it never writes, and
-/// [`DeviceTier::new`] does allocate them, so they come out of the pool. Making the total
-/// per-tensor would move the partition of EVERY existing GLM run, which is a baseline change
-/// and does not belong inside a feature commit; it belongs in its own, measured against
-/// `docs/measurement/baseline-2026-08-16.md`.
+/// WHOLE of `resident.safetensors`, and that file carries checkpoint layer 78 — the MTP head —
+/// whether or not this run places it. Summed from the artifact's own safetensors header on
+/// 2026-08-17: **473,475,520 B = 451.5 MiB**, of which `eh_proj`'s `[6144, 12288]` f32 is
+/// 288.0 MiB and `o_proj` most of the rest. A `--mtp`-off run therefore reserves tier bytes it
+/// never writes, and [`DeviceTier::new`] does allocate them, so they come out of the pool.
+/// Making the total per-tensor would move the partition of EVERY existing GLM run, which is a
+/// baseline change and does not belong inside a feature commit; it belongs in its own,
+/// measured against `docs/measurement/baseline-2026-08-16.md`.
 fn resident_bytes(dir: &str, cfg: &ModelConfig, fmt: RoutedFmt, n_pin: usize) -> Result<usize> {
     let total = safetensors_bytes(dir, Some("indexer.safetensors"))?;
     let shared = expert_bytes(cfg, fmt)?;
@@ -241,7 +251,7 @@ impl<'a> GlmPin<'a> {
         // whichever of the two loads happens to fail first: `open_routed` below would report
         // a missing `L78.<ext>` as an open error naming a path, which is true but does not
         // say that re-running the converter is the fix.
-        let want_mtp = glm.speculate != Speculate::Off;
+        let want_mtp = matches!(glm.speculate, Speculate::Mtp { .. });
         if want_mtp {
             ensure!(
                 st.has(&format!("model.layers.{}.eh_proj.weight", cfg.n_layers)),
@@ -309,9 +319,9 @@ impl<'a> GlmPin<'a> {
         let (layers, moe_bias) = place_layers(&mut tier, &st, cfg, LayerSrc { src: &src, block })?;
         // The head's own four tensors, AFTER the layer loop that already placed its ordinary
         // ones at `layers[n_layers]`.
-        let mtp = match want_mtp {
-            false => None,
-            true => {
+        let mtp = match glm.speculate {
+            Speculate::Off => None,
+            Speculate::Mtp { min_conf } => {
                 let lb = format!("model.layers.{}", cfg.n_layers);
                 Some(MtpPin {
                     eh_proj: place_f32(&mut tier, &st, &format!("{lb}.eh_proj.weight"))?,
@@ -322,16 +332,17 @@ impl<'a> GlmPin<'a> {
                         &st,
                         &format!("{lb}.shared_head.norm.weight"),
                     )?,
+                    min_conf,
                 })
             }
         };
-        tracing::info!(
-            "MTP head: {}",
-            match want_mtp {
-                true => "placed (layer 78 rides the routed pool like any other)",
-                false => "not placed (no --mtp)",
-            }
-        );
+        // Only the positive: an ordinary GLM run should not narrate an absence.
+        if want_mtp {
+            tracing::info!(
+                "MTP head placed: layer {} rides the routed pool like any other MoE layer",
+                cfg.n_layers
+            );
+        }
 
         let routed = RoutedPool::new(pool, geom)?;
 
@@ -375,16 +386,16 @@ struct LayerSrc<'a> {
 /// bias, which accrete together because both are per-MoE-layer.
 ///
 /// **How many layers is the SLAB's question, not the config's.** The loop bound comes off
-/// `src.layers().end`, which is `n_layers` or — when the run speculates — `n_layers + 1`. The
-/// alternative was to pass `n_pin` alongside a set opened over the same range, i.e. the same
-/// number twice with nothing checking they agree.
+/// `src.layers().end`, which is `n_layers` or — when the run speculates — `n_layers + 1`. It
+/// cannot disagree with `build`'s `n_pin` because `n_pin` is what built the `SetDims` the set
+/// was opened over; taking it as a fifth parameter would restate that number for nothing (and
+/// put this function over the arity gate).
 fn place_layers(
     tier: &mut DeviceTier,
     st: &Safetensors,
     cfg: &ModelConfig,
-    ls: LayerSrc<'_>,
+    LayerSrc { src, block }: LayerSrc<'_>,
 ) -> Result<(Vec<LayerPin>, Vec<Vec<f32>>)> {
-    let (src, block) = (ls.src, ls.block);
     let n_pin = src.layers().end;
     let off = src.slot_offsets();
     let mut layers = Vec::with_capacity(n_pin);

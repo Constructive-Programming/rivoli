@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: M12 GLM speculative decode is HOST-COMPLETE and DEVICE-OWED: the MTP head rides checkpoint layer 78 through the ordinary MoE path, the two-row verify pass cost the MAXROW dimension nothing (not one buffer or kernel changed width), --mtp/--mtp-min-conf are wired, GLM's legality cell is Support and Glimmer's MTP refusal split off into its own DFlash-shaped const. Three findings the port produced: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves ~465 MiB on EVERY run because resident_bytes counts the whole safetensors including the head, which is named here and deliberately not fixed inside a feature commit. Four gates proven red, two device gates owed -- and they are blocked behind a precondition, because GLM teacher-forced scoring does not reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do, so 'ids byte-identical with and without --mtp' is not yet a meaningful claim. The 53.5%-vs-0.0% concat order and the R=2-over-R=3 choice are preserved from the reference and NOT re-measured here.
+verdict: M12 GLM speculative decode is HOST-COMPLETE and DEVICE-OWED: the MTP head rides checkpoint layer 78 through the ordinary MoE path, the two-row verify pass cost the MAXROW dimension nothing (not one buffer or kernel changed width), --mtp/--mtp-min-conf are wired, GLM's legality cell is Support and Glimmer's MTP refusal split off into its own DFlash-shaped const. Three findings the port produced: the head's KV row 0 was uninitialised device memory in the reference and is now zeroed; --mtp with --trace is refused because a rejected draft's picks would enter the residency capture for a token never decoded; and the GLM pin over-reserves ~465 MiB on EVERY run because resident_bytes counts the whole safetensors including the head, which is named here and deliberately not fixed inside a feature commit. Review caught a HIGH defect the port inherited verbatim from old: -- the accept arm's two-row draft needs one KV row more than the verify pass that fed it, so a run at --ctx == prompt+ngen aborted after a full decode; next_draft now declines and a smoke cell drives the exact fit. Four gates proven red, three device gates owed -- and they are blocked behind a precondition, because GLM teacher-forced scoring does not reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do, so 'ids byte-identical with and without --mtp' is not yet a meaningful claim. The 53.5%-vs-0.0% concat order and the R=2-over-R=3 choice are preserved from the reference and NOT re-measured here.
 ---
 
 # Post-rewrite feature wave (M10-M19)
@@ -53,6 +53,18 @@ making the total per-tensor would move the partition of every existing GLM run, 
 baseline change and belongs in its own commit measured against
 `docs/measurement/baseline-2026-08-16.md`.
 
+**4. The accept arm drafts one KV row past the verify pass that fed it, and `old:` never
+guarded it.** On an accepted draft the head must produce TWO elements — the filler at `pos+1`
+that the accepted jump would otherwise leave as a hole, and the real next draft at `pos+2` —
+so it is a two-row head pass at `pos+1` needing `pos + 3 <= max_ctx`, while the verify pass
+that produced it needed only `pos + 2`. `--bench`'s door admits `--ctx == prompt + ngen`,
+which is the value its own refusal message teaches a user to compute, so a run at an exact fit
+aborted on its FINAL accepted step and threw away a completed decode. `old:src/gpu.rs:3261`
+has the identical unguarded call and never met the case, because it had no door shaped like
+this one. Found by review, not by running. `next_draft` now declines rather than failing —
+correct rather than merely safe, because at that point the loop has at most one token left and
+a draft that cannot be spent leaves no hole to fill.
+
 ### Two measured facts from the reference that this port preserves
 
 - The head's entry is `x <- eh_proj·[enorm(emb(tok)) ‖ hnorm(h)]` with **the embedding half
@@ -73,6 +85,30 @@ near **53% acceptance** against a measured 42–54%. That is why the confidence 
 all: ungated, the reference measured **0.93–0.95x**, a LOSS. At `--mtp-min-conf 0.8` it
 measured **1.108x** with byte-identical output. `--mtp` therefore ships OPT-IN in this commit;
 the default flip is owner decision Q4's, behind a >=1.05x gate measured HERE.
+
+### One thing that may move the reference's numbers
+
+The head's KV row 0 is now a defined ZERO entry where the reference had allocator leftovers,
+and `attend` reads it on every draft. Every draft therefore attends over a phantom position
+whose key scores 0 and whose value is 0 — output-neutral, strictly better than reading
+garbage, but a different head input distribution than either the reference had or a
+contiguous packing would give. **Do not assume 53.5% acceptance or 1.108x reproduce
+numerically.** That is one more reason the economics gate has to be measured in this tree.
+
+### What the review round changed
+
+Three read-only reviewers (correctness, simplicity, project-standards) read the diff before it
+was offered. The record is `docs/measurement/gate-red-proofs.md` §7f; the summary is that the
+two things they caught that the tests could not were **a claim** and **a boundary**:
+
+- the HIGH context-ceiling abort above, which no existing cell reaches because the smoke runs
+  32 tokens into a 4096-token context;
+- `top1_prob`'s comment asserting a guarantee `argmax_rows` does not give — this repo's named
+  most common finding, found by reading the claim against the code it described.
+
+The simplicity pass removed a parameter and a runtime cross-check by making the pin's `mtp`
+`Option` carry the gate threshold: "the head is placed" and "this run speculates" are one
+startup answer, and holding them apart bought only something to check.
 
 ### Status: host-complete, device-owed
 

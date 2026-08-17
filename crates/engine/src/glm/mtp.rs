@@ -8,13 +8,26 @@
 //! entry projection, the draft's confidence, and the histogram that says whether the gate is
 //! reading a real signal.
 //!
-//! **Everything in this file is `Option`-gated at [`crate::glm::engine::GlmEngine::mtp`].** A
-//! run that did not ask to speculate allocates none of these buffers and accumulates none of
-//! these counters — P6, and the reason [`crate::seam::Speculate`] is a startup input.
+//! **[`MtpState`] is `Option`-gated at [`crate::glm::engine::GlmEngine::mtp`]**, so a run that
+//! did not ask to speculate allocates none of these buffers and accumulates none of these
+//! counters. (The free functions beside it — `top1_prob`, `mtp_bin` — are pure and are not
+//! gated by anything; an earlier draft of this paragraph said "everything in this file", which
+//! was not true of them.) That gating is why [`crate::seam::Speculate`] is a startup input and not a
+//! per-request one.
+//!
+//! That is CONSISTENT with P6 rather than an instance of it, and the distinction matters
+//! because P6 has an invariant attached (INV-8). P6 says `partition()` has no architecture
+//! parameter — the pin is a function of free memory. `--mtp` does not change that rule: it
+//! lengthens the ORDERED UNIT LIST (the head's 256 experts append at the tail, layer-major)
+//! and raises the FLOOR by one layer of resident weights plus a KV slab. Both are inputs the
+//! partition already takes. What it does mean for a user is that `--mtp` can push a
+//! `--max-mem` that worked yesterday below the floor, and the pin then REFUSES with the
+//! arithmetic rather than degrading — which is P6 working, not P6 broken.
 
 use super::MAXROW;
 use super::engine::GlmEngine;
 use super::forward::Span;
+use super::pin::MtpPin;
 use crate::device::DeviceBuf;
 use anyhow::{Result, ensure};
 use rivoli_artifact::glm_config::ModelConfig;
@@ -26,21 +39,6 @@ use rivoli_artifact::glm_config::ModelConfig;
 /// few hundred drafts in a bench run finer bins have single-digit counts that read as noise.
 pub(super) const MTP_BINS: usize = 5;
 
-/// Which pass `forward_inner` is running — the main model, or the draft head alone.
-///
-/// The head is pinned one past the model's last layer, so "which model" is expressible as a
-/// layer range and [`Span`] carries it. What this flag adds is the three things the range
-/// cannot say: the pass ENTERS through `eh_proj` instead of the embedding, it runs on the
-/// head's own residual buffer, and its tail norm is `shared_head.norm`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Draft {
-    /// Not a draft: the main model's own forward.
-    No,
-    /// The MTP head alone. Row `r` consumes `(x[r], emb(tokens[r]))` — `x` being the hidden
-    /// state the last main-model forward left resident, which is what the head was trained on.
-    Head,
-}
-
 /// Which bin a draft's confidence falls in. `min(MTP_BINS - 1)` because a top-1 probability of
 /// exactly 1.0 would otherwise index past the end.
 pub(super) fn mtp_bin(conf: f32) -> usize {
@@ -50,14 +48,20 @@ pub(super) fn mtp_bin(conf: f32) -> usize {
 /// `softmax(logits)[argmax]` from a raw f32 logit vector — the draft head's confidence in its
 /// own pick, and the only free signal a speculate-or-not gate could read.
 ///
-/// **The fold is `f64::max` over `f64`, not `f32::max` over `f32`, and that is not style.**
-/// `f32::max` IGNORES NaN, so an all-NaN logit row would fold to `NEG_INFINITY`, every
-/// `exp(NaN - -inf)` would be NaN, the sum would be NaN and `1.0/NaN` would come back NaN —
-/// which `conf < min_conf` reads as FALSE, i.e. "confident enough, speculate". A poisoned draft
-/// would then be handed to the verify pass as a high-confidence one. Folding in f64 does not by
-/// itself fix that; what fixes it is that the caller runs `argmax_rows` FIRST, which bails on a
-/// non-finite max. This function is therefore only ever reached on a finite row, and the f64
-/// accumulator is here for the ordinary reason: `exp` of a shifted logit underflows f32 sooner.
+/// **This CAN return NaN, and the caller must check.** `max` ignores NaN (that is true of
+/// `f32::max` and `f64::max` alike), so a row with a finite maximum and a NaN anywhere else
+/// folds to a finite `max`, then one `exp(NaN - max)` term makes `sum` NaN and `1.0 / sum`
+/// NaN. `conf < min_conf` on NaN is FALSE, i.e. "confident enough, speculate" — a poisoned
+/// draft promoted to a high-confidence one, and `mtp_bin(NaN)` filing it in bin 0.
+///
+/// `argmax_rows` does NOT rule that out. It bails on `!logits[best].is_finite()`, which is the
+/// MAXIMUM element and says nothing about the other 154,879. (An earlier version of this
+/// comment claimed it did; review 2026-08-17 measured the claim against `decode.rs` and it was
+/// false — the repo's most common finding, a comment asserting a check nothing performs.) The
+/// real guard is [`GlmEngine::mtp_draft`]'s `ensure!` on the value this returns.
+///
+/// The f64 accumulator is here for the ordinary reason and not for NaN: `exp` of a shifted
+/// logit underflows f32 sooner.
 pub(super) fn top1_prob(bytes: &[u8]) -> f32 {
     let l = |c: &[u8]| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     let max = bytes
@@ -91,8 +95,10 @@ pub(super) struct MtpState {
     pub(super) x: DeviceBuf,
     /// Draft-logit D2H staging (`nrow · vocab` f32 as bytes).
     pub(super) logits_host: Vec<u8>,
-    /// Speculate only at or above this draft confidence. See [`crate::seam::Speculate::Mtp`].
-    pub(super) min_conf: f32,
+    /// The head's placed weights AND the gate threshold they were placed with — one value,
+    /// copied off the pin at construction, so nothing downstream has to ask two questions to
+    /// find out whether this run speculates. See [`MtpPin`].
+    pub(super) head: MtpPin,
     /// Drafts produced, and drafts that matched the main model's next argmax. Every iteration
     /// scores exactly one draft — gated out or not — so `seen` IS the pass count and
     /// `generated / seen` is the measured speedup over a sequential loop.
@@ -105,27 +111,33 @@ pub(super) struct MtpState {
     pub(super) bins: [(u64, u64); MTP_BINS],
     /// Wall spent in `mtp_draft`, and passes counted — `d` in the speculative cost model. A
     /// pre-draft gate could only ever save this much, so if it is ~1% it is not worth building.
+    ///
+    /// **Not behind a feature, and here is the argument** (CLAUDE.md: "instruments go behind a
+    /// feature AND a flag"). That rule exists because an instrument CHANGES the thing it
+    /// measures — `--pred-probe` puts a blocking D2H on the per-layer path, so a tok/s from a
+    /// probe build means nothing. This is two monotonic clock reads per draft on a pass that
+    /// costs hundreds of milliseconds, on a path that already ends in a blocking D2H. It also
+    /// is not optional evidence: `d` is one of the two numbers the economics gate is decided
+    /// on, so a build that could not report it could not answer the question `--mtp` exists to
+    /// ask.
     pub(super) draft_ns: u128,
     pub(super) draft_n: u64,
 }
 
 impl MtpState {
-    /// Allocate the head's scratch. `min_conf` is the gate's threshold, carried from the
-    /// command line so the recorded invocation can say which value produced a number.
-    pub(super) fn new(cfg: &ModelConfig, min_conf: f32) -> Result<Self> {
-        // A threshold outside [0, 1] is not a strict gate, it is a gate that never opens or
-        // never closes — and both read as "MTP does nothing" / "the gate is off" in a report
-        // that says neither. Refused here so it cannot reach a benchmark's recorded flags.
-        ensure!(
-            (0.0..=1.0).contains(&min_conf),
-            "--mtp-min-conf {min_conf} is outside [0, 1]: the gate compares against a top-1 \
-             PROBABILITY, so above 1 nothing is ever speculated and below 0 everything is",
-        );
+    /// Allocate the head's scratch beside the weights the pin placed.
+    ///
+    /// `head.min_conf` outside `[0, 1]` is NOT rejected here, and that is a placement decision
+    /// rather than an omission: `main::parse_conf` is the one authority on it, because it runs
+    /// before the pin places nine gigabytes and this runs after. A library caller that passes
+    /// 2.0 gets a gate that never opens, which the epilogue reports as `0/N speculated` — a
+    /// visibly inert feature, not a wrong answer.
+    pub(super) fn new(cfg: &ModelConfig, head: MtpPin) -> Result<Self> {
         Ok(Self {
             cat: DeviceBuf::new(MAXROW * 2 * cfg.hidden * 4)?,
             x: DeviceBuf::new(MAXROW * cfg.hidden * 4)?,
             logits_host: Vec::with_capacity(MAXROW * cfg.vocab * 4),
-            min_conf,
+            head,
             seen: 0,
             hit: 0,
             verify: 0,
@@ -197,6 +209,16 @@ impl GlmEngine<'_> {
         // `argmax_rows` already synced on its D2H, so this read needs no further join.
         self.logits.copy_out_prefix(&mut m.logits_host, want)?;
         let conf = top1_prob(&m.logits_host[last * vocab..want]);
+        // THE NaN GUARD, and the only one: see [`top1_prob`]. `argmax_rows` above cleared the
+        // row's maximum, not its other 154,879 elements, and a non-finite confidence would
+        // open the gate rather than close it — `NaN < min_conf` is false. A non-finite logit
+        // anywhere in a draft row means the forward is broken, so this fails the run the same
+        // way `argmax_rows` does rather than quietly declining to speculate.
+        ensure!(
+            conf.is_finite(),
+            "the MTP head's draft confidence is {conf} — a non-finite logit in the head's row \
+             that `argmax_rows` did not see, because it checks only the maximum element"
+        );
         m.draft_ns += t0.elapsed().as_nanos();
         m.draft_n += 1;
         Ok(Draft1 { tok, conf })
@@ -244,7 +266,7 @@ impl GlmEngine<'_> {
             m.verify,
             m.seen,
             100.0 * m.verify as f64 / m.seen as f64,
-            m.min_conf,
+            m.head.min_conf,
         );
         // Bucketed by the draft's own confidence: does it separate well enough to gate on?
         //
@@ -311,6 +333,26 @@ mod tests {
     fn a_dominant_logit_saturates_to_one_without_overflowing() {
         let p = top1_prob(&logits(&[800.0, 0.0, -3.0]));
         assert!((1.0 - p).abs() < 1e-6, "{p}");
+    }
+
+    /// A NaN anywhere in the row makes the confidence NON-FINITE, which is the property
+    /// `mtp_draft`'s `ensure!` rests on. The row's MAXIMUM is finite here on purpose: that is
+    /// exactly the case `argmax_rows` waves through, so this test is what says the second
+    /// guard is not redundant with the first.
+    #[test]
+    fn a_nan_away_from_the_maximum_makes_the_confidence_non_finite() {
+        let row = logits(&[5.0, f32::NAN, 1.0]);
+        let p = top1_prob(&row);
+        assert!(!p.is_finite(), "expected a non-finite confidence, got {p}");
+        // And the reason it matters: the gate's test is `conf < min_conf`, and a NaN is
+        // UNORDERED against any threshold — so that test is false and the gate OPENS on a
+        // poisoned draft. Spelled as `partial_cmp` returning None rather than as `!(p < 0.8)`,
+        // which clippy rejects on precisely the grounds this assertion is about.
+        assert_eq!(
+            p.partial_cmp(&0.8),
+            None,
+            "a NaN must be unordered against the gate's threshold"
+        );
     }
 
     /// The bin index is total over `[0, 1]` — including the closed top end, which is the one

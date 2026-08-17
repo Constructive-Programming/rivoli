@@ -1,7 +1,7 @@
 ---
 status: data
 scope: engine
-verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do.
+verdict: Every M0 gate and the M1 invariant registry were shown red before its green was believed — jscpd exit 7 on a planted 26-token clone, the docs registry FAILED on a one-sided verdict edit, the exemption ledger fired twice for real during the port, and RIVOLI_CS_REQUIRED turned CodeScene tool-absence into a panic naming the file; the CodeScene score-below-10 half is owed and standing, blocked only on CS_ACCESS_TOKEN. M7's anchor-decode gate is proven red in BOTH halves — deviceless (an absent capture name, a tolerance under its envelope) and on device (all four recipe rows executed 2026-08-16 with observed magnitudes matching old:'s, plus two recorded operator false-greens whose lesson is part of the record). M12 (2026-08-17) adds four more, two of them UNPLANTED — the pinned GLM legality row reddened the moment --mtp flipped to Support, and jscpd reported a 73-token clone the new CLI pairing tests had just created (plus -D warnings catching a mis-planted proof) — and two planted: a typo'd clap id disarming the --mtp-min-conf pairing rule, and the removed bin clamp in mtp_bin. M12's TWO DEVICE gates are OWED and named with their mutations: ids-byte-identical-with-and-without---mtp, and histogram non-vacuity; both are blocked behind a precondition control, because GLM teacher-forced scoring does not currently reproduce itself run to run (555/762 NLL positions differ) while Glimmer and V4 do. M12's REVIEW ROUND is recorded beside them as evidence of the same kind: three read-only reviewers reddened a HIGH context-ceiling abort in the accept arm (a faithful port of an unguarded call in old:), a comment claiming argmax_rows guarantees a finite logit row when it checks only the maximum, and an anti-vacuity cell that could not detect the gate never opening -- all three fixed, and the FIRST owed device recipe was itself re-specified because it reddened on the wrong assertion. A defect the M12 work itself introduced is recorded beside them: splitting main.rs's inline mod tests into its own file to get back under the 800-line soft cap silently DROPPED one test, and nothing failed -- libtest reports a deleted test exactly as it reports one that never existed, by saying nothing.
 ---
 
 # M0 gate red proofs
@@ -210,17 +210,87 @@ regression introduced here; it is stated so the green above is not read as a CI 
 command that runs them is
 `cargo test -p rivoli-engine --lib glm::mtp::tests -- --test-threads=1`.
 
-### 7f. OWED — the two device gates
+### 7e-bis. The head-fill schedule, the confidence default, and the value parser — planted
+
+Three more gates that landed with the review round, each shown red.
+
+**`head_fill_schedule`.** The head's element `i` reads `x` row `i`, the token at `i + 1`, and
+lands at KV position `i + 1` — three indices that must agree, and an off-by-one between them
+produces a head that still decodes and still drafts, just MIS-ALIGNED, visible only as a
+quietly worse acceptance rate. Split out of `prefill_layer_major` on `layer_major_schedule`'s
+precedent so it can be tested deviceless. Planted: `.min(n - 1)` widened to `.min(n)` at the
+tail, i.e. one element too many.
+
+```
+test glm::forward::schedule_tests::the_head_fill_covers_every_element_but_the_last_once_in_order ... FAILED
+  panicked at crates/engine/src/glm/forward.rs:513:17
+test result: FAILED. 3 passed; 1 failed
+```
+
+**`--mtp-min-conf`'s default.** Planted: `default_value_t` moved 0.8 → 0.5.
+
+```
+test tests::the_confidence_gate_defaults_to_the_measured_operating_point ... FAILED
+  assertion `left == right` failed
+    left: 0.5
+   right: 0.8
+```
+
+**And a defect the SPLIT introduced, caught by re-running rather than by a gate.** Moving
+`main.rs`'s inline `mod tests` into `crates/cli/src/tests.rs` (to get back under the 800-line
+soft cap, on `core/legality/tests.rs`'s precedent) silently DROPPED that default-pin test — the
+extraction's replacement range swallowed it. Nothing failed; the count just went from 8 to 7.
+It was found by looking for the test's name in the run output and not seeing it. There is no
+census gate on this file, which is the standing hole: `libtest` reports a test that no longer
+exists exactly the same way it reports one that never did — by saying nothing.
+
+### 7f. Review round, 2026-08-17 — what the three reviewers reddened without running anything
+
+Recorded here because a review that finds a real defect is the same evidence a red proof is,
+and two of these were found by reading a claim against the code it described.
+
+| finding | severity | disposition |
+|---|---|---|
+| The accept arm's two-row draft needs `pos + 3 <= max_ctx`, but the CLI admits `--ctx == prompt + ngen`. A run at an exactly-sized context aborts on its final accepted step, discarding a completed decode. `old:src/gpu.rs:3261` has the identical unguarded call. | HIGH | FIXED — `GlmEngine::next_draft` declines instead of failing, and a new smoke cell drives `--ctx` to exactly `prompt + ngen` from the measured prompt length. |
+| `top1_prob`'s doc claimed `argmax_rows` guarantees a finite row. It checks the MAXIMUM element only, so a NaN elsewhere yields `conf = NaN`, and `NaN < min_conf` is FALSE — the gate OPENS on a poisoned draft. | MEDIUM | FIXED — comment corrected to say what the code does, an `ensure!` on `conf.is_finite()` added at the one call site, and a unit test with a finite max and a NaN beside it. |
+| The anti-vacuity cell could not detect the gate never opening: `MTP gate: 0/32 … at min_conf 0.8` matched every grep in it, and `cmp` passes trivially on two sequential decodes. The feature could be entirely dead and the cell stay green. | HIGH (gate) | FIXED — `grep -qE "MTP gate: [1-9][0-9]*/"`, plus a `hit < seen` assertion so an all-accept run cannot pass without exercising the reject arm, plus the threshold moved off its default so the echo assertion can fail. |
+| "Costs one memset of ~200 MB at startup" — it is 656 B per token of context, 2.6 MiB at `--ctx 4096`. Wrong by ~75x. | LOW | FIXED — replaced with the derivation and cross-checked against the CLI's own 51 KB/token figure. |
+| "~465 MiB" of over-reservation was an estimate. | LOW | FIXED — summed from the artifact's safetensors header: 473,475,520 B = 451.5 MiB, of which `eh_proj` is 288.0 MiB. |
+| Four module docs still said MTP was deferred, in the files that now implement it. | LOW | FIXED. |
+| The pin/engine `Speculate` cross-check was a runtime test for a state the type could forbid. | — | REMOVED — `MtpPin` carries `min_conf`, so one `Option` answers both questions and `GlmEngine::new` lost a parameter. |
+
+### 7g. OWED — the two device gates
 
 Neither has been run: this milestone's host work landed before the GPU was available, and the
 coordinator holds the device.
 
 | gate | where | planted defect that must redden it |
 |---|---|---|
-| greedy ids byte-identical with and without `--mtp` | `tests/smoke-glm.sh`, cell `mtp` | drop the verify-mismatch truncation: take `t2` unconditionally in `GlmEngine::step`'s accept arm, i.e. delete the `let ok = d.tok == t1` branch. The ids must then diverge. |
-| the run actually speculated (histogram non-vacuity) | `tests/smoke-glm.sh`, cell `mtp: the run actually speculated` | set `--mtp-min-conf 1.0`, which gates every draft out: `MTP gate: 0/N speculated`. The losslessness cell would still pass, which is precisely why this second cell exists. |
+| greedy ids byte-identical with and without `--mtp` | `tests/smoke-glm.sh`, cell `mtp` | drop the verify-mismatch truncation: take `t2` unconditionally in `GlmEngine::step`'s accept arm, i.e. force `let ok = true`. The ids must then diverge. |
+| the run actually speculated | `tests/smoke-glm.sh`, cell `mtp: the run actually speculated` | force `ok = false` in the accept arm, which keeps the gate open and the histogram populated but sends `hit` to 0 — so the cell reddens on the accept-rate assertion, which is the assertion under test. **NOT `--mtp-min-conf 1.0`**: that was the first recipe written here and it reddens on the ECHOED THRESHOLD (`at min_conf 1` ≠ `at min_conf 0.5`), i.e. on a different assertion than the one it is supposed to prove — the "red with the WRONG failure" trap §6 of this file already paid for once. |
+| the accept arm at an exactly-sized `--ctx` | `tests/smoke-glm.sh`, cell `mtp at an exactly-sized --ctx` | revert `next_draft`'s ceiling test to an unconditional `mtp_draft`. The run must then die with `pos … + 2 rows exceeds engine capacity`. |
 
-**And one PRECONDITION that is not a red proof but blocks believing either green.** The
+### 7h. OWED — two claims with no gate at all
+
+Named rather than left implicit, because "no gate" and "gate not yet proven red" are different
+kinds of owing and only the second is in the table above.
+
+- **The pin's two artifact-presence refusals** (`GlmPin::build`: `resident.safetensors` has no
+  `eh_proj`; `L78.<ext>` is missing) have no test and no smoke cell. They are deviceless — both
+  fire before any allocation — but reaching them needs an artifact WITHOUT the head, and this
+  box has only the complete one. The cheap construction is a symlink farm mirroring
+  `/var/db/rivoli/glm52-vq3-full` with `L78.vq3` omitted; a cell against it costs seconds and
+  no GPU. Not built here because the same farm is the natural home for several M13 cells and
+  building it twice is worse than building it once.
+- **The head's routed experts resolve through `files[layer - first_layer]` in
+  `ExpertSet::read_spec`, and that mapping is thinly covered on the GLM side** — `set.rs`'s own
+  doc records it, and only `tests/f4_loading.rs` pins an fd to a FILENAME. A wrong file for
+  layer 78 would stream the wrong expert bytes into the DRAFT only: output-neutral (the verify
+  pass decides), acceptance-destroying, and therefore indistinguishable from "the head does not
+  work on this artifact". If the first device run comes back with a low accept rate, check this
+  before touching the concat order.
+
+**And one PRECONDITION that is not a red proof but blocks believing any of those greens.** The
 losslessness gate compares two runs' ids. It is meaningful only if plain greedy decode is
 reproducible run to run, and on this artifact that is an open question: the M10 track measured
 GLM teacher-forced scoring twice with identical flags and got 555 of 762 NLL positions

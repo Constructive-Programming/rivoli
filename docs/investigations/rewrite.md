@@ -298,6 +298,13 @@ port-opens-when-loaded readiness, /v1/models, a non-stream completion answering
 a wrong message fragment reddens a refusal cell (run and shown), and the serve cell now
 traps EXIT so a red cannot orphan a flock-holding server.
 
+> **CORRECTED 2026-08-17 (M12).** The `mtp` cell in that six is GONE: GLM's `--mtp`
+> legality cell flipped to `Support` and the refusal inverted into two run cells — the
+> losslessness `cmp` and its anti-vacuity block. What replaced it in the refusal list are
+> three narrower cells (`--mtp-min-conf` without `--mtp`, out of `[0, 1]`, and `--mtp`
+> with `--trace`). The paragraph above is left as the dated M6 evidence it is, per the
+> corrections-in-place convention; `docs/investigations/feature-wave.md` carries M12.
+
 **Review round (correctness + simplicity on the whole M6 diff), applied:** the
 featureless refusal moved to the actual door (`Engine::ensure_backend()` before the 19 MB
 tokenizer parse — the seam doc claimed it, the call order had drifted; now proven live),

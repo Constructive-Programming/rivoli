@@ -51,7 +51,7 @@ fn main() -> Result<()> {
             trace_path: None,
         },
     )?;
-    let mut eng = rivoli_engine::glm::engine::GlmEngine::new(pin, &cfg, 4096, glm.speculate)?;
+    let mut eng = rivoli_engine::glm::engine::GlmEngine::new(pin, &cfg, 4096)?;
     let (out, stats) = eng.generate(
         rivoli_engine::GenSpec {
             prompt: &prompt,

@@ -1,12 +1,15 @@
 //! The GLM forward pass: the pass/span vocabulary, the layer loop, and the tail.
 //! Ported from `old:src/gpu.rs`'s layer loop under the M4 narrowings — dense attention
-//! only, one routed format, no MTP. The sublayers live in their own modules
-//! (`attn.rs`, `mlp.rs`); this file owns the ORDER: embed → layers → tail, and the
-//! two joins every layer pays.
+//! only, one routed format. The sublayers live in their own modules (`attn.rs`, `mlp.rs`);
+//! this file owns the ORDER: embed → layers → tail, and the two joins every layer pays.
+//!
+//! Since M12 it also owns the draft head's THREE departures from that order — enter through
+//! `eh_proj` instead of the embedding, run on the head's own residual buffer, norm the tail
+//! with `shared_head.norm` — which is all `Span::head` means. Everything between those three
+//! points is the ordinary layer path, unchanged.
 
 use super::MAXROW;
 use super::engine::GlmEngine;
-use super::mtp::Draft;
 use crate::glm::pin::LayerMlp;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
@@ -23,15 +26,19 @@ pub(super) struct Span {
     pub layers: std::ops::Range<usize>,
     pub x_off: usize,
     pub tail: usize,
-    /// Whether this is the main model's pass or the draft head's. See [`Draft`] for the three
-    /// things it decides that `layers` cannot say.
+    /// Is this the draft head's pass rather than the main model's?
+    ///
+    /// The head is pinned one past the model's last layer, so "which model" is already
+    /// expressible as a layer range and `layers` carries it. What this flag adds is the three
+    /// things a range cannot say: the pass ENTERS through `eh_proj` instead of the embedding,
+    /// it runs on the head's own residual buffer, and its tail norm is `shared_head.norm`.
     ///
     /// **`old:` carried this as a separate parameter and documented `layers` as "ignored under
     /// `Draft::Head`".** A field the caller must fill and the callee must ignore is a field
     /// that can disagree with itself, so here the head's range is REAL — [`Span::head`] sets
     /// `n_layers..n_layers + 1`, the loop runs it like any other range, and there is nothing
-    /// to ignore.
-    pub draft: Draft,
+    /// to ignore. No call site ever writes this bool: the two constructors below do.
+    pub head: bool,
 }
 
 impl Span {
@@ -41,7 +48,7 @@ impl Span {
             layers: 0..n_layers,
             x_off: 0,
             tail,
-            draft: Draft::No,
+            head: false,
         }
     }
 
@@ -56,7 +63,7 @@ impl Span {
             layers: n_layers..n_layers + 1,
             x_off,
             tail,
-            draft: Draft::Head,
+            head: true,
         }
     }
 }
@@ -80,6 +87,23 @@ pub(super) fn layer_major_schedule(
             (l, lo, rows, usize::from(last))
         })
     })
+}
+
+/// The passes that fill the MTP head's KV over a prompt, in order: `(first x row, rows)`.
+///
+/// Split out for the same reason [`layer_major_schedule`] was, and the reason is the same
+/// index arithmetic: the head's element at position `p` consumes `(h_{p-1}, emb(t_p))`, so
+/// element `i` reads `x` row `i` and the token at `i + 1` and lands at KV position `i + 1`.
+/// The prompt supplies every element but the last, whose successor has not been sampled yet.
+/// An off-by-one between those three indices produces a head that is merely MIS-ALIGNED — it
+/// still decodes, still drafts, and shows up only as a quietly worse acceptance rate, which is
+/// the kind of defect a deviceless test is worth having for.
+///
+/// `n < 2` yields nothing: a one-token prompt has no `h_{p-1}` for any element.
+pub(super) fn head_fill_schedule(n: usize, width: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n.saturating_sub(1))
+        .step_by(width)
+        .map(move |lo| (lo, (lo + width).min(n - 1) - lo))
 }
 
 /// One pass's row geometry, threaded through every phase.
@@ -124,7 +148,7 @@ impl GlmEngine<'_> {
                 layers: l..l + 1,
                 x_off: lo,
                 tail,
-                draft: Draft::No,
+                head: false,
             };
             self.forward_inner(&ids[lo..lo + rows], lo, span).await?;
         }
@@ -137,10 +161,10 @@ impl GlmEngine<'_> {
         // element but the last — hence `ids[1..]` read against `x` rows `0..`. This runs
         // BEFORE the row-0 normalisation below, because it reads the prompt-wide residual
         // stream in the layout layer-major prefill left it in.
-        if self.speculating() && ids.len() >= 2 {
-            for (c, chunk) in ids[1..].chunks(MAXROW).enumerate() {
-                let lo = c * MAXROW;
-                self.mtp_fill(chunk, lo + 1, lo).await?;
+        if self.speculating() {
+            for (lo, rows) in head_fill_schedule(ids.len(), MAXROW) {
+                self.mtp_fill(&ids[lo + 1..lo + 1 + rows], lo + 1, lo)
+                    .await?;
             }
         }
         // Normalise the residual stream back to the shape every other caller assumes:
@@ -175,14 +199,14 @@ impl GlmEngine<'_> {
         // The head's entry runs FIRST and ends by swapping its own residual buffer into `x`:
         // the last read of the main model's hidden state is the hnorm inside it, so every
         // pointer taken after this line addresses the head's stream at row 0.
-        if span.draft == Draft::Head {
+        if span.head {
             self.head_entry(tokens, span.x_off)?;
         }
         // A head pass is always at row 0 — `head_entry` already read the main model's state at
         // the real offset, and swapped in a MAXROW-wide buffer that has no other rows.
-        let x_off = match span.draft {
-            Draft::No => span.x_off,
-            Draft::Head => 0,
+        let x_off = match span.head {
+            false => span.x_off,
+            true => 0,
         };
         // SAFETY: bounded by `check_bounds`' x_off ensure; a head pass uses offset 0 into a
         // MAXROW buffer.
@@ -192,14 +216,14 @@ impl GlmEngine<'_> {
         // prefill a row visits `forward_inner` once per layer, and re-embedding would
         // overwrite the residual stream with the token it started from. Never on a head
         // pass — `eh_proj`'s output IS its residual-stream input.
-        if span.layers.start == 0 && span.draft == Draft::No {
+        if span.layers.start == 0 && !span.head {
             self.embed_rows(tokens, xp)?;
         }
         let out = self.run_span(&span, rows, xp).await;
         // Give the main model its residual stream back, OUTSIDE any success guard: the swap is
         // bookkeeping the head owes whether or not the pass produced logits, and leaving `x`
         // swapped after an error would hand the next caller the head's buffer.
-        if span.draft == Draft::Head
+        if span.head
             && let Some(m) = &mut self.mtp
         {
             std::mem::swap(&mut self.x, &mut m.x);
@@ -231,17 +255,20 @@ impl GlmEngine<'_> {
     fn head_entry(&mut self, tokens: &[u32], x_off: usize) -> Result<()> {
         let (cfg, emb) = (self.cfg, self.pin.embed);
         let eps = cfg.rms_norm_eps as f32;
-        let Some(w) = self.pin.mtp else {
+        // SAFETY: bounded by `check_bounds`' `x_off + nrow <= x_rows`. Taken BEFORE the
+        // `&mut self.mtp` below: a raw pointer is not a borrow, and `x`/`mtp` are disjoint
+        // fields, so the read of one and the mutation of the other do not overlap.
+        let hp = unsafe { (self.x.ptr() as *const f32).add(x_off * cfg.hidden) };
+        // ONE question, because the pin placed the weights and the engine allocated the
+        // scratch behind the same `Option` — see `MtpPin::min_conf` for why they are one value.
+        let Some(m) = &mut self.mtp else {
             anyhow::bail!(
-                "the MTP head's weights are not placed, but a draft pass reached the forward. \
-                 `GlmPin::build` places them exactly when `Speculate::Mtp` was asked for."
+                "a draft pass reached the forward on an engine that is not speculating. \
+                 `GlmPin::build` places the head exactly when `Speculate::Mtp` was asked for, \
+                 and `GlmEngine::new` allocates its scratch exactly when the pin placed it."
             )
         };
-        // SAFETY: bounded by `check_bounds`' `x_off + nrow <= x_rows`.
-        let hp = unsafe { (self.x.ptr() as *const f32).add(x_off * cfg.hidden) };
-        let Some(m) = &mut self.mtp else {
-            anyhow::bail!("a draft pass reached the forward on an engine with no MTP state")
-        };
+        let w = m.head;
         let catp = m.cat.ptr_mut() as *mut f32;
         let dst = m.x.ptr_mut() as *mut f32;
         // SAFETY: `cat` is MAXROW·2·hidden f32 scratch and `m.x` MAXROW·hidden; `hp` is the
@@ -384,10 +411,19 @@ impl GlmEngine<'_> {
         // Falls back to `final_norm` rather than bailing if the head's weights are somehow
         // absent, because a head pass cannot reach here without `head_entry` having already
         // refused: that is a `Draft::Head` invariant, not a case to handle twice.
-        let norm = match (span.draft, self.pin.mtp) {
-            (Draft::Head, Some(m)) => m.shared_norm,
+        let norm = match (span.head, &self.mtp) {
+            (true, Some(m)) => m.head.shared_norm,
             _ => self.pin.final_norm,
         };
+        // The `_` arm is `(true, None)` as well as every main-model pass, and `(true, None)`
+        // would silently norm a draft with `model.norm`. It is unreachable — `head_entry`
+        // refuses a head pass with no MTP state before this runs — and the `debug_assert!`
+        // makes that argument CHECKABLE on the dev profile rather than leaving it as prose.
+        // It is not what enforces the invariant; `head_entry`'s bail is.
+        debug_assert!(
+            !span.head || self.mtp.is_some(),
+            "a head pass reached the tail with no MTP state, so it would norm with model.norm"
+        );
         // SAFETY: final_norm/lm_head resident; xn/logits device scratch; `tail <= nrow`
         // (checked at entry) keeps the offset inside the rows this pass owns.
         unsafe {
@@ -418,7 +454,7 @@ impl GlmEngine<'_> {
 mod schedule_tests {
     #![allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 
-    use super::layer_major_schedule;
+    use super::{head_fill_schedule, layer_major_schedule};
 
     /// The whole ordering contract in one walk: layers ascend, rows ascend within a
     /// layer, every (layer, row) appears once, and the tail fires exactly on the last
@@ -456,5 +492,39 @@ mod schedule_tests {
     fn a_prompt_shorter_than_a_pass_is_one_pass_per_layer() {
         let passes: Vec<_> = layer_major_schedule(1, 3, 2).collect();
         assert_eq!(passes, vec![(0, 0, 1, 0), (1, 0, 1, 0), (2, 0, 1, 1)]);
+    }
+
+    /// The head's fill covers element `i` for every `i` in `0..n-1`, once, ascending — which
+    /// is the same "every row exactly once, in order" contract the layer schedule has, over
+    /// the ONE-SHORTER range the head's `(h_{i}, emb(t_{i+1}))` pairing gives it.
+    #[test]
+    fn the_head_fill_covers_every_element_but_the_last_once_in_order() {
+        for n in 2..12usize {
+            let mut seen = Vec::new();
+            let mut last_lo = None;
+            for (lo, rows) in head_fill_schedule(n, 2) {
+                assert!((1..=2).contains(&rows), "n={n}: {rows} rows");
+                if let Some(p) = last_lo {
+                    assert!(lo > p, "n={n}: passes must ascend");
+                }
+                last_lo = Some(lo);
+                // The slice the caller takes must stay inside the prompt: it reads
+                // `ids[lo + 1 .. lo + 1 + rows]`.
+                assert!(
+                    lo + 1 + rows <= n,
+                    "n={n}: pass ({lo}, {rows}) runs off the prompt"
+                );
+                seen.extend(lo..lo + rows);
+            }
+            assert_eq!(seen, (0..n - 1).collect::<Vec<_>>(), "n={n}");
+        }
+    }
+
+    /// A one-token prompt fills nothing: there is no element, because the head's first one
+    /// needs a successor token the prompt does not carry.
+    #[test]
+    fn a_one_token_prompt_has_no_head_element() {
+        assert_eq!(head_fill_schedule(1, 2).count(), 0);
+        assert_eq!(head_fill_schedule(0, 2).count(), 0);
     }
 }

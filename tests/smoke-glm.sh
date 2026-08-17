@@ -52,6 +52,7 @@ refuse streaming "only --attn dense decodes today" --attn streaming --bench 1
 # here are the two pairings around it, which are hand-checked in `main` rather than by
 # clap (`requires` is inert in this tree) and are therefore the ones that can rot silently.
 refuse mtp-conf-needs-mtp "was given without --mtp" --mtp-min-conf 0.5 --bench 1
+refuse mtp-conf-range "outside \[0, 1\]" --mtp --mtp-min-conf 1.5 --bench 1
 refuse mtp-vs-trace "cannot be combined with --trace" --mtp --trace "$SCRATCH/t.trace" --bench 1
 # clap-level exclusivity — the `requires` spelling was measured inert (clap 4.6.6),
 # so these cells watch the conflicts_with replacement stay alive.
@@ -79,7 +80,7 @@ ok "4/4 ids match the recorded reference decode"
 # draft has somewhere to land. 32 tokens, so the histogram has counts in it.
 #
 # The header line is deliberately EXCLUDED from the comparison (`grep -vE '^#'`) because it
-# is the one line that MUST differ — `mtp=off` against `mtp=0.8`. A diff of whole files
+# is the one line that MUST differ — `mtp=off` against `mtp=0.5`. A diff of whole files
 # would be red on every run and would therefore never be believed.
 bench32() { # $1 arm name, rest = extra args
     local arm=$1
@@ -94,13 +95,20 @@ bench32() { # $1 arm name, rest = extra args
 
 cell "mtp: greedy ids byte-identical with and without --mtp"
 bench32 off
-bench32 on --mtp --mtp-min-conf 0.8
+bench32 on --mtp --mtp-min-conf 0.5
 cmp -s "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-on.body" ||
     red mtp "SPECULATIVE DECODE IS NOT LOSSLESS: ids differ with and without --mtp. \
 diff: $(diff "$SCRATCH/mtp-off.body" "$SCRATCH/mtp-on.body" | head -5 | tr '\n' ' ')"
 [ "$(wc -l <"$SCRATCH/mtp-on.body")" -ge 2 ] ||
     red mtp "the --mtp arm emitted <2 tokens, so 'identical' is vacuous"
 ok "$(wc -l <"$SCRATCH/mtp-on.body") ids identical across --mtp off/on"
+# The header is the one line that must DIFFER, and nothing else checks it: the losslessness
+# cell strips it precisely so it can differ, which would let the field rot into a constant
+# and make two dump files silently comparable when they are not.
+grep -q '^# .*mtp=off' "$SCRATCH/mtp-off.ids" && grep -q '^# .*mtp=0.5' "$SCRATCH/mtp-on.ids" ||
+    red mtp "the --dump-ids headers do not record the arm: \
+off=[$(head -1 "$SCRATCH/mtp-off.ids")] on=[$(head -1 "$SCRATCH/mtp-on.ids")]"
+ok "the two dump headers name their arms (mtp=off / mtp=0.5)"
 
 # ANTI-VACUITY for the cell above. Identical ids prove nothing if the head never drafted:
 # a `--mtp` run that silently fell back to sequential decode would pass `cmp` perfectly.
@@ -111,17 +119,63 @@ grep -q "MTP: .* drafts accepted" "$SCRATCH/mtp-on.err" ||
     red mtp-stats "no MTP stats line — the run did not draft, so the losslessness cell is vacuous"
 grep -q "MTP accept by draft confidence:.*n=" "$SCRATCH/mtp-on.err" ||
     red mtp-stats "the confidence histogram has no populated bin (every bin printed '-')"
-grep -q "MTP gate: .* at min_conf 0.8" "$SCRATCH/mtp-on.err" ||
-    red mtp-stats "the gate line does not report min_conf 0.8 — --mtp-min-conf was not spent"
-# An `if`, not `grep && red`: under `set -e` an AND-list whose first command fails is the
-# usual idiom, but this file's whole job is being trusted when it says green, and an idiom
-# that depends on the shell's -e cornercase is not worth the two saved lines.
-if grep -q "MTP: 0/" "$SCRATCH/mtp-on.err"; then
-    red mtp-stats "0 drafts accepted over the whole run — the head is drafting garbage. \
-The reference engine measured 53.5% with the eh_proj concat in [embedding ‖ hidden] order \
-and 0.0% swapped, so that order is the first thing to check."
+# 0.5 and NOT the default 0.8: an assertion that the run used the default would stay
+# green with --mtp-min-conf ignored entirely, which is a cell that cannot fail.
+grep -q "MTP gate: .* at min_conf 0.5" "$SCRATCH/mtp-on.err" ||
+    red mtp-stats "the gate line does not report min_conf 0.5 — --mtp-min-conf was not spent"
+# THE VERIFY PASS RAN AT ALL. The three greps above all pass on a run where the gate never
+# opened — `MTP gate: 0/32 drafts speculated` matches every one of them, drafts are still
+# computed and binned, and `cmp` passes trivially because that run decoded sequentially. The
+# feature can be entirely dead and every cell above stays green (review 2026-08-17). The
+# leading digit is what rules it out.
+grep -qE "MTP gate: [1-9][0-9]*/" "$SCRATCH/mtp-on.err" ||
+    red mtp-stats "0 drafts were SPECULATED — every draft was gated out, so the two-row \
+verify pass never ran and the losslessness cell above compared two sequential decodes"
+# Both arms of the verify pass, not just one. An all-accept run never exercises the reject
+# path — the pos+1 non-advance, the stale KV row the next pass overwrites, the single-row
+# re-draft — and an all-reject run never exercises the two-token emission. `cmp` is blind to
+# both. An `if`, not `grep && red`: under `set -e` an AND-list whose first command fails is
+# the usual idiom, but this file's job is being trusted when it says green, and an idiom that
+# leans on the shell's -e cornercase is not worth the saved lines.
+ACC=$(grep -o 'MTP: [0-9]*/[0-9]*' "$SCRATCH/mtp-on.err" | head -1)
+HIT=${ACC#MTP: }; SEEN=${HIT#*/}; HIT=${HIT%%/*}
+if [ "$HIT" -eq 0 ]; then
+    red mtp-stats "0 of $SEEN drafts accepted — the head is drafting garbage. The reference \
+engine measured 53.5% with the eh_proj concat in [embedding ‖ hidden] order and 0.0% swapped, \
+so that order is the first thing to check."
 fi
-ok "$(grep -o 'MTP: .*' "$SCRATCH/mtp-on.err" | head -1)"
+if [ "$HIT" -eq "$SEEN" ]; then
+    red mtp-stats "$HIT of $SEEN drafts accepted — every one. The REJECT arm never ran, so \
+this run cannot say whether rejecting is lossless. Lengthen --bench or lower --mtp-min-conf."
+fi
+ok "$ACC — both verify arms exercised"
+
+# --- mtp x context ceiling: the accept arm needs one KV row MORE than the pass that fed it --
+# `--ctx` set to exactly prompt + ngen is the value the CLI's own refusal message teaches a
+# user to compute, and on the final ACCEPTED step the head's two-row draft lands at
+# pos+1..pos+3 — one past the slabs. `next_draft` declines instead, and the run must finish
+# normally. Short (24 tokens) because the bug is at the boundary, not in the middle.
+cell "mtp at an exactly-sized --ctx"
+# The prompt length is READ from the arm that just ran, not guessed: the door refuses
+# `prompt + ngen > --ctx`, so a guessed ctx that is one too small reds this cell for the
+# arithmetic rather than for the engine — the "red with the wrong failure" trap this file's
+# own red-proof record already paid for once.
+PROMPT=$(sed -n 's/^BENCH .*| \([0-9]*\) prompt .*/\1/p' "$SCRATCH/mtp-off.err" | head -1)
+[ -n "$PROMPT" ] || red mtp-edge "could not read the prompt length off the BENCH line"
+CTX=$((PROMPT + 24))
+# min_conf 0.0 verifies EVERY draft, which is the maximum exposure of the two-row path and
+# the only setting that makes the final step reliably an accept-or-reject rather than a
+# gated-out one.
+flock "$LOCK" "$BIN" "$ARTIFACT" --mode int3-vq --attn dense --max-mem "$MEM" \
+    --prompt "Hi" --bench 24 --ctx "$CTX" --mtp --mtp-min-conf 0.0 \
+    --dump-ids "$SCRATCH/mtp-edge.ids" \
+    >"$SCRATCH/mtp-edge.out" 2>"$SCRATCH/mtp-edge.err" ||
+    red mtp-edge "a --mtp run at --ctx $CTX (= prompt $PROMPT + 24) failed rc=$? — if the \
+message names 'exceeds engine capacity', the accept arm drafted past the KV slabs. See \
+mtp-edge.err"
+GOTN=$(grep -cvE '^#' "$SCRATCH/mtp-edge.ids")
+[ "$GOTN" -eq 24 ] || red mtp-edge "expected 24 ids at the ceiling, got $GOTN"
+ok "24/24 tokens at --ctx $CTX (exact fit), every draft verified"
 
 # --- serve cell: readiness contract + all three endpoints over a live decode --------
 cell "serve"

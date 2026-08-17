@@ -156,21 +156,26 @@ struct Args {
     /// decides, so the ids are the greedy ids either way.
     ///
     /// GLM only. Every other architecture refuses it at startup with its own reason.
+    ///
+    /// COSTS DEVICE MEMORY BEFORE IT SAVES TIME: the draft head is a whole extra checkpoint
+    /// layer — resident weights, a KV slab, and 256 more streamed experts — so it raises the
+    /// pin's floor. A `--max-mem` that decoded yesterday can be below the floor with this on,
+    /// and the pin then refuses at startup with the arithmetic rather than degrading.
     #[arg(long)]
     mtp: bool,
 
-    /// Speculate only when the draft head's own top-1 probability is at least this.
-    ///
-    /// The gate is not tuning, it is what makes speculation pay. A two-row verify pass
-    /// launches the UNION of both rows' expert picks — ~14.5 experts against 9, measured — so
-    /// it costs ~1.53x a single-row pass and break-even sits near 53% acceptance, against a
-    /// measured 42–54%. Ungated (0.0) the reference engine measured 0.93–0.95x, a LOSS; at 0.8
-    /// it measured 1.108x with byte-identical output.
+    /// Speculate only when the draft head's own top-1 probability is at least this, in
+    /// `[0, 1]`. Ungated (0.0) the reference engine measured 0.93–0.95x — a LOSS; at the
+    /// default 0.8 it measured 1.108x with byte-identical output.
+    // The cost model those two numbers come out of is `rivoli_engine::Speculate`'s, which owns
+    // it — repeating the union factor and the break-even here would be one measurement written
+    // in two places, free to drift apart.
+    //
     // Not a legality row: every architecture answers it exactly as it answers `--mtp`, which
     // is the table's own rule for when a flag earns one. `requires = "mtp"` is not used —
     // clap 4.6.6's `requires` was measured inert in this tree (see `--think`) — so the
     // pairing is checked by hand in `main`, which is also where the message can say why.
-    #[arg(long, value_name = "P", default_value_t = 0.8, value_parser = clap::value_parser!(f32))]
+    #[arg(long, value_name = "P", default_value_t = 0.8, value_parser = parse_conf)]
     mtp_min_conf: f32,
 
     /// Write the generated token ids, one per line, under a header naming the arm.
@@ -201,6 +206,26 @@ fn parse_mode(s: &str) -> Result<Mode, String> {
 
 fn parse_attn(s: &str) -> Result<AttnKind, String> {
     rivoli_core::legality::parse_in(&ATTNS, "--attn", s)
+}
+
+/// `--mtp-min-conf`, range-checked HERE and nowhere else.
+///
+/// A value parser and not an `ensure!` further in, because further in is after the pin: this
+/// artifact takes minutes to place, and failing a typo'd threshold after that is a bad trade
+/// for a check that costs a compare. It is also where `--mode`, `--attn` and `--cache-policy`
+/// already validate, so clap stays the one authority on what a value may be.
+///
+/// Outside `[0, 1]` is not a strict gate, it is a gate that never opens or never closes, and
+/// both read as "MTP did nothing" in a report that says neither.
+fn parse_conf(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
+    match (0.0..=1.0).contains(&v) {
+        true => Ok(v),
+        false => Err(format!(
+            "{v} is outside [0, 1] — the gate compares against a top-1 PROBABILITY, so above \
+             1 nothing is ever speculated and below 0 everything is"
+        )),
+    }
 }
 
 /// The clap ids the user actually typed, as opposed to the ones clap defaulted.
@@ -465,7 +490,7 @@ fn check_flag_pairs(a: &Args, explicit: &Explicit) -> Result<()> {
         !(a.mtp && a.trace.is_some()),
         "--mtp cannot be combined with --trace. A v2 trace is a record of the ROUTED-EXPERT \
          access stream for the offline residency sim, and speculation puts two kinds of \
-         fiction in it: the draft head is checkpoint layer 78 and its 8 picks would appear as \
+         fiction in it: the draft head is a whole extra checkpoint layer and its 8 routed picks would appear as \
          a real layer's, and a REJECTED draft's picks are recorded for a token the run never \
          decoded. The sim would replay a stream no sequential decode can produce. Capture the \
          trace without --mtp; residency is output-neutral in both single-format modes (INV-1), \
@@ -621,226 +646,4 @@ fn run_bench(eng: &mut Engine<'_>, tok: &Tokenizer, a: &Args, b: &Bench<'_>) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::{CommandFactory, FromArgMatches};
-
-    /// The invocation contract, PARSED rather than trusted to an attribute.
-    ///
-    /// This exists because the first spelling was `requires = "port"` / `requires =
-    /// "bench"`, and it is INERT in clap 4.6.6: `rivoli DIR --bench 4 --think` parsed clean
-    /// and went on to load a model. Nothing but a parse test tells two attribute spellings
-    /// apart, and an exclusivity nobody can see fail is decoration. The accepted rows are
-    /// here so this cannot pass by refusing everything.
-    #[test]
-    fn exactly_one_of_bench_and_port_and_the_bench_only_flags_say_so() {
-        let refused: [&[&str]; 5] = [
-            &["rivoli", "DIR"],                                       // neither
-            &["rivoli", "DIR", "--bench", "4", "--port", "8080"],     // both
-            &["rivoli", "DIR", "--bench", "4", "--think"],            // --think is server-only
-            &["rivoli", "DIR", "--port", "8080", "--prompt", "x"],    // requests bring prompts
-            &["rivoli", "DIR", "--port", "8080", "--dump-ids", "/x"], // one run, many replies
-        ];
-        for argv in refused {
-            assert!(
-                Args::command().try_get_matches_from(argv).is_err(),
-                "clap accepted {argv:?}, which is not a legal invocation"
-            );
-        }
-        let accepted: [&[&str]; 3] = [
-            &["rivoli", "DIR", "--bench", "4"],
-            &["rivoli", "DIR", "--port", "8080"],
-            &["rivoli", "DIR", "--port", "8080", "--think"],
-        ];
-        for argv in accepted {
-            assert!(
-                Args::command().try_get_matches_from(argv).is_ok(),
-                "clap refused {argv:?}, which is a legal invocation"
-            );
-        }
-    }
-
-    /// Parse `argv` the way `main` does, then run the hand-written pairing checks over it.
-    /// The `Explicit` set is what makes those checks answerable at all — "was this typed" is
-    /// not "does it hold a non-default value" — so a test that built one by hand would be
-    /// testing its own idea of the invocation rather than clap's.
-    fn pairs_of(argv: &[&str]) -> Result<()> {
-        let m = Args::command().try_get_matches_from(argv)?;
-        check_flag_pairs(&Args::from_arg_matches(&m)?, &explicit_of(&m))
-    }
-
-    /// The two `--mtp` pairings, which clap CANNOT express here.
-    ///
-    /// `requires = "mtp"` is the natural spelling and it is inert in clap 4.6.6 — the same
-    /// finding [`exactly_one_of_bench_and_port_and_the_bench_only_flags_say_so`] records for
-    /// `--think` — so the rule lives in `check_flag_pairs` and this is what proves it fires.
-    /// The ACCEPTED rows are here so the test cannot pass by refusing everything, which is
-    /// the failure mode a refusal test has.
-    #[test]
-    fn mtp_min_conf_needs_mtp_and_mtp_refuses_a_trace() {
-        let refused: [&[&str]; 3] = [
-            // The knob nothing spends: `--mtp-min-conf` alone reads as "speculating at 0.5".
-            &["rivoli", "DIR", "--bench", "4", "--mtp-min-conf", "0.5"],
-            // A trace captured under speculation records the draft head's picks as a real
-            // layer's, and a rejected draft's picks for a token never decoded.
-            &["rivoli", "DIR", "--bench", "4", "--mtp", "--trace", "/t"],
-            &[
-                "rivoli",
-                "DIR",
-                "--bench",
-                "4",
-                "--mtp-min-conf",
-                "0.9",
-                "--trace",
-                "/t",
-            ],
-        ];
-        for argv in refused {
-            assert!(
-                pairs_of(argv).is_err(),
-                "{argv:?} was accepted, but it spends a flag nothing reads"
-            );
-        }
-        let accepted: [&[&str]; 4] = [
-            &["rivoli", "DIR", "--bench", "4"],
-            &["rivoli", "DIR", "--bench", "4", "--mtp"],
-            &[
-                "rivoli",
-                "DIR",
-                "--bench",
-                "4",
-                "--mtp",
-                "--mtp-min-conf",
-                "0.0",
-            ],
-            // A trace WITHOUT --mtp is the ordinary capture and must stay legal.
-            &["rivoli", "DIR", "--bench", "4", "--trace", "/t"],
-        ];
-        for argv in accepted {
-            assert!(
-                pairs_of(argv).is_ok(),
-                "{argv:?} was refused, but it is a legal invocation"
-            );
-        }
-    }
-
-    /// `--mtp-min-conf`'s default is the reference engine's measured operating point, and it
-    /// is pinned HERE because a default that drifted would silently re-measure every recorded
-    /// tok/s: ungated the reference measured 0.93–0.95x (a loss) and at 0.8 it measured
-    /// 1.108x, so this one number is the difference between the feature paying and not.
-    #[test]
-    fn the_confidence_gate_defaults_to_the_measured_operating_point() {
-        let a = Args::from_arg_matches(
-            &Args::command()
-                .try_get_matches_from(["rivoli", "DIR", "--bench", "4"])
-                .expect("a bare bench invocation must parse"),
-        )
-        .expect("Args must build from its own matches");
-        assert_eq!(a.mtp_min_conf, 0.8);
-        assert!(
-            !a.mtp,
-            "speculation must stay opt-in until its economics gate passes"
-        );
-    }
-
-    /// Every id in [`PRESENCE`] must name a real argument. Without this the strings are
-    /// unchecked: renaming a field would leave its flag permanently unrequested, and the
-    /// legality table would go quietly blind to it while every test above stayed green.
-    #[test]
-    fn presence_flag_ids_name_real_arguments() {
-        let real: HashSet<String> = Args::command()
-            .get_arguments()
-            .map(|arg| arg.get_id().as_str().to_string())
-            .collect();
-        for (id, flag) in PRESENCE {
-            assert!(
-                real.contains(id),
-                "{} is checked under an unknown clap id {id:?}",
-                flag.spelling()
-            );
-        }
-    }
-
-    /// The value-carrying half of the same claim: `--mode` and `--attn` are judged on
-    /// their resolved value, so they must not ALSO be in [`PRESENCE`] — a flag checked
-    /// twice would report a refusal twice and, worse, invite the two checks to diverge.
-    #[test]
-    fn value_carrying_flags_are_not_also_presence_flags() {
-        for (id, _) in PRESENCE {
-            assert!(
-                id != "mode" && id != "attn",
-                "{id} is judged by value, not presence"
-            );
-        }
-    }
-
-    /// **The arms `main` dispatches to and the table's refusals must name the same set.**
-    ///
-    /// `main` sniffs, runs `check_legality`, and only then dispatches on the architecture.
-    /// Since M9 the match is exhaustive with a real arm per variant, so the "no decode
-    /// path" bail is gone — but the contract survives it: an architecture with NO arm must
-    /// have `--mode` or `--attn` refused (that is what kept the bail unreachable while one
-    /// existed), and an architecture WITH an arm must refuse neither, which is
-    /// `rivoli_core::legality`'s
-    /// `every_architecture_with_an_arm_decodes_with_no_flags_typed`. [`ARMS`] below is what
-    /// ties the two lists together, and a fifth architecture lands red here until both
-    /// sides answer for it.
-    ///
-    /// The defaults come from PARSING a bare invocation through the same two functions
-    /// `main` uses, not from restating clap's `default_value` attributes — a restatement is
-    /// free to drift from what the binary actually asks for, which is the whole failure this
-    /// file's other parse tests exist for.
-    #[test]
-    fn the_arms_and_the_legality_table_agree_about_who_can_start() {
-        // Hand-written, on the same argument as `legality::ARCH_COUNT`: no test can observe
-        // a `match`'s arms, so the list is stated and the assertion is what binds it. Adding
-        // an arm to `main` without a row here leaves that architecture unchecked.
-        const ARMS: [Arch; 4] = [
-            Arch::GlmMoeDsa,
-            Arch::MuseGlimmer,
-            Arch::DeepseekV4,
-            Arch::KimiK3,
-        ];
-        let Ok(a) = <Args as clap::Parser>::try_parse_from(["rivoli", "DIR", "--bench", "1"])
-        else {
-            panic!("`rivoli DIR --bench 1` must parse — the invocation contract has moved");
-        };
-        let defaults = requested_flags(&a, &Explicit::new());
-        assert_eq!(
-            defaults.len(),
-            2,
-            "a no-flag run asks for --mode and --attn and nothing else; got {defaults:?}"
-        );
-        for arch in Arch::ALL {
-            let refused = defaults
-                .iter()
-                .any(|&f| matches!(decide(arch, f), Outcome::Refuse(_)));
-            let has_arm = ARMS.contains(&arch);
-            assert_eq!(
-                !refused,
-                has_arm,
-                "{}: main {} a decode arm, but the table {} the flags a bare invocation \
-                 asks for — one of the two is wrong, and the visible symptom is either a \
-                 model that cannot be started or `main`'s \"should have refused at the \
-                 door\" bail becoming reachable",
-                arch.name(),
-                if has_arm { "has" } else { "has no" },
-                if refused { "refuses" } else { "accepts" },
-            );
-        }
-    }
-
-    /// Only `hybrid` lacks a stored format; the other two must map, or a legal mode would
-    /// die at the `context` line instead of decoding.
-    #[test]
-    fn every_supported_mode_has_a_stored_format() {
-        for (name, mode) in MODES {
-            let mapped = routed_fmt(mode).is_some();
-            let legal = decide(Arch::GlmMoeDsa, Flag::Mode(mode)) == Outcome::Support;
-            assert_eq!(
-                mapped, legal,
-                "{name}: legality and the format mapping disagree"
-            );
-        }
-    }
-}
+mod tests;
