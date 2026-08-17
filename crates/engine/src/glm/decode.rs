@@ -193,6 +193,7 @@ impl GlmEngine<'_> {
         })?;
         let (ids, stats) = emit.finish(decode_wall, self.hits() - hit0, self.misses() - miss0);
         self.report_mtp(ids.len(), stats.decode_s);
+        self.report_dsa();
         Ok((ids, stats))
     }
 

@@ -46,8 +46,11 @@ refuse() { # $1 cell name, $2 expected stderr fragment, rest = args
 }
 
 refuse hybrid "FormatPlan" --mode hybrid --bench 1
-refuse dsa "only --attn dense decodes today" --attn dsa --bench 1
-refuse streaming "only --attn dense decodes today" --attn streaming --bench 1
+# `--attn dsa` LEFT this list at M13 — its run cells are below. The other two stayed and now
+# quote DIFFERENT consts, which is what the split was for: a single fragment matching both
+# would let them silently collapse back into one reason.
+refuse streaming "deferred for want" --attn streaming --bench 1
+refuse misa "next increment" --attn misa --bench 1
 # `--mtp` LEFT this list at M12 — its run cell is at the bottom of the file. What stays
 # here are the two pairings around it, which are hand-checked in `main` rather than by
 # clap (`requires` is inert in this tree) and are therefore the ones that can rot silently.
@@ -196,6 +199,83 @@ mtp-edge.err"
 GOTN=$(grep -cvE '^#' "$SCRATCH/mtp-edge.ids")
 [ "$GOTN" -eq 24 ] || red mtp-edge "expected 24 ids at the ceiling, got $GOTN"
 ok "24/24 tokens at --ctx $CTX (exact fit), every draft verified"
+
+# --- dsa cells (M13) ----------------------------------------------------------------
+# THREE claims, and they need three different setups because the feature has a fast path.
+#
+#   1. On the REAL artifact at 32 tokens, `--attn dsa` is byte-identical to `--attn dense`.
+#      That is NOT "selection is lossless" — index_topk is 2048, so every row here is under
+#      the threshold and takes the exact dense fast path. What it DOES prove is the M13 entry
+#      risk: placing 209 MB of indexer weights and running the key projection every token
+#      perturbs the dense arithmetic nowhere.
+#   2. On a SHADOW artifact with index_topk lowered to 8, selection actually engages — and the
+#      engine says so, which is the only thing that distinguishes claim 1 from vacuous.
+#   3. Over that shadow, `--mtp --attn dsa` is byte-identical to `--attn dsa`: speculation is
+#      lossless over a SELECTED row set too, which is the interaction that panicked the
+#      reference engine and is why selection is batched per row.
+#
+# Every one runs its A-vs-A control first, and every one states its token count. A GLM
+# byte-identity claim without both is not a gate (see the M12 record).
+dsa_bench() { # $1 artifact, $2 arm name, rest = extra args
+    local art=$1 arm=$2
+    shift 2
+    local rc=0
+    flock "$LOCK" "$BIN" "$art" --mode int3-vq --max-mem "$MEM" \
+        --prompt "Hi" --bench 32 --dump-ids "$SCRATCH/dsa-$arm.ids" "$@" \
+        >"$SCRATCH/dsa-$arm.out" 2>"$SCRATCH/dsa-$arm.err" || rc=$?
+    [ "$rc" -eq 0 ] || red dsa "arm '$arm' failed rc=$rc — see dsa-$arm.err"
+    grep -vE '^#' "$SCRATCH/dsa-$arm.ids" >"$SCRATCH/dsa-$arm.body"
+}
+
+cell "dsa: the indexer's presence does not perturb dense (32 tokens, real index_topk)"
+dsa_bench "$ARTIFACT" dense-a --attn dense
+dsa_bench "$ARTIFACT" dense-b --attn dense
+cmp -s "$SCRATCH/dsa-dense-a.body" "$SCRATCH/dsa-dense-b.body" ||
+    red dsa-control "two --attn dense runs differ at 32 tokens — every cell below is \
+meaningless until this passes, and it is not a dsa defect"
+dsa_bench "$ARTIFACT" dsa-real --attn dsa
+cmp -s "$SCRATCH/dsa-dense-a.body" "$SCRATCH/dsa-real.body" ||
+    red dsa "--attn dsa differs from --attn dense at 32 tokens, where index_topk 2048 makes \
+every row take the EXACT dense fast path. Either the fast path is not being taken, or placing \
+the indexer moved a resident address. diff: \
+$(diff "$SCRATCH/dsa-dense-a.body" "$SCRATCH/dsa-real.body" | head -4 | tr '\n' ' ')"
+ok "dsa == dense byte-identical at 32 tokens (the fast path is exact)"
+# ...AND THE CELL ABOVE IS VACUOUS ON ITS OWN, which the engine is made to say out loud.
+grep -q "DSA SELECTED NOTHING" "$SCRATCH/dsa-real.err" ||
+    red dsa "expected the real-artifact run to select NOTHING at 32 tokens (index_topk 2048) \
+and say so — if it scored rows, the threshold is not what this cell assumes and the identity \
+above is a much stronger claim than it looks"
+ok "the engine reports the identity above as fast-path-only, not as lossless selection"
+
+cell "dsa: selection ENGAGES on a shadow artifact (index_topk 8, 32 tokens)"
+SHADOW=$(bash "$(dirname "$0")/shadow-artifact.sh" "$ARTIFACT" index_topk 8 "$SCRATCH/shadow")
+dsa_bench "$SHADOW" shadow-a --attn dsa
+dsa_bench "$SHADOW" shadow-b --attn dsa
+cmp -s "$SCRATCH/dsa-shadow-a.body" "$SCRATCH/dsa-shadow-b.body" ||
+    red dsa-shadow-control "two identical --attn dsa runs over the shadow differ at 32 \
+tokens — the cell below cannot attribute a diff, so it is not asked"
+# The leading digit, exactly as the MTP gate learned to do: `DSA: 0 row-selections scored`
+# matches any grep for the line itself.
+grep -qE "DSA: [1-9][0-9]* row-selections scored" "$SCRATCH/dsa-shadow-a.err" ||
+    red dsa-shadow "the shadow run scored NO selections, so index_topk was not actually \
+lowered — check that shadow-artifact.sh rewrote manifest.json and that the engine read it: \
+$(grep -o 'DSA: .*' "$SCRATCH/dsa-shadow-a.err" | head -1)"
+ok "$(grep -o 'DSA: .*' "$SCRATCH/dsa-shadow-a.err" | head -1)"
+
+cell "dsa x mtp: speculation is lossless over a SELECTED row set (shadow, 32 tokens)"
+dsa_bench "$SHADOW" shadow-mtp --attn dsa --mtp --mtp-min-conf 0.5
+cmp -s "$SCRATCH/dsa-shadow-a.body" "$SCRATCH/dsa-shadow-mtp.body" ||
+    red dsa-mtp "--mtp --attn dsa differs from --attn dsa. The verify pass must select for its \
+SECOND row at pos+1 exactly as a sequential pass at pos+1 would; a shared row set across the \
+two rows is the defect this cell exists for. diff: \
+$(diff "$SCRATCH/dsa-shadow-a.body" "$SCRATCH/dsa-shadow-mtp.body" | head -4 | tr '\n' ' ')"
+grep -qE "MTP gate: [1-9][0-9]*/" "$SCRATCH/dsa-shadow-mtp.err" ||
+    red dsa-mtp "the dsa x mtp arm speculated on nothing, so the identity above compared two \
+sequential decodes"
+grep -qE "DSA: [1-9][0-9]* row-selections scored" "$SCRATCH/dsa-shadow-mtp.err" ||
+    red dsa-mtp "the dsa x mtp arm selected nothing, so the identity above is about the dense \
+fast path and not about selection"
+ok "mtp == no-mtp over a live selection, both arms demonstrably active"
 
 # --- serve cell: readiness contract + all three endpoints over a live decode --------
 cell "serve"

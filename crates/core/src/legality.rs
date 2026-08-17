@@ -344,7 +344,8 @@ const GLM_STREAMING_IS_UNTESTABLE_HERE: &str = "streaming sinks+window is not de
      enough to test it does not exist here: GLM decodes at a few tokens per second, so 8.2k \
      tokens is hours of sole-tenant GPU, and the arm it would be compared against is `dsa`, \
      which is trained-in and selects at 2k. Owner decision (Q3, 2026-08-16): skip permanently. \
-     Use --attn dsa or --attn misa, which this architecture was trained with";
+     Use --attn dsa, which this architecture was TRAINED to select with and whose threshold this \
+     box can actually cross";
 
 const MISA_IS_THE_NEXT_INCREMENT: &str = "MISA is a head-router laid over the DSA indexer's \
      block pool, and it lands one increment after dsa: the pool_push and head_route kernels are \

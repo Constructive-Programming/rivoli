@@ -80,6 +80,20 @@ pub(super) struct DeviceIndexer {
     /// `--ctx 4096, index_topk 2048` — and is correct because a token-major pass runs every
     /// layer for the same rows before moving on.
     by_pos: bool,
+    /// Row-selections that actually SCORED, and rows that took the dense fast path instead.
+    ///
+    /// **This is the anti-vacuity instrument for every `dsa` gate, and it exists because
+    /// without it they all pass on a run that never selected.** The fast path at
+    /// `nt <= index_topk` is exact and is taken silently, so a `--attn dsa` run shorter than
+    /// 2048 tokens computes precisely the dense arithmetic and any `dsa == dense` comparison is
+    /// green for free. That is the recorded trap (`docs/investigations/feature-wave.md`); a
+    /// counter the smoke can assert non-zero is what turns it from a trap into a cell.
+    ///
+    /// Two `u64` increments per row on a path that already launches five kernels, so this is not
+    /// an instrument in CLAUDE.md's sense — it changes nothing it measures, and it is the
+    /// evidence the gate is decided on rather than optional telemetry.
+    scored: u64,
+    fast: u64,
 }
 
 impl DeviceIndexer {
@@ -134,6 +148,8 @@ impl DeviceIndexer {
             nr: vec![0; slots],
             dense: vec![true; slots],
             by_pos,
+            scored: 0,
+            fast: 0,
         })
     }
 }
@@ -284,6 +300,7 @@ impl GlmEngine<'_> {
             // and the null pointer is cheaper AND exact. This is why `dsa ≡ dense` is a
             // byte-identity claim below `index_topk` rather than an approximation.
             if nt <= topk {
+                d.fast += 1;
                 d.dense[s] = true;
                 d.nr[s] = nt;
                 *slot = (std::ptr::null(), nt);
@@ -339,11 +356,45 @@ impl GlmEngine<'_> {
             // `min(topk, nt)` of them — which the dense guard makes exactly `topk`.
             let rowp = unsafe { sel_base.add(s * topk) };
             unsafe { launch_index_topk(scp as *const f32, nt, topk, rowp)? };
+            d.scored += 1;
             d.dense[s] = false;
             d.nr[s] = nr;
             *slot = (rowp as *const u32, nr);
         }
         Ok(out)
+    }
+}
+
+impl GlmEngine<'_> {
+    /// The selection epilogue: did this run actually select, and how much of it did. Silent on a
+    /// dense run.
+    ///
+    /// `scored == 0` with `fast > 0` is the vacuous case a gate must be able to see — every row
+    /// stayed under `index_topk`, so the run decoded the dense arithmetic exactly and a
+    /// `dsa == dense` comparison proved only that the fast path is the dense path. Reported as
+    /// its own sentence rather than left to arithmetic on two numbers.
+    pub(super) fn report_dsa(&self) {
+        let Some(d) = &self.dsa else { return };
+        let total = d.scored + d.fast;
+        if total == 0 {
+            return;
+        }
+        tracing::info!(
+            "DSA: {} row-selections scored, {} took the dense fast path ({:.1}% scored) — \
+             index_topk {}",
+            d.scored,
+            d.fast,
+            100.0 * d.scored as f64 / total as f64,
+            self.cfg.index_topk,
+        );
+        if d.scored == 0 {
+            tracing::info!(
+                "  DSA SELECTED NOTHING: every row was at or below index_topk ({}), so this run \
+                 computed the DENSE arithmetic exactly. Any dsa-vs-dense comparison over it is \
+                 vacuous — it compared the dense path with itself.",
+                self.cfg.index_topk,
+            );
+        }
     }
 }
 
