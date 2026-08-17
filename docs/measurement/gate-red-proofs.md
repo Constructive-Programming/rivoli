@@ -244,6 +244,29 @@ It was found by looking for the test's name in the run output and not seeing it.
 census gate on this file, which is the standing hole: `libtest` reports a test that no longer
 exists exactly the same way it reports one that never did — by saying nothing.
 
+### 7e-ter. The three new refusals, verified LIVE and deviceless
+
+Not a red proof — a green one, recorded because the smoke cells that assert these are fragment
+matches and a fragment that never matched anything is the way a refusal cell rots. Run against
+the real artifact with the dev binary, no GPU touched (all three fire before any allocation):
+
+```
+$ rivoli /var/db/rivoli/glm52-vq3-full --mtp-min-conf 0.5 --bench 1
+Error: --mtp-min-conf 0.5 was given without --mtp, so nothing would read it. …
+
+$ rivoli … --mtp --mtp-min-conf 1.5 --bench 1
+error: invalid value '1.5' for '--mtp-min-conf <P>': 1.5 is outside [0, 1] — the gate
+compares against a top-1 PROBABILITY, …
+
+$ rivoli … --mtp --trace /tmp/x.trace --bench 1
+Error: --mtp cannot be combined with --trace. A v2 trace is a record of the ROUTED-EXPERT
+access stream …
+```
+
+Each smoke fragment (`was given without --mtp`, `outside \[0, 1\]`, `cannot be combined with
+--trace`) was checked against the text above rather than against the source const, which is
+the direction that catches a fragment nothing produces.
+
 ### 7f. Review round, 2026-08-17 — what the three reviewers reddened without running anything
 
 Recorded here because a review that finds a real defect is the same evidence a red proof is,
