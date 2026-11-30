@@ -1,14 +1,14 @@
 ---
-status: live
-scope: engine
-verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli — loom-serve keeps weights resident in a budget and documents no streaming overlapped with compute. Experiment 1 (2026-11-30, rh-anine) ran the stock rivoli build under libhrx's libamdhip64.so via LD_PRELOAD — CORRECT but SLOW: 304/305 engine device tests and the pinned V4 decode ids byte-identical to tests/v4-bench32-ctx2048.ids, but 3.85 vs 6.46 tok/s and 4.8 vs 2.0 s prefill on identical cache traffic; the one red is h2d_ordering's standing red proof seeing ZERO stale reads, consistent with libhrx serialising streams (hypothesis, unproven). Not usable as a drop-in. Experiment 2 (libamdf beneath the waist) is open.
+status: closed-negative
+scope: v4
+verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli and its runtime is NOT worth adopting for decode speed, measured on the pinned V4 decode only. Loom-serve keeps weights resident and documents no streaming overlapped with compute. Experiment 1 (stock rivoli under libhrx's libamdhip64.so via LD_PRELOAD) is correct but slow: V4 ids byte-identical, 304/305 device tests, 3.85 vs 6.46 tok/s, and h2d_ordering's red proof saw zero stale reads (stream serialisation suspected, unproven). Experiment 2 priced libamdf beneath the waist: HIP's whole host-visible cost is about 9 ms of a 155 ms token (submission 3.7, round-trip floors 2.3, empty-kernel drain 3.0), so even a zero-cost runtime gains at most about 6 percent; the libamdf-backed runtime measured about 1 ms/token better. GLM, K3, Glimmer, Inkling and Qwen decode were not censused.
 ---
 
 # AMD Loom and hrx-system against rivoli
 
 Asked 2026-11-30 by the owner: what is AMD Loom (`https://rocm.github.io/hrx-system/loom/`)
-and can rivoli use any of it. This file holds the research summary, experiment 1's measured
-result, and the plan for experiment 2.
+and can rivoli use any of it. This file holds the research summary and both experiments' measured
+results.
 
 ## What hrx-system is (as published, read 2026-11-30)
 
@@ -110,11 +110,85 @@ Evidence on rh-anine: `/var/cache/rivoli/scratch/loom-hrx/` — `armA.log`, `arm
 `v4A.log`, `v4B.log`, per-arm outputs and witness files under `arms/` and `v4/`, the patched
 witness under `harness/`, the libhrx build under `src/build/cmake/`.
 
-## Experiment 2 — libamdf beneath the waist (open)
+## Experiment 2 — what libamdf beneath the waist could buy (2026-11-30, closed)
 
-The question is whether talking to the GPU through libamdf's user queues, instead of the
-HIP runtime, buys decode time. P3 favours it: hipcc already left the build
-(`rust-kernels.md`), so `libamdhip64` is the last ROCm runtime piece. Its cost is a rewrite
-of the host half of `crates/backend` (31 HIP functions). Nothing here measures yet how much
-of the decode wall the HIP runtime itself costs; that number decides whether the rewrite is
-worth pricing at all.
+**Question.** Would replacing the HIP runtime with libamdf's user queues (P3: hipcc already
+left the build in `rust-kernels.md`, so `libamdhip64` is the last ROCm runtime piece) make
+decode faster? Rewriting the host half of `crates/backend` is only worth pricing if the HIP
+runtime costs a real share of a token. So the experiment bounds that share first, and treats
+any gain above the bound as impossible.
+
+**Stage 1 — HIP census on the pinned V4 decode.** An `LD_PRELOAD` shim over the stock
+runtime (`/var/cache/rivoli/scratch/loom-hrx/shim/hiptime.c`) counts calls and host
+nanoseconds inside each HIP submission or wait call. Per-token figures are the difference
+between a `--bench 32` and a `--bench 2` run (same prompt, deterministic), divided by 30.
+Same cell as experiment 1 (`v4-f4-full --attn dsa --max-mem 100 --ctx 2048`), dev profile,
+one window, no build between arms.
+
+| arm | ids | decode |
+|---|---|---|
+| C32, no shim | identical to `tests/v4-bench32-ctx2048.ids` | 6.42 tok/s |
+| T32, shim | identical | 6.60 tok/s |
+| T2, shim | prefix of the reference | (2 tokens) |
+
+The shim's overhead is below run-to-run spread (C32 is the slower of the two). Per token:
+
+| call | calls/token | host ms/token | µs/call |
+|---|---|---|---|
+| `hipModuleLaunchKernel` | 1684.5 | 2.42 | 1.43 |
+| `hipMemcpyAsync` | 99.2 | 0.99 | 9.97 |
+| `hipStreamWaitValue64` / `hipStreamWriteValue64` | 56.2 / 56.2 | 0.17 / 0.16 | 3.0 / 2.9 |
+| `hipMemcpy` (blocking) | 178.6 | 68.2 | 382 |
+| `hipDeviceSynchronize` (blocking) | 130.0 | 83.4 | 641 |
+
+Submission costs **3.7 ms of a 155 ms token (2.4%)**. The decode thread spends about 151 ms
+of each token blocked in about 309 host↔GPU round trips. That blocked time is GPU work plus
+each wait's wake latency, so stage 2 measures the latency.
+
+**Stage 2a — round-trip floors on an idle device.** `ubench/hipround.c`: an empty gfx1151
+kernel (OpenCL, compiled with clang 23, `-nogpulib`) on a `hipStreamNonBlocking` stream,
+3000 samples per row. It ran against the stock runtime (A) and against libhrx (B), which
+sits on libamdf's user queues and so stands in for a libamdf-backed runtime. Each arm ran
+twice (A, B, A2, B2), all witness-clean; A2 started at 110 MiB GTT, a teardown residue under
+the 1 GiB guard.
+
+| p50 µs | A | A2 | B | B2 |
+|---|---|---|---|---|
+| launch + `hipDeviceSynchronize` | 6.95 | 7.33 | 6.64 | 3.99 |
+| `hipMemcpy` D2H 4 B, idle | 5.92 | 6.90 | 3.68 | 3.73 |
+| launch + `hipMemcpy` D2H 4 B | 7.66 | 8.09 | 7.85 | 7.81 |
+| submit, 10 000 back-to-back launches (µs/launch) | 0.84 | 0.98 | 0.55 | 0.55 |
+| drain-inclusive, same 10 000 (µs/launch) | 1.78 | 1.79 | 2.00 | 1.89 |
+
+**The bound.** At stock floors, the round trips cost 130 × 7 µs + 179 × 8 µs ≈ **2.3 ms per
+token**. GPU-side per-dispatch cost (empty-kernel drain, 1.8 µs) × 1684 ≈ **3.0 ms**. With
+submission (3.7 ms), everything attributable to the runtime is about **9 ms of 155 ms**. If
+the runtime cost nothing, decode would go from 6.46 to about 6.9 tok/s, **at most about 6%**.
+The libamdf-backed runtime measured here removes about 0.6 ms of submission and about 0.3 ms
+of sync wake per token, about **1 ms (0.6%)**. Its drain was no better than stock.
+
+**Verdict.** Moving rivoli's waist onto libamdf is not worth the rewrite for decode speed on
+this cell. The token is spent in GPU work and in the about 309 blocking round trips the
+engine itself asks for per token. A runtime change cannot remove those; an engine change
+(fewer blocking syncs per token) could. P3 does not change the answer: it trades
+portability for efficiency, and the measured efficiency is not there.
+
+**Not measured, so not ruled out.**
+- Stage 2b, a raw libamdf AQL dispatch of a rivoli kernel with agent-scope fences, was not
+  built. The bound above caps what it could buy (about 3 ms of GPU-side dispatch gap, part
+  of the 9 ms), so it was not worth building to answer this question.
+- Decode of GLM, K3, Glimmer, Inkling and Qwen was not censused. Their launches and syncs
+  per token may differ; the shim and the bench-difference method carry over unchanged.
+- The NPU path (Loom's XDNA target) is a separate question this file does not touch.
+
+**Departure recorded.** The first stage-1 window failed at once: running the docs gate with
+`--no-default-features` in the same `CARGO_TARGET_DIR` had replaced `debug/rivoli` with the
+no-backend stub (`Error: rivoli was built with NO compute backend`). A rocm
+`cargo build -p rivoli --bin rivoli` restored it and the window was rerun. Each window
+parked and restored `llama-swap-rh-anine` through
+`/var/cache/rivoli/scratch/loom-hrx/bin/gpu-window.sh` (rocm10-migration procedure, bundle
+unpaused last only if the Fleet commit had not moved; it stayed `fb7fe6c6`).
+
+Evidence on rh-anine, under `/var/cache/rivoli/scratch/loom-hrx/`: `hiptime/` (stage 1 per
+arm), `round/` (stage 2a per arm), `window2.log`, `window3.log`, sources in `shim/` and
+`ubench/`.
