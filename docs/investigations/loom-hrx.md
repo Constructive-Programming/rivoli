@@ -1,7 +1,7 @@
 ---
 status: closed-negative
-scope: v4
-verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli and its runtime is NOT worth adopting for decode speed, measured on the pinned V4 decode only. Loom-serve keeps weights resident and documents no streaming overlapped with compute. Experiment 1 (stock rivoli under libhrx's libamdhip64.so via LD_PRELOAD) is correct but slow: V4 ids byte-identical, 304/305 device tests, 3.85 vs 6.46 tok/s, and h2d_ordering's red proof saw zero stale reads (stream serialisation suspected, unproven). Experiment 2 priced libamdf beneath the waist: HIP's whole host-visible cost is about 9 ms of a 155 ms token (submission 3.7, round-trip floors 2.3, empty-kernel drain 3.0), so even a zero-cost runtime gains at most about 6 percent; the libamdf-backed runtime measured about 1 ms/token better. GLM, K3, Glimmer, Inkling and Qwen decode were not censused.
+scope: engine
+verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli and its runtime is NOT worth adopting for decode speed, measured on the pinned V4 decode and on Inkling 2 Small and Mini (GLM, K3, Glimmer and Qwen not censused). Loom-serve keeps weights resident and documents no streaming overlapped with compute. Experiment 1 (stock rivoli under libhrx's libamdhip64.so via LD_PRELOAD) is correct but slow: V4 ids byte-identical, 304/305 device tests, 3.85 vs 6.46 tok/s, and h2d_ordering's red proof saw zero stale reads (stream serialisation suspected, unproven). Experiment 2 priced libamdf beneath the waist: everything HIP accounts for is about 9 ms of a 155 ms V4 token and about 15 of 219 ms on streaming Inkling Small, but up to about 8.6 of 36 ms (24 percent) on resident Inkling Mini, where about 2200 launches per token dominate; the libamdf-backed runtime measured only about 2 percent better even there, so the lever is fewer launches and blocking reads per token (an engine change), not a runtime swap.
 ---
 
 # AMD Loom and hrx-system against rivoli
@@ -177,9 +177,58 @@ portability for efficiency, and the measured efficiency is not there.
 - Stage 2b, a raw libamdf AQL dispatch of a rivoli kernel with agent-scope fences, was not
   built. The bound above caps what it could buy (about 3 ms of GPU-side dispatch gap, part
   of the 9 ms), so it was not worth building to answer this question.
-- Decode of GLM, K3, Glimmer, Inkling and Qwen was not censused. Their launches and syncs
-  per token may differ; the shim and the bench-difference method carry over unchanged.
+- Decode of GLM, K3, Glimmer and Qwen was not censused. (Corrected 2026-11-30: this bullet
+  first listed Inkling too; Inkling 2 Small and Mini were censused afterwards, in the section
+  below.)
 - The NPU path (Loom's XDNA target) is a separate question this file does not touch.
+
+## Census beyond V4 — Inkling 2 Small and Mini (2026-11-30)
+
+**Why these two.** The follow-up asked whether V4's picture holds on other models. GLM was the
+first choice, but its only valid artifact, `glm52-vq3-full`, is 660 GB and only in cold storage.
+Hot has 298 GB free, and the cold mount reads at 64.5 MB/s (`dd` with `iflag=direct`), so its
+100 GiB pin alone would take about 27 min per arm. Qwen3.8-Flash-Next is hot, but its port has
+S6–S8 unbuilt. Inkling 2 Small (299 GB, routed set far past the 100 GiB budget, so it STREAMS)
+and Inkling 2 Mini (15 GB, fully RESIDENT) are both hot and both shipped, so they cover the two
+ends of P1.
+
+**Cell.** The smoke scripts' bench form, `--max-mem 100 --ctx 512 --attn dense --prompt "Hi"`,
+dev profile, the same shim and bench-difference method as stage 1, one window, all six arms
+witness-clean (GTT 17–18 MiB pre-arm). Small reaches EOS after 13 generated tokens in both
+32-token arms, so its per-token figures divide by 11; Mini's divide by 30. On both models the
+shim arm's ids are identical to the no-shim arm's, and its speed is within spread (Small 4.79
+vs 4.56 tok/s, Mini 27.24 vs 27.71).
+
+| per token | V4 (stage 1) | Inkling Small | Inkling Mini |
+|---|---|---|---|
+| wall (no-shim arm) | 155 ms | 219 ms (4.56 tok/s) | 36 ms (27.71 tok/s) |
+| `hipModuleLaunchKernel` calls (µs/call) | 1684 (1.43) | 1968 (2.92) | 2182 (1.27) |
+| blocking `hipMemcpy` calls | 179 | 158 | 145 |
+| `hipDeviceSynchronize` calls | 130 | 0 | 0 |
+| submission host ms (launch, async copy, host func, stream values) | 3.7 | 10.5 | 3.5 |
+| round-trip floor, blocking calls × 7–8 µs | 2.3 ms | 1.3 ms | 1.2 ms |
+| GPU per-dispatch cost, launches × 1.8 µs | 3.0 ms | 3.5 ms | 3.9 ms |
+| **runtime-attributable bound** | **about 9 ms (6%)** | **about 15 ms (7%)** | **about 8.6 ms (24%)** |
+
+**Reading.** The bound is a ceiling, not a saving: it assumes a runtime that costs nothing and a
+decode thread that cannot hide any of it. On the streaming models (V4, Inkling Small) it stays at
+6–7%. On resident Mini it reaches 24%, because the token is short and about 2200 launches and
+145 blocking reads per token are paid regardless of size. Even there, the libamdf-backed runtime
+measured in stage 2a would recover only its submission edge (about 0.3 µs × 2182 ≈ 0.7 ms) plus
+a sub-microsecond sync edge, about 2% of a Mini token. Its back-to-back drain was no better than
+stock. On every model censused, the remaining runtime-attributable time scales with launches
+and blocking reads per token, so kernel fusion and fewer device-to-host reads are the levers a
+runtime swap cannot pull.
+
+Small's launches cost 2.92 µs each against 1.27–1.43 µs on the other two. Small is the model
+whose fetch threads are busiest, so contention on the submitting thread is the likely cause. That
+is not measured.
+
+**GLM stays open**, pending one of: room on hot for `glm52-vq3-full` (freeing hot copies of other
+models needs the owner), or an hour-plus window run against cold storage with timings marked
+not citable.
+
+Evidence: `/var/cache/rivoli/scratch/loom-hrx/census/{small,mini}/{C32,T32,T2}/`, `window4.log`.
 
 **Departure recorded.** The first stage-1 window failed at once: running the docs gate with
 `--no-default-features` in the same `CARGO_TARGET_DIR` had replaced `debug/rivoli` with the
