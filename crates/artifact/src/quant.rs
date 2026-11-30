@@ -40,7 +40,7 @@ pub mod vq;
 /// keeps the two separate.
 pub use f4::{
     F4_GROUP, F4_LUT, e8m0, f4_expert_bytes, f4_expert_stride, f4_groups, f4_proj_bytes,
-    f4_row_bytes, f4_slot_offsets,
+    f4_row_bytes, f4_slot_offsets, quantize_f4_row,
 };
 pub use fp8::{FP8_BLOCK, dequant_fp8_block, matvec_fp8, quantize_fp8_block};
 pub use int4::{
@@ -50,7 +50,7 @@ pub use int4::{
 pub use kmeans::{codebook_norms, learn_codebook, learn_codebook_k, sample_subvectors};
 pub use mxfp8::{
     MXFP8_GROUP, MXFP8_NAN_SCALE, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups,
-    mxfp8_proj_bytes, mxfp8_row_bytes, mxfp8_slot_offsets,
+    mxfp8_proj_bytes, mxfp8_row_bytes, mxfp8_slot_offsets, quantize_mxfp8_row,
 };
 pub use naming::{
     ExpertProjs, K3_PACKED, K3_PROJ, K3_SCALE, K3_TEXT_PREFIX, PROJ, V4_PROJ, expert_base,
