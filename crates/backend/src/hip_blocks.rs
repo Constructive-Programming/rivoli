@@ -42,6 +42,27 @@ use std::ffi::c_void;
 #[allow(unused_imports)]
 use crate::{hip::device_sync, hip_activation::launch_act_quant_f8, hip_linalg::launch_vadd};
 
+/// The ONE signature the SiTU routed-expert range launchers below share — `.f4` (fp32-latent),
+/// `.mxfp8` and `.nvfp4` differ only in the kernel they call, because the storage format lives in
+/// the kernel and not in the call. Named here, beside the rows that share it, so the engine's
+/// per-layer dispatch and the timing suite hold one spelling of it rather than two.
+pub type SituRangeLaunch = unsafe fn(
+    *const f32,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    *const ExpertDescF4,
+    *const f32,
+    f32,
+    f32,
+    *mut f32,
+    *mut u64,
+    usize,
+    *mut c_void,
+) -> Result<()>;
+
 // jscpd:ignore-start
 //
 // EXEMPT FROM THE DUPLICATION GATE — the declarations below, and nothing else in this file.

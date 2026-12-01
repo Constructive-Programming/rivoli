@@ -4,7 +4,7 @@
 //!
 //! **The container is a value, not a code path.** `moe_expert_range_f4_situ` and
 //! `moe_expert_range_mxfp8_situ` are emitted from one ABI (`hip_blocks.rs`'s `launchers!` rows
-//! differ only in the kernel), so [`RangeLaunch`] names that ABI, the format picks the function,
+//! differ only in the kernel), so [`SituRangeLaunch`] names that ABI, the format picks the function,
 //! and the 14-argument call below exists once. Everything else here — the tickets, the descriptor
 //! table, the launch order, the two accumulator rows — is already format-agnostic.
 //!
@@ -33,6 +33,7 @@ use crate::routed::{RoutedPool, Selection};
 use anyhow::{Context, Result, bail};
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::inkling_config::InklingTextConfig;
+use rivoli_backend::hip::SituRangeLaunch;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, block_on, launch_moe_acc_drain_to,
     launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ,
@@ -51,30 +52,6 @@ struct MoeX<'a> {
     /// this layer ([`InklingPin::pool_for`]).
     fmt: RoutedFmt,
 }
-
-/// The routed-expert range launcher's ABI.
-///
-/// **Both containers' launchers are emitted from ONE signature** — `hip_blocks.rs`'s `launchers!`
-/// rows for `moe_expert_range_f4_situ` and `moe_expert_range_mxfp8_situ` differ only in the kernel
-/// they call, because the storage format lives inside the kernel and not in the call. That is what
-/// lets the container be a VALUE here: one call site, one argument list, and the format chosen by
-/// a single `match` — where two 14-argument calls would have been a 14-line clone.
-type RangeLaunch = unsafe fn(
-    *const f32,
-    usize,
-    usize,
-    usize,
-    usize,
-    usize,
-    *const ExpertDescF4,
-    *const f32,
-    f32,
-    f32,
-    *mut f32,
-    *mut u64,
-    usize,
-    *mut c_void,
-) -> Result<()>;
 
 /// One dispatch's per-stream operands: the accumulator ROW this stream owns and the stream.
 #[derive(Clone, Copy)]
@@ -377,7 +354,7 @@ impl MxFp8MoeScratch {
     /// Same contract as [`Self::range`].
     unsafe fn invoke_range(
         &self,
-        launch: RangeLaunch,
+        launch: SituRangeLaunch,
         (x_in, (e_start, e_count), lane): (MoeX<'_>, (usize, usize), MoeLane),
     ) -> Result<()> {
         let cfg = x_in.cfg;
