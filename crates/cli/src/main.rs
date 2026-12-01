@@ -187,8 +187,8 @@ fn main() -> Result<()> {
         // by a fixed layer prefix and has no pool, its native `.mxfp8` artifact streams them
         // through one, and `Engine::open` sniffs which from the manifest. So the knobs are
         // gathered here exactly as every other routed arm gathers them; the legality table
-        // still refuses `--cache-policy`/`--trace` on this row, which is why the gathered value
-        // is the stock one on every run a user can currently make. The config is held on this
+        // still refuses `--cache-policy` on this row, and `--trace` is spent by the pool
+        // (refused at open on a pool-less artifact, 2026-12-01). The config is held on this
         // stack for the whole run because the engine borrows it.
         Arch::Inkling2Loop => {
             let cfg = Inkling2LoopConfig::load(&a.model)?;

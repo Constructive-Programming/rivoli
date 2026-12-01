@@ -509,11 +509,20 @@ const INKLING_SMALL_FORMAT_IS_MXFP8: &str = "--mode names how ROUTED EXPERTS are
 /// > row answers `--mode` with [`Outcome::FallbackLoudly`] and `--attn` with `Support`, so this
 /// > cell IS the first refusal `check_legality` meets and `rivoli MINI_DIR --mtp --bench 1`
 /// > prints this text.
+///
+/// CORRECTED 2026-12-01 (text owed to D5): claim (2) is argued WRONG from the code, unmeasured —
+/// `docs/investigations/inkling-drafting.md` D1.
 const INKLING_MTP_NOT_LOADED: &str = "--mtp refused: the DRAFT STACK IS NOT IN THE ARTIFACT. mtp.safetensors is downloaded and \
      hash-verified beside the checkpoint but EXCLUDED BY NAME from the text conversion. And \
      Mini's looped recurrence is not a batch shape a verify pass can step — each pass re-reads \
      the previous pass's block states, so a multi-token verify would replay the loop, not widen \
      a batch. Deferred, not planned for v1.";
+
+/// `--trace` on a pool-less Inkling artifact (`Engine::open`, from the manifest, before the
+/// device): nothing writes it, and a header-only file would read as a capture.
+pub const INKLING_TRACE_NEEDS_POOL: &str = "--trace refused: this artifact's routed experts are \
+     bf16 with NO EXPERT POOL, and only the pool writes the v2 trace — use a pool-backed (.f4 or \
+     .mxfp8) artifact";
 
 /// `--mode` on Inkling 2 Mini: a loud fallback, not a refusal, because the ARTIFACT has no
 /// format to choose — Mini's expert blocks are converted DEQUANTIZED to bf16, one container and
@@ -542,13 +551,6 @@ const INKLING_MINI_CACHE_POLICY_IS_PREFIX: &str = "--cache-policy has one answer
      partitions its 24 expert blocks into a fixed LAYER PREFIX, the same static subset every \
      token, so lru, 2q and arc all name it. Accepting the flag as a choice would record a knob \
      nothing spends. Use --max-mem, which decides how many of the 24 blocks are pinned";
-
-/// `--trace` on Mini: its bf16 arm has no v2 expert-fetch trace — the instrument captures the
-/// ROUTED-EXPERT access stream at GLM's granularity, and nothing on this arm writes it.
-const INKLING_MINI_HAS_NO_EXPERT_TRACE: &str = "--trace is not available on this arm: the v2 \
-     trace captures the routed-expert access stream, and Inkling 2 Mini's bf16 arm has no such \
-     instrument — there is no expert-fetch trace to write and this run would produce an empty \
-     file whose emptiness reads as a measurement. Accepting it would be a knob nothing spends";
 
 /// **The** legality decider. Total over `Arch × Flag` by the compiler: adding an architecture
 /// breaks this match, adding a flag breaks [`glm`], and either way the build stops until the new
@@ -738,43 +740,39 @@ fn qwen_flash_next(flag: Flag) -> Outcome {
     }
 }
 
-/// **Inkling 2 Mini's row, as of S5 (2026-11-24)** — the looped bf16 member. Its own three
+/// **Inkling 2 Mini's row, as of S5 (2026-11-24)** — the looped bf16 member. Its own two
 /// cells say what a fixed layer prefix costs: `--mode` names a container the converted artifact
-/// no longer has, `--cache-policy` names a choice a static prefix does not offer, and `--trace`
-/// an instrument this arm does not write. Everything else is [`inkling_row`]'s. Pinned by
-/// `inkling2_loop_row_is_the_s5_truth`.
+/// no longer has, and `--cache-policy` names a choice a static prefix does not offer. Everything
+/// else is [`inkling_row`]'s. Pinned by `inkling2_loop_row_is_the_s5_truth`.
 fn inkling2_loop(flag: Flag) -> Outcome {
     inkling_row(
         flag,
         Members {
             format: INKLING_MINI_FORMAT_IS_BF16,
             cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
-            trace: Outcome::Refuse(INKLING_MINI_HAS_NO_EXPERT_TRACE),
         },
     )
 }
 
 /// **Inkling 2 Small's row, as of S6 (2026-11-25)** — the bigger-than-memory member, and the
 /// first Inkling row with a routed pool: the ~600 GB `.mxfp8` set makes `--cache-policy`,
-/// `--max-mem`, `--ctx` and `--trace` REAL where Mini refuses or ignores them. Everything else
-/// is [`inkling_row`]'s. Pinned by `inkling2_row_is_the_s6_truth`.
+/// `--max-mem` and `--ctx` REAL where Mini refuses or ignores them (and `--trace`, which both
+/// accept since 2026-12-01). Everything else is [`inkling_row`]'s; `inkling2_row_is_the_s6_truth`.
 fn inkling2(flag: Flag) -> Outcome {
     inkling_row(
         flag,
         Members {
             format: INKLING_SMALL_FORMAT_IS_MXFP8,
             cache_policy: Outcome::Support,
-            trace: Outcome::Support,
         },
     )
 }
 
-/// The three cells where the members differ, named so a transposed pair is visible.
+/// The two cells where the members differ, named so a transposed pair is visible.
 #[derive(Clone, Copy)]
 struct Members {
     format: &'static str,
     cache_policy: Outcome,
-    trace: Outcome,
 }
 
 /// One Inkling row: **the text stack is ONE stack**, so `--attn`, the budget, the KV ceiling and
@@ -789,7 +787,11 @@ fn inkling_row(flag: Flag, own: Members) -> Outcome {
         }
         Flag::CachePolicy => own.cache_policy,
         Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        Flag::Trace => own.trace,
+        // The ARTIFACT's fact (corrected 2026-12-01 from Mini's "bf16 arm" refusal): the pool
+        // writes it, and `Engine::open` refuses a pool-less artifact with
+        // [`INKLING_TRACE_NEEDS_POOL`]. Mini's `--mode`/`--cache-policy` cells share the stale
+        // premise and are owed to their own change.
+        Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(INKLING_MTP_NOT_LOADED),
     }
 }

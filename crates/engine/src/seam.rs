@@ -351,10 +351,8 @@ pub enum ArchCfg<'a> {
     /// layer-prefix partition: no pool, nothing for [`PoolKnobs`] to describe), and its native
     /// `.mxfp8` artifact holds them as routed slots behind a pool — so the arm carries the
     /// knobs and [`open_inkling`] spends them only on the branch that has a pool.
-    /// `rivoli_core::legality`'s Mini row still refuses `--cache-policy` and `--trace` (the
-    /// bf16 artifact is what S5 shipped, and a knob is legal only where every artifact the
-    /// architecture opens can spend it); `--mode` falls back loudly. The budget and the context
-    /// ride in [`OpenSpec`].
+    /// Mini refuses `--cache-policy`, falls back on `--mode`; `--trace` is refused per ARTIFACT in
+    /// [`Engine::open`] (2026-12-01). The budget and the context ride in [`OpenSpec`].
     InklingLoop(&'a Inkling2LoopConfig, PoolKnobs<'a>),
     /// Inkling 2 Small — the same text stack with ~600 GB of native `.mxfp8` experts, so it
     /// takes [`PoolKnobs`] like every routed arm: the policy, the 2Q split and the trace path
@@ -449,6 +447,12 @@ impl<'a> Engine<'a> {
     /// than on an `Arch` handed alongside it.
     #[cfg(feature = "rocm")]
     pub fn open(dir: &str, cfg: ArchCfg<'a>, spec: OpenSpec) -> Result<Engine<'a>> {
+        if let ArchCfg::InklingLoop(_, k) | ArchCfg::Inkling(_, k) = &cfg {
+            use rivoli_artifact::format::{has_f4_source, has_mxfp8_source};
+            let pooled = has_f4_source(dir) || has_mxfp8_source(dir);
+            let msg = rivoli_core::legality::INKLING_TRACE_NEEDS_POOL;
+            anyhow::ensure!(pooled || k.trace_path.is_none(), "{msg}");
+        }
         // One budget for every arm, computed before the match: a budget that differed by
         // architecture would look like a residency difference in every log line it produced.
         let capacity = device_budget(spec.max_mem_gib)?;

@@ -477,8 +477,8 @@ impl<'a> InklingEngine<'a> {
         self.pin.fetched()
     }
 
-    /// Flush the `--trace` sink when this pin owns a pool (Small). Mini's row refuses
-    /// `--trace` and its pin carries no pool, so this is one branch and no work there.
+    /// Flush the `--trace` sink when this pin owns a pool (`.f4`/`.mxfp8`, either member). A
+    /// pool-less pin never gets a trace path (`Engine::open` refuses it): no work there.
     ///
     /// **Per token, never on `Drop`**: `BufWriter`'s `Drop` discards flush errors, so a wedged
     /// or ENOSPC sink would leave a silently short capture with a clean exit code — and a trace

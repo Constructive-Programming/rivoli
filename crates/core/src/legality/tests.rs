@@ -379,22 +379,27 @@ fn assert_fragments(pairs: &[(&str, &str)]) {
 ///
 /// Every cell is asserted, including the two `Support` ones, because this row's value is
 /// exactly the DISTINCTION — Mini decodes under `--attn dense`, `--max-mem` and `--ctx`, falls
-/// back loudly on `--mode`, and refuses the three sparse selections, `--cache-policy`,
-/// `--trace` and `--mtp`. The fragment pins at the end are what `tests/smoke-inkling.sh`
-/// asserts the CLI's own stderr against, so a reworded const in `legality.rs` reddens here
-/// before it can silently stop matching there.
+/// back loudly on `--mode`, and refuses the three sparse selections, `--cache-policy` and
+/// `--mtp`. `--trace` is `Support` on both members since 2026-12-01: the artifact decides, and a
+/// pool-less one is refused at open with [`INKLING_TRACE_NEEDS_POOL`]. The fragment pins at the
+/// end are what `tests/smoke-inkling.sh` asserts the CLI's own stderr against, so a reworded const
+/// in `legality.rs` reddens here before it can silently stop matching there.
 #[test]
 fn inkling2_loop_row_is_the_s5_truth() {
     let mini = |f| decide(Arch::Inkling2Loop, f);
     every_mode_falls_back_loudly(Arch::Inkling2Loop);
     sparse_selections_refuse(Arch::Inkling2Loop);
-    for f in [Flag::Attn(AttnKind::Dense), Flag::MaxMem, Flag::Ctx] {
+    for f in [
+        Flag::Attn(AttnKind::Dense),
+        Flag::MaxMem,
+        Flag::Ctx,
+        Flag::Trace,
+    ] {
         assert_eq!(mini(f), Outcome::Support, "{} must decode", f.spelling());
     }
     for (flag, want) in [
         (Flag::Attn(AttnKind::Dsa), INKLING_SPARSE_ATTN_UNSUPPORTED),
         (Flag::CachePolicy, INKLING_MINI_CACHE_POLICY_IS_PREFIX),
-        (Flag::Trace, INKLING_MINI_HAS_NO_EXPERT_TRACE),
         (Flag::Mtp, INKLING_MTP_NOT_LOADED),
     ] {
         assert_eq!(mini(flag), Outcome::Refuse(want), "{}", flag.spelling());
@@ -404,7 +409,7 @@ fn inkling2_loop_row_is_the_s5_truth() {
         (INKLING_MINI_FORMAT_IS_BF16, "DEQUANTIZED"),
         (INKLING_SPARSE_ATTN_UNSUPPORTED, "HYBRID"),
         (INKLING_MINI_CACHE_POLICY_IS_PREFIX, "LAYER PREFIX"),
-        (INKLING_MINI_HAS_NO_EXPERT_TRACE, "expert-fetch trace"),
+        (INKLING_TRACE_NEEDS_POOL, "NO EXPERT POOL"),
     ]);
 }
 
@@ -413,8 +418,8 @@ fn inkling2_loop_row_is_the_s5_truth() {
 /// notice a cell being flipped, which is the one edit that changes what the engine accepts.
 ///
 /// Every cell is asserted because this row's value IS the distinction against Mini's: Small
-/// accepts the three routed-pool knobs (`--cache-policy`, `--max-mem`, `--trace`) that Mini
-/// refuses, because its experts stream through a real pool rather than a fixed layer prefix.
+/// accepts `--cache-policy`, which Mini refuses (both accept `--max-mem` and `--trace`), because
+/// its experts stream through a real pool rather than a fixed layer prefix.
 /// The fragment pins are what `tests/smoke-inkling-small.sh` asserts the CLI's own stderr
 /// against, so a reworded const here reddens before it can silently stop matching there.
 #[test]

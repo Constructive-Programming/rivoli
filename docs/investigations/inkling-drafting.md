@@ -1,12 +1,13 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN, plan only (2026-12-01). Speculative decoding for Inkling 2, Mini first — the vendor's own DSpark/DFlare block drafter (mtp.safetensors, 54 BF16 tensors, 3 layers, block_size 8, context K/V from target layers [5, 23, 41, 48], a Markov RNN head) plus prompt lookup, verified in one multi-row forward, with decoded ids identical to serial greedy as the gate. Motivated by halogen serving Mini at about 54 tok/s with this head against rivoli's 29.1 serial (reference/halogen-flash-server.md). The stage-1 question is whether the existing legality refusal is right that Mini's looped recurrence cannot be verified as a batch; a well-evidenced NO is a successful outcome.
+verdict: OPEN (2026-12-01): D0 and D1 read from code, nothing measured on the device. Speculative decoding for Inkling 2, Mini first — the vendor's DSpark block drafter (mtp.safetensors) plus prompt lookup, ids identical to serial greedy as the gate; motivated by halogen serving Mini at about 54 tok/s against rivoli's 29.1 serial (reference/halogen-flash-server.md). D0: no first-party drafter code is public; the only implementations are vLLM's (Inferact-authored per its commit; "Numerics follow the reference implementation's draft", which is unpublished) and SGLang's (a Thinking Machines engineer among its co-authors), both pinned, so D0 stops unless the owner admits a vendor-co-authored port as the anchor. DSpark is not Glimmer's DFlash and gqa_block_attend is not reusable as shipped. D1: the legality refusal's claim that the loop cannot be verified as a batch is wrong from the code — the loop recurs over depth and only the linear KV cache and the short-conv windows cross positions — but rivoli has no multi-row path, and a cost-honest k-row step needs new row-batched kernels; the instrument built is the expert union over k-token windows from a serial --trace (now Support on Mini), which prices the expert bytes of an all-accepted step and nothing else.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status: plan, not started.** A hypothesis to test, not a spec to satisfy. Every stage below
+**Status: D0 and D1 read (2026-12-01); nothing measured on the device yet.** A hypothesis to
+test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
 
@@ -32,8 +33,10 @@ not published, so how much of 54/29 is drafting is unknown — that is what this
 - **The refusal.** `crates/core/src/legality.rs` `INKLING_MTP_NOT_LOADED`: (1) the stack is excluded
   by name from conversion; (2) "Mini's looped recurrence is not a batch shape a verify pass can
   step — each pass re-reads the previous pass's block states, so a multi-token verify would replay
-  the loop, not widen a batch." Claim (2) is UNTESTED: prefill already runs many positions through
-  the looped layers in one pass.
+  the loop, not widen a batch." Claim (2) was called UNTESTED because
+  "prefill already runs many positions through the looped layers in one pass". CORRECTED
+  2026-12-01: rivoli's prefill is a serial loop of single-row steps; claim (2) is argued wrong from
+  the code in D1's Result, not on that premise.
 - **A sibling drafter, merged.** Glimmer's DFlash block drafter (M17, `3d6a6a0`): oracle,
   converter gate, and the `gqa_block_attend` block-attend kernel
   (`measurement/glimmer-reference/drafter-checkpoint.md`). DFlare's context-K/V attention may or
@@ -56,6 +59,89 @@ where it does not). Tolerances from fp32-vs-fp64 operator floors on ≥ 2 weight
 kernel. **Fails if:** no first-party implementation can be found. Then the drafter half stops,
 recorded as such, and the plan continues with prompt lookup alone (D3), which needs no drafter.
 
+**Result (2026-12-01): NO FIRST-PARTY IMPLEMENTATION IS PUBLIC. D0 stops on its own fail
+condition unless the owner rules that a vendor-co-authored port may anchor goldens.** Every file
+below was downloaded, never executed, into `/var/cache/rivoli/scratch/inkling-drafting/d0/`; each
+sha256 is of that copy.
+
+| place | revision | finding |
+|---|---|---|
+| HF `thinkingmachines/Inkling-2-Mini` | `fcd43a4241eb71e9f56f5f4d4bb125438cc613d9` | no `.py`; the card links the vLLM/SGLang/llama.cpp/Ollama recipes and calls none official |
+| HF `thinkingmachines/Inkling-2-Small` | `885d78bfca61a7e9a498e33cfa7ad35850533b8c` | no `.py` |
+| GitHub `thinking-machines-lab` | all repos, 2026-12-01 | no drafter code (`inkling-verify` @ `94fd95b6` is an accuracy harness) |
+| local `inkling-2-mini-src` | sha256-verified at S1 | no README, no `.py`; `mtp.safetensors` metadata is `{format: pt}` only |
+| pinned transformers `d8f10a82` | — | grep `dflare\|dspark\|markov_head\|mtp_config`: nothing |
+| **vLLM** | `cd74992014576156bb3e7c1db24b5bd9ba3976c9` | `vllm/models/inkling2/nvidia/dspark.py` `4f015dc1efe9d3df9a9d4a1a3143e264d6304c788beb444a563910064e26f7f9`; `…/nvidia/ops/dspark.py` `11eab54c16b7e67ca2a35d75c311e207a2f4a9fe9e6e2233206fa912dd915c0a`; `…/configs.py` `ed9a063b12c6cb0aeb35a74e74ea8656c6ca9220d18fccec2369b15014abb231`; `…/speculator.py` `c2a536adfc6e349bcdbbe5622f26a8b88b7440fc243c2db5d3ea0f21b3ae86b5`; `…/nvidia/loop.py` `94d0d7221c5709b5c4cf8fa96e4be1c82d254d510bb002f860aee6c3b96e896c`; `vllm/v1/worker/gpu/spec_decode/rejection_sampler.py` `feed4269ecfb348f05d99c28205966f61022ecade6cd74069745af0826691bef`; `recipes/models/thinkingmachines/Inkling-2-Mini.yaml` `cceb7459e9f57bd666700dc56bfb19e4ee0367dc41f9861df22af76edd174303` |
+| **SGLang** | `38fe63b1880da2f0325eba8bd69126d96fdf9c9e` | `python/sglang/srt/models/inkling2_mtp.py` `8466e54985754a22b457a10c54dd63c233cc5dcddb1dc1dd3267c2d3f550c591`; `python/sglang/srt/models/dspark.py` `bdf8339a27e2e82bf6968f7cbdf499a61a26b6c2f20281236e100004587dce84` — pinned, math NOT extracted or cross-checked against vLLM |
+| arXiv 2607.05147 v1 (6 Jul 2026), DSpark | abs page `90f20041d763eb32df80d5e14090a70a6902fa933e03547cd7cb04dc3211bf34` | math only, not code |
+
+**Authorship, from the commit messages (`gh api`) and the launch post:** vLLM's drafter landed in
+`abb8194dc35e4d72e0b81a41ed7d786a96b97e7c` (https://github.com/vllm-project/vllm/pull/67325),
+authored and signed off by an `@inferact.ai` address, co-authored by a model, no Thinking Machines
+trailer; its docstring says "Numerics follow the reference implementation's draft"
+(`dspark.py:5-6`), and that reference is unpublished. SGLang's landed in
+`6515ac29d3c2206ec4a9b54c40e6b2b25c3a43a3` (https://github.com/sgl-project/sglang/pull/50186),
+with Aurick Qiao first among nine `Co-authored-by` trailers (a GitHub noreply address; his Thinking
+Machines affiliation comes from the post, not the commit). The post
+(https://vllm.ai/blog/2026-11-12-inkling2-small, 2026-11-12, sha256
+`3949817695d3f491b3da3a61ae192d66d24bb46561b69a53d8e026da8c23bfd0`): "The work was led by Aurick
+Qiao (Thinking Machines) and Woosuk Kwon (Inferact)." So there are two vendor-collaborative ports,
+neither vendor-authored. Under the house rule neither qualifies as written. Two ports that agree
+would be a cross-check, not an anchor.
+
+**The drafter's math, from vLLM** (checked against the copies; lines are into `d0/vllm/`, whose
+file names flatten the repo paths in the table above):
+
+- **Block.** 8 rows. Row 0 is the last committed token (the anchor), embedded as the TARGET's
+  `embed_norm(embed_tokens(id))`; rows 1..7 are the learned `mask_embed` (`dspark.py:424-431`).
+  Each mask row predicts the token at its own position (`configs.py:250-256`:
+  `sample_from_anchor = False`, `is_causal = False`), so a block drafts 7 tokens. All 8 rows go
+  through one forward of the 3 layers (pre-norm attention, residual add + RMSNorm, dense SwiGLU
+  MLP, final `norm`), then the target's lm_head.
+- **Context.** `softmax(fuse_weight [4,4])` in fp32, last axis (`dspark.py:506-508`); row `i`
+  belongs to draft layer `i`, the last row to the Markov head. Layer `i`'s context per committed
+  position is `RMSNorm(Σ_t α[i,t]·h_t)·layers.i.dflare_norm` (`ops/dspark.py:20-38`). Context K/V
+  come from the layer's own `kv_proj_ctx` (`k_proj_ctx`/`v_proj_ctx`); K gets `k_norm_ctx` and neox
+  RoPE at the context token's position, V no norm (`dspark.py:249-265`).
+- **Taps.** `target_layer_ids` count layer VISITS, loop passes included. The last id must equal
+  `num_layer_visits` and means the final-norm output; the others are the INPUT of that visit, the
+  un-normed AttnRes partial block (`configs.py:258-292`, `loop.py:375-376`). With Mini's
+  `loop_config {core_start 6, core_end 18, num_passes 3}` the visit list is layers 0..5, then
+  6..17 for zero-based passes 0, 1, 2, then 18..23 (`loop.py:342-350`). So 5, 23 and 41 are layer
+  5's input, layer 11's input on pass 1 (the second), and layer 17's input on pass 2 (the third);
+  48 is the final norm. vLLM refuses any other pass count (`configs.py:273-277`).
+- **Attention.** Block q/k/v come from the block's own `qkv_proj`, with per-head norms and RoPE
+  θ = 1e6. Every block row sees all context keys and the whole block, bidirectionally. Local
+  layers [0, 2] see `sliding_window_size + block` keys, anchored at the BLOCK START for every row
+  (`dspark.py:118-121, 173`). Scale is `head_dim^-0.5`.
+- **Markov head (`rnn_hidden`).** `rnn_proj` maps 5120 → 768. Its input is `[state(256),
+  markov_w1[prev](256), hidden(2304), f_rnn(2304)]` (`dspark.py:340`), where `hidden` is the
+  draft's row hidden and `f_rnn` is the last committed token's features under the last fuse row,
+  normed. Per row: `state' = σ(g)·state + (1−σ(g))·tanh(c)` and `latent = tanh(o)`, every op
+  rounded to bf16 (`ops/dspark.py:223-254`). The logit bias is `lm_head·(hidden_out·latent + b)`,
+  folded once in fp64 (`dspark.py:348-361`). Logits are `30·tanh(bf16(base + bias)/30)`. The
+  state starts at 0 and `prev` at the anchor; each row's token is the next row's `prev`. This
+  256-wide recurrence is the only sequential coupling between draft rows.
+- **Acceptance.** vLLM's generic `rejection_sample`. The recipe (`Inkling-2-Mini.yaml:50, 53`)
+  drafts with `"draft_sample_method":"probabilistic"`, "as in the reference". Under greedy decoding
+  this reduces to the longest prefix where draft equals target argmax, plus one bonus token: D4's
+  drafter-independent rule.
+
+**Not Glimmer's DFlash** (2026-12-01, closing "may or may not be the same math" above). It is the
+same family, one bidirectional block forward over a projected target context, but differs at every
+point a port would reuse:
+
+| | Glimmer DFlash (`crates/oracles/src/dflash.rs`) | Inkling DSpark |
+|---|---|---|
+| context | one shared `output_norm_enc(fc(concat of 5 taps))` | per layer, a weighted sum of 4 taps |
+| context K/V | the layer's `k_proj`/`v_proj` over `cat(context, block)` | separate `k_proj_ctx`/`v_proj_ctx` |
+| block input | `mask_token_id` embedded RAW (applying the embed-norm is the planted `EmbedNormApplied`) | anchor through `embed_norm`; masks a learned vector |
+| window | `\|q_idx − kv_idx\| ≤ win` per row | `win + block` keys from the block start; layer 1 global |
+| head | target lm_head | plus a recurrent logit bias and a softcap of 30 |
+
+`gqa_block_attend`'s per-row window is not DSpark's block-anchored one. Reusing it would need a new
+mask rule and its own gate.
+
 ### D1 — can Mini verify k tokens in one pass? (tests the refusal's claim 2)
 
 With the EXISTING engine and no drafter: take a serial greedy decode's ids, feed k of them
@@ -69,10 +155,85 @@ identity cannot be the gate), or a k-row step costs ≈ k serial steps (then dra
 and the plan stops for Mini with that measurement; Small is judged separately because its
 streamed experts make the cost model different, P5).
 
+**Result, from the code (2026-12-01; argued, not measured): claim (2) is WRONG — a k-row step
+from a cached state is a batch shape — but rivoli has no multi-row path to run one with.**
+
+- **No multi-row prefill exists.** `prefill_and_sample` (`crates/engine/src/inkling/decode.rs`) is
+  a serial loop of single-row `hidden_state(tok, pos)` calls over one-row scratch. The batched form
+  does exist in vLLM's loop forward, which runs `num_tokens` rows through every visit
+  (`d0/vllm/vllm_models_inkling2_nvidia_loop.py:321-350`).
+- **The loop recurs over depth, not time.** What a pass re-reads (`pre_loop_*`, `prev_pass_*`,
+  `block_bank`, `msg_buf`) belongs to the SAME position and is rebuilt in every `hidden_state`
+  (`run_layers`, `save_pre_loop`, `replay_pass`). Each pass also has its own KV cache layers (T16).
+- **Only two states cross positions:**
+  - the KV cache, linear over `n_ctx` with `launch_kv_scatter` at `pos` (no ring);
+  - four short-conv windows per cache layer, `[k, v, post-attn, post-mlp]`, each holding the last
+    `sconv_kernel_size − 1` inputs.
+
+  So a k-row step appends k KV rows, has row r attend `[.., pos + r]` per visit, and advances each
+  conv window row by row. Nothing else persists (reviewed: rel-bias, sinks, log-scale τ, dynamic
+  conv taps and the MXFP8 accumulator rows are all per position or per layer).
+- **What a cost-honest k-row step lacks:**
+  - Row-batched weight readers. The `gemv_fp8` kernels exist for R = 1 and 2 only
+    (`crates/kernels/src/linalg.rs:87-143`), and the forward passes `nrow = 1` (`forward.rs:105`).
+  - `launch_gemv_bf16`, 449 of Mini's 2182 launches per token (`loom-hrx.md`), takes no rows.
+  - Most importantly, Inkling's routed-expert range launchers (`.f4` and `.mxfp8` SiTU) refuse
+    `nrow != 1` (code 1003, `crates/backend/src/launch/moe.rs:176, 237-247`; GLM's VQ/int4 ones
+    take 1 or 2 rows, `moe.rs:88-91`).
+  - k-row scratch, and per-row router readbacks.
+
+  A row loop over the single-row kernels would be exact, but it re-reads every weight k times and
+  so measures ≈ k serial steps by construction.
+- **The cost term that decides (b).** Measured with `ls -l` on 2026-12-01, `inkling-2-mini-fp8-f4-art`
+  has `L*.f4` files of 541,593,600 B over 128 experts, i.e. 4,231,200 B per expert, and
+  `resident.safetensors` is 2,593,547,352 B. Every one of the 48 visits is routed (24 layers, the
+  core 6..17 three times, top-8), so a serial token reads 48 × 8 × 4.23 MB ≈ 1.62 GB of experts,
+  plus the dense weights and the lm_head. A k-row step reads the dense weights once, but per visit
+  it reads the UNION of the k rows' experts. Under independent routing at k = 8 that is
+  `128·(1 − (120/128)^8)` ≈ 51.6 experts, 6.45× one row. Real routing is correlated, so the union is
+  smaller by an amount nobody has measured.
+
+**The instrument (built 2026-12-01): measure that union from a serial decode's routing.** It needs
+no batched forward:
+- **The Mini-f4 artifact already writes the trace.** It runs the pool path (`moe_mxfp8.rs`), whose
+  `RoutedPool::submit` writes one `--trace` v2 line per visit with the selected experts in rank
+  order.
+- **`--trace` is now Support for both Inkling members.** The refusal said Mini was "the bf16 arm",
+  but the container is the artifact's fact. A pool-less bf16-routed artifact is refused with
+  `INKLING_TRACE_NEEDS_POOL` in `Engine::open`, from the manifest and before the device budget is
+  read. No such artifact exists on rh-anine (every Mini and Small manifest carries `f4_source` or
+  `mxfp8_source`, grepped 2026-12-01), so that refusal has never run. `tests/smoke-inkling.sh`
+  says so, and on a pool-backed artifact it instead requires `--trace` to write a positive
+  multiple of 48 lines.
+- **`crates/cli/src/bin/trace_union.rs`** reads the trace. For k = 2..8 it prints the mean and max
+  union per visit over every window of k consecutive decoded tokens, both as a multiple of one row
+  and as a fraction of k serial reads. Beside each figure it prints the tokens, windows and
+  (window, visit) pairs it examined. It refuses on zero windows, on a capture that is not a whole
+  number of tokens, on a header that is not `# rivoli-trace v2` or a line whose selection is not
+  the header's `top_k`, and on a `--visits` that is not the smallest period of the trace's layer
+  labels, which also catches a multiple of the true count. Red proofs were run against the
+  committed file and reverted (logs and plant patches in
+  `/var/cache/rivoli/scratch/inkling-drafting/redproof/*.final.*`):
+  - a per-token union reddens 2 of its 7 tests;
+  - a naive "repeats every `visits` lines" check reddens the wrong-visits test alone;
+  - skipping the header check reddens the not-a-capture test alone;
+  - counting the candidate window reddens 6, through the parse refusing the separator.
+- **The ceiling.** This prices the expert bytes of a k-row step that ACCEPTS all k drafts. A
+  rejected row is fed a wrong draft token, and its routing appears in no serial trace. It does not
+  price the step's wall time, its numerics, or the dense bytes, which are not quantified here.
+  D1(a) and the rest of D1(b) still need a batched forward: new row-batched expert, fp8 and bf16
+  kernels, each owing bit-identity rows, plus k-row scratch. That is kernel-lane plus engine-lane
+  work on the scale of D4's verify pass, which it would become. The legality text
+  `INKLING_MTP_NOT_LOADED` (`legality.rs:512`) still states claim (2); rewriting it is owed to D5,
+  gated by whatever measurement closes D1.
+
 ### D2 — rollback
 
-Rejected rows must leave no trace: KV appends, the sliding-window ring, short-conv state, the
-loop's per-pass states, the prompt cache. A rollback gate: decode N tokens with forced rejections
+Rejected rows must leave no trace: KV appends, short-conv state, the prompt cache. (Corrected
+2026-12-01, from D1's Result: there is no sliding-window ring — the KV cache is linear, so rows
+past the accepted prefix are simply overwritten — and the loop's per-pass states are per position,
+so they need no rollback. The four conv windows per cache layer are 79,872 B on Mini,
+`(2·8·128 + 2·2304) channels × 3 taps × 4 B`, so 3.66 MiB over the 48 cache layers to snapshot.) A rollback gate: decode N tokens with forced rejections
 at every position class (first row, middle, last, all rejected) and require the subsequent ids to
 equal a serial run's. **Fails if** some state cannot be rolled back without a full recompute —
 then the price of that recompute enters D4's arithmetic.
