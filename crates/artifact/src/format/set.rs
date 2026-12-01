@@ -414,6 +414,17 @@ pub fn mxfp8_source(
     source_block((tool, "fp8->fp8 (repack)"), src_dir.as_ref(), layers)
 }
 
+/// The `nvfp4_source` block — Inkling 2 Mini's vendor NVFP4 layers stored verbatim
+/// (`convert_inkling --nvfp4`). Never the whole artifact: Mini's last four layers ship at MXFP8,
+/// so this block always travels with an `mxfp8_source` or `f4_source` covering the rest, and
+/// [`routed_layer_plan`] is what holds the two to tiling the layers exactly.
+pub fn nvfp4_source(tool: &str, src: &str, layers: std::ops::Range<usize>) -> serde_json::Value {
+    source_block((tool, NVFP4_CHAIN), src.as_ref(), layers)
+}
+
+/// The `nvfp4_source` chain: a row permutation and a tail, nothing fit or re-rounded.
+const NVFP4_CHAIN: &str = "nvfp4->nvfp4 (repack: w13 rows de-interleaved, amax/denominator tail)";
+
 /// One `<fmt>_source` provenance block. The PRODUCER half of the shape [`source_layer_range`]
 /// consumes, one function between them so the two cannot disagree — the property that made
 /// [`f4_source`] worth factoring when `convert_k3` became the second `.f4` producer
@@ -500,6 +511,68 @@ pub fn has_f4_source(dir: &str) -> bool {
     has_source_key(dir, "f4_source")
 }
 
+/// Whether `dir` carries Inkling 2 Mini's native NVFP4 layers — the loader asks this FIRST,
+/// because such an artifact also carries the `mxfp8_source` or `f4_source` block for its last
+/// layers and would otherwise be taken for a single-format one.
+pub fn has_nvfp4_source(dir: &str) -> bool {
+    has_source_key(dir, "nvfp4_source")
+}
+
+/// The routed formats an artifact holds and the layers each covers, in layer order — read from
+/// every `<fmt>_source` block present and held to TILING `0..n_layers` exactly (gate g2 of
+/// `docs/investigations/inkling-nvfp4.md`).
+///
+/// A single-format artifact answers one entry over every layer. A gap would leave a layer with
+/// no expert file (decode reads past the pool's table), and an overlap would be two runs'
+/// half-built containers both claiming a layer; both are refused with the ranges named. Each
+/// layer file's own header magic is checked at [`ExpertSet::open_routed`], so a block whose files
+/// are another format's is refused there.
+pub fn routed_layer_plan(
+    dir: &str,
+    n_layers: usize,
+) -> Result<Vec<(RoutedFmt, std::ops::Range<usize>)>> {
+    let path = std::path::Path::new(dir).join("manifest.json");
+    let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))?;
+    plan_of(&v, n_layers).with_context(|| format!("{}", path.display()))
+}
+
+/// [`routed_layer_plan`] over an already-parsed manifest.
+fn plan_of(
+    v: &serde_json::Value,
+    n_layers: usize,
+) -> Result<Vec<(RoutedFmt, std::ops::Range<usize>)>> {
+    let mut plan = Vec::new();
+    for fmt in [RoutedFmt::Nvfp4, RoutedFmt::MxFp8, RoutedFmt::F4] {
+        let key = format!("{}_source", fmt.ext());
+        if let Some(block) = v.get(&key) {
+            let [from, to]: [usize; 2] = serde_json::from_value(block["layers"].clone())
+                .with_context(|| format!("{key}.layers malformed"))?;
+            ensure!(from < to, "{key}.layers [{from}, {to}) is empty");
+            plan.push((fmt, from..to));
+        }
+    }
+    ensure!(!plan.is_empty(), "no routed `<fmt>_source` block");
+    plan.sort_by_key(|(_, r)| r.start);
+    let mut next = 0;
+    for (fmt, r) in &plan {
+        ensure!(
+            r.start == next,
+            "the .{} block starts at layer {} where layer {next} was expected: the routed blocks \
+             must tile [0, {n_layers}) with no gap or overlap ({plan:?})",
+            fmt.ext(),
+            r.start
+        );
+        next = r.end;
+    }
+    ensure!(
+        next == n_layers,
+        "the routed blocks end at layer {next}, not num_hidden_layers={n_layers} ({plan:?})"
+    );
+    Ok(plan)
+}
+
 /// Whether `<dir>/manifest.json` parses and carries a top-level `key` block — the one statement
 /// [`has_mxfp8_source`] and [`has_f4_source`] both make, written once because the two formats
 /// are told apart by the KEY alone and a second copy is how one of them gets a fix the other
@@ -583,7 +656,47 @@ mod tests {
     // a fixture that bypassed the parse would not exercise it. Crate-wide `unwrap`/`expect` are
     // `deny`; a firing one IS the report.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{has_f4_source, has_mxfp8_source};
+    use super::{RoutedFmt, has_f4_source, has_mxfp8_source, plan_of};
+
+    /// **g2: the routed blocks tile the layers exactly.** The native Mini plan and a single-format
+    /// plan are accepted in layer order; a gap, an overlap, a short tiling and an empty manifest
+    /// are each refused — every red here is a manifest a converter could plausibly write.
+    #[test]
+    fn the_routed_blocks_must_tile_every_layer() {
+        let plan = |s: &str| plan_of(&serde_json::from_str(s).unwrap(), 24);
+        let native =
+            r#"{"mxfp8_source": {"layers": [20, 24]}, "nvfp4_source": {"layers": [0, 20]}}"#;
+        assert_eq!(
+            plan(native).unwrap(),
+            vec![(RoutedFmt::Nvfp4, 0..20), (RoutedFmt::MxFp8, 20..24)]
+        );
+        assert_eq!(
+            plan(r#"{"f4_source": {"layers": [0, 24]}}"#).unwrap(),
+            vec![(RoutedFmt::F4, 0..24)]
+        );
+        for (bad, why) in [
+            (
+                r#"{"nvfp4_source": {"layers": [0, 19]}, "mxfp8_source": {"layers": [20, 24]}}"#,
+                "starts at layer 20",
+            ),
+            (
+                r#"{"nvfp4_source": {"layers": [0, 21]}, "mxfp8_source": {"layers": [20, 24]}}"#,
+                "starts at layer 20",
+            ),
+            (
+                r#"{"nvfp4_source": {"layers": [0, 20]}}"#,
+                "end at layer 20",
+            ),
+            (
+                r#"{"nvfp4_source": {"layers": [0, 24]}, "f4_source": {"layers": [0, 24]}}"#,
+                "starts at layer 0",
+            ),
+            ("{}", "no routed"),
+        ] {
+            let err = format!("{:#}", plan(bad).unwrap_err());
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+    }
 
     /// **The two formats are told apart by the manifest KEY alone** — same block size, same
     /// scale encoding, different packed width — so an artifact of one must never answer `true`

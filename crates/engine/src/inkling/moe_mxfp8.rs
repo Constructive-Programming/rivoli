@@ -35,7 +35,8 @@ use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, block_on, launch_moe_acc_drain_to,
-    launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ, stream_signal,
+    launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ,
+    launch_moe_expert_range_nvfp4_situ, stream_signal,
 };
 use std::ffi::c_void;
 
@@ -46,7 +47,8 @@ use std::ffi::c_void;
 struct MoeX<'a> {
     x: *const f32,
     cfg: &'a InklingTextConfig,
-    /// `.mxfp8` or `.f4`, read once from the pool's own set ([`InklingPin::routed_fmt`]).
+    /// `.mxfp8`, `.f4` or `.nvfp4`, read once per dispatch from the set of the pool that serves
+    /// this layer ([`InklingPin::pool_for`]).
     fmt: RoutedFmt,
 }
 
@@ -89,6 +91,8 @@ struct MoeLaunch {
     acc: *mut u64,
     n_res: usize,
     k: usize,
+    /// The stored layer, which names the pool its experts live in.
+    layer: usize,
 }
 
 impl InklingEngine<'_> {
@@ -110,12 +114,13 @@ impl InklingEngine<'_> {
         let n_res = self.stage_moe8(layer, scale)?;
         self.prof.lap(crate::telemetry::Phase::Ffn, t);
         let k = self.route_sel.len();
-        // Read once per dispatch off the pool's own set: the launcher choice is the ARTIFACT's
-        // fact, and a second source of it here could name a container the pool does not hold.
-        let fmt = self
+        // Read once per dispatch off the serving pool's own set: the launcher choice is the
+        // ARTIFACT's fact, and a second source of it here could name a container the pool does
+        // not hold.
+        let (_, fmt) = self
             .pin
-            .routed_fmt()
-            .context("the routed backend has no pool to name a container")?;
+            .pool_for(layer)
+            .with_context(|| format!("no routed pool serves layer {layer}"))?;
         let x_in = MoeX {
             x: pc(&self.sc.xn),
             cfg: self.cfg,
@@ -128,7 +133,12 @@ impl InklingEngine<'_> {
             .acc
             .ptr_mut()
             .cast::<u64>();
-        let d = MoeLaunch { acc, n_res, k };
+        let d = MoeLaunch {
+            acc,
+            n_res,
+            k,
+            layer,
+        };
         if n_res == k {
             return self.moe_resident_only(x_in, d);
         }
@@ -147,13 +157,14 @@ impl InklingEngine<'_> {
     fn moe8_parts<'s>(
         moe8: &'s mut Option<MxFp8MoeScratch>,
         pin: &'s mut InklingPin,
+        layer: usize,
     ) -> Result<(&'s mut MxFp8MoeScratch, &'s mut RoutedPool)> {
         let m = moe8
             .as_mut()
             .context("the .mxfp8 backend has no routed scratch")?;
-        let routed = pin
-            .routed_mut()
-            .context("the .mxfp8 pin holds no routed pool")?;
+        let (routed, _) = pin
+            .pool_for(layer)
+            .with_context(|| format!("no routed pool serves layer {layer}"))?;
         Ok((m, routed))
     }
 
@@ -182,7 +193,7 @@ impl InklingEngine<'_> {
     /// slot. The same drain retires those kernels, so the reuse is ordered by the router's
     /// readback rather than by a `device_sync` of its own.
     fn stage_moe8(&mut self, layer: usize, scale: f32) -> Result<usize> {
-        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin)?;
+        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin, layer)?;
         // The descriptor table names POOL SLOTS, so a stale entry would read a since-evicted
         // expert's bytes at plausible addresses — a wrong answer, not a fault.
         // `stage_launch_order` rewrites every one of the `k` entries below, before publishing.
@@ -217,7 +228,7 @@ impl InklingEngine<'_> {
     /// launch is behind its dependency" true by reading the code.
     fn moe_resident_only(&mut self, x_in: MoeX<'_>, d: MoeLaunch) -> Result<()> {
         let t = std::time::Instant::now();
-        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin)?;
+        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin, d.layer)?;
         for &i in &m.launch_idx[..d.k] {
             routed.wait_on(m.resolved.tickets[i], NULL_STREAM)?;
         }
@@ -258,7 +269,7 @@ impl InklingEngine<'_> {
     /// the RESIDUAL wait on the miss stream after the compute await returned is fetch cost the
     /// resident compute did NOT hide. 0 means fully hidden.
     fn moe_split(&mut self, x_in: MoeX<'_>, d: MoeLaunch) -> Result<()> {
-        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin)?;
+        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin, d.layer)?;
         let (cs, ms) = (m.compute_stream.raw(), m.miss_stream.raw());
         let t = std::time::Instant::now();
         for &i in &m.launch_idx[..d.n_res] {
@@ -336,27 +347,31 @@ impl MxFp8MoeScratch {
         (e_start, e_count): (usize, usize),
         lane: MoeLane,
     ) -> Result<()> {
+        // Each arm hands its launcher to `invoke_range` by name: `kernel_coverage`'s liveness
+        // census counts a launcher passed as a shared helper's first argument as its production
+        // caller, and a launcher picked into a variable first would read as uncalled.
+        let args = (x_in, (e_start, e_count), lane);
+        // SAFETY (every arm): forwarded from this function's contract.
         match x_in.fmt {
             RoutedFmt::MxFp8 => unsafe {
-                self.invoke_range(
-                    launch_moe_expert_range_mxfp8_situ,
-                    (x_in, (e_start, e_count), lane),
-                )
+                self.invoke_range(launch_moe_expert_range_mxfp8_situ, args)
             },
             RoutedFmt::F4 => unsafe {
-                self.invoke_range(
-                    launch_moe_expert_range_f4_situ_f32,
-                    (x_in, (e_start, e_count), lane),
-                )
+                self.invoke_range(launch_moe_expert_range_f4_situ_f32, args)
+            },
+            // The per-expert factors ride the slot's tail, read by the kernel after `down_scale`,
+            // so the descriptor and the call are the shared ones.
+            RoutedFmt::Nvfp4 => unsafe {
+                self.invoke_range(launch_moe_expert_range_nvfp4_situ, args)
             },
             other => bail!(
-                "unexpected Inkling routed format .{}: the pool streams .mxfp8 or .f4",
+                "unexpected Inkling routed format .{}: the pools stream .mxfp8, .f4 or .nvfp4",
                 other.ext()
             ),
         }
     }
 
-    /// Shared 14-argument launch body for both `.mxfp8` and `.f4` SiTU range kernels.
+    /// Shared 14-argument launch body for every container's SiTU range kernel.
     ///
     /// # Safety
     /// Same contract as [`Self::range`].

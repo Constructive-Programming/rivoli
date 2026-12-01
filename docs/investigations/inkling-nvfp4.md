@@ -1,13 +1,13 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN, N0 BUILT + N1 DESIGNED (2026-12-01). Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 (design only): two layer-ranged routed pools, each single-stride, with the factors in the NVFP4 slot's existing padding so the launcher ABI is unchanged. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
+verdict: OPEN, N0 + N1 + N2 BUILT DEVICELESS (2026-12-01; the N2 device suite and N3 owed to a witnessed GPU window). Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 built: `convert_inkling --nvfp4` wrote /var/db/rivoli/inkling-2-mini-nvfp4-art (20 `.nvfp4` layers proven to hash to the vendor's tensors, 4 `.mxfp8` byte-identical); the pin holds one single-stride pool per format, planned by the unchanged PoolPlan; the factors ride the slot's tail and are derived in the kernel. N2 built: an `Nv4` nibble format on the f4 dot (f4 untouched) and `moe_expert_range_nvfp4_situ`, scored at the measured tolerance by a device suite that has not yet run. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
 ---
 
 # Native NVFP4 experts for Inkling 2 Mini
 
-**Status: N0 built, N1 designed (2026-12-01); N1's code, N2 and N3 not started.** A hypothesis to
-test, not a spec to satisfy.
+**Status: N0, N1 and N2 built deviceless (2026-12-01); N2's device suite and N3 owed to a witnessed
+GPU window.** A hypothesis to test, not a spec to satisfy.
 
 ## Why
 
@@ -279,6 +279,101 @@ measures it rather than assuming it.
 factor fit its shape without a cost to the f4 path), scored by N0's oracle; kernel census and
 inventory rows (`kernel_coverage.rs`, `docs/reference/kernel-inventory.md`); the launcher census's
 production-caller row.
+
+#### N1 and N2 as built (2026-12-01; deviceless, the device half owed)
+
+**The four open questions, answered:**
+- **O1.** The pin holds the split, and shared code does not change. The pooled pin opens one
+  `ExpertSet` and one `RoutedPool` per manifest block (`inkling/pin/mxfp8.rs::open_routed_sets`) and
+  plans them with the UNCHANGED `PoolPlan::decide`, called in layer order (`plan_pools`). Pool k's
+  floor charges the resident tier, the scratch, the budgets of pools `0..k`, and the batch reserve
+  of every later pool. A PARTLY pinned pool charges every later pool all the room it had
+  (`rivoli_core::residency::chain_charge`), so no later unit pins while an earlier one streams,
+  whatever the unit sizes. **Corrected 2026-12-01 (review):** the first version charged only each
+  pool's budget. That argument needs later units no smaller than earlier ones, which is false for
+  the `.f4` tail (4,231,168 B slots after 4,481,024 B ones). `chain_charge`'s test pins that case,
+  and shows it red under budget-only charging.
+  Threading a second unit size through `PoolPlan` would have touched every routed arm.
+  - Small and every single-format artifact take a list of one pool, built by the same
+    `RoutedGeom::new` over the same set.
+  - The backend became `ExpertBackend::MxFp8 { pools: Vec<LayerPool> }`, with
+    `InklingPin::pool_for(layer)`. Residency and fetch counters sum across pools.
+  - `--trace` is refused on a multi-pool artifact, because one sink would interleave two arenas.
+- **O2.** This is the owner's call, so it is a converter flag and never a runtime one:
+  `convert_inkling --nvfp4 [--nvfp4-tail mxfp8|f4]`, defaulting to `mxfp8` (verbatim). The `f4`
+  tail reuses the existing `f4_pass` quantizer.
+- **O3.** w13 rows are de-interleaved at conversion. Bytes are unchanged; the kernel reads
+  contiguous rows.
+- **O4.** The 16-byte tail holds the vendor's raw `w13_amax[e]`, `w13_denom`, `w2_amax[e]` and
+  `w2_denom`. The factor is derived IN THE KERNEL (`moe_mxfp8.rs::nvfp4_factors`), with one f32
+  division per wave per row, LOAD:804's own `amax / denom`.
+  - Its time cost beside the 2304-column gate/up and 1152-column down dots is UNMEASURED until
+    the device suite runs.
+  - It needs no descriptor field and no host table rewritten per dispatch.
+  - The bytes stay the vendor's.
+  - The factor multiplies the dot. That is the hoisted association N0's tolerance covers.
+
+**What was built:**
+- **Artifact (`crates/artifact`).**
+  - `quant/nvfp4.rs`: the geometry, plus ONE segment map that both `Nvfp4Layout::pack` (the
+    converter) and `unpack`/`census_mismatches` (the census) walk.
+  - `decode_block` and `decode_expert`: the two sides of the map's anchor.
+  - `RoutedFmt::Nvfp4`, with its own magic `NV4\0`.
+  - In `format/set.rs`: `nvfp4_source`, `has_nvfp4_source`, and `routed_layer_plan` (g2).
+  - `inkling_draws.rs`: N0's two draws, their activation and the shard skip policy, now one
+    definition shared by the oracle gate and the device suite.
+- **Converter.** `convert_inkling --nvfp4` (`convert_inkling/nvfp4_pass.rs`) writes through the
+  shared windowed writer. `inkling/f4.rs::write_layer` is generalised from `write_f4_layer`.
+- **The artifact** is `/var/db/rivoli/inkling-2-mini-nvfp4-art`, built with
+  `--nvfp4 --fp8`. The FP8 trunk matches the served `inkling-2-mini-fp8-f4-art`, so the comparison
+  isolates the expert container.
+  - The conversion took 93 s (`/var/cache/rivoli/scratch/inkling-nvfp4/convert-native.log`).
+  - L00–L19 are `.nvfp4`, 547.0 MiB each: exactly 4096 + 128 × 4,481,024 B.
+  - L20–L23 are `.mxfp8`, verified "0 bytes differ".
+  - The whole artifact is 18 GB.
+- **Kernel.**
+  - A third `NibFormat`, `Nv4`: e2m1 codes, e4m3 scale per 16 (`prelude/dot_nib.rs`). The f4
+    instantiation is untouched.
+  - `moe_gateup_nvfp4_situ` and `moe_down_nvfp4_weighted` on `moe.rs`'s skeleton.
+  - The launcher `launch_moe_expert_range_nvfp4_situ`, with the shared ABI, `ExpertDescF4` and
+    `situ_range` guards.
+  - The production caller is `inkling/moe_mxfp8.rs::range`, now chosen per layer.
+- **Kernel census.** `LAUNCHED_BY`, `ORACLE_VALIDATED` and the inventory row. Measured 82/82/0,
+  with 67 production callers, 15 uncalled and 16 oracle-validated.
+- **`fixed44` now has one home**, `rivoli_oracles::inkling::fixed44`. The K3, f4 and MXFP8 suites'
+  copies were removed; each was the same clamp-then-round.
+
+**Gates and their red proofs, all observed:**
+- **g1, standing fixtures** (`crates/artifact/tests/nvfp4_container.rs`, 6/6 green). Each plant
+  reddens exactly its own tensors:
+
+  | plant | reddens |
+  |---|---|
+  | flipped gate-scale byte | `w13_weight_scale` alone |
+  | gate/up spans swapped | `w13_weight` and `w13_weight_scale` |
+  | two experts' amax tails swapped | both `*_amax` and no weight tensor |
+  | disagreeing denominator | refused by name |
+
+  A parity swap planted CONSISTENTLY in the shared segment map leaves all five hash cells green
+  and reddens only the anchor (`decode_block` == `decode_expert`). That is the hole the anchor
+  exists for (`red-n1-map-parity.log`).
+- **g1, live** (`crates/cli/tests/inkling_nvfp4_census.rs`, 2/2, 90 s). All 20 `.nvfp4` layers
+  hash back to all eight vendor tensors each, the 4 `.mxfp8` layers are byte-identical, and the
+  real layer-0 expert-0 block decodes to the vendor's de-interleaved projections
+  (`census-live.log`).
+- **g2** (`set.rs`'s `the_routed_blocks_must_tile_every_layer`; `header.rs`'s NVFP4 magic test).
+  A gap, an overlap, a short tiling and an empty manifest are each refused. An `.nvfp4` header is
+  refused by every other magic-carrying reader (`.vq3`, `.f4`, `.mxfp8`; `.i4` carries no magic)
+  and refuses theirs.
+- **N0** re-measured on the shared draws: unchanged, worst floor 1.598068e-6.
+- **The device half is OWED.** `crates/engine/tests/kernel_inkling_moe_nvfp4.rs` packs real Mini
+  experts with the converter's own packer and scores the kernel at `NVFP4_EXPERT_REL_TOL`, on both
+  draws and an offset window. Two planted builds of it are prebuilt, built outside the lock and
+  cmp-restored, in `/var/cache/rivoli/target/inkling-nvfp4-plant-{per32,factor}`. Each must redden
+  both draws:
+  - `per32`: `NV4_GROUP_SHIFT = 5`. This is stronger than N0's in-row plant, because the scale row
+    stride moves too.
+  - `factor`: the factors forced to 1.
 
 ### N3 — the engine and the measurement
 

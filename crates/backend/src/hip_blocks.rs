@@ -27,7 +27,7 @@ use crate::launch::{
     rivoli_hc_post, rivoli_hc_pre, rivoli_moe_acc_drain_s, rivoli_moe_acc_drain_to_s,
     rivoli_moe_expert_range, rivoli_moe_expert_range_f4, rivoli_moe_expert_range_f4_situ,
     rivoli_moe_expert_range_f4_situ_f32, rivoli_moe_expert_range_i4,
-    rivoli_moe_expert_range_mxfp8_situ,
+    rivoli_moe_expert_range_mxfp8_situ, rivoli_moe_expert_range_nvfp4_situ,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -322,6 +322,36 @@ launchers! {
     /// `wexpert` is `>= e_start + e_count` f32; `h` is `>= (e_start + e_count) · inter` f32,
     /// **also 16-byte aligned**; `acc` is `expert_in` u64. All outlive `stream`'s completion.
     launch_moe_expert_range_mxfp8_situ => rivoli_moe_expert_range_mxfp8_situ(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_mxfp8_situ" (
+        x: *const f32,
+        expert_in: usize as i32,
+        inter: usize as i32,
+        e_start: usize as i32,
+        e_count: usize as i32,
+        n_desc: usize as i32,
+        descs: *const ExpertDescF4,
+        wexpert: *const f32,
+        b1: f32,
+        b2: f32,
+        h: *mut f32,
+        acc: *mut u64,
+        nrow: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// **Inkling 2 Mini's native NVFP4 routed-expert range** — the vendor's e2m1 codes under one
+    /// e4m3 scale per 16 columns (`inkling_dequant::Nvfp4`), each projection's dot multiplied by
+    /// its per-expert factor `amax / denom`, which the kernel derives from the 16-byte tail each
+    /// `.nvfp4` block carries right after `down`'s scales (`quant::nvfp4`). Everything else is
+    /// [`launch_moe_expert_range_mxfp8_situ`]'s contract: the same 1001–1006 refusals (the
+    /// group-32 width check is stricter than NVFP4's 16 and Mini's widths pass it), the same
+    /// absolute-index `wexpert`/`h`, the same 16-byte alignment of `x` and `h`, `h` f32 between
+    /// the passes, the routing weight on pass 2's output, `nrow == 1`.
+    ///
+    /// # Safety
+    /// [`launch_moe_expert_range_mxfp8_situ`]'s, with each descriptor's spans covering
+    /// `inter × expert_in` NVFP4 codes and their per-16 e4m3 scales, and `down_scale` followed by
+    /// the block's four-f32 tail.
+    launch_moe_expert_range_nvfp4_situ => rivoli_moe_expert_range_nvfp4_situ(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_nvfp4_situ" (
         x: *const f32,
         expert_in: usize as i32,
         inter: usize as i32,

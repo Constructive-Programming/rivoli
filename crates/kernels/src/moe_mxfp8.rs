@@ -27,8 +27,9 @@
 //!   builds a table, neither requests dynamic LDS, and there is no block-wide setup step for
 //!   an early return to strand: `gate_up`'s row guard may return a thread at any point.
 
-use crate::moe::{down, gate_up, routed};
+use crate::moe::{down, gate_up, nib_row, routed};
 use crate::prelude::dot_mxfp8::{MXFP8_GROUP, MxFp8Row, dot_mxfp8_pair_wave, dot_mxfp8_wave};
+use crate::prelude::dot_nib::{NIBBLE_BATCHED_UNROLL, NV4_GROUP_SHIFT, Nv4, dot_nib_wave_r};
 use crate::prelude::situ_glu;
 use rivoli_abi::ExpertDescF4;
 use rivoli_abi::kernarg::{MoeF4Situ, MoeRange};
@@ -108,4 +109,73 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32(a: MoeF4Situ) {
 pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32(a: MoeF4Situ) {
     let routed = routed(a.range.wexpert);
     crate::moe_f4::down_f4(&a.range, |k, dv| routed(k, dv));
+}
+
+/// One NVFP4 expert's factors `(w13_amax / w13_denom, w2_amax / w2_denom)`, read from the 16-byte
+/// tail the `.nvfp4` block carries right after `down`'s scales (`quant::nvfp4`).
+///
+/// Derived HERE, per wave and row, rather than at load: one division beside a 2304-column (gate/up)
+/// or 1152-column (down) dot, with no descriptor field and no host table rewritten per dispatch,
+/// and the bytes it reads stay the vendor's (O4 of `docs/investigations/inkling-nvfp4.md`). Its
+/// time cost is UNMEASURED until the device suite runs. The division is the
+/// reference's own f32 `amax / denom` (LOAD:804); the factor then multiplies the DOT, a
+/// re-association the N0 tolerance was measured to cover (its "hoisted" arms).
+#[inline(always)]
+unsafe fn nvfp4_factors(d: &ExpertDescF4, (hidden, inter): (i32, i32)) -> (f32, f32) {
+    let tail = d
+        .down_scale
+        .add(hidden as usize * (inter as usize >> NV4_GROUP_SHIFT))
+        .cast::<f32>();
+    let word = |k: usize| tail.add(k).read_unaligned();
+    (word(0) / word(1), word(2) / word(3))
+}
+
+/// Pass 1 at NVFP4: the e4m3-per-16 nibble dots, the w13 factor on each, then `situ_glu` in f32.
+#[inline(always)]
+unsafe fn gateup_nvfp4(r: &MoeRange<ExpertDescF4>, (b1, b2): (f32, f32)) {
+    let dims = (r.span.hidden, r.span.inter);
+    let nib = |w, s, j, x, lane| {
+        let [v] = dot_nib_wave_r::<1, NIBBLE_BATCHED_UNROLL, Nv4>(
+            x,
+            nib_row::<Nv4>(w, s, (j, dims.0)),
+            lane,
+        );
+        v
+    };
+    gate_up(
+        r,
+        |d: &ExpertDescF4, j, x, lane| {
+            let (f13, _) = nvfp4_factors(d, dims);
+            let g = nib(d.gate_packed, d.gate_scale, j, x, lane);
+            ([f13 * g], [f13 * nib(d.up_packed, d.up_scale, j, x, lane)])
+        },
+        |_, g, u| situ_glu(g, u, b1, b2),
+    );
+}
+
+/// Pass 2 at NVFP4: the down dot times the w2 factor, then the routing weight, `w == 0` skipped.
+#[inline(always)]
+unsafe fn down_nvfp4(r: &MoeRange<ExpertDescF4>) {
+    let dims = (r.span.hidden, r.span.inter);
+    down(
+        r,
+        |d: &ExpertDescF4, o, h, lane| {
+            let row = nib_row::<Nv4>(d.down_packed, d.down_scale, (o, dims.1));
+            let [v] = dot_nib_wave_r::<1, NIBBLE_BATCHED_UNROLL, Nv4>(h, row, lane);
+            [nvfp4_factors(d, dims).1 * v]
+        },
+        routed(r.wexpert),
+    );
+}
+
+/// Inkling 2 Mini's native NVFP4 pass 1: `situ_glu(f13·g, f13·u)` in f32, every row of the range.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_nvfp4_situ(a: MoeF4Situ) {
+    gateup_nvfp4(&a.range, (a.b1, a.b2));
+}
+
+/// Inkling 2 Mini's native NVFP4 pass 2: `fixed(f2·dv · w)`, skipped where `w == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_nvfp4_weighted(a: MoeF4Situ) {
+    down_nvfp4(&a.range);
 }

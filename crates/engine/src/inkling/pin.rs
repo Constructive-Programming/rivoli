@@ -174,18 +174,24 @@ pub enum ExpertBackend {
         /// Expert-slot hits and fills, at this backend's granularity (one expert).
         fetched: Fetched,
     },
-    /// The pool-backed backend: the routed set's slots behind [`RoutedPool`]. Named for the
-    /// container it was introduced with, but the pool is format-agnostic — `.mxfp8` and `.f4`
-    /// both land here, and which one is [`InklingPin::routed_fmt`]'s answer. The pool's own
-    /// counters are the authority for [`InklingPin::fetched`] — a second tally here could
-    /// disagree with it.
-    MxFp8 {
-        /// Keeps the read table's fds open for the pool's lifetime, and names the container.
-        set: ExpertSet,
-        routed: Box<RoutedPool>,
-        pinned_experts: usize,
-        total_experts: usize,
-    },
+    /// The pool-backed backend: the routed sets' slots behind [`RoutedPool`]s, one per routed
+    /// format block in layer order. Named for the container it was introduced with, but the pools
+    /// are format-agnostic — `.mxfp8`, `.f4` and `.nvfp4` all land here, and which one serves a
+    /// layer is [`InklingPin::pool_for`]'s answer. A single-format artifact holds ONE pool. The
+    /// pools' own counters are the authority for [`InklingPin::fetched`] — a second tally here
+    /// could disagree with them.
+    MxFp8 { pools: Vec<LayerPool> },
+}
+
+/// One routed pool and the layers it serves.
+pub struct LayerPool {
+    /// The stored layers whose experts live in this pool.
+    pub layers: std::ops::Range<usize>,
+    /// Keeps the read table's fds open for the pool's lifetime, and names the container.
+    pub set: ExpertSet,
+    pub routed: Box<RoutedPool>,
+    pub pinned: usize,
+    pub total: usize,
 }
 
 /// What [`InklingPin::assemble`] needs to place the resident set — bundled because it is five
@@ -313,7 +319,7 @@ impl InklingPin {
     /// Whether this pin streamed its experts through [`RoutedPool`] — Small's backend.
     ///
     /// **It answers "pool-backed", not "e4m3":** an `.f4` artifact takes the same pool, streams
-    /// and descriptor table, and [`Self::routed_fmt`] is what tells the two containers apart. The
+    /// and descriptor table, and [`Self::pool_for`] is what tells the two containers apart. The
     /// name is the one its caller (`decode.rs`'s `moe`) has used since the pool was the `.mxfp8`
     /// arm alone; renaming it would have moved a token in a file this change does not own.
     ///
@@ -324,22 +330,22 @@ impl InklingPin {
         matches!(self.backend, ExpertBackend::MxFp8 { .. })
     }
 
-    /// The routed pool, on Small's backend only. `None` on Mini, whose experts are placed
-    /// slabs rather than pool slots.
-    pub fn routed_mut(&mut self) -> Option<&mut RoutedPool> {
+    /// The routed pools, empty on the bf16 backend (whose experts are placed slabs).
+    pub fn pools_mut(&mut self) -> &mut [LayerPool] {
         match &mut self.backend {
-            ExpertBackend::MxFp8 { routed, .. } => Some(routed),
-            ExpertBackend::Bf16 { .. } => None,
+            ExpertBackend::MxFp8 { pools } => pools,
+            ExpertBackend::Bf16 { .. } => &mut [],
         }
     }
 
-    /// Which container the pool streams — `.mxfp8` or `.f4` — read off the set the pool was built
-    /// from, so the MoE dispatch's launcher choice and the artifact cannot disagree.
-    pub fn routed_fmt(&self) -> Option<RoutedFmt> {
-        match &self.backend {
-            ExpertBackend::MxFp8 { set, .. } => Some(set.fmt()),
-            ExpertBackend::Bf16 { .. } => None,
-        }
+    /// The pool that serves stored `layer`, and the container it streams — read off the set the
+    /// pool was built from, so the MoE dispatch's launcher choice and the artifact cannot
+    /// disagree. `None` on the bf16 backend, or for a layer no pool covers.
+    pub fn pool_for(&mut self, layer: usize) -> Option<(&mut RoutedPool, RoutedFmt)> {
+        self.pools_mut()
+            .iter_mut()
+            .find(|p| p.layers.contains(&layer))
+            .map(|p| (&mut *p.routed, p.set.fmt()))
     }
 
     /// How many units the budget pinned, and how many stream — in THIS backend's granularity:
@@ -349,11 +355,12 @@ impl InklingPin {
             ExpertBackend::Bf16 { pinned_layers, .. } => {
                 (*pinned_layers, self.layers.len() - *pinned_layers)
             }
-            ExpertBackend::MxFp8 {
-                pinned_experts,
-                total_experts,
-                ..
-            } => (*pinned_experts, *total_experts - *pinned_experts),
+            ExpertBackend::MxFp8 { pools } => {
+                let (p, t) = pools
+                    .iter()
+                    .fold((0, 0), |(p, t), l| (p + l.pinned, t + l.total));
+                (p, t - p)
+            }
         }
     }
 
@@ -363,9 +370,9 @@ impl InklingPin {
     pub fn fetched(&self) -> Fetched {
         match &self.backend {
             ExpertBackend::Bf16 { fetched, .. } => *fetched,
-            ExpertBackend::MxFp8 { routed, .. } => Fetched {
-                hits: routed.hits(),
-                misses: routed.misses(),
+            ExpertBackend::MxFp8 { pools } => Fetched {
+                hits: pools.iter().map(|p| p.routed.hits()).sum(),
+                misses: pools.iter().map(|p| p.routed.misses()).sum(),
             },
         }
     }

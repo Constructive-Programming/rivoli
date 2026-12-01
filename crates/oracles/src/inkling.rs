@@ -278,6 +278,25 @@ pub struct Expert<'a> {
     pub weight: f32,
 }
 
+impl<'a> Expert<'a> {
+    /// An expert whose planes already carry their factors, as the S2-gated decode emits them.
+    pub fn folded(gate_up: &'a [f32], down: &'a [f32], weight: f32) -> Self {
+        Self {
+            gate_up,
+            down,
+            factors: (1.0, 1.0),
+            weight,
+        }
+    }
+}
+
+/// The fixed-point accumulator back in value units (`× 2^-44`).
+pub fn unfix44(acc: &[i64]) -> Vec<f64> {
+    acc.iter()
+        .map(|&v| v as f64 / (1u64 << 44) as f64)
+        .collect()
+}
+
 /// The arithmetic one [`expert_range_fixed44`] run uses. [`EXACT`] is the reference; the fp32
 /// arms are what a kernel can do, and their distance from [`EXACT`] is the floor its tolerance is
 /// measured from (`crates/oracles/tests/inkling_nvfp4_expert.rs`).

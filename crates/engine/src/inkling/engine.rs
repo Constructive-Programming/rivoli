@@ -419,6 +419,11 @@ impl<'a> InklingEngine<'a> {
         /// sniffing `manifest.json` (`has_f4_source`/`has_mxfp8_source`), exactly as it picks
         /// between them and [`Self::open`].
         open_f4 => build_f4,
+        /// Open Inkling 2 Mini's native artifact — the vendor's NVFP4 experts verbatim for the
+        /// layers that ship them and `.mxfp8` or `.f4` for the rest, one pool per container
+        /// ([`InklingPin::build_nvfp4`]). `seam.rs` asks `has_nvfp4_source` before the other two
+        /// sniffs, because this artifact carries one of their blocks as well.
+        open_nvfp4 => build_nvfp4,
     }
 
     /// Shared door-first open: validate the scratch ceiling BEFORE placing a byte, then build the
@@ -485,10 +490,10 @@ impl<'a> InklingEngine<'a> {
     /// is tens of minutes of sole-tenant GPU time (`RoutedPool::flush_trace` carries the
     /// argument, and GLM/K3/V4 all call it the same way).
     pub(super) fn flush_trace(&mut self) -> Result<()> {
-        match self.pin.routed_mut() {
-            Some(routed) => routed.flush_trace(),
-            None => Ok(()),
-        }
+        self.pin
+            .pools_mut()
+            .iter_mut()
+            .try_for_each(|p| p.routed.flush_trace())
     }
 
     /// Zero every per-request state (short-convolution windows and MXFP8 accumulator rows) before

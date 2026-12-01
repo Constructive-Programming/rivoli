@@ -30,13 +30,14 @@
 
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_artifact::inkling_dequant::{Nvfp4, deinterleave_rows};
+use rivoli_artifact::inkling_draws::{Loaded, load_mini_draws};
 use rivoli_artifact::quant::read_f32;
 use rivoli_core::num::e4m3_to_f32;
 use rivoli_oracles::inkling::{
     Arith, EXACT, Expert, NVFP4_EXPERT_REL_TOL, expert_range_fixed44, fixed44, softcap_swiglu,
+    unfix44,
 };
 
-const SHARD: &str = "/swarm/storage/ai/rivoli/inkling-2-mini-src/model-00001-of-00001.safetensors";
 /// Mini's `hidden_size` and `moe_intermediate_size` (`mini/config.json`).
 const H: usize = 2304;
 const I: usize = 1152;
@@ -169,40 +170,11 @@ fn hoisted(raw: &Raw) -> Planes {
     pl
 }
 
-/// One weight draw: real experts from one layer, their routing weights, and an activation.
-struct Draw {
-    label: &'static str,
-    experts: Vec<Raw>,
-    weights: Vec<f32>,
-    x: Vec<f32>,
-}
+/// One weight draw (`MINI_NVFP4_DRAWS`) with its experts' raw projections.
+type Draw = Loaded<Raw>;
 
-/// A deterministic uniform `[-1, 1)` activation (the post-RMSNorm `xn` the experts read is O(1)).
-fn activation(seed: u64) -> Vec<f32> {
-    let mut s = seed;
-    (0..H)
-        .map(|_| {
-            s = s
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-        })
-        .collect()
-}
-
-fn draws(src: &Safetensors) -> Vec<Draw> {
-    let draw = |label, layer, ids: [usize; 2], weights: [f32; 2], seed| Draw {
-        label,
-        experts: ids.iter().map(|&e| Raw::read(src, layer, e)).collect(),
-        weights: weights.to_vec(),
-        x: activation(seed),
-    };
-    vec![
-        // The pair the S2 first-party golden pins byte for byte.
-        draw("L00 e0+e1", 0, [0, 1], [0.625, 0.375], 0x1A),
-        // The last NVFP4 layer, two experts nothing else reads.
-        draw("L19 e77+e126", 19, [77, 126], [0.7, 0.3], 0x2B),
-    ]
+fn draws() -> Vec<Draw> {
+    load_mini_draws(H, Raw::read).unwrap()
 }
 
 /// The expert range over `pls`, projected out of the fixed point.
@@ -217,10 +189,7 @@ fn run(d: &Draw, pls: &[Planes], a: Arith) -> Vec<f64> {
             weight,
         })
         .collect();
-    expert_range_fixed44(&experts, &d.x, CAPS, a)
-        .into_iter()
-        .map(|v| v as f64 / (1u64 << 44) as f64)
-        .collect()
+    unfix44(&expert_range_fixed44(&experts, &d.x, CAPS, a))
 }
 
 /// `max|got − want| / max|want|`: `common::assert_rel`'s metric in the engine suites, so the
@@ -232,18 +201,6 @@ fn rel(want: &[f64], got: &[f64]) -> f64 {
         .map(|(w, g)| (w - g).abs())
         .fold(0.0, f64::max);
     err / want.iter().map(|w| w.abs()).fold(0.0, f64::max)
-}
-
-fn shard() -> Option<Safetensors> {
-    if std::fs::metadata(SHARD).is_err() {
-        assert!(
-            std::env::var_os("RIVOLI_INKLING_REQUIRED").is_none(),
-            "Inkling NVFP4 expert gate REQUIRED but did not run: {SHARD} absent"
-        );
-        eprintln!("skip NVFP4 expert gate: {SHARD} absent (set RIVOLI_INKLING_REQUIRED=1)");
-        return None;
-    }
-    Some(Safetensors::open_file(SHARD).unwrap())
 }
 
 // ── 1. the tolerance, measured ────────────────────────────────────────────────────────────
@@ -284,8 +241,7 @@ const FP32_ARMS: [(&str, Arith); 3] = [
 /// The fp32 floor of the expert range on both real draws, every fp32 arm a kernel might take.
 #[test]
 fn the_fp32_floor_of_a_real_nvfp4_expert_range() {
-    let Some(src) = shard() else { return };
-    let worst = draws(&src).iter().map(draw_floor).fold(0f64, f64::max);
+    let worst = draws().iter().map(draw_floor).fold(0f64, f64::max);
     eprintln!("worst fp32 floor over both draws: {worst:.6e} (tolerance {NVFP4_EXPERT_REL_TOL:e})");
     assert!(
         worst <= NVFP4_EXPERT_REL_TOL && NVFP4_EXPERT_REL_TOL <= worst * 1.01,
@@ -441,8 +397,7 @@ fn acting(p: &Proj, plant: Plant, acts: Acts, label: &str) -> usize {
 /// non-empty, so the bytes are adversarial for the plant and the plant is not a blanket change.
 #[test]
 fn each_plant_moves_exactly_the_values_its_defect_acts_on() {
-    let Some(src) = shard() else { return };
-    for d in draws(&src) {
+    for d in draws() {
         for (name, plant, acts) in PLANTS {
             let label = format!("{} {name}", d.label);
             let projs = d.experts.iter().flat_map(|r| [&r.w13, &r.w2]);
@@ -470,8 +425,7 @@ fn each_plant_moves_exactly_the_values_its_defect_acts_on() {
 /// **Every plant separates at the expert range's output** by more than [`NVFP4_EXPERT_REL_TOL`].
 #[test]
 fn each_plant_separates_the_expert_range_beyond_the_floor() {
-    let Some(src) = shard() else { return };
-    for d in draws(&src) {
+    for d in draws() {
         let ship: Vec<Planes> = d.experts.iter().map(|r| planes(r, Proj::decode)).collect();
         let want = run(&d, &ship, EXACT);
         for (name, plant, _) in PLANTS {

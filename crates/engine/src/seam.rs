@@ -735,14 +735,15 @@ fn open_inkling<'a>(
     n_ctx: usize,
 ) -> Result<crate::inkling::engine::InklingEngine<'a>> {
     use crate::inkling::engine::InklingEngine;
-    use rivoli_artifact::format::{has_f4_source, has_mxfp8_source};
+    use rivoli_artifact::format::{has_f4_source, has_mxfp8_source, has_nvfp4_source};
 
     let (capacity, knobs) = budget;
-    // `.f4` is asked FIRST and the two are mutually exclusive by construction: no converter
-    // writes both provenance keys, and a directory carrying both would be an artifact two runs
-    // half-built — refused by `ExpertSet::open_routed`'s own dims check rather than guessed at
-    // here, because `.f4` is the smaller container and the one a re-quantization produces.
-    if has_f4_source(dir) {
+    // `.nvfp4` FIRST: Mini's native artifact also carries the `.mxfp8` or `.f4` block for its
+    // last layers. Every routed open reads the manifest's blocks through `routed_layer_plan`,
+    // which refuses a gap or an overlap — so a directory two runs half-built is refused there.
+    if has_nvfp4_source(dir) {
+        InklingEngine::open_nvfp4(dir, text, pin_cfg(capacity, knobs), n_ctx)
+    } else if has_f4_source(dir) {
         InklingEngine::open_f4(dir, text, pin_cfg(capacity, knobs), n_ctx)
     } else if has_mxfp8_source(dir) {
         InklingEngine::open_mxfp8(dir, text, pin_cfg(capacity, knobs), n_ctx)

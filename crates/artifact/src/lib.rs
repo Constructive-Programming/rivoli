@@ -30,6 +30,7 @@ pub mod inkling_config;
 /// rename fix the other does not.
 pub mod inkling_convert;
 pub mod inkling_dequant;
+pub mod inkling_draws;
 /// Inkling 2's chat framing — a hand-port of the checkpoint's `chat_template.jinja`. A sibling
 /// of [`glimmer_encoding`] and [`qwen_encoding`] for their reason: it builds a **string** that
 /// is tokenized afterwards, and unlike GLM's ID-list encoder it returns a `Result` because the

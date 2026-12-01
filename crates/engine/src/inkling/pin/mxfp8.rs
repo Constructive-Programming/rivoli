@@ -15,7 +15,9 @@
 use super::*;
 use crate::resident::{Batch, PinCfg, PoolPlan, stream_units};
 use crate::routed::RoutedGeom;
-use rivoli_artifact::format::{RoutedFmt, SetDims, f4_layer_range, mxfp8_layer_range};
+use rivoli_artifact::format::{RoutedFmt, SetDims, routed_layer_plan};
+use rivoli_core::residency::{Unit, chain_charge};
+use std::ops::Range;
 
 /// The two containers' pins, emitted from one body.
 ///
@@ -61,6 +63,12 @@ impl InklingPin {
         /// pins MORE experts in the same budget (half the bytes each) and the placement executes
         /// verbatim, exactly as it does for `.mxfp8` (P6, INV-8).
         build_f4 => F4,
+        /// Open Inkling 2 Mini's native artifact: the vendor's NVFP4 experts verbatim for the
+        /// layers that ship them (`.nvfp4`), and `.mxfp8` or `.f4` for the rest, as the
+        /// manifest's blocks say. One pool per block, each single-format and single-stride, so
+        /// every pool's slot arithmetic is the one-format arithmetic it always was
+        /// (`docs/investigations/inkling-nvfp4.md`, N1).
+        build_nvfp4 => Nvfp4,
     }
 
     /// Open an Inkling 2 member whose experts are `fmt`'s container — the one body both public
@@ -73,11 +81,13 @@ impl InklingPin {
     /// separately: charging both to `PoolPlan`'s `tier_cap` is what leaves the pool a budget
     /// that cannot OOM the buffers the loop needs (P6, P4's memory knob).
     ///
-    /// **The set must cover every layer.** Decode runs layers `0..num_hidden_layers` and a
-    /// missing expert file would otherwise surface as a read past the pool's table; the
-    /// artifact's own range is checked against the config here, at load — and the range is read
-    /// from the format's OWN provenance block (`mxfp8_source` / `f4_source`), never inferred
-    /// from the layer count, because a partial artifact is normal.
+    /// **The sets must cover every layer.** Decode runs layers `0..num_hidden_layers` and a
+    /// missing expert file would otherwise surface as a read past a pool's table; the artifact's
+    /// `<fmt>_source` blocks are held to tiling the layers exactly ([`routed_layer_plan`]), at
+    /// load, and `fmt` must be the container of the FIRST block — what the caller sniffed.
+    ///
+    /// **One pool per block, planned in layer order** ([`plan_pools`]): a single-format artifact
+    /// is a list of one, which is exactly the pool it had before per-layer formats existed.
     pub fn build_pooled(
         dir: &str,
         text: &InklingTextConfig,
@@ -96,14 +106,25 @@ impl InklingPin {
         let flags = layer_flags(text);
         let fp8_block = sniff(dir, &st)?;
         let (globals, dense) = measure_resident(&st, text, &flags)?;
-        let set = open_routed_set(dir, text, fmt)?;
-        let geom = RoutedGeom::new(&set)?;
+        let sets = open_routed_sets(dir, text, fmt)?;
+        // `--trace` writes one pool's keys to one sink; two pools would interleave two arenas'
+        // records into a file the replay simulator reads as one.
+        ensure!(
+            sets.len() == 1 || pin.trace_path.is_none(),
+            "--trace records one routed pool; this artifact streams {} (one per format)",
+            sets.len()
+        );
+        let geoms = sets
+            .iter()
+            .map(|(_, set)| RoutedGeom::new(set))
+            .collect::<Result<Vec<_>>>()?;
         let scratch = ScratchSizes::of(text, n_ctx).total();
         let resident = globals + dense + PIN_SLACK;
-        let unit = set.expert_slot();
-        let units = stream_units(text.num_hidden_layers * text.n_routed_experts, unit);
-        let (pinned_experts, total_experts, pool) =
-            plan_routed_pool((label, fmt), (resident, scratch), (text, &units), pin)?;
+        let units: Vec<Vec<Unit>> = sets
+            .iter()
+            .map(|(r, set)| stream_units(r.len() * text.n_routed_experts, set.expert_slot()))
+            .collect();
+        let plans = plan_pools((label, &sets), (resident, scratch), (text, &units), pin)?;
         let parts = Parts {
             fp8_block,
             tier_bytes: resident,
@@ -112,42 +133,87 @@ impl InklingPin {
             text,
         };
         Self::assemble(parts, move |_, _| {
-            let mut routed = RoutedPool::new(pool, geom)?;
-            if pinned_experts == total_experts {
-                routed.preload_all()?;
-            }
-            Ok(ExpertBackend::MxFp8 {
-                set,
-                routed: Box::new(routed),
-                pinned_experts,
-                total_experts,
-            })
+            let pools = sets
+                .into_iter()
+                .zip(geoms.into_iter().zip(plans))
+                .map(|((layers, set), (geom, (pinned, total, cfg)))| {
+                    let mut routed = RoutedPool::new(cfg, geom)?;
+                    if pinned == total {
+                        routed.preload_all()?;
+                    }
+                    Ok(LayerPool {
+                        layers,
+                        set,
+                        routed: Box::new(routed),
+                        pinned,
+                        total,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ExpertBackend::MxFp8 { pools })
         })
     }
 }
 
-fn open_routed_set(dir: &str, text: &InklingTextConfig, fmt: RoutedFmt) -> Result<ExpertSet> {
-    let layers = match fmt {
-        RoutedFmt::MxFp8 => mxfp8_layer_range(dir, text.num_hidden_layers)?,
-        RoutedFmt::F4 => f4_layer_range(dir, text.num_hidden_layers)?,
-        other => bail!(
-            "Inkling's routed experts are .mxfp8 or .f4, not .{}",
-            other.ext()
-        ),
-    };
+/// Every routed set the artifact holds, in layer order, each opened over its own block's layers
+/// — refused unless the blocks tile `0..num_hidden_layers` ([`routed_layer_plan`]) and the first
+/// block is `fmt`'s container.
+fn open_routed_sets(
+    dir: &str,
+    text: &InklingTextConfig,
+    fmt: RoutedFmt,
+) -> Result<Vec<(Range<usize>, ExpertSet)>> {
+    let plan = routed_layer_plan(dir, text.num_hidden_layers)?;
     ensure!(
-        layers == (0..text.num_hidden_layers),
-        "the .{} set spans layers {layers:?}, not every one of the {} this config decodes",
-        fmt.ext(),
-        text.num_hidden_layers
+        plan.first().map(|(f, _)| *f) == Some(fmt),
+        "opened as .{} but the artifact's routed blocks are {plan:?}",
+        fmt.ext()
     );
-    let dims = SetDims::new(
-        layers,
-        text.n_routed_experts,
-        text.hidden_size,
-        text.intermediate_size,
-    );
-    ExpertSet::open_routed(dir, fmt, dims)
+    plan.into_iter()
+        .map(|(f, layers)| {
+            let dims = SetDims::new(
+                layers.clone(),
+                text.n_routed_experts,
+                text.hidden_size,
+                text.intermediate_size,
+            );
+            Ok((layers, ExpertSet::open_routed(dir, f, dims)?))
+        })
+        .collect()
+}
+
+/// Each pool's placement, in layer order, by the unchanged [`PoolPlan::decide`] — the choice
+/// that answers the plan's O1 without threading a second unit size through shared code.
+///
+/// Pool `k`'s floor charges the resident tier, the scratch, what pools `0..k` were charged, and the
+/// batch reserve of every pool after `k`. A fully pinned pool charges its budget; a partly pinned
+/// one charges ALL the room it had ([`chain_charge`]), so a later pool pins nothing until every
+/// earlier unit is pinned — the LAYER-MAJOR PREFIX a single pool would pin, for any unit sizes
+/// (the `.f4` tail's units are SMALLER than `.nvfp4`'s). P6 is unchanged in form — the pin is
+/// still a function of free memory.
+fn plan_pools<'a>(
+    (label, sets): (&'static str, &[(Range<usize>, ExpertSet)]),
+    (resident, scratch): (usize, usize),
+    (text, units): (&InklingTextConfig, &'a [Vec<Unit>]),
+    pin: PinCfg<'a>,
+) -> Result<Vec<(usize, usize, crate::routed::PoolCfg<'a>)>> {
+    let reserve = |set: &ExpertSet| text.num_experts_per_tok * set.expert_slot();
+    let mut earlier = 0;
+    let mut plans = Vec::with_capacity(sets.len());
+    for (k, (_, set)) in sets.iter().enumerate() {
+        let later: usize = sets[k + 1..].iter().map(|(_, s)| reserve(s)).sum();
+        let charged = resident + earlier + later;
+        let (pinned, total, cfg) = plan_routed_pool(
+            (label, set.fmt()),
+            (charged, scratch),
+            (text, &units[k]),
+            pin,
+        )?;
+        let room = pin.capacity.saturating_sub(charged + scratch);
+        earlier += chain_charge((pinned, total), cfg.budget, room);
+        plans.push((pinned, total, cfg));
+    }
+    Ok(plans)
 }
 
 fn plan_routed_pool<'a>(

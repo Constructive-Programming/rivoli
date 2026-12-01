@@ -183,3 +183,15 @@ pub fn i4_launch_drain(descs: &[ExpertDesc], x: &[f32], w: &[f32], d: Dims) -> V
     rivoli_backend::hip::device_sync().expect("sync");
     f32v(&obuf.copy_out().expect("out"))
 }
+
+/// A device accumulator's bytes as `i64` words — the units the fixed point is compared in. Here
+/// since 2026-12-01, when the NVFP4 suite became its third reader. A `for` rather than the
+/// `chunks_exact(8).map(..).collect()` chain so the readback is not a copy of the K3 suite's
+/// inline tail (`jscpd`, 2026-11-25).
+pub fn words(raw: &[u8]) -> Vec<i64> {
+    let mut out = Vec::with_capacity(raw.len() / 8);
+    for word in raw.chunks_exact(8) {
+        out.push(i64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
+    }
+    out
+}

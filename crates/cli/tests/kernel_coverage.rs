@@ -572,6 +572,9 @@ const ORACLE_VALIDATED: &[(&str, &str)] = &[
         "moe_expert_range_f4_situ_f32",
         "kernel_inkling_moe_f4_f32.rs",
     ),
+    // Inkling 2 Mini's native NVFP4 pair, scored at `NVFP4_EXPERT_REL_TOL` against N0's oracle on
+    // real Mini expert bytes (`docs/investigations/inkling-nvfp4.md`).
+    ("moe_expert_range_nvfp4_situ", "kernel_inkling_moe_nvfp4.rs"),
     // The decode projections' bf16 GEMV: NEW in the rewrite, so there is no C twin to score
     // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
     // `gemm_bf16` could not simply be widened instead).
