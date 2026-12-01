@@ -108,6 +108,11 @@ impl Nvfp4Layout {
         [w13, s13, 4, 4, w2, s2, 4, 4]
     }
 
+    /// Whether tensor `t` is an e4m3 block-scale tensor, by its dtype in the table.
+    pub fn is_scale(t: usize) -> bool {
+        NVFP4_DTYPES[t] == Dtype::F8E4M3
+    }
+
     /// Whether tensor `t` is shared by every expert (the denominators) rather than sliced per
     /// expert.
     pub fn shared(t: usize) -> bool {
@@ -165,7 +170,12 @@ impl Nvfp4Layout {
                 vendor[s.t].len(),
                 src + s.len
             );
-            slot[s.slot..s.slot + s.len].copy_from_slice(&vendor[s.t][src..src + s.len]);
+            let bytes = &vendor[s.t][src..src + s.len];
+            if Self::is_scale(s.t) {
+                check_e4m3_scales(bytes)
+                    .with_context(|| format!("{} expert {e}", NVFP4_TENSORS[s.t]))?;
+            }
+            slot[s.slot..s.slot + s.len].copy_from_slice(bytes);
         }
         Ok(())
     }
@@ -344,6 +354,24 @@ fn decode_plane(
         cols_packed: cols / 2,
     }
     .dequant()
+}
+
+/// Refuse an e4m3 scale code outside what the NVFP4 kernel's scale decode is scored on: the two NaN
+/// codes (`0x7F`, `0xFF`), which the shared branch-free `e4m3_byte` reads as ±480, and the nonzero
+/// subnormals (exponent field 0). Those decode exactly on gfx1151, but no NVFP4 suite has scored
+/// one, because Mini ships none: 0 of either in 1,274,019,840 scale bytes
+/// (`docs/investigations/inkling-nvfp4.md` window 15). Zero is allowed. A refusal here is a new
+/// checkpoint reaching an unscored or divergent path.
+pub fn check_e4m3_scales(scales: &[u8]) -> Result<()> {
+    let bad = |b: u8| b & 0x7F == 0x7F || (b & 0x78 == 0 && b & 0x07 != 0);
+    if let Some(at) = scales.iter().position(|&b| bad(b)) {
+        anyhow::bail!(
+            "e4m3 scale byte {at} of this expert's slice is {:#04x}: a NaN or subnormal code, \
+             outside what the NVFP4 kernel's scale decode is scored on",
+            scales[at]
+        );
+    }
+    Ok(())
 }
 
 /// The dtype of each vendor tensor, [`NVFP4_TENSORS`] order: e2m1 codes as U8, e4m3 scales, f32.

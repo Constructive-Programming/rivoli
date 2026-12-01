@@ -162,3 +162,31 @@ fn the_blocks_spans_decode_to_the_deinterleaved_vendor_projections() {
         );
     }
 }
+
+/// **A scale code outside what the kernel's decode is scored on is refused at pack**, naming the
+/// tensor, in BOTH scale tensors (gate/up's and down's): the NaN codes (`0x7F`, `0xFF`) and the
+/// subnormals (`0x01`, `0x87`). Zero (`0x00`, `0x80`) is exact and packs; so does every drawn normal
+/// code above.
+#[test]
+fn a_nan_or_subnormal_scale_code_is_refused_at_pack() {
+    let codes = [
+        (0x7Fu8, true),
+        (0xFF, true),
+        (0x01, true),
+        (0x87, true),
+        (0x00, false),
+        (0x80, false),
+    ];
+    for (t, name) in [(1, "w13_weight_scale"), (5, "w2_weight_scale")] {
+        for (code, refused) in codes {
+            let mut v = vendor();
+            v[t][3] = code;
+            let mut slot = vec![0u8; nvfp4_expert_bytes(L.hidden, L.inter)];
+            let r = L.pack(0, &views(&v), &mut slot);
+            assert_eq!(r.is_err(), refused, "{name} code {code:#04x}");
+            if let Err(e) = r {
+                assert!(format!("{e:#}").contains(name), "{e:#}");
+            }
+        }
+    }
+}

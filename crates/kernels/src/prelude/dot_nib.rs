@@ -27,7 +27,7 @@
 
 use core::intrinsics::fmuladd;
 
-use super::formats::{e2m1f, e4m3f};
+use super::formats::{e2m1f, e4m3_byte};
 use super::reduce::{WAVE, wave_sum};
 use super::rowview::{F32x4, RowsView, aligned_base, for_strided, quad};
 
@@ -93,8 +93,15 @@ impl NibFormat for Nv4 {
     }
     /// The block scale is an e4m3 VALUE (`0x38` is 1.0), not an exponent: reading it as `F4`'s
     /// e8m0 is the defect N0's matrix plants, wrong on every non-zero code.
+    ///
+    /// **Decoded branch-free** by the shared [`e4m3_byte`]: exact for every finite code, NaN
+    /// codes read as ±480 (the converter refuses them, `quant::nvfp4::check_e4m3_scales`; Mini
+    /// ships 0 of either NaN or subnormal codes in 1,274,019,840 scale bytes). MEASURED, window 15
+    /// (`docs/investigations/inkling-nvfp4.md`): the `e4m3f` it replaced cost the down kernel 27
+    /// VGPRs (128 → 101) and the range's median launch 279.8 → 202.9 µs (f4 in the same build:
+    /// 198.9), with the suite's max errors identical to four digits.
     fn scale(raw: u8) -> f32 {
-        e4m3f(raw)
+        e4m3_byte(u32::from(raw))
     }
 }
 

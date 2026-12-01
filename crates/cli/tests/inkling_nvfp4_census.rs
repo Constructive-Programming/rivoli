@@ -23,7 +23,8 @@ use rivoli_artifact::format::{
 };
 use rivoli_artifact::inkling_draws::{MINI_NVFP4, open_mini_shard};
 use rivoli_artifact::quant::{
-    NVFP4_TENSORS, Nvfp4Layout, VQ_ALIGN, nvfp4_expert_bytes, nvfp4_expert_stride,
+    NVFP4_TENSORS, Nvfp4Layout, VQ_ALIGN, check_e4m3_scales, nvfp4_expert_bytes,
+    nvfp4_expert_stride,
 };
 
 const ART: &str = "/var/db/rivoli/inkling-2-mini-nvfp4-art";
@@ -84,6 +85,12 @@ fn every_routed_layer_holds_the_vendor_bytes() {
                         bad.is_empty(),
                         "L{l:02}.nvfp4 differs from the vendor in {bad:?}"
                     );
+                    // Every vendor scale byte — which the hash census above proves equal to the
+                    // on-disk bytes — is held to the codes the kernel's decode is scored on.
+                    for t in (0..8).filter(|&t| Nvfp4Layout::is_scale(t)) {
+                        check_e4m3_scales(vendor[t])
+                            .unwrap_or_else(|e| panic!("L{l:02}.nvfp4: {e:#}"));
+                    }
                     nv += 1;
                 }
                 RoutedFmt::MxFp8 => {

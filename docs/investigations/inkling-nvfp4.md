@@ -1,7 +1,7 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN, N0 + N1 + N2 BUILT, N2 GREEN ON THE DEVICE (2026-12-01: the kernel within the measured tolerance on real Mini experts, both plants red on L00, then every plant red on both draws in window 14, where a faithful per-32 plant reproduced N0's CPU prediction (0.201 / 0.220), every Inkling suite green, all three decode-id arms equal to the first-party reference); N3 MEASURED (window 14): fidelity gain ESTABLISHED — served f4 costs +0.01606 nats [+0.00791, +0.02421] against the bf16 vendor values, while native (−0.00157) and tail-f4 (+0.00096) are indistinguishable from them; but the NVFP4 arms decode 10–19% slower (25.1/23.3/25.5 and 23.3/25.9/25.8 tok/s against served f4's 28.6–28.7), entirely in ffn and with a run-to-run spread, not explained by bytes; diagnosis in progress. Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 built: `convert_inkling --nvfp4` wrote /var/db/rivoli/inkling-2-mini-nvfp4-art (20 `.nvfp4` layers proven to hash to the vendor's tensors, 4 `.mxfp8` byte-identical); the pin holds one single-stride pool per format, planned by the unchanged PoolPlan; the factors ride the slot's tail and are derived in the kernel. N2 built: an `Nv4` nibble format on the f4 dot (f4 untouched) and `moe_expert_range_nvfp4_situ`, scored at the measured tolerance on the device: errors 1.19e-7 and 1.04e-7 against per-draw tolerances of 1.0e-6 and 7.1e-7. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
+verdict: OPEN, N0 + N1 + N2 BUILT, N2 GREEN ON THE DEVICE (2026-12-01: the kernel within the measured tolerance on real Mini experts, both plants red on L00, then every plant red on both draws in window 14, where a faithful per-32 plant reproduced N0's CPU prediction (0.201 / 0.220), every Inkling suite green, all three decode-id arms equal to the first-party reference); N3 MEASURED (window 14): fidelity gain ESTABLISHED — served f4 costs +0.01606 nats [+0.00791, +0.02421] against the bf16 vendor values, while native (−0.00157) and tail-f4 (+0.00096) are indistinguishable from them; but the NVFP4 arms decode 10–19% slower (25.1/23.3/25.5 and 23.3/25.9/25.8 tok/s against served f4's 28.6–28.7), entirely in ffn and not explained by bytes. Window 15 FOUND it: the kernel's e4m3 scale decode (279.8 µs a launch against f4's 200.2; branch-free 202.9, exact, identical outputs). Adopted: native now 27.8 tok/s, 2.7% under served f4, a gap fully accounted for by the formats' bytes (mostly the native-MXFP8 tail, the owner's O2); the second pool costs about nothing. Window 14's spread did not reproduce and stays unexplained; the final window is prepared. Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 built: `convert_inkling --nvfp4` wrote /var/db/rivoli/inkling-2-mini-nvfp4-art (20 `.nvfp4` layers proven to hash to the vendor's tensors, 4 `.mxfp8` byte-identical); the pin holds one single-stride pool per format, planned by the unchanged PoolPlan; the factors ride the slot's tail and are derived in the kernel. N2 built: an `Nv4` nibble format on the f4 dot (f4 untouched) and `moe_expert_range_nvfp4_situ`, scored at the measured tolerance on the device: errors 1.19e-7 and 1.04e-7 against per-draw tolerances of 1.0e-6 and 7.1e-7. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
 ---
 
 # Native NVFP4 experts for Inkling 2 Mini
@@ -562,6 +562,77 @@ would be unchanged by it.
 - **Interleaved engine benches** carry a 10 Hz clock and thermal sampler (sysfs only), to explain
   the spread rather than average it. They include a release `rivoli` with the branch-free decode,
   which measures the candidate fix's real tok/s.
+
+#### Window 15 (2026-12-01): the slowdown found and fixed; witness CLEAN on every arm
+
+Logs are in `/var/cache/rivoli/scratch/inkling-nvfp4/gpu15/`; the timing lines are in the `A*.err`
+files, because `run_arm` splits stderr. The window log is
+`/var/cache/rivoli/scratch/loom-hrx/window15.log`.
+
+**A. Kernel timing, median µs a launch** (Mini's shape, 8 experts, 6 cycled expert sets):
+
+| build | NVFP4 | NVFP4 @ 6 MiB | f4 | MXFP8 |
+|---|---|---|---|---|
+| shipped (`e4m3f` decode) | 279.83 | 284.67 | 200.20 | 305.21 |
+| branch-free decode | 202.87 | 204.69 | 198.92 | 302.19 |
+| factor removed | 279.81 | 284.29 | 199.88 | 303.74 |
+| both | 198.49 | 199.38 | 198.41 | 301.92 |
+| shipped, repeated | 279.09 | 284.36 | 199.61 | 303.52 |
+
+**The e4m3 scale decode is the entire NVFP4 kernel cost.** The per-row factor is noise, and slot
+placement (the 6 MiB arena) is worth about +5 µs, not the story.
+
+**A′.** The branch-free decode's NVFP4 suite passed 2/2, with errors identical to the shipped
+kernel's: 1.192e-7, 1.043e-7, 4.470e-8.
+
+**B. Release `--bench 64`, five interleaved rounds** (tok/s, ffn ms):
+
+| arm | tok/s r1–r5 | ffn |
+|---|---|---|
+| served f4 | 28.63 / 28.59 / 28.52 / 28.59 / 28.65 | 28.34–28.62 |
+| two-pool f4 diagnostic | 28.29 / 28.35 / 28.25 / 28.36 / 28.20 | 28.57–28.96 |
+| native | 25.50 / 25.48 / 25.47 / 25.47 / 25.45 | 32.86–32.98 |
+| native, branch-free decode | 27.94 / 27.94 / 27.93 / 27.57 / 27.76 | 28.91–29.36 |
+
+**C.** The fix binary's decode ids equal the first-party reference.
+
+**Reading the remaining gap.** It is accounted for by the per-launch times in A; nothing is left
+unexplained:
+- **The second pool costs about nothing, within the noise.** The two-pool diagnostic sits 1.1%
+  under served f4, ffn +0.28 ms on the mean (per round +0.08 to +0.62). The MXFP8 tail alone
+  predicts +0.41 ms (+103 µs a launch over f4 × 4 passes), so the pool's own cost is at or below
+  zero within about ±0.15 ms. There is no A-vs-A control for ffn here, and served f4's own ffn
+  moves 0.29 ms between rounds.
+- **Native with the fix sits 2.7% under served f4** (27.83 vs 28.60 mean), ffn +0.66 ms on the mean
+  (per round +0.46 to +0.89). The prediction is the same 0.41 ms plus fixed NVFP4's +3.9 µs a launch
+  × 44 passes = 0.17 ms, about 0.58 ms in all.
+- So the remainder is the bytes of the chosen formats, mostly the native-MXFP8 tail, which is the
+  owner's open question O2. Neither part is an overhead worth chasing. The tail-f4 artifact should
+  sit about 0.17 ms a token under served f4 (≈28.45 tok/s); the final window checks that.
+
+**The spread.** In window 15 every arm ran at 2.41–2.48 GHz mean busy clock, 79–82 W and 50–55 °C
+(the 10 Hz `sampler.sh` logs, `clk-*.log`), with no consistent relation to tok/s. The one hint: the
+slowest native-fix round (r4, 27.57) also ran at the lowest clock (2.41 GHz). Native was steady at
+25.45–25.50. Window 14 ran without the sampler, so **its ±1.3 tok/s spread stays UNEXPLAINED**: it
+did not reproduce, and nothing recorded accounts for it.
+
+**Adopted.** `Nv4::scale` now decodes branch-free, through `prelude/formats.rs::e4m3_byte`, the
+decode the MXFP8 dot already used, now shared rather than copied. The shipped code object
+(`/var/cache/rivoli/scratch/inkling-nvfp4/notes-shipped-final.txt`) reads NVFP4 down 101 / gate-up
+131 VGPRs (was 128 / 134); MXFP8 is unchanged at 66 / 96.
+- The decode is exact for every finite code. That includes subnormals, because gfx1151 keeps IEEE
+  denormals, which the MXFP8 suite guards. It reads the two NaN codes as ±480.
+- `quant::nvfp4::check_e4m3_scales` refuses the NaN codes, and also the subnormals, which no NVFP4
+  suite has scored because Mini ships none. It runs at pack on both scale tensors, so the converter
+  fails on a checkpoint carrying either.
+- Standing red proof: `nvfp4_container.rs::a_nan_or_subnormal_scale_code_is_refused_at_pack`, which
+  covers both scale tensors and both clauses. Observed red with the guard open, with the subnormal
+  clause dropped, and with only down's scales checked: `red-scale-guard.log`,
+  `red-guard-no-subnormal.log` and `red-guard-down-only.log` in
+  `/var/cache/rivoli/scratch/inkling-nvfp4/`.
+- The live census checks every vendor scale tensor the artifact hashes equal to.
+- The timing-only kernel builds were scratch target dirs, now deleted. The timing suite stays,
+  `#[ignore]`d.
 
 ### N3 — the engine and the measurement
 
