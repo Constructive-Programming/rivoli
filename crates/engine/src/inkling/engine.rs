@@ -15,7 +15,7 @@
 
 use super::geometry::ScratchSizes;
 use super::pin::InklingPin;
-use crate::device::DeviceBuf;
+use crate::device::{DeviceBuf, VmmBuf};
 use crate::resident::PinCfg;
 use crate::routed::ResolvedBatch;
 use anyhow::{Result, ensure};
@@ -263,8 +263,11 @@ impl InklingScratch {
     }
 }
 
-/// Inkling 2 Small's routed-MoE dispatch state — allocated ONLY on the `.mxfp8` backend, so
-/// Mini pays neither the bytes nor an entry in any accounting.
+/// The pool-backed routed-MoE dispatch state — allocated ONLY when the artifact's routed experts
+/// are pool-backed (`.mxfp8` or `.f4`), so a bf16-routed artifact pays neither the bytes nor an
+/// entry in any accounting. (Corrected 2026-12-01: this said "Inkling 2 Small's" and "Mini pays
+/// neither", but the container is the ARTIFACT's fact, not the member's — the Mini artifact
+/// `inkling-2-mini-fp8-f4-art` runs this path on every layer.)
 ///
 /// **Sized for ONE row's `top_k` picks, not for `n_experts`.** The launcher indexes `descs`,
 /// `wexpert` and `h` by DESCRIPTOR index in `0..n_desc`, and this arm passes `n_desc = top_k`;
@@ -283,8 +286,14 @@ pub(super) struct MxFp8MoeScratch {
     /// The descriptor table and the routing weights, in launch order.
     pub descs_host: Vec<ExpertDescF4>,
     pub wexpert_launch: Vec<f32>,
-    pub descs: DeviceBuf,
-    pub wexpert: DeviceBuf,
+    /// Both launch tables, published by HOST STORES ([`VmmBuf::write_at`]) rather than by two
+    /// blocking `hipMemcpy` H2D per layer: the descriptors at 0, the weights at `wexpert_off`.
+    /// Measured 2026-12-01, release, `inkling-2-mini-fp8-f4-art`: the two copies were 0.66 ms of
+    /// the 0.89 ms per token between each router readback returning and the next launch, and
+    /// removing them took decode from 28.59–28.74 to 29.11–29.19 tok/s with identical ids
+    /// (`docs/investigations/loom-hrx.md`, "Step A").
+    pub tables: VmmBuf,
+    pub wexpert_off: usize,
     /// One expert's SiTU-GLU output, `[n_desc, inter]` f32 — indexed by descriptor.
     pub moe_h: DeviceBuf,
     /// [`MOE_ACC_ROWS`] rows of the hidden width, u64 fixed point.
@@ -296,6 +305,9 @@ impl MxFp8MoeScratch {
         let k = text.num_experts_per_tok;
         let (hidden, inter) = (text.hidden_size, text.intermediate_size);
         let acc_bytes = MOE_ACC_ROWS * hidden * size_of::<u64>();
+        // 256 reproduces the base alignment the separate `hipMalloc` weights buffer had, so the
+        // kernel's f32 view sees what it saw before; any multiple of 4 would be legal.
+        let wexpert_off = (k * size_of::<ExpertDescF4>()).next_multiple_of(256);
         let mut acc = DeviceBuf::new(acc_bytes)?;
         // The drain RESETS the rows it drains, but the first layer reads rows nothing has ever
         // written — an `hipMalloc` slab is uninitialised, and a garbage accumulator is a
@@ -310,8 +322,8 @@ impl MxFp8MoeScratch {
             launch_idx: Vec::with_capacity(k),
             descs_host: vec![ExpertDescF4::null(); k],
             wexpert_launch: vec![0.0; k],
-            descs: DeviceBuf::new(k * size_of::<ExpertDescF4>())?,
-            wexpert: DeviceBuf::new(k * size_of::<f32>())?,
+            tables: VmmBuf::new(wexpert_off + k * size_of::<f32>())?,
+            wexpert_off,
             moe_h: DeviceBuf::new(k * inter * size_of::<f32>())?,
             acc,
         })
@@ -343,8 +355,9 @@ pub struct InklingEngine<'a> {
     /// `argmax`'s two outputs, read back together.
     pub(super) pick_host: Vec<u8>,
     /// The pool-backed routed dispatch state and streams (`.mxfp8` and `.f4` alike — the scratch
-    /// is the POOL's, not the container's); `None` on Mini's bf16 backend, so the loop Mini runs
-    /// is exactly what it ran before this field existed.
+    /// is the POOL's, not the container's); `None` on a bf16-routed artifact, so that loop is
+    /// exactly what it ran before this field existed. (Corrected 2026-12-01: this said "Mini's
+    /// bf16 backend"; a Mini artifact with `.f4` experts takes the pool path too.)
     pub(super) moe8: Option<MxFp8MoeScratch>,
 }
 

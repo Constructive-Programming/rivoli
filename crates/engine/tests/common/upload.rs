@@ -400,3 +400,34 @@ pub unsafe fn hash_fold(x: *const f32, n: usize, out: *mut u64, stream: *mut std
         "hash_rows",
     );
 }
+
+/// One cell of a stale-read tripwire: at `bytes`, how many reads disagreed with the host, out of
+/// how many were scored. Shared by `h2d_ordering.rs` and `vmm_overwrite.rs` — jscpd refused the
+/// second copy of the struct and its report line (2026-12-01).
+#[derive(Debug)]
+pub struct StaleRow {
+    pub bytes: usize,
+    pub stale: usize,
+    pub examined: usize,
+}
+
+impl StaleRow {
+    /// The cell, printed as it is made, so a red run shows every size and not only the failing
+    /// ones.
+    pub fn report(bytes: usize, stale: usize, examined: usize) -> Self {
+        println!("{bytes} B: {stale}/{examined} stale reads");
+        Self {
+            bytes,
+            stale,
+            examined,
+        }
+    }
+}
+
+/// Join, then read back the one u64 a [`hash_fold`] accumulated into `out`.
+#[cfg(feature = "rocm")]
+pub fn fold_back(out: &rivoli_engine::device::DeviceBuf) -> u64 {
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&back(out)[..8]);
+    u64::from_le_bytes(w)
+}

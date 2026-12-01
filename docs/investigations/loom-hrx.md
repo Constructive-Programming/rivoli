@@ -1,7 +1,7 @@
 ---
-status: closed-negative
+status: closed-mixed
 scope: engine
-verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli and its runtime is NOT worth adopting for decode speed, measured on the pinned V4 decode and on Inkling 2 Small and Mini (GLM, K3, Glimmer and Qwen not censused). Loom-serve keeps weights resident and documents no streaming overlapped with compute. Experiment 1 (stock rivoli under libhrx's libamdhip64.so via LD_PRELOAD) is correct but slow: V4 ids byte-identical, 304/305 device tests, 3.85 vs 6.46 tok/s, and h2d_ordering's red proof saw zero stale reads (stream serialisation suspected, unproven). Experiment 2 priced libamdf beneath the waist: everything HIP accounts for is about 9 ms of a 155 ms V4 token and about 15 of 219 ms on streaming Inkling Small, but up to about 8.6 of 36 ms (24 percent) on resident Inkling Mini, where about 2200 launches per token dominate; the libamdf-backed runtime measured only about 2 percent better even there, so the lever is fewer launches and blocking reads per token (an engine change), not a runtime swap.
+verdict: AMD Loom / hrx-system (tech preview, hrx-loom 0.3.0) is NOT a replacement for rivoli and its runtime is NOT worth adopting for decode speed, measured on the pinned V4 decode and on Inkling 2 Small and Mini (GLM, K3, Glimmer and Qwen not censused). Loom-serve keeps weights resident and documents no streaming overlapped with compute. Experiment 1 (stock rivoli under libhrx's libamdhip64.so via LD_PRELOAD) is correct but slow: V4 ids byte-identical, 304/305 device tests, 3.85 vs 6.46 tok/s, and h2d_ordering's red proof saw zero stale reads (stream serialisation suspected, unproven). Experiment 2 priced libamdf beneath the waist: everything HIP accounts for is about 9 ms of a 155 ms V4 token and about 15 of 219 ms on streaming Inkling Small, but up to about 8.6 of 36 ms (24 percent) on resident Inkling Mini, where about 2200 launches per token dominate; the libamdf-backed runtime measured only about 2 percent better even there, so the lever is fewer launches and blocking reads per token (an engine change), not a runtime swap. Follow-up Step A (2026-12-01) shipped the engine-side lever on Inkling: the two blocking per-layer H2D uploads of the MoE launch tables became host stores into a VmmBuf, gated by a new rewrite-visibility tripwire, with decode ids identical and Mini at 29.09-29.20 vs 28.55-28.70 tok/s (+1.8 percent); kernel launch count (about 2200 per Mini token) is the larger remaining lever.
 ---
 
 # AMD Loom and hrx-system against rivoli
@@ -224,11 +224,87 @@ Small's launches cost 2.92 µs each against 1.27–1.43 µs on the other two. Sm
 whose fetch threads are busiest, so contention on the submitting thread is the likely cause. That
 is not measured.
 
-**GLM stays open**, pending one of: room on hot for `glm52-vq3-full` (freeing hot copies of other
-models needs the owner), or an hour-plus window run against cold storage with timings marked
-not citable.
+**GLM was dropped by the owner (2026-12-01)**, in favour of working the lost time per token on the
+two Inkling members (next section). Corrected in place: this paragraph first said GLM stayed open
+pending hot space or a cold-storage window.
 
 Evidence: `/var/cache/rivoli/scratch/loom-hrx/census/{small,mini}/{C32,T32,T2}/`, `window4.log`.
+
+## Step A — the MoE launch tables published by host stores (2026-12-01, shipped)
+
+**Where the blocking `hipMemcpy` goes.** A call-site shim (`shim/memsite.c`, 12-frame backtraces
+symbolized against the dev binary) attributes every blocking copy on both Inkling members to one
+per-layer pattern: `route()` (`inkling/decode.rs`) reads the router logits back (D2H, 1536 B on
+Small, 512 B on Mini), the host picks experts, and `stage_moe8` uploads the descriptor table
+(384 B) and the routing weights (32 B) with two blocking H2D copies. That is 52.4 round trips per
+Small token and 48 per Mini token, plus one 8 B sampler readback per token. Most of the readback's
+blocked time is the layer's own GPU work finishing, not lost time.
+
+**The lost part, release profile** (`shim/gap.c`: host ns from a D2H returning to the next launch on
+the same thread; `rel/base/`, all arms witness-clean):
+
+| per token | Mini (`inkling-2-mini-fp8-f4-art`) | Small (`inkling-2-small-fp8-f4-art`) |
+|---|---|---|
+| gap after each router readback | 18.6 µs × 48 = 0.89 ms | 41.3 µs × 52.4 = 2.16 ms |
+| of which the two blocking H2D uploads | 0.66 ms | 1.06 ms |
+
+The dev-profile gap was 2–5× larger (46 and 188 µs per round trip); the host routing code is what
+the release profile shrinks, and the uploads are what it cannot.
+
+**The change.** `MxFp8MoeScratch` keeps both tables in one `VmmBuf` (descriptors at 0, weights at a
+256-aligned offset) and `publish_tables` writes them with `VmmBuf::write_at`, a new bounds-checked
+host-store fill. No runtime call sits between the stores and the MoE launch. Reuse needs no join:
+every kernel that read the previous layer's tables has retired, by the router readback (null
+stream) or by `moe_split`'s two awaits (compute and miss streams) — the argument is in
+`stage_moe8`, and the correctness review traced every caller (one per `layer()`, prefill, decode
+and scoring alike; `top_k == 0` is refused by config validation).
+
+**Gates**, all on rh-anine, dev profile for suites and release for decode, every arm witness-clean:
+- `crates/engine/tests/vmm_overwrite.rs`, NEW, the device tripwire the correctness review asked
+  for: host stores over a `VmmBuf` table the previous kernel read reach the next launch, on the
+  null and a non-blocking stream, at 32 B / 384 B / 4 KiB / 4100 B / 64 KiB × 256 rewrites each,
+  in production order (store, launch, blocking readback; the fold accumulates on the device so no
+  zeroing copy intervenes). Its standing red proof (store only on iteration 0) reads stale on
+  every later iteration, run every time. Green.
+- `h2d_ordering` (refactored to share `StaleRow`/`fold_back` with the tripwire, after jscpd refused
+  four clones): both tests green.
+- `inkling_small_mxfp8`, `inkling_mini_mxfp8`, `inkling_engine_anchor`, `kernel_inkling_moe_mxfp8`:
+  green.
+- Red proofs, each a plant built, observed to change all four binaries, run, and reverted (plant
+  sources kept as `moe_mxfp8.rs.plant2` beside the logs):
+  - weights never stored: `bf16_resident_experts_match_the_streamed_mxfp8_ones` FAILS (argmax
+    `[44, 3, 39, 38]` vs `[15, 35, 55, 53]`);
+  - tables stored only on the first call (stale every later layer): the same row FAILS on its
+    assertion. The following test in that process then faults at address 0, an artifact of the
+    plant's process-wide flag leaving a second engine's tables unpublished, and that fault is the
+    Mini suite's only red — so **only the Small bf16-vs-mxfp8 cross-check scores this path against
+    an independent reference**; Mini's mxfp8 suite compares the engine with itself.
+- Deviceless: 133 suites, 632 passed; clippy both arms; jscpd. CodeScene ran without a token here,
+  so it did not score.
+- Decode ids: release base vs Step A, identical in every run on both members.
+
+**Speed**, release, base and Step A interleaved in one window (`stepA2/ab/`):
+
+| | base | Step A |
+|---|---|---|
+| Mini tok/s | 28.55, 28.70, 28.59 | 29.16, 29.20, 29.09 |
+| Small tok/s | 4.71, 4.50, 4.95 | 4.54, 5.04, 5.09 |
+
+Mini gains 1.8% (34.95 → 34.31 ms/token, against 0.66 ms predicted), and the ranges do not overlap;
+an earlier identical window gave 28.59–28.74 vs 29.11–29.19. Small's change is inside its run-to-run
+spread, as its 0.5% prediction implies.
+
+**What is left on this path, and the bigger lever.** After Step A, the router round trip still costs
+about 0.23 ms of host gap plus about 10 µs of floor per layer on Mini (about 0.7 ms, 2%). Removing
+it needs routing on the GPU, which does nothing for Small, whose misses require the host to see the
+selection. The larger cost is launch count: 2182 launches per Mini token and 1968 per Small token
+(`shim/kcount.c`), led on Mini by `gemv_bf16` (449), `rmsnorm_weightless_batch` (264), `gemv_fp8`
+(240), `sconv` (176), `sink_attend` (168) and `rmsnorm_single` (154). At the 1.8 µs empty-kernel
+drain cost that is up to about 3.9 ms (11%) of a Mini token; norm→GEMV fusion is the first
+candidate, and each fused kernel owes its own oracle, tolerance and bit-identity rows.
+
+Evidence: `/var/cache/rivoli/scratch/loom-hrx/` — `memsite/`, `gap/`, `rel/base/`, `kcount/`,
+`stepA/`, `stepA2/`, `window5.log`–`window11.log`, plant sources `moe_mxfp8.rs.plant2`.
 
 **Departure recorded.** The first stage-1 window failed at once: running the docs gate with
 `--no-default-features` in the same `CARGO_TARGET_DIR` had replaced `debug/rivoli` with the

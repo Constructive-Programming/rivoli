@@ -23,7 +23,7 @@ use rivoli_backend::{gpustream::HipStream, hiprt};
 use rivoli_engine::device::{DeviceBuf, as_le_bytes};
 
 mod common;
-use common::{Lcg, back, hash_fold, zeros};
+use common::{Lcg, StaleRow, fold_back, hash_fold, zeros};
 
 /// Bytes per upload. The first three are the uploads `stage_batch` actually makes on GLM:
 /// `wexpert` at one row (9 f32), and `descs` at nrow 1 and nrow 2 (9·48 and 17·48 bytes). All
@@ -47,21 +47,13 @@ const SIZES: [usize; 9] = [
 /// 16 MiB gets 16. The point is to keep the host fold affordable on the dev profile.
 const BYTES_PER_SIZE: usize = 256 << 20;
 
-/// How many iterations at one size read stale bytes, out of how many ran.
-#[derive(Debug)]
-struct SizeRow {
-    bytes: usize,
-    stale: usize,
-    examined: usize,
-}
-
 /// Run `upload` then a `hash_rows` read on `stream`, over and over, and count the reads whose
 /// device fold disagrees with the host fold.
 fn stale_reads(
     bytes: usize,
     stream: &HipStream,
     mut upload: impl FnMut(&mut DeviceBuf, &[f32]),
-) -> SizeRow {
+) -> StaleRow {
     let n = bytes / 4;
     let examined = (BYTES_PER_SIZE / bytes).clamp(16, 256);
     let mut dst = DeviceBuf::new(bytes).expect("alloc dst");
@@ -84,21 +76,10 @@ fn stale_reads(
                     stream.raw(),
                 )
             };
-            let mut w = [0u8; 8];
-            w.copy_from_slice(&back(&out)[..8]);
-            u64::from_le_bytes(w) != rivoli_core::hash::xor_fold(&src)
+            fold_back(&out) != rivoli_core::hash::xor_fold(&src)
         })
         .count();
-    let row = SizeRow {
-        bytes,
-        stale,
-        examined,
-    };
-    println!(
-        "{} B: {}/{} stale reads",
-        row.bytes, row.stale, row.examined
-    );
-    row
+    StaleRow::report(bytes, stale, examined)
 }
 
 /// The engine's MoE streams come from this same constructor: non-blocking, so they are not
@@ -113,7 +94,7 @@ fn reader_stream() -> HipStream {
 #[test]
 fn blocking_pageable_upload_lands_before_a_nonblocking_reader() {
     let stream = reader_stream();
-    let stale: Vec<SizeRow> = SIZES
+    let stale: Vec<StaleRow> = SIZES
         .iter()
         .map(|&b| {
             stale_reads(b, &stream, |dst, src| {
@@ -155,7 +136,7 @@ fn async_upload_without_a_wait_is_seen_stale() {
     let stream = reader_stream();
     let delay = zeros(DELAY_BYTES);
     let mut delay_out = zeros(8);
-    let blind: Vec<SizeRow> = SIZES
+    let blind: Vec<StaleRow> = SIZES
         .iter()
         .map(|&bytes| {
             let pinned = Pinned(hiprt::rivoli_pinned_alloc(bytes as u64));

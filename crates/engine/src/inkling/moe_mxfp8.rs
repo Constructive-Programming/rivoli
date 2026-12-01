@@ -158,15 +158,23 @@ impl InklingEngine<'_> {
     }
 
     /// The host half of one dispatch: resolve the selection against the pool (issuing whatever
-    /// fills it needs), rewrite the descriptor table into launch order, and upload it.
+    /// fills it needs), rewrite the descriptor table into launch order, and publish it.
     ///
     /// **No device join between this and the launches, and that is an invariant rather than a
     /// removed safeguard.** `route()`'s `router_logits.copy_out_into` is a blocking null-stream
-    /// D2H (`device.rs`), so the null stream — and with it `xn` — has retired before this runs;
-    /// `copy_in_at` is a blocking `hipMemcpy` H2D, so `descs`/`wexpert` are globally visible on
-    /// return (`docs/investigations/rust-kernels.md` §5 measured that ordering in the CLR).
-    /// Nothing is enqueued between that readback and these launches, so a sync here could only
-    /// wait on work that has already retired.
+    /// D2H (`device.rs`), so the null stream — and with it `xn` — has retired before this runs.
+    /// The launch tables are host stores ([`VmmBuf::write_at`](crate::device::VmmBuf::write_at)),
+    /// visible to the next launch on this thread, rewrite included (`tests/vmm_overwrite.rs`).
+    /// Nothing is enqueued between
+    /// that readback and these launches, so a sync here could only wait on work that has already
+    /// retired.
+    ///
+    /// **Overwriting the tables needs no join either**, for the same reason the pool's slots
+    /// need none: every kernel that read the previous layer's tables has retired — the
+    /// resident-only branch's on the null stream this readback drained, the split branch's on
+    /// the two streams `moe_split` awaits before returning. Until 2026-12-01 the tables went up
+    /// by two blocking `hipMemcpy` H2D, which ordered the same thing a second time (cost on
+    /// `MxFp8MoeScratch::tables`).
     ///
     /// **The readback also carries the pool's own safety argument**, which is why the sync was
     /// not merely slow: `submit` may relocate a slot or (under `--trace`) poison a freshly
@@ -177,7 +185,7 @@ impl InklingEngine<'_> {
         let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin)?;
         // The descriptor table names POOL SLOTS, so a stale entry would read a since-evicted
         // expert's bytes at plausible addresses — a wrong answer, not a fault.
-        // `stage_launch_order` rewrites every one of the `k` entries below, before the upload.
+        // `stage_launch_order` rewrites every one of the `k` entries below, before publishing.
         // The candidate window first: `--trace` v2 records the demand keys a layer looked up
         // AND the top-ranked candidates that produced them, and `submit` consumes the window.
         routed.record_candidates(&self.route_choice);
@@ -193,8 +201,7 @@ impl InklingEngine<'_> {
             &mut m.resolved,
         )?;
         let n_res = stage_launch_order(m, (&self.route_scores, &self.route_sel), scale);
-        m.descs.copy_in_at(0, as_le_bytes(&m.descs_host))?;
-        m.wexpert.copy_in_at(0, as_le_bytes(&m.wexpert_launch))?;
+        m.publish_tables()?;
         Ok(n_res)
     }
 
@@ -219,9 +226,9 @@ impl InklingEngine<'_> {
         // guard refused it. The drain below still runs, so row 0 stays the zero the next layer
         // needs.
         if d.k > 0 {
-            // SAFETY: every expert in the range has its wait enqueued above, `descs` holds `k`
-            // filled entries, `moe_h` is `k · inter`, and row 0 is the only row this layer
-            // touches.
+            // SAFETY: every expert in the range has its wait enqueued above, `tables` holds the `k`
+            // descriptors `publish_tables` stored at 0, `moe_h` is `k · inter`, and row 0 is the
+            // only row this layer touches.
             unsafe {
                 m.range(
                     x_in,
@@ -258,8 +265,8 @@ impl InklingEngine<'_> {
             routed.wait_on(m.resolved.tickets[i], cs)?;
         }
         if d.n_res > 0 {
-            // SAFETY: every expert in the range has its wait enqueued above, `descs` holds `k`
-            // filled entries, and `moe_h` is `k · inter`.
+            // SAFETY: every expert in the range has its wait enqueued above, `tables` holds the `k`
+            // descriptors `publish_tables` stored at 0, and `moe_h` is `k · inter`.
             unsafe {
                 m.range(
                     x_in,
@@ -306,6 +313,14 @@ impl InklingEngine<'_> {
 }
 
 impl MxFp8MoeScratch {
+    /// Store this layer's descriptor table and weights into `tables` — host stores, no runtime
+    /// call. Why no join is needed before or after is `stage_moe8`'s argument.
+    fn publish_tables(&mut self) -> Result<()> {
+        self.tables.write_at(0, as_le_bytes(&self.descs_host))?;
+        self.tables
+            .write_at(self.wexpert_off, as_le_bytes(&self.wexpert_launch))
+    }
+
     /// Enqueue one descriptor range on `lane`, accumulating into its row.
     ///
     /// A method here rather than on the engine: the caller holds `&mut` on this struct for the
@@ -313,7 +328,8 @@ impl MxFp8MoeScratch {
     ///
     /// # Safety
     /// Every expert in `range` must already have its ticket wait enqueued on `lane.stream`;
-    /// `descs`/`wexpert`/`moe_h` must be sized for `top_k` and outlive the stream's completion.
+    /// `tables` (descriptors at 0, weights at `wexpert_off`) and `moe_h` must be sized for `top_k`
+    /// and outlive the stream's completion.
     unsafe fn range(
         &self,
         x_in: MoeX<'_>,
@@ -359,8 +375,9 @@ impl MxFp8MoeScratch {
                 e_start,
                 e_count,
                 self.descs_host.len(),
-                self.descs.ptr().cast::<ExpertDescF4>(),
-                self.wexpert.ptr().cast::<f32>(),
+                self.tables.ptr().cast::<ExpertDescF4>(),
+                // In bounds: `tables` holds `wexpert_off + top_k · 4` bytes (sized so in `new`).
+                self.tables.ptr().add(self.wexpert_off).cast::<f32>(),
                 cfg.mlp_gate_softcap as f32,
                 cfg.mlp_up_softcap as f32,
                 self.moe_h.ptr() as *mut f32,
