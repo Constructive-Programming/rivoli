@@ -1,12 +1,13 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN, plan only (2026-12-01). Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. Expected to be a FIDELITY gain (paired dNLL against the vendor's own values) at a small byte cost (about 4.5 vs 4.25 bits a weight), not a speed gain; a measured no-quality-gain result is a successful outcome.
+verdict: OPEN, N0 BUILT + N1 DESIGNED (2026-12-01). Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 (design only): two layer-ranged routed pools, each single-stride, with the factors in the NVFP4 slot's existing padding so the launcher ABI is unchanged. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
 ---
 
 # Native NVFP4 experts for Inkling 2 Mini
 
-**Status: plan, not started.** A hypothesis to test, not a spec to satisfy.
+**Status: N0 built, N1 designed (2026-12-01); N1's code, N2 and N3 not started.** A hypothesis to
+test, not a spec to satisfy.
 
 ## Why
 
@@ -19,7 +20,10 @@ decodes the NVFP4 layers and re-quantizes them row-wise to MXFP8 (`convert_inkli
 rivoli's arithmetic; this removes them.
 
 **What it is not:** a speed lever. NVFP4 carries about 4.5 bits a weight against the f4
-container's about 4.25, so the routed bytes a token reads go UP slightly (P5). The case for it is
+container's about 4.25, so the routed bytes a token reads go UP (P5). **Corrected 2026-12-01:**
+"slightly" priced only the NVFP4 layers. The plan's own layers 20–23 as verbatim MXFP8 are 8.25 bits
+a weight, and they carry most of the increase: +13.2% routed bytes a token in all (N1, "the byte
+cost"). The case for it is
 fidelity, and it must be measured, not assumed — if the double re-quantization costs nothing
 measurable, that is the result.
 
@@ -45,6 +49,93 @@ the per-expert factor dropped, the e4m3 scale read as ue8m0, the nibble order sw
 redden, and the inputs must be shown adversarial first (a plant whose data cannot distinguish the
 versions proves nothing).
 
+#### N0 as built (2026-12-01, deviceless)
+
+- **The oracle** is `rivoli_oracles::inkling::expert_range_fixed44`. It composes
+  `Inkling2LoopExperts.forward` (MOD:787–806 at transformers `d8f10a82`): `F.linear` over gate_up,
+  `chunk(2)` (gate is the first half), `softcap_swiglu`, `F.linear` over down, times the routing
+  weight. It accumulates into the engine's `moe_fixed` at 2^-44, keeping `h` in f32 or f64 between
+  the passes and never in bf16. An `Arith` knob selects f64 (the reference, `EXACT`) or fp32
+  rounding at every product and sum. The fp32 dot can be sequential, wave32 with strided lanes, or
+  the lane layout `dot_mxfp8_wave` ships: 16 contiguous columns a lane, `fmuladd`, and
+  `wave_sum`'s `shfl_down` tree. The fp32 activation
+  is the pinned `softcap_swiglu` body itself.
+- **The decode is not re-derived.** The planes come from `rivoli_artifact::inkling_dequant::Nvfp4`.
+  `crates/artifact/tests/inkling_dequant.rs::the_rust_dequant_matches_the_first_party_golden`
+  bit-compares that decoder against the transformers op `Inkling2LoopDequantizeExperts` (LOAD:772–816,
+  `dequant-golden.json`) on layer 0, experts 0 and 1, both projections. Draw A below uses exactly
+  those bytes. The w13 de-interleave is the S2-gated `deinterleave_rows`.
+- **The gate** is `crates/oracles/tests/inkling_nvfp4_expert.rs`. It reads real Mini expert bytes
+  through the shard's mmap, so only the named experts' pages (about 4.5 MB an expert) cross NFS. It
+  runs on the deviceless arm and skips without the shard unless `RIVOLI_INKLING_REQUIRED` is set.
+  It passed 4/4 (`/var/cache/rivoli/scratch/inkling-nvfp4/n0-green.log`).
+
+**The tolerance**, `NVFP4_EXPERT_REL_TOL = 1.60e-6`, uses the metric `max|got − want| / max|want|`
+(`common::assert_rel`'s). It was measured before any kernel exists, as the worst fp32 arm against
+the f64 arm. Each draw is a two-expert range with its own activation:
+
+| draw | factor | seq | wave32 strided | wave32 ×16 fma (shipped dot's lane layout) |
+|---|---|---|---|---|
+| A: L00 e0+e1 | folded | 1.099807e-6 | 2.440906e-7 | 2.118784e-7 |
+| A: L00 e0+e1 | hoisted | 1.102646e-6 | 2.327313e-7 | 2.287837e-7 |
+| B: L19 e77+e126 | folded | 1.396455e-6 | 3.280125e-7 | 3.174787e-7 |
+| B: L19 e77+e126 | hoisted | 1.598068e-6 | 2.721771e-7 | 3.350372e-7 |
+
+The worst cell is the sequential sum, so a kernel with the shipped dot's lane layout has about
+4.8× headroom. Two things are not modelled here, and the N2 device suite measures them: the
+device's `exp`/`tanh`, and `dot16`'s association. `dot16` sums 16 terms and THEN applies one fma by
+the scale. That is exact for MXFP8's power-of-two scale, but adds a rounding for NVFP4's e4m3 one.
+(Corrected 2026-12-01, after review: the first measurement combined the lanes in order rather than
+by the tree, and had no fma arm. The worst cell is unchanged.)
+
+"Folded" puts the factor `amax/denom` inside the decoded planes. "Hoisted" decodes at factor 1 and
+multiplies the factor onto the dot, a re-association a kernel may take. In exact arithmetic,
+hoisted and folded differ by 3.5e-8 and 4.2e-8, the f32 rounding of the decoded weight; the gate
+holds that difference under a tenth of the tolerance.
+The gate refuses a constant that is below the floor or more than 1% above it. For comparison, the
+derived bound the MXFP8 and f4 suites use, `(inter + hidden)·ε`, is 4.1e-4 at Mini's shape: 258×
+looser than this floor.
+
+**The defect matrix** works per decoded value, on every value of both projections of both draws'
+experts (15,925,248 values a draw). For each plant, the gate asserts that the plant changes a value
+**if and only if** an independent predicate on the raw bytes says the defect acts there. It also
+asserts that both sets are non-empty. The non-empty acting set shows the bytes are adversarial; the
+non-empty inert set shows the plant agrees wherever the defect has nothing to act on. At the
+expert's output, every plant then separates from the oracle by far more than the tolerance.
+
+| plant | how it is planted | acts on (A / B) | output rel err (A / B) |
+|---|---|---|---|
+| scale per 32, not 16 | odd block takes its even neighbour's scale byte | 6,627,230 / 6,610,792 (41.6%: real scales do vary inside a 32-group) | 0.322 / 0.495 |
+| per-expert factor dropped | `amax := denom` | 14,829,460 / 14,834,782 | 5.2e4 / 7.4e4 (the real factors are 4.5e-5 to 1.5e-4) |
+| e4m3 scale read as ue8m0 | gated decode at scale 1.0, then × 2^(byte−127) | 14,829,460 / 14,834,782 (every non-zero code: no e4m3 byte equals its ue8m0 reading) | 1.000 / 1.000 |
+| nibbles swapped | every byte's nibbles rotated | 14,850,810 / 14,850,404 | 1.10 / 1.53 |
+
+Every plant except the scale-type one is a perturbation of the gated decoder's input bytes, so
+none of them is a second decoder. The e4m3-as-ue8m0 plant cannot be written as a byte edit, so it
+reuses the gated decode and swaps only the scale value.
+
+**Red proofs of the gate** (each planted, observed red with the stated message, then restored by
+`cp` from a scratch copy; re-run on the final files after review, `red2-*.log` beside the green log):
+(a) a tolerance of 1.50e-6 gives "is not the measured floor 1.598068377237668e-6";
+(b) a tolerance of 1.70e-6 gives the same refusal;
+(c) an identity scale-per-32 plant fails the iff at value 16, and the separation at 0e0;
+(d) scales flattened across each 32-group at read time (the non-adversarial data the brief warned
+of) give "scale per 32: the bytes cannot tell it apart".
+(e) an fp32 arm planted as f64 (`fp32: false` on the strided arm). The first form of the assert,
+`floor > 0`, REFUSED to go red: the re-ordered f64 sum differs from the reference by about 1e-16.
+The assert now demands more than f32's unit roundoff (2^-24; the smallest measured cell is
+2.12e-7), and the same plant gives "fp32 folded wave32 strided at 9.09e-14 is not an fp32 arm";
+(f) the hoisted-vs-folded bound tightened to TOL/1000 gives the 3.5e-8 failure, so that assert can
+fail.
+
+**Two things N2 and N3 inherit from N0:**
+- The first-party model runs on **bf16** weights: the transformers dequant emits the model dtype.
+  A native kernel decoding in f32 computes `code·scale·factor` more exactly than the reference it
+  is compared against, by up to 2^-9 relative a weight. N3's "bf16-dequantized vendor" comparator
+  is therefore a rounding of the vendor's values, not the values themselves.
+- The tolerance is priced against f32 dots, as is the f4 suite's. A bf16 `h` store would sit far
+  outside it, which is correct here because Inkling keeps `h` in fp32.
+
 ### N1 — the container
 
 The converter emits layers 0–19 as NVFP4 bytes verbatim and layers 20–23 as MXFP8 bytes verbatim,
@@ -52,6 +143,135 @@ each layer naming its own format; manifest and pin plumbing; census gates that t
 equal the vendor's bytes (a hash per tensor, not a decode-and-compare). The open design question:
 the routed pool's format is per artifact today — per-layer formats need either a per-layer
 `RoutedFmt` or two pools. Pick the smaller change that keeps the pool's slot arithmetic exact.
+
+#### N1 design (2026-12-01; written, not built)
+
+**What exists.** `RoutedGeom` (`crates/engine/src/routed/geom.rs:86`) holds ONE `fmt`, ONE set of
+six projection offsets and ONE `stride`, all taken from one `ExpertSet`. Its read table is already
+per `(layer − first_layer, expert)`, with one fd per layer file. `RoutedPool` sizes its arena,
+bounce span, relocation copy and poison fill from that single stride (`routed.rs:203–407`).
+`build_pooled` (`inkling/pin/mxfp8.rs:81`) runs both members: Small streams, and Mini at 64 GiB
+pins everything and calls `preload_all`. `open_routed_set` (:129) refuses a set that does not span
+`0..num_hidden_layers`. `plan_routed_pool` (:153) prices every unit at `units.first()`. The
+manifest names a format by its provenance block (`f4_source` / `mxfp8_source`, each with
+`layers: [from, to]`, `format/set.rs:387–432`), whose reader already accepts a partial range.
+
+**Rejected: one pool with per-layer formats at the larger stride.** Pointer arithmetic stays exact,
+but every NVFP4 slot then pads to MXFP8's 8,212,480 B. That is +9.55 GB of slots that hold nothing,
+on a member whose point is fitting in 64 GiB (P2: space is a first-class cost). **Rejected: the
+arena's two strides** (`core/arena.rs` cold/hot). That substrate binds a stride to a residency
+TIER, which is exactly the residency-selects-format coupling `routed.rs:4–13` records as removed
+(P4).
+
+**Chosen: two layer-ranged pools, each single-format and single-stride.**
+
+1. **Artifact.** Add `RoutedFmt::Nvfp4` (`format/header.rs`: ext `nvfp4`, its own magic, and the
+   span in a new `quant/nvfp4.rs` beside `quant/f4.rs` and `quant/mxfp8.rs`). Add an
+   `nvfp4_source { layers: [0, 20] }` provenance block beside `mxfp8_source { layers: [20, 24] }`.
+   Files stay one per layer (`L{ll}.nvfp4`, `L{ll}.mxfp8`), each block at a fixed stride, so every
+   existing per-file check (exact length; header magic, layer, dims, stride) applies unchanged.
+   - The NVFP4 block is `gate‖gscale‖up‖uscale‖down‖dscale‖tail`, where gate, gscale, up and
+     uscale take the vendor's w13 rows de-interleaved: a ROW permutation, bytes unchanged.
+   - The 16-byte tail is the vendor's `w13_amax[e]`, `w13_denom`, `w2_amax[e]` and `w2_denom`,
+     verbatim f32. It fits inside the existing padding: the block is 4,478,976 B, the stride is
+     4,481,024 B, so 2,048 B were free.
+   - Keeping the factors in the slot keeps `ExpertDescF4` (48 B, six pointers) and the shared
+     14-argument `RangeLaunch` unchanged. The kernel finds the tail at `down_scale + H·I/16`.
+   - The w2 factor alone could ride `wexpert` (it is linear in pass 2's output), but the w13
+     factor sits under the softcaps and cannot, so both live in one place.
+2. **Converter.** `convert_inkling` gets a native mode. Layers 0–19 are a byte repack of the NVFP4
+   tensors (row permutation plus tail, no arithmetic). Layers 20–23 use the existing bit-exact
+   F8E4M3 branch of `Mxfp8Layers::layer` (`convert_inkling.rs:373`). The manifest carries both
+   blocks.
+3. **Pin.** `open_routed_set` becomes "the format blocks' ranges are disjoint and tile
+   `0..num_hidden_layers`", which yields one `ExpertSet` per block. The backend holds a list of
+   `(layer range, ExpertSet, RoutedPool)` ordered by layer, with `pool_for(layer)` and
+   `fmt_for(layer)` in place of `routed()` and `routed_fmt()`.
+   - Small's artifact has one block, so it gets a list of one, built by the same `RoutedGeom::new`
+     over the same set: the same pool, stride and reads.
+   - The pinned prefix stays layer-major across the list, so P6 is unchanged in form. Pool 0 takes
+     `min(p, 20·128)` pinned slots plus its batch reserve; pool 1 takes the rest plus its own. A
+     second `top_k` reserve costs 8 × 8.2 MB.
+4. **Dispatch.** `moe_mxfp8` reads `fmt` and the pool per layer rather than once per artifact
+   (`moe_mxfp8.rs:115`). Each layer belongs to exactly one pool, so the resident/miss split, the
+   tickets, the two streams and the accumulator rows are unchanged. N2 adds the `Nvfp4` launcher
+   arm.
+
+**Census gates that would hold N1:**
+- **(g1) Bytes equal the vendor's, by hash, per vendor tensor.** Each NVFP4 layer has 8 vendor
+  tensors: w13/w2 × weight, scale, amax, denominator. Each MXFP8 layer has 4. For each tensor, the
+  gate gathers the artifact's corresponding regions across the 128 blocks in VENDOR order (gate
+  row j is vendor row 2j, up row j is vendor row 2j+1; the amax tail fields in expert order; the
+  denominator read once). It then compares fnv1a64 of that gather against fnv1a64 of the vendor
+  tensor's bytes.
+  - The gate hashes, it does not decode-and-compare, so it holds even where a decoder is wrong.
+  - Red proofs: one flipped scale byte; gate and up rows taken in the wrong parity; two experts'
+    amax tails swapped. The swap is the one a decoded spot check at expert 0 would miss.
+- **(g2) The format blocks tile the layers exactly.** A gap, an overlap, or a layer file whose
+  header magic disagrees with its block is refused at open. Red-proof each.
+- **(g3) Small is unchanged.** `inkling_small_mxfp8.rs`, `tests/smoke-inkling-small.sh` and Small's
+  P4 invariance run unchanged and stay green on the list-of-one backend.
+- **(g4) P4 position.** Format is bound to layer identity by the artifact, never chosen by
+  residency, so `--max-mem` moves which slots are pinned and never which arithmetic a layer runs.
+  The same P4 64/64 ids check on Mini, run at two budgets, holds it.
+
+**Files N1 would touch:**
+- `crates/artifact/src/format/{header.rs,set.rs}`, a new `crates/artifact/src/quant/nvfp4.rs`.
+- `crates/cli/src/bin/convert_inkling.rs` (or a module under `bin/convert_inkling/`).
+- `crates/engine/src/inkling/{pin.rs,pin/mxfp8.rs,moe_mxfp8.rs}` and `crates/engine/src/seam.rs`
+  (artifact detection).
+- A census test for g1/g2 under `crates/cli/tests/`.
+- The core `PoolPlan` split, if it cannot already be given two unit sizes. **Open question O1**
+  below.
+
+**The byte cost**, from the real shapes: hidden 2304, intermediate 1152, 8 of 128 experts. The 48
+layer passes are layers 0–5 once, 6–17 three times (the loop) and 18–23 once, so 44 passes land on
+NVFP4 layers 0–19 and 4 on MXFP8 layers 20–23. Bytes an expert, as the kernel reads them:
+
+| container | bits/weight | bytes an expert | stride |
+|---|---|---|---|
+| f4 (MXFP4 e2m1 + e8m0/32), today | 4.25 | 4,230,144 | 4,231,168 |
+| NVFP4 (e2m1 + e4m3/16) + 16 B tail | 4.5 | 4,478,992 | 4,481,024 |
+| MXFP8 (e4m3 + ue8m0/32) | 8.25 | 8,211,456 | 8,212,480 |
+
+| artifact | routed bytes a token | vs f4 | resident routed set |
+|---|---|---|---|
+| f4 everywhere (today) | 48·8·4,230,144 = 1,624,375,296 | — | 13.0 GB |
+| NVFP4 0–19 + MXFP8 20–23 (this plan) | 44·8·4,478,992 + 4·8·8,211,456 = 1,839,371,776 | **+13.2%** | 15.7 GB |
+| NVFP4 0–19 + f4 20–23 | 44·8·4,478,992 + 4·8·4,230,144 = 1,711,969,792 | +5.4% | 13.6 GB |
+| MXFP8 everywhere (one hop on 0–19, the 24.19 tok/s artifact) | 48·8·8,211,456 = 3,153,199,104 | +94.1% | 25.2 GB |
+
+**What is already measured (`inkling2-port.md`, Wave 3 table).** The FP8-trunk + f4
+artifact costs **+0.01210 nats (+1.22% PPL), 95% CI [+0.00396, +0.02024]**, which excludes zero. It
+was measured at 5,471 tokens against the BF16-trunk + MXFP8 baseline, which is itself one hop
+(NVFP4 to MXFP8) from the vendor on layers 0–19. That arm changes two things: the FP8 trunk and the
+second hop. The FP8 trunk alone (FP8 + MXFP8) measured −0.00013 nats, 95% CI [−0.00443, +0.00416].
+So most of the +1.22% is attributable to the second hop, but that is not a measured split. Either
+way, there is established fidelity to recover. The
+first hop has never been measured against the vendor's own values, and N3 must measure it.
+
+The native artifact sits between the two served containers: 42% fewer routed bytes than the MXFP8
+artifact, which removes one hop, and 13% more than f4, which removes two. N3's speed comparison
+therefore has both neighbours: f4 at 27.04 tok/s and MXFP8 at 24.19 tok/s, both FP8 trunk, 64 GiB,
+fully resident.
+
+Most of the increase is the four MXFP8 layers. Today's f4 Mini reads about 1.62 GB of routed experts a
+token. At the current FP8+F4 release figure in the INDEX, 27.04 tok/s, that is about 44 GB/s. That
+leaves room under the box's bandwidth, so the tok/s cost may be smaller than the byte ratio. N3
+measures it rather than assuming it.
+
+**Open questions:**
+- **O1.** Does `PoolPlan::decide` (`core/resident.rs`) accept two unit sizes and two pools, or does
+  the split live in the Inkling pin? This is not read to the end yet.
+- **O2.** Layers 20–23: verbatim MXFP8 (+7.8 points of the +13.2%) or keep f4 there, leaving one
+  lossy step on 4 of the 48 passes? N3 can build both artifacts and attribute the dNLL.
+- **O3.** De-interleaved rows (the f4 kernel's row stride, which the hash gate un-permutes) or the
+  vendor's interleaved order (a stride-2 row read in a new kernel)? This design takes the
+  de-interleave; N2 decides whether the f4 kernel generalises.
+- **O4.** Does the factor tail hold raw `amax`/`denom` (verbatim, hashable; the kernel divides once
+  a launch, LOAD:804's association), or the precomputed `amax/denom` (one f32 fewer, but no longer
+  vendor bytes)? This design takes raw. The N0 tolerance already covers a kernel that hoists the
+  factor onto the dot.
 
 ### N2 — the kernel
 

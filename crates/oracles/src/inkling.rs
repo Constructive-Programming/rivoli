@@ -262,6 +262,162 @@ pub fn rel_bias_gather(
     bias
 }
 
+/// One routed expert as `Inkling2LoopExperts.forward` (MOD:787–806) reads it, over planes already
+/// decoded to f32 by the caller — the decode is NOT this crate's (it is the converter's, gated
+/// against the first-party dequant at S2), so a wrong decode cannot hide behind this oracle.
+pub struct Expert<'a> {
+    /// `[2·I, H]` row-major gate_up rows, DE-interleaved: gate is rows `0..I`, up `I..2I`, the
+    /// `gate_up.chunk(2, dim=-1)` of MOD:810.
+    pub gate_up: &'a [f32],
+    /// `[H, I]` row-major.
+    pub down: &'a [f32],
+    /// Multiplied onto the gate_up and down dot products: `(1, 1)` when the planes already carry
+    /// NVFP4's per-expert `amax/denominator`, the two factors when a kernel hoists them.
+    pub factors: (f32, f32),
+    /// The routing weight, applied to the down projection's output (MOD:804).
+    pub weight: f32,
+}
+
+/// The arithmetic one [`expert_range_fixed44`] run uses. [`EXACT`] is the reference; the fp32
+/// arms are what a kernel can do, and their distance from [`EXACT`] is the floor its tolerance is
+/// measured from (`crates/oracles/tests/inkling_nvfp4_expert.rs`).
+#[derive(Clone, Copy, Debug)]
+pub struct Arith {
+    /// Round every product, sum and activation to f32 (else f64 throughout).
+    pub fp32: bool,
+    /// Dot partial sums kept per lane, then combined by `wave_sum`'s `shfl_down` tree
+    /// (`crates/kernels/src/prelude/reduce.rs`). 1 is a sequential sum; a power of two.
+    pub lanes: usize,
+    /// Contiguous columns a lane takes per step: column `c` is lane `(c / chunk) % lanes`. 1 is
+    /// strided; 16 is `dot_mxfp8_wave`'s 16-byte tier.
+    pub chunk: usize,
+    /// Accumulate with one rounding per term (`fmuladd`, as the shipped dots do) rather than two.
+    pub fma: bool,
+}
+
+/// f64 dots and activation, sequential — the reference arithmetic.
+pub const EXACT: Arith = Arith {
+    fp32: false,
+    lanes: 1,
+    chunk: 1,
+    fma: false,
+};
+
+/// The relative tolerance (`max|got − want| / max|want|`, `common::assert_rel`'s metric) a native
+/// NVFP4 expert-range kernel is scored at against [`expert_range_fixed44`] at [`EXACT`].
+///
+/// **MEASURED 2026-12-01 before any NVFP4 kernel exists**, by
+/// `crates/oracles/tests/inkling_nvfp4_expert.rs::the_fp32_floor_of_a_real_nvfp4_expert_range`:
+/// the fp32 arms' distance from the f64 arm on real Mini expert bytes (the S2-gated decode), two
+/// draws, each a two-expert range with its own activation:
+///
+/// | draw | factor | seq | wave32 strided | wave32 ×16 fma (`dot_mxfp8_wave`'s lane layout) |
+/// |---|---|---|---|---|
+/// | L00 e0+e1 | folded | 1.099807e-6 | 2.440906e-7 | 2.118784e-7 |
+/// | L00 e0+e1 | hoisted | 1.102646e-6 | 2.327313e-7 | 2.287837e-7 |
+/// | L19 e77+e126 | folded | 1.396455e-6 | 3.280125e-7 | 3.174787e-7 |
+/// | L19 e77+e126 | hoisted | 1.598068e-6 | 2.721771e-7 | 3.350372e-7 |
+///
+/// The value is the worst cell (sequential), rounded UP in its third digit, so a kernel with the
+/// shipped dot's lane layout has about 4.8× of headroom. Not modelled, and the N2 device suite's to
+/// measure: device `exp`/`tanh`, and `dot16`'s association (a 16-term sum, THEN one fma by the
+/// scale), which is exact for MXFP8's power-of-two scale but adds a rounding for NVFP4's e4m3 one. the gate re-measures it and refuses
+/// a constant below the floor or more than 1% above it. For scale: the derived bound the MXFP8 and
+/// f4 suites use, `(inter + hidden)·ε`, is 4.1e-4 at Mini's shape — 258× this floor.
+pub const NVFP4_EXPERT_REL_TOL: f64 = 1.60e-6;
+
+/// The engine's fixed-point accumulator (`moe_fixed`): saturate at `2^14`, round at `2^-44`.
+/// The cap is `2^(58−44)`, the clamp that keeps 16 saturated terms inside an i64.
+pub fn fixed44(v: f64) -> i64 {
+    const CAP: f64 = (1u64 << 14) as f64;
+    (v.clamp(-CAP, CAP) * (1u64 << 44) as f64).round() as i64
+}
+
+/// Sum `experts` into the engine's `[H]` fixed-point accumulator at `2^-44`, the composition
+/// `moe_expert_range_*_situ` implements: per expert `h = situ(f13·gate·x, f13·up·x)` kept f32 or
+/// f64 (never bf16: Inkling's experts run fp32 between passes), `y = f2·(down·h)·weight`, then
+/// `acc += fixed44(y)`. `caps` are `(mlp_gate_softcap, mlp_up_softcap)`. The fp32 activation is
+/// [`softcap_swiglu`] itself, so the arm a kernel is scored against uses the pinned body.
+pub fn expert_range_fixed44(
+    experts: &[Expert<'_>],
+    x: &[f32],
+    caps: (f32, f32),
+    a: Arith,
+) -> Vec<i64> {
+    let xv: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    let mut acc = vec![0i64; x.len()];
+    for e in experts {
+        expert_into(e, &xv, (caps, a), &mut acc);
+    }
+    acc
+}
+
+/// One expert's contribution added into `acc` (see [`expert_range_fixed44`]).
+fn expert_into(e: &Expert<'_>, xv: &[f64], (caps, a): ((f32, f32), Arith), acc: &mut [i64]) {
+    let h = xv.len();
+    let inter = e.down.len() / h;
+    let (f13, f2) = (f64::from(e.factors.0), f64::from(e.factors.1));
+    let act: Vec<f64> = (0..inter)
+        .map(|j| {
+            let g = a.round(f13 * dot(row(e.gate_up, j, h), xv, a));
+            let u = a.round(f13 * dot(row(e.gate_up, inter + j, h), xv, a));
+            situ(g, u, caps, a.fp32)
+        })
+        .collect();
+    for (o, slot) in acc.iter_mut().enumerate() {
+        let dv = a.round(f2 * dot(row(e.down, o, inter), &act, a));
+        *slot = slot.wrapping_add(fixed44(a.round(dv * f64::from(e.weight))));
+    }
+}
+
+impl Arith {
+    /// `v` rounded to f32 on an fp32 arm, untouched on the f64 one.
+    fn round(self, v: f64) -> f64 {
+        if self.fp32 { f64::from(v as f32) } else { v }
+    }
+
+    /// One accumulation step `l + w·x`: a single rounding under fma, two otherwise.
+    fn step(self, l: f64, w: f32, x: f64) -> f64 {
+        if self.fp32 && self.fma {
+            return f64::from(w.mul_add(x as f32, l as f32));
+        }
+        self.round(l + self.round(f64::from(w) * x))
+    }
+}
+
+/// Row `i` of a row-major matrix `n` wide.
+fn row(m: &[f32], i: usize, n: usize) -> &[f32] {
+    &m[i * n..(i + 1) * n]
+}
+
+/// `Σ row·v` in `a`'s arithmetic: per-lane partial sums, then `wave_sum`'s halving tree.
+fn dot(row: &[f32], v: &[f64], a: Arith) -> f64 {
+    // The halving tree below drops lanes silently for any other count.
+    assert!(a.lanes.is_power_of_two(), "{} lanes", a.lanes);
+    let mut lane = vec![0f64; a.lanes];
+    for (c, (&w, &x)) in row.iter().zip(v).enumerate() {
+        let l = &mut lane[(c / a.chunk) % a.lanes];
+        *l = a.step(*l, w, x);
+    }
+    let mut o = a.lanes / 2;
+    while o > 0 {
+        for i in 0..o {
+            lane[i] = a.round(lane[i] + lane[i + o]);
+        }
+        o /= 2;
+    }
+    lane[0]
+}
+
+/// [`softcap_swiglu`] in f32 (the pinned body) or its f64 form (`softcap(g)·σ(g)·softcap(u)`).
+fn situ(g: f64, u: f64, (bg, bu): (f32, f32), fp32: bool) -> f64 {
+    if fp32 {
+        return f64::from(softcap_swiglu(g as f32, u as f32, bg, bu));
+    }
+    let cap = |v: f64, c: f32| (v / f64::from(c)).tanh() * f64::from(c);
+    cap(g, bg) / (1.0 + (-g).exp()) * cap(u, bu)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
