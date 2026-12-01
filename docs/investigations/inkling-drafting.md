@@ -1,12 +1,12 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN (2026-12-01): D0 and D1 read from code, nothing measured on the device. Speculative decoding for Inkling 2, Mini first — the vendor's DSpark block drafter (mtp.safetensors) plus prompt lookup, ids identical to serial greedy as the gate; motivated by halogen serving Mini at about 54 tok/s against rivoli's 29.1 serial (reference/halogen-flash-server.md). D0: no first-party drafter code is public; the only implementations are vLLM's (Inferact-authored per its commit; "Numerics follow the reference implementation's draft", which is unpublished) and SGLang's (a Thinking Machines engineer among its co-authors), both pinned, so D0 stops unless the owner admits a vendor-co-authored port as the anchor. DSpark is not Glimmer's DFlash and gqa_block_attend is not reusable as shipped. D1: the legality refusal's claim that the loop cannot be verified as a batch is wrong from the code — the loop recurs over depth and only the linear KV cache and the short-conv windows cross positions — but rivoli has no multi-row path, and a cost-honest k-row step needs new row-batched kernels; the instrument built is the expert union over k-token windows from a serial --trace (now Support on Mini), which prices the expert bytes of an all-accepted step and nothing else.
+verdict: OPEN (2026-12-01): D0 and D1 read from code; D1's expert union measured on both members. Speculative decoding for Inkling 2, Mini first — the vendor's DSpark block drafter (mtp.safetensors) plus prompt lookup, ids identical to serial greedy as the gate; motivated by halogen serving Mini at about 54 tok/s against rivoli's 29.1 serial (reference/halogen-flash-server.md). D0: no first-party drafter code is public; the only implementations are vLLM's (Inferact-authored per its commit; "Numerics follow the reference implementation's draft", which is unpublished) and SGLang's (a Thinking Machines engineer among its co-authors), both pinned, so D0 stops unless the owner admits a vendor-co-authored port as the anchor. DSpark is not Glimmer's DFlash and gqa_block_attend is not reusable as shipped. D1: the legality refusal's claim that the loop cannot be verified as a batch is wrong from the code — the loop recurs over depth and only the linear KV cache and the short-conv windows cross positions — but rivoli has no multi-row path, and a cost-honest k-row step needs new row-batched kernels; the instrument built is the expert union over k-token windows from a serial --trace (now Support on Mini), which prices the expert bytes of an all-accepted step and nothing else. D1 bytes (unions measured, break-evens derived): an 8-row step reads 3.55x one row's Mini experts (4.59x Small); the vendor drafter's derived per-round read is 2.17 GB on Mini, so k = 8 breaks even on bytes only at 2.56 committed tokens per round (prompt lookup 2.02, Small about 3); Mini is not bandwidth-bound, so the batched forward's wall time decides.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status: D0 and D1 read (2026-12-01); nothing measured on the device yet.** A hypothesis to
+**Status: D0 and D1 read (2026-12-01); D1's expert union measured (window 12).** A hypothesis to
 test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
@@ -226,6 +226,111 @@ no batched forward:
   work on the scale of D4's verify pass, which it would become. The legality text
   `INKLING_MTP_NOT_LOADED` (`legality.rs:512`) still states claim (2); rewriting it is owed to D5,
   gated by whatever measurement closes D1.
+
+**Measured (2026-12-01, coordinator window 12, five runs, each witness-clean): the expert union.**
+Release `rivoli` @ `248cc1a` with `--trace`, `--ctx 512`, `--bench 128` on Mini and 64 on Small
+(artifacts `/var/db/rivoli/inkling-2-{mini,small}-fp8-f4-art`), over a prose prompt (25 tokens)
+and a copy-heavy code prompt (44). Window log `/var/cache/rivoli/scratch/loom-hrx/window12.log`;
+traces, ids, logs and `trace_union` outputs in `/var/cache/rivoli/scratch/inkling-drafting/gpu/`.
+With the prompt skipped, 127 tokens were scored on Mini and 63 on Small, × 48 visits each. The
+Mini prose run repeated byte-identically (trace and ids, `cmp`), so on this arm the union is a
+property of the text, not a sample. The runs' tok/s (trace on, preload off) are not citable.
+
+Mean distinct experts per visit over every window of k consecutive decoded tokens, prose prompt.
+Each token selects 8 experts per visit; the code prompt's unions are within 2% of these
+(`gpu/*.union.mine`).
+
+| member | k = 4 | k = 8 | k = 8 against 8 serial selections |
+|---|---|---|---|
+| Mini (128 experts) | 19.43 | 28.36 | 44% (28.36 / 64): 56% fewer |
+| Small (384 experts) | 22.38 | 36.69 | 57% |
+
+Derived for comparison: independent top-8 routing over 128 experts would give
+`128·(1 − (120/128)^8)` = 51.6 per visit at k = 8. Mini's routing is strongly correlated across
+adjacent tokens.
+
+**Bytes per COMMITTED token (derived from the unions and the artifact headers; P5).** A round
+drafts a block, verifies k rows (the anchor plus k − 1 drafts) in one target forward, and commits
+`a` tokens, with 1 ≤ a ≤ k (the accepted prefix plus the bonus token). Then:
+
+- `round(k) = T + 48·u(k)·E + D`
+- `serial S = T + 48·8·E` per token
+- bytes per committed token = `round / a`
+- break-even `a* = round / S`
+
+The inputs, read 2026-12-01 off the safetensors headers of the two artifacts above and of
+`inkling-2-mini-src/mtp.safetensors`:
+
+- **T, the trunk read once per forward.** Every per-layer tensor of `resident.safetensors`,
+  weighted by the visits it gets, plus the bf16 lm_head. On Mini, core layers 6..17 are visited
+  three times, but their message gates are read only on passes 2 and 3 (`replay_pass`; pass 1
+  runs with no message).
+  - Mini: 1.546 GB − 12 × 4.72 MB of gates read once less + 0.922 GB lm_head = **2.411 GB**.
+  - Small: 5.082 + 1.844 = **6.926 GB**.
+  - The embedding (one row) is negligible. KV is not counted: f32 at 8,192 B per key per visit,
+    about 35 MB per Mini token at these ~90-token positions (0.9% of S), growing linearly
+    (about 10% at 1,024 keys).
+- **E, one routed expert.** The `L*.f4` file size over its expert count: Mini 541,593,600 / 128 =
+  4.231 MB, Small 6,497,505,280 / 384 = 16.92 MB. **u(k)** is the measured union.
+- **D, the drafter's read per round, which is not the 606 MiB file.** The draft forward runs
+  before the verify that consumes its tokens, so it pays three reads:
+  - its own layers, once for all 8 rows. Mini: 0.524 GB bf16, from the header. Small: 3.303 GB,
+    DERIVED from `mtp_config` (5 layers, hidden 4608, intermediate 18432); its weights are not on
+    this box.
+  - the target's lm_head, a second full read for the 7 base-logit rows (vLLM
+    `speculator.py:64`).
+  - the Markov head's folded `lm_head·hidden_out`, 201024 × 256 = 103 MB at bf16, read once per
+    draft step (`latent @ fold_weight.T`, `dspark.py:376-385`, in the lm_head's dtype). Each
+    step's full-vocabulary argmax is the next step's `prev` (`speculator.py:68-77`), so the GEMVs
+    are sequential: seven for a full block, k − 1 for a k-row verify that stops early. ASSUMED
+    uncached between steps; if it stayed cached, a full round's D falls by 6 × 103 MB.
+
+  Derived D for a full block on Mini is **2.17 GB at bf16** and 1.25 GB if its layers and fold
+  were f4 (a hypothetical format). For Small it is 5.88 GB and 2.92 GB. The borrowed lm_head stays at the target's bf16
+  at every drafter format.
+
+The computation is in `/var/cache/rivoli/scratch/inkling-drafting/bytes_model.py` and `.out`
+(scratch, not durable; every input is stated above, so it can be redone by hand). Round bytes
+and a* for the code prompt agree with prose to within 1%.
+
+| member, serial S | drafter | k = 4: round, a* | k = 8: round, a* |
+|---|---|---|---|
+| Mini, S = 4.04 GB | vendor, bf16 | 8.12 GB, **2.01** | 10.35 GB, **2.56** |
+| | vendor, f4 (hypothetical) | 7.50 GB, 1.86 | 9.43 GB, 2.34 |
+| | none (prompt lookup) | 6.36 GB, **1.57** | 8.17 GB, **2.02** |
+| Small, S = 13.42 GB | vendor, bf16 (D derived) | 30.57 GB, **2.28** | 42.60 GB, **3.17** |
+| | vendor, f4 (hypothetical) | 27.91 GB, 2.08 | 39.64 GB, 2.95 |
+| | none (prompt lookup) | 25.10 GB, 1.87 | 36.72 GB, 2.74 |
+
+**What the table cannot show:**
+
+- **Acceptance is the missing measurement.** On Mini with the vendor drafter, k = 8 pays on bytes
+  only above a = 2.56. The one published acceptance figure, halogen's 2.47–2.59 on a DIFFERENT
+  model (Qwen3.8-Flash-Next) with its own drafter (`reference/halogen-flash-server.md`), is a
+  cross-model proxy only. A shorter verify lowers a*, but caps a at k and lowers acceptance
+  along with it. The drafter's a(k) curve on Mini is unmeasured.
+- **Mini is not bandwidth-bound, so bytes are a floor, not a prediction.** Derived: serial Mini
+  moves 4.04 GB per token at the 34.31 ms per token measured on this artifact (`loom-hrx.md:291`),
+  about 118 GB/s, 55% of the 210–215 GB/s measured on a bf16 lm_head GEMV (`inkling2-port.md:457`;
+  the f4 MoE path's own ceiling is unmeasured). The rest is
+  launch and small-kernel time, about 2,200 launches per token. A batched forward amortizes
+  launches as well as bytes, so the wall-time break-even could sit below a*. Only the k-row
+  forward can measure it.
+- **Small's NVMe misses amortize little, and that is argued, not measured.** A verify step saves
+  DRAM re-reads of hits and of the trunk. Its misses are the k rows' new experts, which serial
+  decode also loads once each, unless serial evicts one before its reuse inside the window. The
+  margin against such evictions is thin. The pool is 2Q (about 5,814 slots), and a new expert
+  sits in A1in, about 8% or 465 slots (`TwoQSplit` `kin_pct` 8, `crates/core/src/cache.rs:158`),
+  so it survives about 465 further fills. The longest reuse gap inside an 8-token window is about
+  7 × 62.6 ≈ 438 fills. So a batched verify could save some serial re-misses near that edge; a
+  2Q simulation over `gpu/small-*.trace` (deviceless) would settle how many. The trace carries
+  no residency, so it cannot split hit from miss bytes directly. Over the 63 forwarded tokens of
+  these COLD-pool, preload-off runs, serial decode missed 3,946 experts (prose) and 3,334 (code):
+  62.6 and 52.9 per token, 1.06 and 0.90 GB per token from NVMe. That is an UPPER bound: many are
+  first-touch fills, and the warmed hit rate in `inkling2-port.md`'s verdict (90.5%) implies
+  about 36 misses, 0.62 GB per token. Rejected rows add misses.
+- **The unions are of all-accepted windows.** A rejected row routes on a wrong token, so a real
+  round's union is likely larger, which would raise every a*. Unmeasured.
 
 ### D2 — rollback
 
