@@ -202,29 +202,35 @@ fn plan_pools<'a>(
     let mut plans = Vec::with_capacity(sets.len());
     for (k, (_, set)) in sets.iter().enumerate() {
         let later: usize = sets[k + 1..].iter().map(|(_, s)| reserve(s)).sum();
-        let charged = resident + earlier + later;
+        let chained = earlier + later;
         let (pinned, total, cfg) = plan_routed_pool(
             (label, set.fmt()),
-            (charged, scratch),
+            (resident, chained, scratch),
             (text, &units[k]),
             pin,
         )?;
-        let room = pin.capacity.saturating_sub(charged + scratch);
+        let room = pin.capacity.saturating_sub(resident + chained + scratch);
         earlier += chain_charge((pinned, total), cfg.budget, room);
         plans.push((pinned, total, cfg));
     }
     Ok(plans)
 }
 
+/// One pool's placement. `chained` is what the OTHER pools of a multi-format artifact are charged
+/// ahead of this one ([`plan_pools`]): part of this pool's floor, but not resident tier, so the log
+/// line names it apart. Until 2026-12-01 the native Mini artifact's second pool read "13.1 GiB
+/// resident": the tier (2,473 MiB `resident.safetensors`) plus the `.nvfp4` pool's 10.7 GiB budget,
+/// `(8 + 2560) × 4,481,024` B. The first pool's "2.5 GiB" also carried the `.mxfp8` batch reserve.
 fn plan_routed_pool<'a>(
     (label, fmt): (&'static str, RoutedFmt),
-    (resident, scratch): (usize, usize),
+    (resident, chained, scratch): (usize, usize, usize),
     (text, units): (&InklingTextConfig, &'a [Unit]),
     pin: PinCfg<'a>,
 ) -> Result<(usize, usize, crate::routed::PoolCfg<'a>)> {
     let unit = units.first().map_or(0, |u| u.bytes.get() as usize);
     let batch = Batch::union(text.num_experts_per_tok, 1, 0, unit)?;
-    let (placement, pool) = PoolPlan::new(label, units, resident + scratch, batch).decide(pin)?;
+    let floor = resident + chained + scratch;
+    let (placement, pool) = PoolPlan::new(label, units, floor, batch).decide(pin)?;
     for (i, id) in placement.pinned.iter().enumerate() {
         ensure!(
             id.0 as usize == i,
@@ -234,10 +240,12 @@ fn plan_routed_pool<'a>(
     let (pinned, total) = (placement.pinned.len(), units.len());
     tracing::info!(
         "{label} pin (.{}): {:.1} GiB resident (globals + dense), {:.1} GiB activation \
-         scratch, {pinned} of {total} experts pinned ({:.1}% of the {:.0} GiB routed set)",
+         scratch, {:.1} GiB charged to the artifact's other routed pools, {pinned} of {total} \
+         experts pinned ({:.1}% of the {:.0} GiB routed set)",
         fmt.ext(),
         resident as f64 / (1u64 << 30) as f64,
         scratch as f64 / (1u64 << 30) as f64,
+        chained as f64 / (1u64 << 30) as f64,
         100.0 * pinned as f64 / total.max(1) as f64,
         (total * unit) as f64 / (1u64 << 30) as f64,
     );

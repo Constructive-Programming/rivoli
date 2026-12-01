@@ -1,13 +1,13 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN, N0 + N1 + N2 BUILT DEVICELESS (2026-12-01; the N2 device suite and N3 owed to a witnessed GPU window). Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 built: `convert_inkling --nvfp4` wrote /var/db/rivoli/inkling-2-mini-nvfp4-art (20 `.nvfp4` layers proven to hash to the vendor's tensors, 4 `.mxfp8` byte-identical); the pin holds one single-stride pool per format, planned by the unchanged PoolPlan; the factors ride the slot's tail and are derived in the kernel. N2 built: an `Nv4` nibble format on the f4 dot (f4 untouched) and `moe_expert_range_nvfp4_situ`, scored at the measured tolerance by a device suite that has not yet run. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
+verdict: OPEN, N0 + N1 + N2 BUILT, N2 GREEN ON THE DEVICE (2026-12-01: the kernel within the measured tolerance on real Mini experts, both plants red on L00 (the both-draw plant proof and a faithful per-32 plant owed to window 14), every Inkling suite green, all three decode-id arms equal to the first-party reference); N3 prepared, owed to a witnessed GPU window. Native NVFP4 routed experts for Inkling 2 Mini — store and compute the vendor's NVFP4 values for layers 0–19 verbatim (4-bit e2m1 values, an e4m3 scale every 16, one fp32 factor per expert and projection) and the vendor's MXFP8 for layers 20–23 verbatim, instead of today's NVFP4-to-MXFP8-to-fp4 double re-quantization. N0: the CPU oracle, a tolerance of 1.60e-6 relative MEASURED as the worst fp32-vs-f64 floor on two real-byte draws, and a four-plant defect matrix proven bidirectional per decoded value on real bytes (deviceless, red-proofed). N1 built: `convert_inkling --nvfp4` wrote /var/db/rivoli/inkling-2-mini-nvfp4-art (20 `.nvfp4` layers proven to hash to the vendor's tensors, 4 `.mxfp8` byte-identical); the pin holds one single-stride pool per format, planned by the unchanged PoolPlan; the factors ride the slot's tail and are derived in the kernel. N2 built: an `Nv4` nibble format on the f4 dot (f4 untouched) and `moe_expert_range_nvfp4_situ`, scored at the measured tolerance on the device: errors 1.19e-7 and 1.04e-7 against per-draw tolerances of 1.0e-6 and 7.1e-7. Byte cost corrected upward: +13.2% routed bytes a token (not ~6%), because native MXFP8 for layers 20–23 is 8.25 bits a weight; NVFP4 on 0–19 with f4 kept on 20–23 is +5.4%, and native is 42% fewer bytes than the one-hop MXFP8 artifact. The FP8-trunk + f4 artifact already has a measured cost of +1.22% PPL against the BF16 + MXFP8 baseline (CI excludes zero; the FP8 trunk alone measured −0.013%); the first hop is unmeasured. Expected to be a FIDELITY gain, not a speed gain; a measured no-quality-gain result is a successful outcome.
 ---
 
 # Native NVFP4 experts for Inkling 2 Mini
 
-**Status: N0, N1 and N2 built deviceless (2026-12-01); N2's device suite and N3 owed to a witnessed
-GPU window.** A hypothesis to test, not a spec to satisfy.
+**Status: N0, N1 and N2 built, and N2 green on the device (window 13, 2026-12-01); N3 prepared, owed
+to a witnessed GPU window.** A hypothesis to test, not a spec to satisfy.
 
 ## Why
 
@@ -374,6 +374,92 @@ production-caller row.
   - `per32`: `NV4_GROUP_SHIFT = 5`. This is stronger than N0's in-row plant, because the scale row
     stride moves too.
   - `factor`: the factors forced to 1.
+
+  *Paid in window 13 (below), except for the both-draw plant proof, which is owed to window 14.*
+
+#### N2 on the device (window 13, 2026-12-01; witness clean, GTT 17–18 MiB pre-arm)
+
+**The kernel suite** (`kernel_inkling_moe_nvfp4`) passed 2/2. Window 13's lines, with the tolerance
+at `NVFP4_EXPERT_REL_TOL` times that draw's max output (`gpu/nvfp4.log`):
+
+| arm | err | tol | max |
+|---|---|---|---|
+| L00 e0+e1 | 1.192e-7 | 1.001e-6 | 6.256e-1 |
+| L19 e77+e126 | 1.043e-7 | 7.106e-7 | 4.442e-1 |
+| window [1,2) | 4.470e-8 | 3.023e-7 | 1.889e-1 |
+
+So the shipped kernel sits 6.8–8.4× inside the measured floor, consistent with N0's 4.8× headroom for
+the shipped lane shape.
+
+**Both plants reddened, but on L00 alone** (rc 101, 0/2; L19 was never scored, see below):
+- per32: window err 1.393e-1, L00 err 1.645e4.
+- factor: window err 1.638e4, L00 err 3.277e4.
+
+**All other device suites were green:**
+- `inkling_mini_mxfp8` 3/3, `inkling_engine_anchor` 3/3, `kernel_inkling_moe_mxfp8` 6/6;
+- `kernel_inkling_dequant` 7/7, `vmm_overwrite` 2/2;
+- `kernel_inkling_moe_f4_f32` 1/1, `kernel_k3_expert_f4` 6/6;
+- `inkling_small_mxfp8` (teacher-forcing) 4/4.
+
+**Decode ids** (greedy, 8 tokens on "Hi", 64 GiB): all three arms gave the first-party reference
+ids `200001 200008 371 150409 150239 150330 196980 4896`:
+- the served f4 artifact on the pre-change binary;
+- the served f4 artifact on the new binary, which also shows the plan-driven pool path unchanged for
+  a single-format artifact;
+- the native artifact, which logged two pool lines.
+
+**Three corrections the window forced:**
+- **The plants were evaluated on only one draw.** The real-experts test panicked at L00, so L19 was
+  never scored under either plant, and "fails on both draws" was a claim with no evidence. The test
+  now scores EVERY draw (`report_rel`) and asserts once at the end. The rebuilt plants (window 14)
+  must name both draws.
+- **The per32 device plant was not N0's defect. It is two defects.**
+  - `NV4_GROUP_SHIFT = 5` changes the scale ROW stride inside `nib_row` as well as the in-row group.
+    Row r then reads `scale[r·(H/32) + c/32]`, scales that belong to other rows, instead of
+    `scale[r·(H/16) + c/16]`.
+  - The same constant also places `nvfp4_factors`' tail read at `down_scale + H·I/32`, the middle
+    of down's e4m3 scales, so the factors are garbage too. Its L00 error (1.6e4) is about half the
+    factor plant's (3.3e4), which suggests the factor read dominates.
+  - It stays as a plant: a kernel copied from the MX grid would make exactly that mistake.
+  - The faithful device twin of N0's plant is `per32-inrow`. It keeps the row stride and reads the
+    even block's scale, `scale[(c >> 5) << 1]`, which is exactly N0's "odd block takes its even
+    neighbour's scale". It PREDICTS the CPU plant's output error to about three digits: 0.322 (L00)
+    and 0.495 (L19). Window 14 checks that agreement.
+- **The pin lines over-reported resident memory.** The second pool read "13.1 GiB resident"
+  because `plan_routed_pool` logged the whole floor: the tier (`resident.safetensors`, 2,473 MiB)
+  plus the `.nvfp4` pool's 10.7 GiB budget, `(8 + 2560) × 4,481,024` B, charged ahead of it. The
+  first pool's "2.5 GiB" likewise carried the `.mxfp8` batch reserve. The accounting was right;
+  only the log was wrong. The line now prints resident tier and "charged to the artifact's other
+  routed pools" separately.
+
+#### N3 prepared (2026-12-01; owed to a witnessed window)
+
+**Arms.** The served f4, native and tail-f4 artifacts have the same FP8 trunk: their residents are
+tensor-identical (765 tensors, 0 differ). The bf16-vendor arm (`convert_inkling --fp8`, 48 GB, 13
+min) holds the same 765 tensors (0 differ) plus its 48 bf16 expert slabs. So each pair differs in
+exactly one place:
+
+| pair | differs only in |
+|---|---|
+| served f4 vs `nvfp4-f4tail` | layers 0–19 experts (two-hop f4 vs native NVFP4); their `.f4` tails are byte-identical |
+| `nvfp4-f4tail` vs native | layers 20–23 experts (f4 vs native MXFP8) |
+| native vs bf16-vendor | the vendor's values kept in their own encodings vs decoded by the S2-gated dequant and rounded to bf16 (the precision the first-party model computes in) |
+
+The artifacts:
+- served f4: `/var/db/rivoli/inkling-2-mini-fp8-f4-art`
+- native NVFP4 + MXFP8: `inkling-2-mini-nvfp4-art`
+- NVFP4 + f4 tail: `inkling-2-mini-nvfp4-f4tail-art`. Its 20 `.nvfp4` layers are byte-identical to
+  the native artifact's.
+- bf16-vendor: `/var/cache/rivoli/scratch/inkling-nvfp4/mini-fp8-bf16-art`
+
+**Quality.** Paired dNLL by `bin/ppl` over `tests/ppl-corpus-5000.txt` (5,471 scored positions,
+Wave 3's corpus), at `--max-mem 64 --ctx 8192`, release with `teacher-forcing`. The A-vs-A control
+on the native artifact runs FIRST. Rule 4 of `how-to-measure.md` applies: each interval is a lower
+bound on its true width.
+
+**Speed.** Release `--bench 64` on "The sky is blue because", interleaved over three rounds:
+- served f4 on the PRE-change binary (the regression control);
+- served f4, native and tail-f4 on the new binary.
 
 ### N3 — the engine and the measurement
 

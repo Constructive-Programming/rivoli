@@ -11,14 +11,19 @@
 //! oracle's planes come from the S2-gated `inkling_dequant::Nvfp4` decode of the same vendor
 //! bytes, de-interleaved by the S2-gated `deinterleave_rows`; nothing here decodes NVFP4 itself.
 //!
-//! # RED-PROOF PLAN — prebuilt, for the first witnessed device window
+//! # RED PROOFS — planted builds in their own target dirs, built outside the lock
 //!
-//! Two planted builds of this suite sit in their own target dirs, built outside the lock (the
-//! READY-FOR-GPU note names the binaries). Each must go red on BOTH draws:
+//! Each must go red on BOTH draws (the real-experts test scores every draw before asserting):
 //!
-//! * **scale per 32** — `NV4_GROUP_SHIFT = 5` in `prelude/dot_nib.rs` (the MX grid N0's plant
-//!   models): every odd block reads its neighbour's scale (N0 measured 0.32 / 0.49 output error).
-//! * **factor dropped** — `nvfp4_factors` returning `(1.0, 1.0)`: output off by ~1/factor.
+//! * **scale per 32, in-row** — the `dot_nib_wave_r` scale index `(col >> 5) << 1`: the odd
+//!   16-block reads its even neighbour's scale, exactly N0's CPU plant, so it must reproduce
+//!   N0's output error (0.322 at L00, 0.495 at L19, relative).
+//! * **the MX grid** — `NV4_GROUP_SHIFT = 5`. CORRECTED 2026-12-01: this is NOT N0's defect. It
+//!   halves `nib_row`'s scale row stride (row r reads other rows' scales) AND moves
+//!   `nvfp4_factors`' tail address into down's scales — two defects; window 13 measured 1.6e4.
+//! * **factor dropped** — `nvfp4_factors` returning 1: output off by ~1/factor (window 13: 3.3e4).
+//!
+//! Window 13 ran the last two before every draw was scored, so each was shown red on L00 alone.
 //!
 //! Device tests: `-- --test-threads=1` under `flock /var/run/sys-gpu.lock`. Skips without the
 //! Mini shard unless `RIVOLI_INKLING_REQUIRED` is set.
@@ -29,7 +34,7 @@ mod common;
 mod k3;
 
 use common::moe::{MoeIo, desc_buf, words};
-use common::{DeviceBuf, assert_rel};
+use common::{DeviceBuf, Got, Want, assert_rel, report_rel};
 use k3::{SHIPPED_BETAS, back, dev, f32b, ok, zeros};
 use rivoli_artifact::format::{Safetensors, mxfp8_expert_prefix};
 use rivoli_artifact::inkling_draws::{Loaded, MINI_NVFP4, load_mini_draws};
@@ -140,6 +145,10 @@ fn device(d: &Draw, (e_start, e_count): (usize, usize)) -> Vec<f32> {
 /// draws, the whole two-expert range.
 #[test]
 fn the_nvfp4_range_matches_the_oracle_on_real_mini_experts() {
+    // Every draw's tolerance check runs before any is asserted, so a red names each draw it
+    // reddens — window 13's plants panicked at L00 and never reached L19. (The mostly-zero guard
+    // below stays a hard stop: it is a sanity check on the reference, not a scored result.)
+    let mut red = Vec::new();
     for d in draws() {
         let want = host(&d, 0..d.experts.len());
         assert!(
@@ -148,8 +157,12 @@ fn the_nvfp4_range_matches_the_oracle_on_real_mini_experts() {
             d.label
         );
         let got = device(&d, (0, d.experts.len()));
-        assert_rel(&want, &got, d.label, NVFP4_EXPERT_REL_TOL as f32);
+        let (err, tol) = report_rel(Want(&want), Got(&got), d.label, NVFP4_EXPERT_REL_TOL as f32);
+        if err > tol {
+            red.push(d.label); // `report_rel` already printed this draw's err/tol line
+        }
     }
+    assert!(red.is_empty(), "draws outside the tolerance: {red:?}");
 }
 
 /// **The range is an OFFSET window**: descriptor 1 alone matches the oracle over expert 1 alone,
