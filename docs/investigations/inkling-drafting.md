@@ -1,12 +1,12 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public, only vendor-co-authored vLLM/SGLang ports (pinned), so the drafter stops unless the owner admits one as the golden anchor. D1 measured (windows 23-24): the k-row verify from a cached state is bit-exact against serial greedy in every cell and plant, but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps, capping prompt lookup at 1.31-1.49x per round even at perfect acceptance (k <= 4). About 17 ms of a 36 ms serial token (derived) is per-row latency-bound work the batched path still repeats, so a per-kernel profile and a cheaper verify come before D3.
+verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public, only vendor-co-authored vLLM/SGLang ports (pinned), so the drafter stops unless the owner admits one as the golden anchor. D1 measured: the k-row verify from a cached state is bit-exact against serial greedy (windows 23-24), but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps. Replayed on long captures, prompt lookup gains at most 1.08x on copy-heavy text and nothing on prose at that cost (window 25). Per kernel (window 26), each verify row repeats ~8 ms of small kernels plus up to ~8 ms of launch gaps and copies, and the k-row MoE computes unrouted rows. A cheaper-verify design (batch the small projections; a row-sparse MoE) derives 1.30/1.81 at k = 2/4 and ~1.2x lookup on copy-heavy text; fusing the per-row chain for serial instead is the owner's scope call.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status (2026-12-03): D0 stopped pending the owner's ruling; D1 measured (windows 23–24); D3 waits on a per-kernel profile and a cheaper verify.** A hypothesis to
+**Status (2026-12-03): D0 stopped pending the owner's ruling; D1 measured (windows 23–24); prompt-lookup acceptance and the per-row cost measured (windows 25–26); a cheaper-verify design awaits the owner's scope call.** A hypothesis to
 test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
@@ -410,7 +410,7 @@ tokens than its ratio. Even at perfect acceptance the gain per round caps at:
 
 Larger k is unmeasured. The model below would give 1.64× at k = 8 and tends to 36/17.2 = 2.09×.
 
-**Where the 2.68 goes (DERIVED, not yet measured per kernel).**
+**Where the 2.68 goes (DERIVED; measured per kernel 2026-12-03, window 26 — see the next block).**
 - **The serial profile cannot split device time.** The stock run's profile (`gpu-d1/stock-code.err`)
   gives a serial token 35.98 ms = attend 2.1 + ffn 29.4 + head 4.3 (+ other 0.2). Head is lm_head's
   0.92 GB in 4.3 ms, ≈ 214 GB/s, at the measured peak. Attention's device time lands in ffn at the
@@ -429,7 +429,7 @@ Larger k is unmeasured. The model below would give 1.64× at k = 8 and tends to 
   batched leaves ≈ 1,845 per row.
 - **Measuring that term per kernel is decision step 1.**
 
-**Prompt lookup's acceptance is not measured yet.** A replay of N = K = 3 lookup
+**Prompt lookup's acceptance was not measurable on these captures (measured on long captures 2026-12-03, window 25 — see the next block).** A replay of N = K = 3 lookup
 (`/var/cache/rivoli/scratch/inkling-drafting/d3/lookup_sim.py`, scratch, not durable). Its method:
 greedy is deterministic and the verify exact, so acceptance IS the longest common prefix with the
 serial continuation, and each round is costed at the P1 ratios above. It ran over D1's P1 capture
@@ -444,21 +444,113 @@ can measure lookup:
   not: both captures open `<|message_model|><|content_thinking|>`. Long captures must therefore run
   past the reasoning block to reach any answer that copies.
 
-**Decision (2026-12-03): measure, then cheapen the verify, then D3.**
-1. **Measure.** Two pieces:
-   - a per-kernel device-time split of one k = 4 verify step against one serial step
-     (`rocprofv3 --kernel-trace`);
-   - long serial captures with prompt ids that reach the answer, on copy-heavy and copy-free
-     prompts, replayed offline for lookup's real acceptance and the speedup it would buy at the
-     measured ratios.
-2. **A cheaper verify.** Give k-row forms to the per-row kernels the profile ranks first: one
-   launch for all k rows, each per-row bit-identical, as the heavy readers already are.
-   Illustration (DERIVED): if row 1 kept its 17.2 ms and each further row cost ~5 ms, the ratios
-   would fall to ≈ 1.26 at k = 2 and ≈ 1.72 at k = 4, and lookup would pay above ~1.3 committed
-   per round at k = 2. If the change also cut the serial step's own 17.2 ms, the same arithmetic
-   gives ≈ 1.40 at k = 2. The serial path shares that term; `loom-hrx.md` already names launch
-   count its larger lever.
-3. **Then D3,** on top of the proven verify.
+**Decision (2026-12-03): measure, then cheapen the verify, then D3.** Step 1 (measure) is DONE,
+windows 25–26. rocprofv3 was broken on the box, so the per-kernel split used the `ktime` shim. Step
+2's design, superseding the illustration first written here, is in the next block. Step 3 (D3)
+follows it.
+
+**Measured — prompt-lookup acceptance and the per-row cost (2026-12-03, coordinator windows
+25–26, witness-clean, release, `/var/db/rivoli/inkling-2-mini-fp8-f4-art`).**
+
+**Acceptance (window 25).**
+- **Captures:** long serial runs from a stock build of 2620c3d (binary sha256 `174d31513a2f8126`),
+  written with the new `# prompt-ids` line: P1 code (44 prompt + 369 generated, EOS), P2 prose
+  (25 + 548), and P3, a copy-heavy module rewrite (261 + 700,
+  `/var/cache/rivoli/scratch/inkling-drafting/d3/p3.txt`). Outputs:
+  `/var/cache/rivoli/scratch/inkling-drafting/gpu-d3/long-*.ids`.
+- **Replay:** offline over prompt and output (`d3/lookup_sim.py`, sha256 `7543db731c94810d`, its
+  `run()` driven over N ∈ {2, 3} × k ∈ {2, 3, 4} by `d3/replay_grid.py`, sha256
+  `9b0d77fa5eb07353`, output `d3/replay_grid.out`; scratch). Acceptance is the longest common
+  prefix with the serial continuation, which the bit-exact verify makes the real rule. A position
+  with no lookup hit runs a serial step. Rounds are costed at the measured ratios. Best setting
+  per capture:
+
+| capture | best speedup, measured ratios | committed per verify round at that setting | at the A+B ratios below (derived) |
+|---|---|---|---|
+| P1 code | 1.056× (N = 2, k = 2) | 1.74 | 1.17× (k = 4) |
+| P3 module | 1.082× (N = 3, k = 2) | 1.80 | 1.21× (k = 4) |
+| P2 prose | 1.003× | 1.57 | 1.01× |
+
+At today's verify, prompt lookup is worth at most +8%, and only on copy-heavy text.
+
+**Per-kernel device time (window 26).** rocprofv3 could not run: the `/opt/rocprofiler-therock`
+install lacks `librocprof-trace-decoder.so`, a system package defect (window 25). Instead:
+- **The shim, `ktime`:** an `LD_PRELOAD` shim
+  (`/var/cache/rivoli/scratch/inkling-drafting/ktime/ktime.c`, sha256 `1e45a5f816405d44`; built
+  `libktime.so` sha256 `4cfd5b63c09e32c5`) brackets every `hipModuleLaunchKernel` with an event
+  pair on its stream. Every launch here is on the null stream (`module.rs`).
+- **Its self-check:** `ktime/check.sh` asserts exact per-name counts and sums on a mock HIP across a
+  mid-run fold, and requires a planted dropped final fold to fail. It exits 0.
+- **Values unchanged:** the probe stayed exact under it, mismatches [0, 0, 0] at k = 2 and 4.
+- **Its cost, approximately:** the shim run's own wall is 48.3 ms per token. Against the unshimmed
+  36.1 ms, that is ≈ 5.6 µs on each of 2,180 launches, which "net" below subtracts. That baseline
+  is NOT paired: it comes from window 23 at 128 tokens, while this run decoded 64 at context ≤ 108,
+  where the unshimmed token is faster. So 5.6 µs may be too small, and net too high. Net is an
+  estimate of unknown sign. A same-window A-vs-A with and without the shim is owed (GPU).
+
+Stock serial, per forward (107 forwards = 44 prefill + 63 decode, all at context ≤ 108, so the
+attends are short-context figures). From `d3/ktime_rank.py` (sha256 `8841c31a13aa8f02`) →
+`d3/ktime_rank.out`; nets are signed:
+
+| per-row kernel | launches/fwd | bracketed ms | net ms |
+|---|---|---|---|
+| `sink_attend` (48 token + 120 block-residual attends, one kernel name) | 168 | 5.45 | 4.51 |
+| `gemv_bf16` small projections (router, message gates, rel, sink, taps; lm_head's 64 calls removed) | 448 | 3.86 | 1.36 |
+| `rmsnorm_single` + `rmsnorm_weightless_batch` | 418 | 3.41 | 1.08 |
+| `gemm_bf16` (rel logits) | 48 | 0.92 | 0.65 |
+| `sconv`, `sconv_dynamic` | 192 | 1.21 | 0.14 |
+| elementwise tail and minor kernels | 570 | 3.26 | 0.08 |
+| **total per-row** | **1,844** | **18.12** | **7.82** |
+
+**Reconciliation (derived).** Net of the inflation, the heavy readers the verify already batches
+take 16.5 ms per forward (fp8 projections and MoE), plus lm_head's 3.9 ms per decode forward, plus
+the 7.8 ms of per-row kernels. Of the unshimmed 36.1 ms, that leaves ≈ 7.9 ms outside any kernel,
+with the same unpaired-baseline uncertainty as net. That time is launch issue gaps, the
+device-to-device bank copies (458 per forward by a code census of the copy call sites, not
+measured) and 48 router readbacks. The bracketed span minus sum is 7.7 ms; it excludes the gaps
+between fold batches, and its direction under the shim is undetermined. So the per-row term the
+verify repeats k times is ≈ 7.8 ms of small-kernel work, more than half of it the attends, plus
+much of the ≈ 8 ms outside kernels. That is consistent with the derived 17.2 ms per row.
+
+**The batched step (k = 4).**
+- `gemv_fp8_r4` costs 35.9 µs against 34.9 µs at one row, and lm_head 3.91 ms at nrow = 4. Both
+  amortize.
+- The k-row MoE does not: `moe_*_f4_*_f32_r4` cost 0.71 ms per visit, 3.43× the stock run's
+  one-row 0.207 ms, where the union's bytes predict 2.43×.
+- The kernel computes `h` for all k rows of every union expert, and every row's down dot, skipping
+  only the accumulation where w = 0 (`crates/kernels/src/moe.rs` `gate_up`/`down`). That makes
+  ≈ 78 expert-rows per visit where 32 are routed. That this wasted compute accounts for the excess
+  is INFERRED, not measured.
+
+**The cheaper-verify design this implies (2026-12-03; every number DERIVED, each stage to be
+measured with the probe under `ktime`):**
+- **B1, engine-only, existing proven kernels, first.** Batch the small bf16 projections
+  through `gemv_bf16` nrow = k: the router, with ONE readback per visit for all k rows, the
+  message gates, and the rel/sink/tap projections. Then the rel logits through `gemm_bf16` at
+  m = 24k, after a per-element identity check. This targets 496 launches per row, and part of
+  the bank copies and readbacks.
+- **A, row-sparse MoE union, if D3 settles on k > 2.** Launch each union expert only for the rows
+  that routed to it, bucketed by row count, with per-row `x` and `h` addressing. That is a new
+  kernel ABI, owed row suites, plants and bit-identity rows. Each row's dot keeps its order, so
+  identity is expected but must be shown. One row's MoE runs at ≈ 163 GB/s (33.8 MB in
+  0.207 ms), so the 82 MB union should take ≈ 0.50–0.55 ms per visit, against 0.71 ms today:
+  saving ≈ 8–10 ms per k = 4 step. At k = 2, 53.8 MB against the measured 0.384 ms per visit
+  saves ≈ 1–3 ms (one sampled step).
+- **B2, only on the owner's go:** a k-row block-residual attend (120 of the 168 attend launches per
+  row; one launch over the k rows' own banks). The norms, the elementwise tail and `sconv` hold
+  ≈ 1.3 ms of net work per row together, and the token attend's KV reads do not amortize. Kernels
+  for those are not worth their suites yet.
+- **Expected with A + B.** Assume ≈ 5 ms per extra row survives (an assumption: chiefly the token
+  attends at longer context) plus the union's extra experts at 163 GB/s:
+  - k = 2 ≈ 36.1 + 5.9 + 5 = 47.0 ms → **1.30**;
+  - k = 3 ≈ 56.5 ms → **1.565**;
+  - k = 4 ≈ 36.1 + 14.2 + 15 = 65.3 ms → **1.81**.
+
+  At those ratios prompt lookup reaches 1.17×, 1.21× and 1.01× (the table above).
+- **The owner's scope call.** The same ≈ 8 ms of launch gaps and copies per row also bounds serial
+  decode. Fusing the per-row chain would speed EVERY token, verify rows included, but it shrinks
+  the serial denominator too, so it may not improve the verify RATIO. Batching across k rows helps
+  only the verify. Which to do first is the owner's decision.
 
 ### D2 — rollback
 
