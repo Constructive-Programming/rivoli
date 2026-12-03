@@ -369,6 +369,14 @@ Every production alternative tested was rejected and reverted:
   extension then produced 26 argmax mismatches, 21 non-near-tie, with dNLL `-0.00331668`,
   CI `[-0.01592494,+0.00929158]`.
 
+The normalized router weights are a separate, reference-mandated correction, retained after an
+observed wrong-order red proof: `normalized_weight` now divides in f32 and narrows to BF16 in both
+decode and prefill. It fixes position 247, leaves position 231 red, and moves dNLL to `-0.00822793`,
+CI `[-0.02507853,+0.00862268]` (`/var/cache/rivoli/scratch/qwen-parity.rBJA9O`). It is not a
+closeout claim. The old full-prompt oracle is also invalid for `score_sync`; a sequential-cache,
+BF16-declared first-party replacement is being generated with `use_cache=True` and the same expert
+implementation, not with a relaxed gate.
+
 The 774-token extension is not a clean larger oracle: the existing first-party 256- and 774-token
 BF16 runs themselves change four argmax ids and every one of the first 255 NLLs, so their shape
 and sequential-engine differences cannot be separated by this comparison. The native FP8 sources

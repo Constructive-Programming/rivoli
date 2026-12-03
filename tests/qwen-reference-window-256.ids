@@ -1,3 +1,11 @@
+# PROVENANCE sequential-first-party-v1
+# model=Qwen/Qwen3.8-Flash-Next-FP8 rev=236dfdf285828023ca3bcd3f37366c58a3469b13
+# execution=sequential use_cache=True past_key_values, one input token per forward
+# expert_arithmetic=bf16-dequantized eager F.linear; no FP8 activation emulation
+# torch=2.13.0+cu130 transformers=5.16.1 threads=1
+# modeling_sha256_16=77fec77d87f2a0eb config_sha256_16=26b47995740e3bc5
+# corpus=/home/rhansen/workspace/constructive.dev/rivoli/.claude/worktrees/qwen-flash-next/tests/qwen-reference-window-256.txt tokens=256
+# generator=tests/qwen-reference/sequential_golden.py --ckpt <checkpoint> --corpus tests/qwen-reference-window-256.txt --out-dir tests --threads 1
 20438
 17120
 11
@@ -20,7 +28,7 @@
 1928
 22166
 1472
-638
+6326
 321
 5227
 13810
@@ -74,12 +82,12 @@
 321
 369
 1092
-1822
+1328
 421
 3520
 83871
 3983
-198
+14542
 89996
 34826
 506
@@ -136,11 +144,11 @@
 11312
 513
 13
-271
+561
 2695
 369
 279
-9218
+2526
 9218
 198
 10027
@@ -150,7 +158,7 @@
 6316
 1083
 264
-539
+321
 279
 1844
 29331
