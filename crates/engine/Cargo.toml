@@ -36,6 +36,11 @@ pred-probe = []
 corruption-probe = []
 trace = []
 stale-sel = []
+# `--verify-probe K`: the k-row speculative-verify forward (`inkling/verify.rs`) scored row by row
+# against serial greedy, bitwise. The routed pool's batch and launch tables follow the FLAG at
+# runtime (`PinCfg::batch_rows`: K under `--verify-probe K`, else 1), so a build carrying the
+# feature places experts as stock until the flag is given.
+verify-probe = []
 
 [dev-dependencies]
 # The smoke example's log sink only — the library logs through `tracing` and never

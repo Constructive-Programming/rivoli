@@ -13,7 +13,7 @@
 //! `ScratchSizes` counts — one author, so a buffer added here cannot be a floor the partition
 //! never saw.
 
-use super::geometry::ScratchSizes;
+use super::geometry::{ScratchSizes, Visit, visit_schedule};
 use super::pin::InklingPin;
 use crate::device::{DeviceBuf, VmmBuf};
 use crate::resident::PinCfg;
@@ -25,6 +25,9 @@ use rivoli_backend::{ExpertDescF4, fill_u32, gpustream::HipStream};
 /// One accumulator row per STREAM, not per expert: every expert a stream runs adds into its
 /// stream's row, and [`rivoli_backend::launch_moe_acc_drain_to`] sums the rows once.
 pub(super) const MOE_ACC_ROWS: usize = 2;
+
+/// `argmax`'s two outputs, one i32 then one f32 — the pick a step reads back.
+pub(super) const PICK_BYTES: usize = 8;
 
 /// The Inkling decode path's activation scratch and caches. Weights live in the pin.
 pub struct InklingScratch {
@@ -128,7 +131,7 @@ fn kv_caches(n_cache: usize, tensor_bytes: usize) -> Result<(Vec<DeviceBuf>, Vec
 
 /// One `[k, v, post-attn, post-mlp]` sconv state set per cache layer: the k/v sides are
 /// `kv_heads·head_dim` channels wide, the post convolutions `hidden`.
-fn sconv_states(
+pub(super) fn sconv_states(
     n_cache: usize,
     (kv_bytes, h_bytes): (usize, usize),
 ) -> Result<Vec<[DeviceBuf; 4]>> {
@@ -236,7 +239,7 @@ impl InklingScratch {
             moe_h: DeviceBuf::new(s.moe_h)?,
             moe_out: DeviceBuf::new(s.residual)?,
             moe_acc: DeviceBuf::new(s.residual)?,
-            pick: DeviceBuf::new(8)?,
+            pick: DeviceBuf::new(PICK_BYTES)?,
             sconv_len: [s.sconv_kv, s.sconv_kv, s.sconv_h, s.sconv_h],
         })
     }
@@ -269,10 +272,11 @@ impl InklingScratch {
 /// neither", but the container is the ARTIFACT's fact, not the member's — the Mini artifact
 /// `inkling-2-mini-fp8-f4-art` runs this path on every layer.)
 ///
-/// **Sized for ONE row's `top_k` picks, not for `n_experts`.** The launcher indexes `descs`,
-/// `wexpert` and `h` by DESCRIPTOR index in `0..n_desc`, and this arm passes `n_desc = top_k`;
-/// sizing them for 384 experts would be 48× the bytes for rows no launch can read. The pool's
-/// `top_k` bound is checked at startup by [`Batch::union`](crate::resident::Batch::union).
+/// **Sized for `rows` token rows' `top_k` picks (the pin's `batch_rows`), not for
+/// `n_experts`.** The launcher indexes `descs`, `wexpert` and `h` by DESCRIPTOR index in
+/// `0..n_desc`, and a dispatch passes `n_desc` = the union of its rows' picks (`top_k` on a serial
+/// step); sizing them for 384 experts would be 48× the bytes for rows no launch can read. The
+/// pool's batch bound is checked at startup by [`Batch::union`](crate::resident::Batch::union).
 pub(super) struct MxFp8MoeScratch {
     /// Resident experts' partials run here, overlapping the fetch stream's loads; misses
     /// launch on their own stream behind their tickets.
@@ -283,7 +287,9 @@ pub(super) struct MxFp8MoeScratch {
     /// Selection indices in LAUNCH order — residents first, misses after — so the residents
     /// form the one contiguous range the launcher's `[e_start, e_count)` form exists for.
     pub launch_idx: Vec<usize>,
-    /// The descriptor table and the routing weights, in launch order.
+    /// The descriptor table and the routing weights, in launch order — `n_desc` descriptors and
+    /// `n_desc · rows` weights (`wexpert[e·rows + t]`), resized per dispatch within their
+    /// `rows`-row capacity, so the length IS the launch's `n_desc`.
     pub descs_host: Vec<ExpertDescF4>,
     pub wexpert_launch: Vec<f32>,
     /// Both launch tables, published by HOST STORES ([`VmmBuf::write_at`]) rather than by two
@@ -294,17 +300,22 @@ pub(super) struct MxFp8MoeScratch {
     /// (`docs/investigations/loom-hrx.md`, "Step A").
     pub tables: VmmBuf,
     pub wexpert_off: usize,
-    /// One expert's SiTU-GLU output, `[n_desc, inter]` f32 — indexed by descriptor.
+    /// One expert's SiTU-GLU output per row, `[n_desc · rows, inter]` f32 — indexed by
+    /// descriptor and row.
     pub moe_h: DeviceBuf,
-    /// [`MOE_ACC_ROWS`] rows of the hidden width, u64 fixed point.
+    /// [`MOE_ACC_ROWS`] lanes of `rows · hidden`, u64 fixed point — lane `l` at `l · rows ·
+    /// hidden`, token `t` at `t · hidden` inside it — `acc_bytes` long.
     pub acc: DeviceBuf,
+    pub acc_bytes: usize,
+    /// The most token rows one dispatch carries — the pin's `batch_rows`.
+    pub rows: usize,
 }
 
 impl MxFp8MoeScratch {
-    fn new(text: &InklingTextConfig) -> Result<Self> {
-        let k = text.num_experts_per_tok;
+    fn new(text: &InklingTextConfig, rows: usize) -> Result<Self> {
+        let k = text.num_experts_per_tok * rows;
         let (hidden, inter) = (text.hidden_size, text.intermediate_size);
-        let acc_bytes = MOE_ACC_ROWS * hidden * size_of::<u64>();
+        let acc_bytes = MOE_ACC_ROWS * rows * hidden * size_of::<u64>();
         // 256 reproduces the base alignment the separate `hipMalloc` weights buffer had, so the
         // kernel's f32 view sees what it saw before; any multiple of 4 would be legal.
         let wexpert_off = (k * size_of::<ExpertDescF4>()).next_multiple_of(256);
@@ -320,12 +331,14 @@ impl MxFp8MoeScratch {
             miss_stream: HipStream::miss()?,
             resolved: ResolvedBatch::default(),
             launch_idx: Vec::with_capacity(k),
-            descs_host: vec![ExpertDescF4::null(); k],
-            wexpert_launch: vec![0.0; k],
-            tables: VmmBuf::new(wexpert_off + k * size_of::<f32>())?,
+            descs_host: Vec::with_capacity(k),
+            wexpert_launch: Vec::with_capacity(k * rows),
+            tables: VmmBuf::new(wexpert_off + k * rows * size_of::<f32>())?,
             wexpert_off,
-            moe_h: DeviceBuf::new(k * inter * size_of::<f32>())?,
+            moe_h: DeviceBuf::new(k * rows * inter * size_of::<f32>())?,
             acc,
+            acc_bytes,
+            rows,
         })
     }
 }
@@ -359,6 +372,9 @@ pub struct InklingEngine<'a> {
     /// exactly what it ran before this field existed. (Corrected 2026-12-01: this said "Mini's
     /// bf16 backend"; a Mini artifact with `.f4` experts takes the pool path too.)
     pub(super) moe8: Option<MxFp8MoeScratch>,
+    /// One position's forward as a list (`geometry::visit_schedule`), built once from the config
+    /// — the serial step and the k-row verify walk the same list.
+    pub(super) visits: Vec<Visit>,
 }
 
 /// The two routed containers' opens, emitted from one body.
@@ -439,7 +455,7 @@ impl<'a> InklingEngine<'a> {
         // and `.f4` both, since they share it. `is_mxfp8` is read off the pin the caller just
         // built, so there is no second source of truth.
         let moe8 = match pin.is_mxfp8() {
-            true => Some(MxFp8MoeScratch::new(cfg)?),
+            true => Some(MxFp8MoeScratch::new(cfg, pin.batch_rows())?),
             false => None,
         };
         Ok(Self {
@@ -454,8 +470,14 @@ impl<'a> InklingEngine<'a> {
             route_sel: Vec::with_capacity(cfg.num_experts_per_tok),
             router_host: vec![0u8; n_experts * 4],
             row_host: vec![0u8; cfg.unpadded_vocab_size * 4],
-            pick_host: vec![0u8; 8],
+            pick_host: vec![0u8; PICK_BYTES],
             moe8,
+            visits: visit_schedule(
+                cfg.num_hidden_layers,
+                cfg.loop_config
+                    .as_ref()
+                    .map(|lc| (lc.core_start, lc.core_end, lc.num_passes)),
+            ),
         })
     }
 
@@ -496,10 +518,9 @@ impl<'a> InklingEngine<'a> {
     pub(super) fn reset_state(&mut self) -> Result<()> {
         self.sampled = false;
         if let Some(m) = &mut self.moe8 {
-            let acc_bytes = MOE_ACC_ROWS * self.cfg.hidden_size * size_of::<u64>();
             // SAFETY: `m.acc` was allocated with `acc_bytes` (multiple of 4), zeroed on the null
             // stream before any MoE dispatch runs.
-            unsafe { fill_u32(m.acc.ptr_mut(), 0, acc_bytes)? };
+            unsafe { fill_u32(m.acc.ptr_mut(), 0, m.acc_bytes)? };
         }
         self.sc.zero_sconv()
     }

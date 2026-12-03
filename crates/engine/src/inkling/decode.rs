@@ -13,9 +13,7 @@ use super::forward::{
     AttnCall, BlockRes, LayerCall, LayerDims, LogitTail, MsgIo, attention, copy_dev, logit_tail, p,
     pc, proj,
 };
-use super::geometry::{
-    is_block_boundary, is_block_end, log_scale_tau, loop_cache_offset, sconv_static_divisor,
-};
+use super::geometry::{is_block_boundary, log_scale_tau, sconv_static_divisor};
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
@@ -33,11 +31,56 @@ pub struct LayerStep {
     pub full: bool,
 }
 
-/// The loop's cursor over one position.
-struct LoopCtx {
-    pos: usize,
-    block: usize,
-    n_bank: usize,
+/// What a layer half reads besides its step: the bank length its block query attends and, on a
+/// looped pass, the four messages (T13).
+#[derive(Clone, Copy)]
+pub(super) struct LayerIn {
+    pub n_bank: usize,
+    pub msg: Option<*const f32>,
+}
+
+impl LayerIn {
+    pub(super) fn of(c: &LoopCtx, msg: Option<*const f32>) -> Self {
+        Self {
+            n_bank: c.n_bank,
+            msg,
+        }
+    }
+}
+
+/// Where the attention inputs' norms land, and whether one shared norm serves all three (T11).
+#[derive(Clone, Copy)]
+struct NormDst {
+    shared: bool,
+    dst: [*mut f32; 3],
+}
+
+/// Run `res`'s producer's error path through a device join, so an error returned mid-layer never
+/// leaves kernels in flight against buffers the caller is about to free: the engine has no
+/// `Drop`, and its field order frees the weight slab FIRST. Every public entry point that
+/// launches routes its result through here.
+pub(super) fn joined<T>(res: Result<T>) -> Result<T> {
+    res.inspect_err(|_| drop(device_sync()))
+}
+
+/// The loop's cursor over one position: the block-residual bank's length and, inside an extra
+/// pass, the previous pass's snapshot length its messages attend.
+pub(super) struct LoopCtx {
+    pub pos: usize,
+    pub block: usize,
+    pub n_bank: usize,
+    pub prev_len: usize,
+}
+
+impl LoopCtx {
+    pub(super) fn new(pos: usize, block: usize) -> Self {
+        Self {
+            pos,
+            block,
+            n_bank: 0,
+            prev_len: 0,
+        }
+    }
 }
 
 /// One decoder layer: the attention half, then the MLP half.
@@ -54,11 +97,17 @@ impl InklingEngine<'_> {
         res
     }
 
-    fn layer(&mut self, s: LayerStep, c: &mut LoopCtx, msg: Option<*const f32>) -> Result<()> {
+    pub(super) fn layer(
+        &mut self,
+        s: LayerStep,
+        c: &mut LoopCtx,
+        msg: Option<*const f32>,
+    ) -> Result<()> {
         let t = std::time::Instant::now();
         self.attn_phase(s, c, msg)?;
         self.prof.lap(crate::telemetry::Phase::Attend, t);
-        self.mlp_phase(s, (c.n_bank, msg))
+        let input = LayerIn::of(c, msg);
+        self.mlp_phase(s, input)
     }
 }
 
@@ -66,9 +115,10 @@ impl InklingEngine<'_> {
 /// the post-attention convolution, and the residual/boundary rule.
 impl InklingEngine<'_> {
     fn attn_phase(&mut self, s: LayerStep, c: &mut LoopCtx, msg: Option<*const f32>) -> Result<()> {
-        let (n, tau, inputs) = self.attn_norms(s, c.n_bank, msg)?;
-        let mut dims = LayerDims::of(self.cfg, s.full, self.n_ctx);
-        dims.rel.tau = tau;
+        let input = LayerIn::of(c, msg);
+        let dst = [p(&self.sc.xn), p(&self.sc.xn_k), p(&self.sc.xn_v)];
+        let (n, tau, inputs) = self.attn_norms(s, input, dst)?;
+        let dims = self.layer_dims(s, tau);
         let call = AttnCall {
             step: s,
             n,
@@ -76,52 +126,78 @@ impl InklingEngine<'_> {
             inputs,
             out: p(&self.sc.branch),
         };
+        let io = self.layer_call(s.layer, &call, &dims);
         // SAFETY: the pin and scratch are live for the call; the NULL stream orders the chain.
-        let io = LayerCall {
-            pin: &self.pin.layers[s.layer],
-            sc: &self.sc,
-            call: &call,
-            dims: &dims,
-        };
         unsafe { attention(&io)? };
-        let hidden = dims.hidden;
+        self.attn_back(s, c, p(&self.sc.branch))
+    }
+
+    /// What one layer's launch chain reads: its resolved weights, the scratch, the call, the dims.
+    pub(super) fn layer_call<'s>(
+        &'s self,
+        layer: usize,
+        call: &'s AttnCall,
+        dims: &'s LayerDims,
+    ) -> LayerCall<'s> {
+        LayerCall {
+            pin: &self.pin.layers[layer],
+            sc: &self.sc,
+            call,
+            dims,
+        }
+    }
+
+    /// One call's geometry, with this position's τ.
+    pub(super) fn layer_dims(&self, s: LayerStep, tau: Option<f32>) -> LayerDims {
+        let mut dims = LayerDims::of(self.cfg, s.full, self.n_ctx);
+        dims.rel.tau = tau;
+        dims
+    }
+
+    /// After the attention: the post-attention convolution IN PLACE on `br` (this row's attention
+    /// output), then the boundary rule (T7) or the residual add.
+    pub(super) fn attn_back(&mut self, s: LayerStep, c: &mut LoopCtx, br: *mut f32) -> Result<()> {
+        let hidden = self.cfg.hidden_size;
         let (conv, state) = (
             self.pin.layers[s.layer].post_attn_conv,
             p(&self.sc.sconv[s.cache_layer][2]),
         );
-        // The conv is in place: `branch` is both the input and the output.
-        self.post_sconv(conv, state, pc(&self.sc.branch))?;
+        self.post_sconv(conv, state, (br, br))?;
         if is_block_boundary(s.layer, c.block) {
-            self.bank_push((c.n_bank, hidden))?;
+            self.bank_push((c.n_bank, hidden), br)?;
             c.n_bank += 1;
             Ok(())
         } else {
-            // SAFETY: `x` and `branch` are distinct `hidden`-f32 buffers.
-            unsafe { launch_vadd(p(&self.sc.x), pc(&self.sc.branch), hidden) }
+            // SAFETY: `x` and `br` are distinct `hidden`-f32 buffers.
+            unsafe { launch_vadd(p(&self.sc.x), br, hidden) }
         }
     }
 
     /// A block boundary (T7, INCLUDING layer 0): append the layer INPUT to the bank, then make the
     /// attention output the residual — no residual add, the bank entry carries the input forward.
-    fn bank_push(&mut self, (n_bank, hidden): (usize, usize)) -> Result<()> {
+    fn bank_push(&mut self, (n_bank, hidden): (usize, usize), br: *const f32) -> Result<()> {
         // SAFETY: `block_bank` has one free row per boundary (the scratch sized one per boundary
-        // plus the partial); `x`/`branch` are `hidden` f32.
+        // plus the partial); `x`/`br` are `hidden` f32.
         unsafe {
             copy_dev(
                 (pc(&self.sc.block_bank) as *mut f32).add(n_bank * hidden),
                 pc(&self.sc.x),
                 hidden,
             )?;
-            copy_dev(p(&self.sc.x), pc(&self.sc.branch), hidden)
+            copy_dev(p(&self.sc.x), br, hidden)
         }
     }
 
-    /// One post convolution into `branch`: this cache layer's window state, `hidden` channels,
-    /// divisor `√(k+1)`. `src` is either distinct from `branch` or `branch` itself — the
-    /// attention conv is in place — which the kernel's read-then-write order allows.
-    fn post_sconv(&self, conv: *const f32, state: *mut f32, src: *const f32) -> Result<()> {
+    /// One post convolution `src → out`: this cache layer's window state, `hidden` channels,
+    /// divisor `√(k+1)`. `src` is either distinct from `out` or `out` itself — the attention conv
+    /// is in place — which the kernel's read-then-write order allows.
+    fn post_sconv(
+        &self,
+        conv: *const f32,
+        state: *mut f32,
+        (src, out): (*const f32, *mut f32),
+    ) -> Result<()> {
         let (hidden, k) = (self.cfg.hidden_size, self.cfg.sconv_kernel_size);
-        let out = p(&self.sc.branch);
         // SAFETY: `state` is this cache layer's window and `src`/`out` are `hidden` f32; the
         // caller's contract covers the aliasing.
         unsafe {
@@ -150,16 +226,17 @@ impl InklingEngine<'_> {
         }
     }
 
-    /// The window, τ, and the three pre-normed attention inputs.
+    /// The window, τ, and the three pre-normed attention inputs, written to `dst` (`(q, k, v)`;
+    /// a sliding layer without messages writes `dst[0]` alone and returns it three times).
     ///
     /// **T11 lives here.** Sliding: one block query, gates if this pass has messages, then ALL
     /// THREE gated vectors through the SAME `input_layernorm`. Full: three distinct queries,
     /// gated individually, then the three distinct q/k/v norms.
-    fn attn_norms(
+    pub(super) fn attn_norms(
         &mut self,
         s: LayerStep,
-        n_bank: usize,
-        msg: Option<*const f32>,
+        LayerIn { n_bank, msg }: LayerIn,
+        dst: [*mut f32; 3],
     ) -> Result<(usize, Option<f32>, [*const f32; 3])> {
         let cfg = self.cfg;
         let tau = s
@@ -182,7 +259,7 @@ impl InklingEngine<'_> {
         if s.layer == 0 {
             // No `attention_input` (the boundary opens the bank); one shared norm.
             let (xn, ln0, eps) = (
-                p(&self.sc.xn),
+                dst[0],
                 self.pin.layers[0].input_ln[0],
                 cfg.rms_norm_eps as f32,
             );
@@ -193,7 +270,7 @@ impl InklingEngine<'_> {
         let out = self.block_query(s, n_bank)?;
         let gated = self.gate_inputs(s, out, msg)?;
         let shared = !s.full && msg.is_none();
-        Ok((n, tau, self.norm_inputs(s, gated, shared)?))
+        Ok((n, tau, self.norm_inputs(s, gated, NormDst { shared, dst })?))
     }
 
     /// The block-residual query: 3 rows on a full layer, 1 on a sliding one.
@@ -269,7 +346,10 @@ impl InklingEngine<'_> {
         &mut self,
         s: LayerStep,
         gated: [*const f32; 3],
-        shared: bool,
+        NormDst {
+            shared,
+            dst: [xn, xnk, xnv],
+        }: NormDst,
     ) -> Result<[*const f32; 3]> {
         let hidden = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps as f32;
@@ -278,7 +358,6 @@ impl InklingEngine<'_> {
             true => [lp.input_ln[0], lp.input_ln[1], lp.input_ln[2]],
             false => [lp.input_ln[0]; 3],
         };
-        let (xn, xnk, xnv) = (p(&self.sc.xn), p(&self.sc.xn_k), p(&self.sc.xn_v));
         let (dsts, count): ([*mut f32; 3], usize) = match shared {
             true => ([xn, xn, xn], 1),
             false => ([xn, xnk, xnv], 3),
@@ -299,21 +378,28 @@ impl InklingEngine<'_> {
 /// residual miss-stream wait as `FetchWait` (see `moe_mxfp8`). The dispatch call itself is the
 /// only unstamped gap, and it is a call.
 impl InklingEngine<'_> {
-    fn mlp_phase(
+    fn mlp_phase(&mut self, s: LayerStep, front: LayerIn) -> Result<()> {
+        let t = std::time::Instant::now();
+        let scale = self.mlp_front(s, front, p(&self.sc.xn))?;
+        self.prof.lap(crate::telemetry::Phase::Ffn, t);
+        self.moe(s.layer, scale)?;
+        let t = std::time::Instant::now();
+        let r = self.mlp_back(s, pc(&self.sc.moe_acc));
+        self.lap_ffn(t, r)
+    }
+
+    /// Before the MoE: the block-residual query, the message gate, the pre-MLP norm into `xn`, and
+    /// the router reading it. Returns the router's combine scale.
+    pub(super) fn mlp_front(
         &mut self,
         s: LayerStep,
-        (n_bank, msg): (usize, Option<*const f32>),
-    ) -> Result<()> {
-        let t = std::time::Instant::now();
+        LayerIn { n_bank, msg }: LayerIn,
+        xn: *mut f32,
+    ) -> Result<f32> {
         let cfg = self.cfg;
         let (hidden, eps) = (cfg.hidden_size, cfg.rms_norm_eps as f32);
         let lp = &self.pin.layers[s.layer];
-        let (mlp_query, post_ln, post_conv, sconv3) = (
-            lp.mlp_query,
-            lp.post_attn_ln,
-            lp.post_mlp_conv,
-            p(&self.sc.sconv[s.cache_layer][3]),
-        );
+        let (mlp_query, post_ln) = (lp.mlp_query, lp.post_attn_ln);
         let br = self.block_res(n_bank, mlp_query, 1);
         let out = p(&self.sc.res_out);
         self.block_res_attend(&br, out)?;
@@ -333,26 +419,31 @@ impl InklingEngine<'_> {
             None => out as *const f32,
         };
         // SAFETY: `mlp_in` is `hidden` f32 into the `hidden`-f32 `xn`.
-        unsafe { launch_rmsnorm_single(mlp_in, post_ln, hidden, eps, p(&self.sc.xn))? };
-        let scale = self.route(s.layer)?;
-        self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        self.moe(s.layer, scale)?;
-        let t = std::time::Instant::now();
-        // The post-MLP conv reads `moe_acc` and writes `branch` (distinct).
-        self.post_sconv(post_conv, sconv3, pc(&self.sc.moe_acc))?;
+        unsafe { launch_rmsnorm_single(mlp_in, post_ln, hidden, eps, xn)? };
+        self.route(s.layer, xn)
+    }
+
+    /// After the MoE: the post-MLP convolution `moe → branch` (distinct), then the residual add.
+    pub(super) fn mlp_back(&mut self, s: LayerStep, moe: *const f32) -> Result<()> {
+        let hidden = self.cfg.hidden_size;
+        let (conv, state) = (
+            self.pin.layers[s.layer].post_mlp_conv,
+            p(&self.sc.sconv[s.cache_layer][3]),
+        );
+        let br = p(&self.sc.branch);
+        self.post_sconv(conv, state, (moe, br))?;
         // SAFETY: `x` and `branch` are distinct `hidden`-f32 buffers.
-        let r = unsafe { launch_vadd(p(&self.sc.x), pc(&self.sc.branch), hidden) };
-        self.lap_ffn(t, r)
+        unsafe { launch_vadd(p(&self.sc.x), br, hidden) }
     }
 
     /// The router: a bf16 gate GEMV on the normed input, one blocking D2H, then host top-k.
     /// Returns the combine scale `route_scale / (Σ scores + 1e-20)` (T5's epsilon); the bias
     /// shifts SELECTION only.
-    fn route(&mut self, layer: usize) -> Result<f32> {
+    fn route(&mut self, layer: usize, xn: *const f32) -> Result<f32> {
         let hidden = self.cfg.hidden_size;
         let router = self.pin.layers[layer].router;
         // SAFETY: `xn` is `hidden` f32, `router_logits` is `n_routed_experts` writable.
-        unsafe { proj(pc(&self.sc.xn), &router, p(&self.sc.router_logits), hidden)? };
+        unsafe { proj(xn, &router, p(&self.sc.router_logits), hidden)? };
         // The layer's one blocking readback; it also drains the null stream, so the attention half
         // has retired before the host picks experts.
         self.sc.router_logits.copy_out_into(&mut self.router_host)?;
@@ -448,6 +539,23 @@ impl InklingEngine<'_> {
 impl InklingEngine<'_> {
     /// Run one position's whole stack, leaving the final hidden state in `res_out`.
     pub(super) fn hidden_state(&mut self, tok: u32, pos: usize) -> Result<()> {
+        self.embed(tok, pos)?;
+        let mut c = LoopCtx::new(pos, self.cfg.n_layers_per_attn_res_block);
+        for i in 0..self.visits.len() {
+            self.visit(self.visits[i], &mut c)?;
+        }
+        self.final_query(c.n_bank)
+    }
+
+    /// The final block-residual query into `res_out`.
+    pub(super) fn final_query(&mut self, n_bank: usize) -> Result<()> {
+        let br = self.block_res(n_bank, self.pin.globals.final_query, 1);
+        let out = p(&self.sc.res_out);
+        self.block_res_attend(&br, out)
+    }
+
+    /// The embedding row of `tok` into `x`, normed.
+    pub(super) fn embed(&mut self, tok: u32, pos: usize) -> Result<()> {
         let (hidden, vocab) = (self.cfg.hidden_size, self.cfg.vocab_size);
         ensure!(
             (tok as usize) < vocab,
@@ -478,139 +586,6 @@ impl InklingEngine<'_> {
                 eps,
                 p(&self.sc.x),
             )?;
-        }
-        let n_bank = self.run_layers(pos)?;
-        let br = self.block_res(n_bank, self.pin.globals.final_query, 1);
-        let out = p(&self.sc.res_out);
-        self.block_res_attend(&br, out)
-    }
-
-    /// The layers: prefix, the loop's passes, suffix. Returns the bank length the final query reads.
-    fn run_layers(&mut self, pos: usize) -> Result<usize> {
-        let n_layers = self.cfg.num_hidden_layers;
-        let block = self.cfg.n_layers_per_attn_res_block;
-        let core = self
-            .cfg
-            .loop_config
-            .as_ref()
-            .map(|lc| (lc.core_start, lc.core_end, lc.num_passes));
-        let mut c = LoopCtx {
-            pos,
-            block,
-            n_bank: 0,
-        };
-        let (pre, post) = match core {
-            Some((start, end, _)) => (start, end),
-            None => (n_layers, n_layers),
-        };
-        for l in 0..pre {
-            self.step((l, l), &mut c, None)?;
-        }
-        if let Some((start, end, passes)) = core {
-            self.save_pre_loop(&c)?;
-            for l in start..end {
-                self.step((l, l), &mut c, None)?;
-            }
-            for loop_idx in 1..passes {
-                self.replay_pass(loop_idx, (start, end), &mut c)?;
-            }
-        }
-        for l in post..n_layers {
-            self.step((l, l), &mut c, None)?;
-        }
-        Ok(c.n_bank)
-    }
-
-    /// One stored layer's application; `slot` is `(stored_layer, cache_layer)` (T16).
-    fn step(
-        &mut self,
-        (layer, cache_layer): (usize, usize),
-        c: &mut LoopCtx,
-        msg: Option<*const f32>,
-    ) -> Result<()> {
-        let s = LayerStep {
-            layer,
-            cache_layer,
-            pos: c.pos,
-            full: is_block_end(layer, c.block),
-        };
-        self.layer(s, c, msg)
-    }
-
-    /// Snapshot the pre-loop residual and bank — every extra pass restarts from these (T8).
-    fn save_pre_loop(&mut self, c: &LoopCtx) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
-        // SAFETY: `pre_loop_x` is `hidden` f32; `pre_loop_bank` holds `n_bank` rows (the bank's own
-        // length bounds it).
-        unsafe {
-            copy_dev(p(&self.sc.pre_loop_x), pc(&self.sc.x), hidden)?;
-            copy_dev(
-                p(&self.sc.pre_loop_bank),
-                pc(&self.sc.block_bank),
-                c.n_bank * hidden,
-            )
-        }
-    }
-
-    /// One extra loop pass (LOOP:537–585): snapshot the previous pass's outputs, restart from the
-    /// pre-loop states, and hand every core layer its four messages.
-    ///
-    /// **T8 is the `pre_blocks + 1` below**: the previous pass's bank minus the layer-`core_start`
-    /// boundary state is what the messages attend — pass 2 sees only the layer-12 state.
-    fn replay_pass(
-        &mut self,
-        loop_idx: usize,
-        core: (usize, usize),
-        c: &mut LoopCtx,
-    ) -> Result<()> {
-        let (start, end) = core;
-        let hidden = self.cfg.hidden_size;
-        let pre_blocks = start / c.block.max(1); // `num_pre_loop_blocks` (LOOP:516)
-        // SATURATING here hid a real defect class: a pass whose bank never grew past the pre-loop
-        // boundary has NO previous-pass states to snapshot, and `prev_len = 0` would silently
-        // hand the MessageGates an empty bank instead of saying the schedule is wrong.
-        ensure!(
-            c.n_bank > pre_blocks + 1,
-            "loop pass {loop_idx}: no previous-pass block states beyond pre-loop boundary \
-             (n_bank={}, pre_blocks={pre_blocks})",
-            c.n_bank
-        );
-        let prev_len = c.n_bank - (pre_blocks + 1);
-        // SAFETY: each destination is sized for its source: `hidden` for the residual, `prev_len`
-        // rows for the snapshot, `pre_blocks` rows back out of the pre-loop copy.
-        unsafe {
-            copy_dev(p(&self.sc.prev_pass_x), pc(&self.sc.x), hidden)?;
-            copy_dev(
-                p(&self.sc.prev_pass_bank),
-                pc(&self.sc.block_bank).add((pre_blocks + 1) * hidden),
-                prev_len * hidden,
-            )?;
-            copy_dev(p(&self.sc.x), pc(&self.sc.pre_loop_x), hidden)?;
-            copy_dev(
-                p(&self.sc.block_bank),
-                pc(&self.sc.pre_loop_bank),
-                pre_blocks * hidden,
-            )?;
-        }
-        c.n_bank = pre_blocks;
-        let offset = loop_cache_offset(self.cfg.num_hidden_layers, start, end, loop_idx);
-        let message_query = self.pin.globals.message_query;
-        ensure!(
-            !message_query.is_null(),
-            "a looped member must carry model.message_input.query"
-        );
-        for (i, l) in (start..end).enumerate() {
-            let br = BlockRes {
-                bank: pc(&self.sc.prev_pass_bank),
-                n_bank: prev_len,
-                partial: pc(&self.sc.prev_pass_x),
-                // T13: the four messages are the row block of this loop layer.
-                query: unsafe { message_query.add(i * 4 * hidden) },
-                nq: 4,
-            };
-            let msg = p(&self.sc.msg_buf);
-            self.block_res_attend(&br, msg)?;
-            self.step((l, l + offset), c, Some(msg))?;
         }
         Ok(())
     }
@@ -695,12 +670,9 @@ impl InklingEngine<'_> {
     /// REQUEST, and a second prompt that inherited the first one's windows would let tokens the
     /// caller never wrote influence the text.
     ///
-    /// **Every error path joins the device before returning.** The engine has no `Drop` and its
-    /// field order frees the weight slab FIRST, so an error returned mid-layer would unmap weights
-    /// with that layer's kernels still in flight. `inspect_err` covers every `?` in the body.
+    /// **Every error path joins the device before returning** ([`joined`]).
     pub fn decode(&mut self, spec: GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
-        self.decode_inner(&spec, sink)
-            .inspect_err(|_| drop(device_sync()))
+        joined(self.decode_inner(&spec, sink))
     }
 
     fn decode_inner(&mut self, spec: &GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
@@ -748,7 +720,7 @@ impl InklingEngine<'_> {
 
     /// Feed `cur` at `pos` and decide the token after it — one greedy step, the unit both the
     /// decode loop and the teacher-forced walk are built from.
-    fn advance(&mut self, cur: u32, pos: usize) -> Result<u32> {
+    pub(super) fn advance(&mut self, cur: u32, pos: usize) -> Result<u32> {
         self.hidden_state(cur, pos)?;
         let decided = self.sample_x()?;
         // The trace is flushed at the ONE step both the decode loop and the teacher-forced walk
@@ -765,7 +737,7 @@ impl InklingEngine<'_> {
     /// One NLL per forced position, over `ids`.
     pub fn score(&mut self, ids: &[u32]) -> Result<crate::seam::Scored> {
         crate::score::admit(ids, self.max_ctx())?;
-        self.score_inner(ids).inspect_err(|_| drop(device_sync()))
+        joined(self.score_inner(ids))
     }
 
     fn score_inner(&mut self, ids: &[u32]) -> Result<crate::seam::Scored> {

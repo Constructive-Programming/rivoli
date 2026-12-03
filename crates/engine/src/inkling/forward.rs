@@ -15,8 +15,8 @@
 //! `(q, k, v, mlp)`.
 
 use super::decode::LayerStep;
-use super::engine::{InklingEngine, InklingScratch};
-use super::geometry::{ScratchSizes, qk_scale, sconv_dynamic_divisor, sconv_static_divisor};
+use super::engine::InklingScratch;
+use super::geometry::{qk_scale, sconv_dynamic_divisor, sconv_static_divisor};
 use super::pin::{DenseWeight, InklingLayerPin, LayerSconv};
 use crate::device::DeviceBuf;
 use crate::resident::Bf16Weight;
@@ -24,10 +24,9 @@ use anyhow::{Result, ensure};
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::{
     NULL_STREAM, launch_gemm_bf16, launch_gemv_bf16, launch_gemv_fp8, launch_kv_scatter,
-    launch_l2_clip, launch_log_scaled_l2_clip, launch_logit_softcap, launch_message_gate,
-    launch_rel_bias_gather, launch_rmsnorm_single, launch_rmsnorm_weightless_batch,
-    launch_scaled_l2_clip, launch_sconv, launch_sconv_dynamic, launch_sigmoid_gate,
-    launch_sink_attend, memcpy_dtod_async,
+    launch_l2_clip, launch_log_scaled_l2_clip, launch_logit_softcap, launch_rel_bias_gather,
+    launch_rmsnorm_single, launch_rmsnorm_weightless_batch, launch_scaled_l2_clip, launch_sconv,
+    launch_sconv_dynamic, launch_sigmoid_gate, launch_sink_attend, memcpy_dtod_async,
 };
 
 /// A buffer's device address as an f32 pointer. `DeviceBuf::ptr` takes `&self`, so the pointer is
@@ -71,13 +70,32 @@ fn check_i_dim(want: usize, got: usize) -> Result<()> {
 /// `x` is `i_dim` live f32, `out` is `w.o_dim` live f32, `w.packed` is `w.o_dim·w.i_dim` live
 /// bf16; all outlive the null-stream launch's completion.
 pub unsafe fn proj(x: *const f32, w: &Bf16Weight, out: *mut f32, i_dim: usize) -> Result<()> {
-    check_i_dim(w.i_dim, i_dim)?;
-    // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
-    unsafe { launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, 1, out, NULL_STREAM) }
+    // SAFETY: the caller's contract, at one row.
+    unsafe { proj_rows(x, w, out, Shape { i_dim, nrow: 1 }) }
 }
 
-/// One projection on a single row, in whichever container the artifact stores it in: bf16
-/// ([`proj`]) or fp8-e4m3 block-scaled ([`launch_gemv_fp8`]).
+/// A row-batched projection's activation shape: `nrow` rows of `i_dim` f32, contiguous.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub i_dim: usize,
+    pub nrow: usize,
+}
+
+/// [`proj`] over `nrow` rows sharing ONE read of the weight: row `r` reads `x[r·i_dim..]` and
+/// writes `out[r·o_dim..]`, each row bit-identical to its own `nrow = 1` launch when it sits at
+/// serial decode's 16-byte alignment (`launch_gemv_bf16`'s contract; `kernel_rows_gemv.rs`).
+///
+/// # Safety
+/// [`proj`]'s contract with `x` and `out` widened to `nrow` rows.
+pub unsafe fn proj_rows(x: *const f32, w: &Bf16Weight, out: *mut f32, sh: Shape) -> Result<()> {
+    check_i_dim(w.i_dim, sh.i_dim)?;
+    // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
+    unsafe { launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, sh.nrow, out, NULL_STREAM) }
+}
+
+/// One projection over `nrow` rows sharing one read of the weight, in whichever container the
+/// artifact stores it in: bf16 ([`proj_rows`]) or fp8-e4m3 block-scaled ([`launch_gemv_fp8`]).
+/// Both GEMVs take `nrow` 1..=4 and keep each row bit-identical to its single-row launch.
 ///
 /// **The two arms are the same arithmetic on the same null stream.** `launch_gemv_fp8` takes no
 /// stream and defaults to it exactly as `proj` passes [`NULL_STREAM`] to the bf16 GEMV, so a
@@ -86,23 +104,25 @@ pub unsafe fn proj(x: *const f32, w: &Bf16Weight, out: *mut f32, i_dim: usize) -
 /// every artifact and stays on [`proj`].
 ///
 /// # Safety
-/// `x` is `i_dim` live f32, `out` is the weight's `o_dim` live f32, and the weight's own bytes
-/// (bf16, or e4m3 plus its `ceil(o/block)·ceil(i/block)` scale grid) are live and outlive the
-/// null-stream launch's completion.
-pub unsafe fn proj_dense(
+/// `x` is `nrow·i_dim` live f32, `out` is `nrow` rows of the weight's `o_dim` live f32, and the
+/// weight's own bytes (bf16, or e4m3 plus its `ceil(o/block)·ceil(i/block)` scale grid) are live
+/// and outlive the null-stream launch's completion.
+pub unsafe fn proj_dense_rows(
     x: *const f32,
     w: &DenseWeight,
     out: *mut f32,
-    i_dim: usize,
+    sh: Shape,
 ) -> Result<()> {
-    check_i_dim(w.i_dim(), i_dim)?;
+    check_i_dim(w.i_dim(), sh.i_dim)?;
     match w {
-        // SAFETY: the caller's contract; `proj` re-checks the same agreement for its own callers.
-        DenseWeight::Bf16(b) => unsafe { proj(x, b, out, i_dim) },
+        // SAFETY: the caller's contract; `proj_rows` re-checks the same agreement.
+        DenseWeight::Bf16(b) => unsafe { proj_rows(x, b, out, sh) },
         // SAFETY: the caller's contract, plus the agreement checked above; the scale grid is the
         // one `place_fp8` verified against this weight's shape.
         DenseWeight::Fp8(f) => unsafe {
-            launch_gemv_fp8(x, f.packed, f.scale, f.o_dim, f.i_dim, f.block, 1, out)
+            launch_gemv_fp8(
+                x, f.packed, f.scale, f.o_dim, f.i_dim, f.block, sh.nrow, out,
+            )
         },
     }
 }
@@ -252,35 +272,111 @@ unsafe fn v_norm(v: *mut f32, d: &AttnDims) -> Result<()> {
     unsafe { launch_rmsnorm_weightless_batch(v, d.kv_heads, d.head_dim, d.eps, 1.0, NULL_STREAM) }
 }
 
-/// The gated output projection's buffers.
-struct GatedOutIo {
-    /// The LAYER INPUT (the normed Q input passed to `self_attn`) — the gate reads it.
-    pub x: *const f32,
+/// Where one attention call's row-batched operands live. Row `r` of each buffer sits at
+/// `base + r·width` — `hidden` for `inputs`/`out`, `heads·head_dim` for `q`/`attn`/`gate`,
+/// `kv_heads·head_dim` for `k`/`v`. Serial decode is `nrow = 1` over the scratch's own fields;
+/// the k-row verify points these at `[k][width]` buffers so the five heavy projections read
+/// their weights once for all rows.
+#[derive(Clone, Copy)]
+pub(super) struct AttnRows {
+    pub nrow: usize,
+    /// Row 0 of the three normed inputs, `(q, k, v)` order (T13).
+    pub inputs: [*const f32; 3],
+    pub q: *mut f32,
+    pub k: *mut f32,
+    pub v: *mut f32,
     pub attn: *mut f32,
     pub gate: *mut f32,
-    /// The projection output `[hidden]`.
     pub out: *mut f32,
 }
 
-/// `sigmoid(gate_proj(x)) · attn_out`, then `o_proj` (MOD:488–500).
+impl AttnRows {
+    /// Row `r`'s per-row operands: its q, k, v and attention-output vectors.
+    pub(super) fn row(&self, r: usize, d: &AttnDims) -> RowBufs {
+        let (qd, kvd) = (d.heads * d.head_dim, d.kv_heads * d.head_dim);
+        RowBufs {
+            q: self.q.wrapping_add(r * qd),
+            k: self.k.wrapping_add(r * kvd),
+            v: self.v.wrapping_add(r * kvd),
+            attn: self.attn.wrapping_add(r * qd),
+        }
+    }
+}
+
+/// One row's attention vectors, inside an [`AttnRows`] batch.
+#[derive(Clone, Copy)]
+pub(super) struct RowBufs {
+    pub q: *mut f32,
+    pub k: *mut f32,
+    pub v: *mut f32,
+    pub attn: *mut f32,
+}
+
+/// The three input projections, `nrow` rows each: q from input 0, k from input 1, v from 2.
 ///
 /// # Safety
-/// `x`/`out` are `hidden` live f32, `attn`/`gate` are `heads·head_dim` live f32; the pin's
-/// `attn_gate`/`o` weights are live in whichever container the artifact stores them (bf16, or
-/// e4m3 with its scale grid).
-unsafe fn gated_output(
+/// Every [`AttnRows`] buffer holds `nrow` live rows of its width; the pin's weights are live.
+pub(super) unsafe fn attn_project(
     pin: &InklingLayerPin,
-    io: &GatedOutIo,
+    rows: &AttnRows,
+    hidden: usize,
+) -> Result<()> {
+    let [xq, xk, xv] = rows.inputs;
+    let geo = Shape {
+        i_dim: hidden,
+        nrow: rows.nrow,
+    };
+    // SAFETY: the caller's contract.
+    unsafe {
+        proj_dense_rows(xq, &pin.q, rows.q, geo)?;
+        proj_dense_rows(xk, &pin.k, rows.k, geo)?;
+        proj_dense_rows(xv, &pin.v, rows.v, geo)
+    }
+}
+
+/// `sigmoid(gate_proj(x)) · attn_out`, then `o_proj` (MOD:488–500), over `nrow` rows: the two
+/// projections batched, the elementwise gate per row with the single-row kernel. `x` is the
+/// LAYER INPUT (the normed Q input passed to `self_attn`) — the gate reads it.
+///
+/// # Safety
+/// Every [`AttnRows`] buffer holds `nrow` live rows of its width; the pin's `attn_gate`/`o`
+/// weights are live in whichever container the artifact stores them.
+pub(super) unsafe fn attn_output(
+    pin: &InklingLayerPin,
+    rows: &AttnRows,
     d: &AttnDims,
     hidden: usize,
 ) -> Result<()> {
     let qd = d.heads * d.head_dim;
     // SAFETY: the caller's contract.
-    unsafe { proj_dense(io.x, &pin.attn_gate, io.gate, hidden) }?;
-    // SAFETY: `attn`/`gate` are `qd` live f32.
-    unsafe { launch_sigmoid_gate(io.attn, io.gate, qd, NULL_STREAM) }?;
-    // SAFETY: `attn` is `qd` f32, `out` is `hidden` f32; `proj_dense` checks the agreement.
-    unsafe { proj_dense(io.attn, &pin.o, io.out, qd) }
+    unsafe {
+        proj_dense_rows(
+            rows.inputs[0],
+            &pin.attn_gate,
+            rows.gate,
+            Shape {
+                i_dim: hidden,
+                nrow: rows.nrow,
+            },
+        )
+    }?;
+    for r in 0..rows.nrow {
+        // SAFETY: row `r` of `attn`/`gate` is `qd` live f32.
+        unsafe {
+            launch_sigmoid_gate(
+                rows.attn.add(r * qd),
+                rows.gate.add(r * qd),
+                qd,
+                NULL_STREAM,
+            )
+        }?;
+    }
+    let sh = Shape {
+        i_dim: qd,
+        nrow: rows.nrow,
+    };
+    // SAFETY: `attn` is `nrow·qd` f32, `out` is `nrow·hidden` f32; the agreement is checked.
+    unsafe { proj_dense_rows(rows.attn, &pin.o, rows.out, sh) }
 }
 
 /// One k/v side's short-convolution form. The weights are COPIED (`Bf16Weight` is `Copy`) rather
@@ -293,13 +389,11 @@ enum SconvSide {
     Dynamic { taps: *const f32, proj: Bf16Weight },
 }
 
-/// One k/v path's operands. `buf` is the projection's scratch (the sconv reads it as `current` and
-/// writes it as `out`, safe in place); `cache` is this cache layer's deinterleaved K or V.
+/// One k/v path's operands. `buf` holds the projection [`attn_project`] already wrote (the sconv
+/// reads it as `current` and writes it as `out`, safe in place); `cache` is this cache layer's
+/// deinterleaved K or V. The dynamic sconv's tap projection is NOT one of the five fp8
+/// projections, and rides [`SconvSide::Dynamic`] as a plain [`Bf16Weight`].
 struct KvPath {
-    /// `k_proj.linear` / `v_proj.linear` — a [`DenseWeight`], because both are among the five
-    /// projections an fp8 converter rewrites. The dynamic sconv's tap projection is NOT, and
-    /// rides [`SconvSide::Dynamic`] as a plain [`Bf16Weight`].
-    pub proj_w: DenseWeight,
     pub sconv: SconvSide,
     pub state: *mut f32,
     pub buf: *mut f32,
@@ -308,8 +402,9 @@ struct KvPath {
     pub is_key: bool,
 }
 
-/// One k/v decode path: project, short conv (advancing `state`), norm (L2 clip for k, weightless
-/// RMSNorm for v — T18), scatter into the cache at `pos`. `geo` is `(hidden, k_size, pos, ctx)`.
+/// One k/v decode path after its projection: short conv (advancing `state`), norm (L2 clip for k,
+/// weightless RMSNorm for v — T18), scatter into the cache at `pos`. `geo` is
+/// `(hidden, k_size, pos, ctx)`; `x` is the projection's input, which the dynamic taps re-read.
 ///
 /// # Safety
 /// `x` is `hidden` live f32; every pointer in `k` is a live scratch allocation sized by `geo`.
@@ -323,7 +418,6 @@ unsafe fn kv_path(
     let channels = d.kv_heads * d.head_dim;
     // SAFETY: the caller's contract; the sconv `current`/`out` alias is read-then-write.
     unsafe {
-        proj_dense(x, &k.proj_w, k.buf, hidden)?;
         match k.sconv {
             SconvSide::Static(w) => launch_sconv(
                 w,
@@ -365,7 +459,7 @@ unsafe fn kv_path(
 ///
 /// # Safety
 /// The caller's `attention` contract; the scratch and pin are sized for the geometry.
-unsafe fn kv_paths(io: &LayerCall<'_>) -> Result<()> {
+unsafe fn kv_paths(io: &LayerCall<'_>, row: RowBufs) -> Result<()> {
     let (pin, sc, c, g) = (io.pin, io.sc, io.call, io.dims);
     let (k_side, v_side) = match pin.sconv {
         LayerSconv::Static { k, v } => (SconvSide::Static(k), SconvSide::Static(v)),
@@ -390,20 +484,18 @@ unsafe fn kv_paths(io: &LayerCall<'_>) -> Result<()> {
     // SAFETY: the caller's contract; each pointer is a live scratch/pin allocation.
     unsafe {
         let kp = KvPath {
-            proj_w: pin.k,
             sconv: k_side,
             state: p(&sc.sconv[cache][0]),
-            buf: p(&sc.k),
+            buf: row.k,
             cache: p(&sc.kc[cache]),
             dyn_w: p(&sc.dyn_w),
             is_key: true,
         };
         kv_path(c.inputs[1], &kp, &g.attn, geo)?;
         let vp = KvPath {
-            proj_w: pin.v,
             sconv: v_side,
             state: p(&sc.sconv[cache][1]),
-            buf: p(&sc.v),
+            buf: row.v,
             cache: p(&sc.vc[cache]),
             dyn_w: p(&sc.dyn_w),
             is_key: false,
@@ -572,100 +664,44 @@ pub struct BlockRes {
     pub nq: usize,
 }
 
-impl InklingEngine<'_> {
-    /// The block-residual attend: `softmax(q·kᵀ/√H)·v` over the normed `[bank ‖ partial]` stack,
-    /// zero bias and a `−∞` sink (no mask, `is_causal = False`, one KV group, MOD:833–858).
-    pub(super) fn block_res_attend(&mut self, br: &BlockRes, out: *mut f32) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
-        let eps = self.cfg.rms_norm_eps as f32;
-        let n_src = br.n_bank + 1;
-        ensure!(br.nq <= 4, "a block-residual bank has at most 4 queries");
-        // `stacked` is `bank_slots·hidden` f32 and `res_bias` is `4·bank_slots` f32 — so a bank
-        // past the slot count is an OOB write, not a short read. The count comes from its ONE
-        // author (`ScratchSizes`) rather than a second `⌈layers/block⌉ + 1` here; `DeviceBuf`
-        // exposes no length, so this is the only reading of what was allocated.
-        let max_slots = ScratchSizes::of(self.cfg, self.n_ctx).bank_slots;
-        ensure!(
-            n_src <= max_slots,
-            "block-residual bank wants {n_src} slots (n_bank {} plus the partial), past the \
-             scratch's {max_slots}",
-            br.n_bank
-        );
-        let stacked = p(&self.sc.stacked);
-        // SAFETY: `stacked` and `res_bias` are sized for the whole bank (the slot count), and the
-        // bank/partial rows are `hidden` f32; all outlive the null-stream launches.
-        unsafe {
-            if br.n_bank > 0 {
-                copy_dev(stacked, br.bank, br.n_bank * hidden)?;
-            }
-            copy_dev(stacked.add(br.n_bank * hidden), br.partial, hidden)?;
-            launch_rmsnorm_weightless_batch(stacked, n_src, hidden, eps, 1.0, NULL_STREAM)?;
-            launch_sink_attend(
-                br.query,
-                stacked,
-                stacked,
-                pc(&self.sc.res_bias),
-                pc(&self.sc.res_sink),
-                (hidden as f32).sqrt().recip(),
-                n_src,
-                hidden,
-                br.nq,
-                1,
-                n_src,
-                out,
-                NULL_STREAM,
-            )
-        }
-    }
-
-    /// One MessageGate (MOD:172–190): `(1−tanh(forget))·hidden + tanh(gain)·message`, fed by
-    /// `cat[norm(hidden), norm(message)]` through the rank-width down projection.
-    pub(super) fn message_gate(&mut self, io: &MsgIo) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
-        let eps = self.cfg.rms_norm_eps as f32;
-        let gates = self.pin.layers[io.layer]
-            .message_gates
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("layer {} carries no MessageGates", io.layer))?;
-        let g = &gates[io.which];
-        let (cat, low) = (p(&self.sc.gate_cat), p(&self.sc.gate_low));
-        let rank = g.forget.i_dim;
-        // SAFETY: `gate_cat` is `2·hidden`, `gate_low` `rank`, `gate_f`/`gate_g` `hidden` f32,
-        // and the gate's weights are live bf16 in the pin.
-        unsafe {
-            copy_dev(cat, io.hidden, hidden)?;
-            copy_dev(cat.add(hidden), io.message, hidden)?;
-            launch_rmsnorm_weightless_batch(cat, 2, hidden, eps, 1.0, NULL_STREAM)?;
-            proj(cat, &g.down, low, 2 * hidden)?;
-            proj(low, &g.forget, p(&self.sc.gate_f), rank)?;
-            proj(low, &g.gain, p(&self.sc.gate_g), rank)?;
-            launch_message_gate(
-                pc(&self.sc.gate_f),
-                pc(&self.sc.gate_g),
-                io.hidden,
-                io.message,
-                hidden,
-                io.out,
-                NULL_STREAM,
-            )
-        }
-    }
-}
-
-/// The attention sub-block (MOD:515–546): q projection + norm, rel bias, the per-head sink, the k/v
-/// paths, the GQA attend, and the gated output projection.
+/// The attention sub-block (MOD:515–546) for one position: the three projections, then
+/// [`attend_row`], then the gated output — [`AttnRows`] at `nrow = 1` over the scratch's fields.
 ///
 /// # Safety
 /// `io.call.inputs` are the `hidden` f32 the caller normed; `io.call.out` is `hidden` writable f32;
 /// the scratch and pin are sized by `io.dims`; all outlive the null-stream launches.
 pub(super) unsafe fn attention(io: &LayerCall<'_>) -> Result<()> {
-    let (pin, sc, c, g) = (io.pin, io.sc, io.call, io.dims);
-    let [q_in, _, _] = c.inputs;
-    let q = p(&sc.q);
+    let (pin, sc, g) = (io.pin, io.sc, io.dims);
+    let rows = AttnRows {
+        nrow: 1,
+        inputs: io.call.inputs,
+        q: p(&sc.q),
+        k: p(&sc.k),
+        v: p(&sc.v),
+        attn: p(&sc.attn),
+        gate: p(&sc.gate),
+        out: io.call.out,
+    };
     // SAFETY: the caller's contract; every buffer is the scratch's live allocation.
     unsafe {
-        proj_dense(q_in, &pin.q, q, g.hidden)?;
-        q_norm(q, pin.q_norm_scale, &g.attn, c.tau)?;
+        attn_project(pin, &rows, g.hidden)?;
+        attend_row(io, rows.row(0, &g.attn))?;
+        attn_output(pin, &rows, &g.attn, g.hidden)
+    }
+}
+
+/// One row's attention between the projections and the output: q norm, rel bias, the per-head
+/// sink, the k/v paths (advancing this cache layer's windows and appending at `pos`), and the
+/// GQA attend into `row.attn`. `io.call` is THIS row's call (position, window, τ, inputs).
+///
+/// # Safety
+/// [`attention`]'s contract; `row` holds this row's projected q/k/v and a writable `attn`.
+pub(super) unsafe fn attend_row(io: &LayerCall<'_>, row: RowBufs) -> Result<()> {
+    let (pin, sc, c, g) = (io.pin, io.sc, io.call, io.dims);
+    let q_in = c.inputs[0];
+    // SAFETY: the caller's contract; every buffer is a live allocation.
+    unsafe {
+        q_norm(row.q, pin.q_norm_scale, &g.attn, c.tau)?;
         let rbp = RelBiasPath {
             linear: &pin.rel_linear,
             proj: &pin.rel_proj,
@@ -676,28 +712,19 @@ pub(super) unsafe fn attention(io: &LayerCall<'_>) -> Result<()> {
         };
         rel_bias_path(q_in, &rbp, &g.rel, (c.step.pos, c.n))?;
         proj(q_in, &pin.sink, p(&sc.sink), g.hidden)?;
-        kv_paths(io)?;
+        kv_paths(io, row)?;
     }
     let gio = GqaIo {
-        q,
+        q: row.q,
         kc: pc(&sc.kc[c.step.cache_layer]),
         vc: pc(&sc.vc[c.step.cache_layer]),
         bias: pc(&sc.bias),
         sink: pc(&sc.sink),
-        attn: p(&sc.attn),
+        attn: row.attn,
         pos: c.step.pos,
         n: c.n,
         ctx: g.ctx,
     };
-    // SAFETY: every pointer is the scratch's live allocation sized for the geometry.
-    unsafe {
-        attend_gqa(&gio, &g.attn)?;
-        let goio = GatedOutIo {
-            x: q_in,
-            attn: p(&sc.attn),
-            gate: p(&sc.gate),
-            out: c.out,
-        };
-        gated_output(pin, &goio, &g.attn, g.hidden)
-    }
+    // SAFETY: every pointer is a live allocation sized for the geometry.
+    unsafe { attend_gqa(&gio, &g.attn) }
 }

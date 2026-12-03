@@ -56,7 +56,7 @@ jobs:
       - run: cargo clippy --workspace --release --locked --all-targets --no-default-features
       # The deviceless feature union — the E0609-rot class's only watcher: `mod otlp` sat
       # broken for weeks in the old tree because no prescribed command compiled it.
-      - run: cargo clippy -p rivoli --release --locked --no-default-features --features otlp,teacher-forcing,pred-probe,trace,stale-sel --all-targets
+      - run: cargo clippy -p rivoli --release --locked --no-default-features --features otlp,teacher-forcing,pred-probe,corruption-probe,trace,stale-sel,verify-probe --all-targets
       - name: Install the CodeScene CLI (only when the gate is armed)
         # The secret arms RIVOLI_CS_REQUIRED below, and an armed gate with no binary is
         # the exact red run 33382615288 recorded — this step is the "owner action" the

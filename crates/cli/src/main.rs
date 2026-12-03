@@ -265,6 +265,7 @@ fn pool_knobs(a: &Args) -> PoolKnobs<'_> {
         trace_path: a.trace.as_deref(),
         arena_refresh: a.arena_refresh,
         copy_via_cpu: a.copy_via_cpu,
+        batch_rows: a.batch_rows(),
     }
 }
 

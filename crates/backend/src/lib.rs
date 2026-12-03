@@ -44,6 +44,8 @@ pub use module::{CodeObject, Geometry, LdsBytes};
 // one module per kernel family.
 #[cfg(feature = "rocm")]
 mod launch;
+#[cfg(feature = "rocm")]
+pub use launch::GEMV_SPLITK_MIN_IDIM;
 // The waist itself — Signal, block_on, NULL_STREAM, and the backend-neutral re-exports.
 // Its items sit at the crate root (`rivoli_backend::Stream`), exactly where the old tree's
 // `crate::backend::Stream` sat relative to its consumers.

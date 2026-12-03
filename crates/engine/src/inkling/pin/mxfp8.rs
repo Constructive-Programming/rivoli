@@ -102,6 +102,7 @@ impl InklingPin {
         let resident = globals + dense + PIN_SLACK;
         let unit = set.expert_slot();
         let units = stream_units(text.num_hidden_layers * text.n_routed_experts, unit);
+        let batch_rows = pin.batch_rows;
         let (pinned_experts, total_experts, pool) =
             plan_routed_pool((label, fmt), (resident, scratch), (text, &units), pin)?;
         let parts = Parts {
@@ -121,6 +122,7 @@ impl InklingPin {
                 routed: Box::new(routed),
                 pinned_experts,
                 total_experts,
+                batch_rows,
             })
         })
     }
@@ -157,7 +159,9 @@ fn plan_routed_pool<'a>(
     pin: PinCfg<'a>,
 ) -> Result<(usize, usize, crate::routed::PoolCfg<'a>)> {
     let unit = units.first().map_or(0, |u| u.bytes.get() as usize);
-    let batch = Batch::union(text.num_experts_per_tok, 1, 0, unit)?;
+    // `batch_rows` rows: the k-row verify submits the UNION of its rows' picks, so the pool must
+    // hold that batch when `--verify-probe K` asks for it; one row otherwise, the stock placement.
+    let batch = Batch::union(text.num_experts_per_tok, pin.batch_rows, 0, unit)?;
     let (placement, pool) = PoolPlan::new(label, units, resident + scratch, batch).decide(pin)?;
     for (i, id) in placement.pinned.iter().enumerate() {
         ensure!(

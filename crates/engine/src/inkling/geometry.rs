@@ -5,7 +5,7 @@
 //! nothing runs).
 //!
 //! The two functions that carry a trap are free for the same reason as glimmer's `window_of`:
-//! [`application_schedule`]'s loop order and [`is_block_boundary`]'s inclusion of layer 0 (T7)
+//! `application_schedule`'s loop order and [`is_block_boundary`]'s inclusion of layer 0 (T7)
 //! are the things a loop is most likely to get fluently wrong.
 
 use rivoli_artifact::inkling_config::InklingTextConfig;
@@ -13,7 +13,9 @@ use rivoli_artifact::inkling_config::InklingTextConfig;
 /// The decoder's application order as a sequence of stored-layer indices. The non-looped member
 /// (Small) is `0..num_layers`; the looped member (Mini) runs the pre-loop prefix `[0, core_start)`
 /// once, the core `[core_start, core_end)` `num_passes` times, then the suffix `[core_end,
-/// num_layers)` once. Mini: 6 + 12·3 + 6 = 48 applications of 24 stored layers.
+/// num_layers)` once. Mini: 6 + 12·3 + 6 = 48 applications of 24 stored layers. The decode walks
+/// [`visit_schedule`]; this is the oracle that list is checked against, so it exists only in tests.
+#[cfg(test)]
 pub fn application_schedule(num_layers: usize, core: Option<(usize, usize, usize)>) -> Vec<usize> {
     let Some((core_start, core_end, num_passes)) = core else {
         return (0..num_layers).collect();
@@ -24,6 +26,77 @@ pub fn application_schedule(num_layers: usize, core: Option<(usize, usize, usize
         seq.extend(core_start..core_end);
     }
     seq.extend(core_end..num_layers);
+    seq
+}
+
+/// One entry of a position's forward, in the order the decode driver runs them: the
+/// `application_schedule` with the loop's own bookkeeping made explicit.
+///
+/// **Why a list and not a loop.** A k-row verify feeds k positions through the SAME schedule
+/// with the rows inner — every visit runs for rows `0..k` before the next one starts — and that
+/// order is exact only because each visit names exactly ONE cache layer, visited once per
+/// position (T16): row `r`'s KV append and window advance at that cache layer then land after
+/// row `r−1`'s, as `k` serial steps would place them. A loop body cannot be interleaved that
+/// way; a list can be walked by both drivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visit {
+    /// A stored layer at its cache layer, without messages.
+    Plain { layer: usize, cache_layer: usize },
+    /// Snapshot the pre-loop residual and bank — every extra pass restarts from these (T8).
+    SavePreLoop,
+    /// An extra pass's restart: snapshot the previous pass, restore the pre-loop states.
+    PassStart { loop_idx: usize },
+    /// Core layer `i` of an extra pass: its four messages (T13), then the layer at its own
+    /// cache layer (T16).
+    Looped {
+        i: usize,
+        layer: usize,
+        cache_layer: usize,
+    },
+}
+
+/// The stored layer a layer visit applies and the cache layer it reads and writes (T16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub layer: usize,
+    pub cache_layer: usize,
+}
+
+impl Visit {
+    /// The [`Slot`] a layer visit applies; `None` for the bookkeeping.
+    pub fn layer(self) -> Option<Slot> {
+        match self {
+            Visit::Plain { layer, cache_layer }
+            | Visit::Looped {
+                layer, cache_layer, ..
+            } => Some(Slot { layer, cache_layer }),
+            Visit::SavePreLoop | Visit::PassStart { .. } => None,
+        }
+    }
+}
+
+/// `application_schedule` as [`Visit`]s.
+pub fn visit_schedule(num_layers: usize, core: Option<(usize, usize, usize)>) -> Vec<Visit> {
+    let plain = |l| Visit::Plain {
+        layer: l,
+        cache_layer: l,
+    };
+    let Some((start, end, passes)) = core else {
+        return (0..num_layers).map(plain).collect();
+    };
+    let mut seq: Vec<Visit> = (0..start).map(plain).collect();
+    seq.push(Visit::SavePreLoop);
+    seq.extend((start..end).map(plain));
+    for loop_idx in 1..passes {
+        let offset = loop_cache_offset(num_layers, start, end, loop_idx);
+        seq.push(Visit::PassStart { loop_idx });
+        seq.extend((start..end).enumerate().map(|(i, l)| Visit::Looped {
+            i,
+            layer: l,
+            cache_layer: l + offset,
+        }));
+    }
+    seq.extend((end..num_layers).map(plain));
     seq
 }
 
@@ -87,7 +160,7 @@ pub fn single_expert_bytes(hidden: usize, inter: usize, bytes_per: usize) -> usi
 
 /// Bytes per f32 — the engine's activations and caches are f32 (the residual stream and KV
 /// allocate `DeviceBuf::new(n*4)`; the glimmer drafter verdict records the same f32-cache rule).
-const F32: usize = 4;
+pub const F32: usize = 4;
 
 /// Bytes per bf16 — every dense projection and both expert slabs are stored bf16.
 const BF16: usize = 2;
@@ -371,6 +444,35 @@ mod tests {
         }
         assert_eq!(&seq[6..18], &(6..18).collect::<Vec<_>>()[..]);
         assert_eq!(&seq[18..30], &(6..18).collect::<Vec<_>>()[..]);
+    }
+
+    /// The property the k-row verify's rows-inner order rests on: the visits project onto
+    /// `application_schedule` exactly, and every cache layer is visited exactly once.
+    #[test]
+    fn visits_are_the_schedule_and_name_each_cache_layer_once() {
+        for core in [Some((6, 18, 3)), None] {
+            let visits = visit_schedule(24, core);
+            let pairs: Vec<Slot> = visits.iter().filter_map(|v| v.layer()).collect();
+            let layers: Vec<usize> = pairs.iter().map(|s| s.layer).collect();
+            assert_eq!(layers, application_schedule(24, core));
+            let mut caches: Vec<usize> = pairs.iter().map(|s| s.cache_layer).collect();
+            caches.sort_unstable();
+            let n = cache_layer_count(24, core);
+            assert_eq!(caches, (0..n).collect::<Vec<_>>());
+        }
+        let mini = visit_schedule(24, Some((6, 18, 3)));
+        assert_eq!(mini[6], Visit::SavePreLoop);
+        let passes = mini.iter().filter(|v| matches!(v, Visit::PassStart { .. }));
+        assert_eq!(passes.count(), 2);
+        // Pass 2's first core layer is message row-block 0 at cache layer 24 (T16).
+        assert_eq!(
+            mini[20],
+            Visit::Looped {
+                i: 0,
+                layer: 6,
+                cache_layer: 24
+            }
+        );
     }
 
     #[test]

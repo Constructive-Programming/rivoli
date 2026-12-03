@@ -159,6 +159,10 @@ pub(crate) fn run_bench(
     a: &Args,
     b: &Bench<'_>,
 ) -> Result<()> {
+    #[cfg(all(feature = "rocm", feature = "verify-probe"))]
+    if let Some(k) = a.verify_probe {
+        return verify_probe(eng, b, k);
+    }
     // Armed BEFORE the decode and written after it — the log is held in memory precisely so
     // the measurement is not perturbed by its own instrument.
     #[cfg(all(feature = "rocm", feature = "corruption-probe"))]
@@ -220,6 +224,21 @@ pub(crate) fn run_bench(
         Some(path) => write_ids(path, a, &out.ids),
         None => Ok(()),
     }
+}
+
+/// `--verify-probe`: the k-row verify scored against serial greedy on this bench's input. The
+/// report goes to stderr beside the BENCH line's convention; the verdict is the exit code.
+#[cfg(all(feature = "rocm", feature = "verify-probe"))]
+fn verify_probe(
+    eng: &mut Engine<'_>,
+    b: &Bench<'_>,
+    k: rivoli_engine::inkling::verify_tally::VerifyRows,
+) -> Result<()> {
+    let tally = eng.verify_probe(&b.ids, b.ngen, k)?;
+    for line in tally.report() {
+        eprintln!("{line}");
+    }
+    tally.verdict(k, b.ngen)
 }
 
 /// Write the generated ids, one per line, under a header naming the configuration.

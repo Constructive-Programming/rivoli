@@ -31,7 +31,7 @@ static VQ_ENCODE: Kernel<VqEncode> = Kernel::new(c"vq_encode");
 /// Wave-per-row saturates DRAM only once `o_dim` fills the machine; below that (o_proj:
 /// o_dim 6144, i_dim 16384) too few blocks launch, so long reductions go split-K. The plain
 /// kernel measured 255-283 GB/s at i_dim <= 2048 and ~128 at >= 8192 (the C's note).
-pub(crate) const GEMV_SPLITK_MIN_IDIM: i32 = 4096;
+pub const GEMV_SPLITK_MIN_IDIM: i32 = 4096;
 
 /// The GEMVs' extent refusal (1001), else the row grid: `ceil(o_dim / ROWS_PER_BLOCK)` blocks
 /// of `GEMV_BLOCK` with `lds` bytes — the C's `ROW_GRID`/`ROW_BLOCK`.

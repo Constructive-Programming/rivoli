@@ -35,6 +35,8 @@ mod kvcompress;
 pub(crate) use kvcompress::*;
 mod linalg;
 pub(crate) use linalg::*;
+// Public by name: a k-row caller must refuse `nrow > 2` where this launcher would go split-K.
+pub use linalg::GEMV_SPLITK_MIN_IDIM;
 mod mla;
 pub(crate) use mla::*;
 mod moe;

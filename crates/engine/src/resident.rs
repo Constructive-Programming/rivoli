@@ -262,6 +262,25 @@ pub struct PinCfg<'a> {
     /// `--copy-via-cpu`: the bounce→slot hop as a host memcpy — the candidate fix. See
     /// `fetch::stream::FetchKnobs::cpu_copy`.
     pub copy_via_cpu: bool,
+    /// Token rows one routed submit may carry: 1, unless `--verify-probe K` asks Inkling's k-row
+    /// verify for `K` — so a build carrying the probe places experts as stock until the flag.
+    pub batch_rows: usize,
+}
+
+impl<'a> PinCfg<'a> {
+    /// The run's budget joined to the pool knobs — what a routed pin takes. One function because
+    /// every routed arm builds the identical value from the same two inputs.
+    pub fn of(capacity: usize, knobs: crate::seam::PoolKnobs<'a>) -> Self {
+        PinCfg {
+            arena_refresh: knobs.arena_refresh,
+            copy_via_cpu: knobs.copy_via_cpu,
+            capacity,
+            cache_policy: knobs.cache_policy,
+            two_q: knobs.two_q,
+            trace_path: knobs.trace_path,
+            batch_rows: knobs.batch_rows,
+        }
+    }
 }
 
 impl PinCfg<'static> {
@@ -280,6 +299,7 @@ impl PinCfg<'static> {
             trace_path: None,
             arena_refresh: false,
             copy_via_cpu: false,
+            batch_rows: 1,
         }
     }
 }

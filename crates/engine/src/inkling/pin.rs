@@ -185,6 +185,8 @@ pub enum ExpertBackend {
         routed: Box<RoutedPool>,
         pinned_experts: usize,
         total_experts: usize,
+        /// The token rows the pool's batch was sized for (`PinCfg::batch_rows`).
+        batch_rows: usize,
     },
 }
 
@@ -339,6 +341,14 @@ impl InklingPin {
         match &self.backend {
             ExpertBackend::MxFp8 { set, .. } => Some(set.fmt()),
             ExpertBackend::Bf16 { .. } => None,
+        }
+    }
+
+    /// The token rows one routed dispatch may carry: the pool's batch sizing, 1 without a pool.
+    pub fn batch_rows(&self) -> usize {
+        match &self.backend {
+            ExpertBackend::MxFp8 { batch_rows, .. } => *batch_rows,
+            ExpertBackend::Bf16 { .. } => 1,
         }
     }
 

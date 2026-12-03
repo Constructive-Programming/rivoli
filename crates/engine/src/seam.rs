@@ -28,6 +28,8 @@ use rivoli_artifact::inkling_config::{Inkling2Config, Inkling2LoopConfig};
 // `rocm`-gated with its only user, `open_inkling`: a deviceless build has no arm that opens an
 // Inkling pin, and `warnings = deny` makes an unused import a build error.
 #[cfg(feature = "rocm")]
+use crate::resident::PinCfg;
+#[cfg(feature = "rocm")]
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::k3_config::K3Config;
 use rivoli_artifact::v4_config::V4Config;
@@ -282,6 +284,8 @@ pub struct PoolKnobs<'a> {
     /// arena (the CQE's own guarantee) and writes the slot (the CPU→GPU coherence the resident
     /// tier's startup load already spends). See `fetch::stream::FetchKnobs::cpu_copy`.
     pub copy_via_cpu: bool,
+    /// Token rows one routed submit may carry — [`crate::resident::PinCfg::batch_rows`].
+    pub batch_rows: usize,
 }
 
 impl PoolKnobs<'static> {
@@ -305,6 +309,7 @@ impl PoolKnobs<'static> {
             trace_path: p.trace_path,
             arena_refresh: p.arena_refresh,
             copy_via_cpu: p.copy_via_cpu,
+            batch_rows: p.batch_rows,
         }
     }
 }
@@ -458,7 +463,8 @@ impl<'a> Engine<'a> {
         let capacity = device_budget(spec.max_mem_gib)?;
         match cfg {
             ArchCfg::Glm(cfg, fmt, knobs) => {
-                let pin = crate::glm::pin::GlmPin::build(dir, cfg, fmt, pin_cfg(capacity, knobs))?;
+                let pin =
+                    crate::glm::pin::GlmPin::build(dir, cfg, fmt, PinCfg::of(capacity, knobs))?;
                 let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx)?;
                 Ok(Engine::Glm(e))
             }
@@ -478,7 +484,7 @@ impl<'a> Engine<'a> {
             ArchCfg::V4(cfg, knobs) => {
                 // No context door since M15: the scored selection lifted the positional
                 // ceiling, and what remains (`max_ctx >= 2`) is `V4Engine::new`'s to say.
-                let pin = crate::v4::pin::V4Pin::build(dir, cfg, pin_cfg(capacity, knobs))?;
+                let pin = crate::v4::pin::V4Pin::build(dir, cfg, PinCfg::of(capacity, knobs))?;
                 let e = crate::v4::engine::V4Engine::new(pin, cfg, spec.max_ctx)?;
                 Ok(Engine::V4(e))
             }
@@ -487,7 +493,8 @@ impl<'a> Engine<'a> {
                 // kernel's staging bound, and the pin behind it reads a terabyte-class
                 // artifact — the most expensive load in the tree to refuse late.
                 crate::k3::geometry::check_context(spec.max_ctx)?;
-                let pin = crate::k3::pin::K3Pin::build(dir, &cfg.text, pin_cfg(capacity, knobs))?;
+                let pin =
+                    crate::k3::pin::K3Pin::build(dir, &cfg.text, PinCfg::of(capacity, knobs))?;
                 let e = crate::k3::engine::K3Engine::new(pin, &cfg.text, spec.max_ctx)?;
                 Ok(Engine::K3(e))
             }
@@ -747,28 +754,11 @@ fn open_inkling<'a>(
     // half-built — refused by `ExpertSet::open_routed`'s own dims check rather than guessed at
     // here, because `.f4` is the smaller container and the one a re-quantization produces.
     if has_f4_source(dir) {
-        InklingEngine::open_f4(dir, text, pin_cfg(capacity, knobs), n_ctx)
+        InklingEngine::open_f4(dir, text, PinCfg::of(capacity, knobs), n_ctx)
     } else if has_mxfp8_source(dir) {
-        InklingEngine::open_mxfp8(dir, text, pin_cfg(capacity, knobs), n_ctx)
+        InklingEngine::open_mxfp8(dir, text, PinCfg::of(capacity, knobs), n_ctx)
     } else {
         InklingEngine::open(dir, text, capacity, n_ctx)
-    }
-}
-
-/// The run's budget joined to the pool knobs — what a routed pin takes.
-///
-/// One function because every routed arm builds the identical value out of the same two inputs,
-/// and the literal is five lines under rustfmt's `struct_lit_width` — enough for `build.rs`'s
-/// duplication gate to match a second copy.
-#[cfg(feature = "rocm")]
-fn pin_cfg(capacity: usize, knobs: PoolKnobs<'_>) -> crate::resident::PinCfg<'_> {
-    crate::resident::PinCfg {
-        arena_refresh: knobs.arena_refresh,
-        copy_via_cpu: knobs.copy_via_cpu,
-        capacity,
-        cache_policy: knobs.cache_policy,
-        two_q: knobs.two_q,
-        trace_path: knobs.trace_path,
     }
 }
 
