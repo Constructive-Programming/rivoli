@@ -63,6 +63,7 @@
 mod asserts;
 mod geometry;
 mod reference;
+mod rows;
 mod scoring;
 mod upload;
 mod v4;
@@ -79,7 +80,7 @@ mod v4;
 // would propagate down the module tree into all six files and suppress exactly that — the
 // same argument the `DeviceBuf` re-export in `upload.rs` makes about attributing ONE item.
 #[allow(unused_imports)]
-pub use {asserts::*, geometry::*, reference::*, scoring::*, upload::*, v4::*};
+pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, upload::*, v4::*};
 
 #[cfg(feature = "rocm")]
 pub mod moe;

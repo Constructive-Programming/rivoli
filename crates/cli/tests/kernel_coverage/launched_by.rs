@@ -15,7 +15,7 @@ use std::path::Path;
 /// phase reads as missing from both populations, like any unrowed kernel. That a row reaches
 /// EVERY phase or selectable instantiation (a split needs a shape that splits) is argued by
 /// the row's shapes, at the row.
-pub(super) const LAUNCHED_BY: [(&str, &str); 29] = [
+pub(super) const LAUNCHED_BY: [(&str, &str); 40] = [
     // `rivoli_mla_attend`: the split-KV attend, then (when the plan splits) the combine. Its
     // gate row's shapes reach both: `nr` from 1 (one split) past 2048 (16).
     ("mla_latent_attend", "mla_attend"),
@@ -29,6 +29,16 @@ pub(super) const LAUNCHED_BY: [(&str, &str); 29] = [
     ("gemv_fp8_r2", "gemv_fp8"),
     ("gemv_fp8_splitk", "gemv_fp8"),
     ("gemv_fp8_splitk_r2", "gemv_fp8"),
+    // The k-row speculative verify (2026-12-01): R = 3/4 on the row-grid route. No C twin —
+    // the tag's launcher refuses `nrow > 2` — so `gemv_fp8`'s gate row reaches only R = 1/2
+    // and these two are scored row-for-row against R = 1 by `kernel_rows_gemv.rs` (`ROW_SUITES`).
+    ("gemv_fp8_r3", "gemv_fp8"),
+    ("gemv_fp8_r4", "gemv_fp8"),
+    // The bf16 GEMV's rows (same date): `nrow` 2..=4 picks R. No C twin at any R; each is
+    // scored against R = 1 by `kernel_rows_gemv.rs`, held there by `ROW_SUITES`.
+    ("gemv_bf16_r2", "gemv_bf16"),
+    ("gemv_bf16_r3", "gemv_bf16"),
+    ("gemv_bf16_r4", "gemv_bf16"),
     ("gemv_i8_r2", "gemv_i8"),
     ("gemv_f32_r2", "gemv_f32"),
     // The gate, then the blend, on one stream.
@@ -44,13 +54,31 @@ pub(super) const LAUNCHED_BY: [(&str, &str); 29] = [
     ("moe_gateup_i4_r2", "moe_expert_range_i4"),
     ("moe_down_i4", "moe_expert_range_i4"),
     ("moe_down_i4_r2", "moe_expert_range_i4"),
-    // The fp4 pairs: two passes each, R = 1 only.
+    // The fp4 pairs: two passes each, R = 1 only (Inkling's f32 range also R = 2..=4, below).
     ("moe_gateup_f4", "moe_expert_range_f4"),
     ("moe_down_f4", "moe_expert_range_f4"),
     ("moe_gateup_f4_situ", "moe_expert_range_f4_situ"),
     ("moe_down_f4_weighted", "moe_expert_range_f4_situ"),
     ("moe_gateup_f4_situ_f32", "moe_expert_range_f4_situ_f32"),
     ("moe_down_f4_weighted_f32", "moe_expert_range_f4_situ_f32"),
+    // Its k-row speculative-verify pairs (2026-12-01), picked by `nrow` 2..=4. The range's
+    // `ORACLE_VALIDATED` suite runs `nrow = 1` only; `kernel_rows_moe_f4.rs` scores these
+    // against it per token, held there by `ROW_SUITES`.
+    ("moe_gateup_f4_situ_f32_r2", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r2",
+        "moe_expert_range_f4_situ_f32",
+    ),
+    ("moe_gateup_f4_situ_f32_r3", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r3",
+        "moe_expert_range_f4_situ_f32",
+    ),
+    ("moe_gateup_f4_situ_f32_r4", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r4",
+        "moe_expert_range_f4_situ_f32",
+    ),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

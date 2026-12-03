@@ -46,6 +46,19 @@ column is a query, and a query can be wrong.
 
 ## The table
 
+> **2026-12-03 (Inkling k-row speculative verify):** three rows below gained `R > 1`
+> instantiations with NO C twin — `gemv_fp8` (`_r3`, `_r4`, row-grid route only), `gemv_bf16`
+> (an `nrow` parameter; `_r2`..`_r4`) and `moe_expert_range_f4_situ_f32` (`_r2`..`_r4` pairs).
+> Each is scored row-for-row, bit-for-bit, against its `R = 1` kernel by
+> `crates/engine/tests/kernel_rows_{gemv,moe_f4}.rs`, held there by `kernel_coverage`'s
+> `ROW_SUITES` census. The `R = 1` kernels' code: `gemv_bf16` is NOT byte-identical to its
+> pre-change build (schedule, SGPR allocation and `s_nop` padding moved; all 45 floating-point
+> instructions identical in order, operands and registers — the note at
+> `crates/kernels/src/linalg.rs::gemv_bf16_rows`), and the other R = 1 kernels touched
+> (`gemv_fp8`, `_r2`, both split-K, the six fp4 range kernels) are byte-identical. `gemv_bf16`'s
+> per-row identity also needs the verify buffer's row 0 to keep serial decode's `x` alignment
+> mod 16 (`launch_gemv_bf16`'s doc).
+
 > **2026-11-19 (Rust-kernel Phase 1 L4):** the five rows whose TU read `attn.hip` are Rust now,
 > in `crates/kernels/src/attn/` (`mla.rs`, `dense.rs`, `gqa.rs`), launched through `=>` rows and
 > `crates/backend/src/launch/attn.rs`; `attn.hip` is deleted and each launcher is scored by

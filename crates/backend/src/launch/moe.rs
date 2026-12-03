@@ -2,7 +2,7 @@
 //! caller stream, and the fixed-point drains. Guard codes and order are the C's; their
 //! reasons are at tag `archive/hip-kernels` and in the `launch_*` docs.
 
-use super::{Checked, elementwise, not_positive_finite, rivoli_act_quant_f8, run};
+use super::{Checked, by_rows, elementwise, not_positive_finite, rivoli_act_quant_f8, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{ACT_QUANT_BLOCK, F4_GROUP, ROWS_PER_BLOCK, WAVE};
 use rivoli_abi::kernarg::{AccDrain, AccDrainTo, MoeF4, MoeF4Situ, MoeI4, MoeSpan, MoeVq};
@@ -158,11 +158,12 @@ static MOE_DOWN_F4_WEIGHTED: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weigh
 
 /// The fp4 pair's shared refusals, in the C's order: the span and `n_desc` (1001), both
 /// reduction dims whole multiples of `dim_unit` (1002 — `ACT_QUANT_BLOCK` for V4, `F4_GROUP`
-/// for K3), one token row only (1003), the range inside the `n_desc` descriptors (1004), and
-/// the activation's parameters positive and finite (1006).
+/// for K3), `rows` — the launcher's `nrow` table lookup, 1003 where it has no entry (one entry
+/// for the C-twinned pairs, whose K3 gate row pins `nrow = 2` refused) — the range inside the
+/// `n_desc` descriptors (1004), and the activation's parameters positive and finite (1006).
 fn f4_checked(
     span: &MoeSpan,
-    (n_desc, nrow): (i32, i32),
+    (n_desc, rows): (i32, Result<(), i32>),
     dim_unit: i32,
     params: &[f32],
 ) -> Result<(), i32> {
@@ -173,9 +174,7 @@ fn f4_checked(
     if span.hidden % dim_unit != 0 || span.inter % dim_unit != 0 {
         return Err(1002);
     }
-    if nrow != 1 {
-        return Err(1003);
-    }
+    rows?;
     if i64::from(span.e_start) + i64::from(span.e_count) > i64::from(n_desc) {
         return Err(1004);
     }
@@ -184,6 +183,9 @@ fn f4_checked(
     }
     Ok(())
 }
+
+/// One `(gate/up, down)` kernel pair of a SiTU range — an entry of its per-`nrow` table.
+type SituPair<'k> = (&'k Kernel<MoeF4Situ>, &'k Kernel<MoeF4Situ>);
 
 /// The fp4 launchers' host-only counts: the descriptor array's length and the token rows.
 /// Named because both are `int`s the C took side by side, and a swapped pair still compiles.
@@ -199,7 +201,7 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4(a: MoeF4, c: DescRows, stream: *
     let span = a.range.span;
     let checked = f4_checked(
         &span,
-        (c.n_desc, c.nrow),
+        (c.n_desc, by_rows(&[()], c.nrow, 1003)),
         ACT_QUANT_BLOCK as i32,
         &[a.limit],
     );
@@ -220,30 +222,34 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4(a: MoeF4, c: DescRows, stream: *
     passes((span, checked), (up, down), requant, LdsBytes(0))
 }
 
-/// Both SiTU range launchers' whole body: the `f4_checked` refusals, then pass 1 and pass 2 on
-/// grids that grant the caller's dynamic LDS. ONE body because the two formats differ only in
-/// their kernels and in whether their kernels build an e4m3 table — the six-line prefix stood
-/// twice and `jscpd` paired it (2026-11-25), which is a copy starting to drift rather than a
-/// coincidence.
+/// The SiTU range launchers' whole body: the `f4_checked` refusals (`nrow` refused where the
+/// launcher's `(gate/up, down)` table has no entry), then pass 1 and pass 2 on grids that grant
+/// the caller's dynamic LDS. ONE body because the formats differ only in their kernels and in
+/// whether their kernels build an e4m3 table — the six-line prefix stood twice and `jscpd`
+/// paired it (2026-11-25), which is a copy starting to drift rather than a coincidence.
 ///
 /// The kernels, the LDS request and the launch itself come in as parameters because
 /// `kernel_coverage`'s `LAUNCHED_BY` rule holds each launcher's OWN body to naming its two
 /// statics and containing a launch — so nothing here can look a static up, and each caller
-/// names its pair exactly once.
+/// names its table's pairs exactly once.
 ///
 /// # Safety
-/// `launch` must launch `kernels`' statics against `a`'s buffers, and `lds` must be what those
+/// `launch` must launch `table`'s statics against `a`'s buffers, and `lds` must be what those
 /// kernels' dynamic-LDS use requires; `stream` is live or null.
 unsafe fn situ_range(
     a: &MoeF4Situ,
     c: DescRows,
-    kernels: (&Kernel<MoeF4Situ>, &Kernel<MoeF4Situ>),
+    table: &[SituPair<'_>],
     launch: impl Fn(&Kernel<MoeF4Situ>, Geometry) -> i32,
 ) -> i32 {
-    let (gateup, down) = kernels;
+    // `R` at index `R - 1`: the lookup is the 1003 refusal and the pick; a refused lookup makes
+    // `checked` an `Err`, so the placeholder pair is never launched.
+    let pair = by_rows(table, c.nrow, 1003);
+    let (gateup, down) = pair.unwrap_or(table[0]);
     let pass = |second: bool, g: Geometry| launch(if second { down } else { gateup }, g);
     let span = a.range.span;
-    let checked = f4_checked(&span, (c.n_desc, c.nrow), F4_GROUP as i32, &[a.b1, a.b2]);
+    let rows = (c.n_desc, pair.map(drop));
+    let checked = f4_checked(&span, rows, F4_GROUP as i32, &[a.b1, a.b2]);
     two_pass((span, checked), pass, LdsBytes(0))
 }
 
@@ -254,13 +260,19 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_situ(
     c: DescRows,
     stream: *mut c_void,
 ) -> i32 {
-    let kpair = (&MOE_GATEUP_F4_SITU, &MOE_DOWN_F4_WEIGHTED);
+    let kpair = [(&MOE_GATEUP_F4_SITU, &MOE_DOWN_F4_WEIGHTED)];
     // SAFETY: the launcher contract covers both passes' buffers.
-    unsafe { situ_range(&a, c, kpair, |k, g| k.launch(g, stream, &a)) }
+    unsafe { situ_range(&a, c, &kpair, |k, g| k.launch(g, stream, &a)) }
 }
 
 static MOE_GATEUP_F4_SITU_F32: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ_f32");
 static MOE_DOWN_F4_WEIGHTED_F32: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted_f32");
+static MOE_GATEUP_F4_SITU_F32_R2: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ_f32_r2");
+static MOE_DOWN_F4_WEIGHTED_F32_R2: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted_f32_r2");
+static MOE_GATEUP_F4_SITU_F32_R3: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ_f32_r3");
+static MOE_DOWN_F4_WEIGHTED_F32_R3: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted_f32_r3");
+static MOE_GATEUP_F4_SITU_F32_R4: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ_f32_r4");
+static MOE_DOWN_F4_WEIGHTED_F32_R4: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted_f32_r4");
 
 /// # Safety
 /// The `launch_moe_expert_range_f4_situ_f32` contract.
@@ -269,9 +281,15 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_situ_f32(
     dr: DescRows,
     st: *mut c_void,
 ) -> i32 {
-    let f32_pair = (&MOE_GATEUP_F4_SITU_F32, &MOE_DOWN_F4_WEIGHTED_F32);
+    // `R = nrow` token rows, 1..=4 (the k-row speculative verify), at index `R - 1`.
+    let f32_pairs = [
+        (&MOE_GATEUP_F4_SITU_F32, &MOE_DOWN_F4_WEIGHTED_F32),
+        (&MOE_GATEUP_F4_SITU_F32_R2, &MOE_DOWN_F4_WEIGHTED_F32_R2),
+        (&MOE_GATEUP_F4_SITU_F32_R3, &MOE_DOWN_F4_WEIGHTED_F32_R3),
+        (&MOE_GATEUP_F4_SITU_F32_R4, &MOE_DOWN_F4_WEIGHTED_F32_R4),
+    ];
     // SAFETY: the launcher contract covers both passes' buffers.
-    unsafe { situ_range(&arg, dr, f32_pair, |k, g| k.launch(g, st, &arg)) }
+    unsafe { situ_range(&arg, dr, &f32_pairs, |k, g| k.launch(g, st, &arg)) }
 }
 
 static MOE_GATEUP_MXFP8_SITU: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_mxfp8_situ");
@@ -284,7 +302,7 @@ pub(crate) unsafe fn rivoli_moe_expert_range_mxfp8_situ(
     c: DescRows,
     s: *mut c_void,
 ) -> i32 {
-    let mx8_pair = (&MOE_GATEUP_MXFP8_SITU, &MOE_DOWN_MXFP8_WEIGHTED);
+    let mx8_pair = [(&MOE_GATEUP_MXFP8_SITU, &MOE_DOWN_MXFP8_WEIGHTED)];
     // SAFETY: the launcher contract covers both passes' buffers.
-    unsafe { situ_range(&a, c, mx8_pair, |k, g| k.launch(g, s, &a)) }
+    unsafe { situ_range(&a, c, &mx8_pair, |k, g| k.launch(g, s, &a)) }
 }

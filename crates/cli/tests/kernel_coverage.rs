@@ -31,8 +31,11 @@
 mod common;
 #[path = "kernel_coverage/launched_by.rs"]
 mod launched_by;
+#[path = "kernel_coverage/oracle_validated.rs"]
+mod oracle_validated;
 
 use launched_by::{rowed_names, stale_launched_by};
+use oracle_validated::{ORACLE_VALIDATED, assert_oracle_validated};
 use std::path::Path;
 
 /// Launchers whose oracle files arrive with a later milestone. `arrives` names the
@@ -540,44 +543,6 @@ fn every_rust_kernel_has_exactly_one_host_handle() {
 /// `tests/determinism-glm.sh` on the `--arena-refresh` arm, which is what the read exists for.
 const UNROWED: [&str; 1] = ["touch_region"];
 
-/// New-model kernels with no legacy C twin — owner direction 2026-11-24: inkling needs no C
-/// versions. Each is validated against the first-party CPU oracle (`rivoli_oracles`) and the S3
-/// anchor through its oracle suite, NOT the C→Rust bit-identity harness, so it is waived the
-/// C-twin gate row. It still owes a `=>` launchers row (the arrows census) and an oracle suite
-/// (the oracle census). `(kernel, suite)` is checked at both ends in
-/// [`every_rust_kernel_has_a_gate_row_and_a_launchers_row`]: the name is in `rowed` — a shipped
-/// kernel's own row name, or the `LAUNCHED_BY` launcher of a multi-kernel pair — and the suite
-/// exists and cites its launcher. A row dies loudly when its kernel stops being shipped or its
-/// suite stops covering it — the same both-ends discipline as [`DEFERRED`], not an exemption list.
-const ORACLE_VALIDATED: &[(&str, &str)] = &[
-    ("l2_clip", "kernel_inkling_l2clip.rs"),
-    ("scaled_l2_clip", "kernel_inkling_l2clip.rs"),
-    ("log_scaled_l2_clip", "kernel_inkling_l2clip.rs"),
-    ("mxfp8_dequant", "kernel_inkling_dequant.rs"),
-    ("nvfp4_dequant", "kernel_inkling_dequant.rs"),
-    ("sconv", "kernel_inkling_sconv.rs"),
-    ("sconv_dynamic", "kernel_inkling_sconv.rs"),
-    ("vaxpy", "kernel_inkling_vaxpy.rs"),
-    ("sink_attend", "kernel_inkling_sink_attend.rs"),
-    ("message_gate", "kernel_inkling_message_gate.rs"),
-    ("kv_scatter", "kernel_inkling_kv_scatter.rs"),
-    ("rel_bias_gather", "kernel_inkling_rel_bias.rs"),
-    // Inkling-2 Small's MXFP8 routed-expert pair rides its RANGE LAUNCHER's name, not either
-    // kernel's: the two phases are one `launch_moe_expert_range_mxfp8_situ` call, which is
-    // what the suite cites and what `LAUNCHED_BY` rows them under. The check below therefore
-    // asks whether the name is in `rowed` — the launcher names plus the ungrouped kernels —
-    // rather than in the shipped-kernel list, which holds only the two phases.
-    ("moe_expert_range_mxfp8_situ", "kernel_inkling_moe_mxfp8.rs"),
-    (
-        "moe_expert_range_f4_situ_f32",
-        "kernel_inkling_moe_f4_f32.rs",
-    ),
-    // The decode projections' bf16 GEMV: NEW in the rewrite, so there is no C twin to score
-    // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
-    // `gemm_bf16` could not simply be widened instead).
-    ("gemv_bf16", "kernel_gemv_bf16.rs"),
-];
-
 /// The bit-identity gate's `ROWS` table: each entry's kernel name, and whether its row
 /// function binds that kernel's tagged C launcher (`c"rivoli_<name>"`, the symbol it scores
 /// against) — so an entry pointing at another kernel's row cannot stand in for this one.
@@ -688,37 +653,6 @@ fn every_rust_kernel_has_a_gate_row_and_a_launchers_row() {
         ORACLE_VALIDATED.len(),
         UNROWED.len()
     );
-}
-
-/// The [`ORACLE_VALIDATED`] both-ends check: each waived name is a row name (`rowed`), and its
-/// oracle suite exists and cites its launcher. A waiver covering a kernel nothing checks is
-/// refused — the same discipline as [`DEFERRED`], split out to keep the census under the
-/// code-health length cap.
-fn assert_oracle_validated(rowed: &[String]) {
-    let cited = Cited::of(&[Path::new("crates/engine/tests")]);
-    for (kernel, suite) in ORACLE_VALIDATED {
-        // `rowed`, not the shipped-kernel list: an ungrouped kernel's rowed name IS its own
-        // name, and a `LAUNCHED_BY` phase's is its launcher's — which `stale_launched_by`
-        // separately holds to a shipped kernel, a named static and a launch. So a row here
-        // still dies loudly when its kernel or its launcher leaves the tree.
-        assert!(
-            rowed.iter().any(|k| k == kernel),
-            "ORACLE_VALIDATED names `{kernel}`, which is neither a shipped gpu-kernel nor the \
-             launcher of one — delete the row"
-        );
-        assert!(
-            common::repo_root()
-                .join("crates/engine/tests")
-                .join(suite)
-                .exists(),
-            "ORACLE_VALIDATED `{kernel}`: oracle suite {suite} does not exist"
-        );
-        assert!(
-            cited.cites(kernel),
-            "ORACLE_VALIDATED `{kernel}`: no oracle cites launch_{kernel} — the waiver covers a \
-             kernel nothing checks"
-        );
-    }
 }
 
 /// `__global__` kernel names in the bit-identity gate's hipcc probe source.

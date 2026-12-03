@@ -62,6 +62,14 @@ type Checked = Result<Geometry, i32>;
 /// A 2-D guard's verdict: the `(geometry, blocks_y)` grid, or the POSITIVE code.
 type Checked2 = Result<(Geometry, u32), i32>;
 
+/// Entry `nrow` of a per-`nrow` instantiation table (`R` rows at index `R - 1`), or `code` where
+/// the table has none. A launcher with a const-generic `R` refuses `nrow` and picks its kernel
+/// through this ONE lookup, so what it accepts and what it can launch cannot disagree.
+fn by_rows<T: Copy>(table: &[T], nrow: i32, code: i32) -> Result<T, i32> {
+    let i = usize::try_from(nrow).ok().and_then(|n| n.checked_sub(1));
+    i.and_then(|i| table.get(i).copied()).ok_or(code)
+}
+
 /// Launch `k` with `args` if the guard passed, else return its code — the one tail every
 /// launcher shares.
 ///

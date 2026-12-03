@@ -73,7 +73,7 @@ fn check_i_dim(want: usize, got: usize) -> Result<()> {
 pub unsafe fn proj(x: *const f32, w: &Bf16Weight, out: *mut f32, i_dim: usize) -> Result<()> {
     check_i_dim(w.i_dim, i_dim)?;
     // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
-    unsafe { launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM) }
+    unsafe { launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, 1, out, NULL_STREAM) }
 }
 
 /// One projection on a single row, in whichever container the artifact stores it in: bf16

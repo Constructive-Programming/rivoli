@@ -1,17 +1,19 @@
 //! `linalg.hip`'s launchers: the wave-per-row GEMVs (`ceil(o_dim / ROWS_PER_BLOCK)` blocks
 //! of `GEMV_BLOCK`), fp8's split-K route, and the VQ encoder.
 
-use super::{Checked, elementwise, run};
+use super::{Checked, by_rows, elementwise, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{GEMV_BLOCK, GEMV_FP8_LDS_BYTES, ROWS_PER_BLOCK, gemv_fp8_splitk_lds_bytes};
 use rivoli_abi::kernarg::{Gemv, GemvFp8, Scaled, Vq, VqEncode};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
-// One handle per instantiation: `nrow` (1 or 2) picks `R`, and each launcher names every
-// static it launches in its own body (the census's `LAUNCHED_BY` rule).
+// One handle per instantiation: `nrow` picks `R`, and each launcher names every static it
+// launches in its own body (the census's `LAUNCHED_BY` rule).
 static GEMV_FP8: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8");
 static GEMV_FP8_R2: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8_r2");
+static GEMV_FP8_R3: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8_r3");
+static GEMV_FP8_R4: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8_r4");
 static GEMV_FP8_SPLITK: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8_splitk");
 static GEMV_FP8_SPLITK_R2: Kernel<GemvFp8> = Kernel::new(c"gemv_fp8_splitk_r2");
 static GEMV_I8: Kernel<Gemv<Scaled>> = Kernel::new(c"gemv_i8");
@@ -19,6 +21,9 @@ static GEMV_I8_R2: Kernel<Gemv<Scaled>> = Kernel::new(c"gemv_i8_r2");
 static GEMV_F32: Kernel<Gemv<*const f32>> = Kernel::new(c"gemv_f32");
 static GEMV_F32_R2: Kernel<Gemv<*const f32>> = Kernel::new(c"gemv_f32_r2");
 static GEMV_BF16: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16");
+static GEMV_BF16_R2: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16_r2");
+static GEMV_BF16_R3: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16_r3");
+static GEMV_BF16_R4: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16_r4");
 static GEMV_I4: Kernel<Gemv<Scaled>> = Kernel::new(c"gemv_i4");
 static GEMV_VQ: Kernel<Gemv<Vq>> = Kernel::new(c"gemv_vq");
 static VQ_ENCODE: Kernel<VqEncode> = Kernel::new(c"vq_encode");
@@ -26,7 +31,7 @@ static VQ_ENCODE: Kernel<VqEncode> = Kernel::new(c"vq_encode");
 /// Wave-per-row saturates DRAM only once `o_dim` fills the machine; below that (o_proj:
 /// o_dim 6144, i_dim 16384) too few blocks launch, so long reductions go split-K. The plain
 /// kernel measured 255-283 GB/s at i_dim <= 2048 and ~128 at >= 8192 (the C's note).
-const GEMV_SPLITK_MIN_IDIM: i32 = 4096;
+pub(crate) const GEMV_SPLITK_MIN_IDIM: i32 = 4096;
 
 /// The GEMVs' extent refusal (1001), else the row grid: `ceil(o_dim / ROWS_PER_BLOCK)` blocks
 /// of `GEMV_BLOCK` with `lds` bytes — the C's `ROW_GRID`/`ROW_BLOCK`.
@@ -59,9 +64,12 @@ fn batched_checked<W>(a: &Gemv<W>, nrow: i32) -> Checked {
 }
 
 /// The fp8 GEMV's refusals in the C's order — extents or `block` (1001), a tile that is not a
-/// power of two (1003, `blk_shift` needs one), then `nrow` (1004) — else its geometry: the
-/// row grid, or on the split-K route one block per output row.
-fn fp8_checked(a: &GemvFp8, nrow: i32, splitk: bool) -> Checked {
+/// power of two (1003, `blk_shift` needs one), then `picked`, the route table's `nrow` verdict
+/// (1004: `1..=4` on the row grid, `1..=2` on split-K, which has no R = 3/4) — else its
+/// geometry: the row grid, or on the split-K route one block per output row. The C twin
+/// refuses `nrow > 2` on both routes; the bit-identity gate's guard rows therefore probe
+/// `nrow = 5`.
+fn fp8_checked(a: &GemvFp8, (nrow, picked): (i32, Result<(), i32>), splitk: bool) -> Checked {
     let g = &a.gemv;
     if a.block <= 0 {
         return Err(1001);
@@ -70,7 +78,7 @@ fn fp8_checked(a: &GemvFp8, nrow: i32, splitk: bool) -> Checked {
     if a.block & (a.block - 1) != 0 {
         return Err(1003);
     }
-    nrow_checked(nrow)?;
+    picked?;
     if !splitk {
         return Ok(rows);
     }
@@ -86,15 +94,16 @@ fn fp8_checked(a: &GemvFp8, nrow: i32, splitk: bool) -> Checked {
 pub(crate) unsafe fn rivoli_gemv_fp8(a: GemvFp8, nrow: i32) -> i32 {
     // ONE route decision, so the kernel and its geometry cannot disagree.
     let splitk = a.gemv.i_dim >= GEMV_SPLITK_MIN_IDIM;
-    let checked = fp8_checked(&a, nrow, splitk);
-    // `_` is `nrow == 1`: any other `nrow` is already a refusal in `checked`, which `run`
-    // returns unlaunched.
-    match (splitk, nrow) {
-        (true, 2) => unsafe { run(&GEMV_FP8_SPLITK_R2, checked, null_mut(), &a) },
-        (true, _) => unsafe { run(&GEMV_FP8_SPLITK, checked, null_mut(), &a) },
-        (false, 2) => unsafe { run(&GEMV_FP8_R2, checked, null_mut(), &a) },
-        (false, _) => unsafe { run(&GEMV_FP8, checked, null_mut(), &a) },
-    }
+    // One table per route, `R` at index `R - 1`: the lookup is both the `nrow` refusal and the
+    // pick, and a refused lookup leaves `checked` an `Err` that `run` returns unlaunched.
+    let table: &[&Kernel<GemvFp8>] = if splitk {
+        &[&GEMV_FP8_SPLITK, &GEMV_FP8_SPLITK_R2]
+    } else {
+        &[&GEMV_FP8, &GEMV_FP8_R2, &GEMV_FP8_R3, &GEMV_FP8_R4]
+    };
+    let kernel = by_rows(table, nrow, 1004);
+    let checked = fp8_checked(&a, (nrow, kernel.map(drop)), splitk);
+    unsafe { run(kernel.unwrap_or(table[0]), checked, null_mut(), &a) }
 }
 
 /// # Safety
@@ -134,14 +143,26 @@ pub(crate) unsafe fn rivoli_gemv_f32(a: Gemv<*const f32>, nrow: i32, stream: *mu
     }
 }
 
-/// The bf16 GEMV's refusals and grid are the family's: extents (1001), then the row grid with
-/// no LDS. Single-row only — a batched caller keeps `gemm_bf16`, whose `R`-row shapes this
-/// kernel does not have.
+/// The bf16 GEMV: extents (1001), then the `R` table's `nrow` verdict, or `nrow > 1` at an
+/// `i_dim` that is not a multiple of 4 (1004), else the row grid with no LDS. The second half
+/// keeps every row on the path row 0 takes: the kernel decides its vector bound on row 0's
+/// address, and row `r` sits `4·r·i_dim` bytes past it, which is 16-byte congruent to row 0
+/// only when `i_dim % 4 == 0` (`dot_bf16_wave`'s note) — Mini's 2304/4608/64 all are.
 ///
 /// # Safety
 /// The `launch_gemv_bf16` contract.
-pub(crate) unsafe fn rivoli_gemv_bf16(a: Gemv<*const u16>, stream: *mut c_void) -> i32 {
-    unsafe { run(&GEMV_BF16, row_grid(&a, 0), stream, &a) }
+pub(crate) unsafe fn rivoli_gemv_bf16(a: Gemv<*const u16>, nrow: i32, stream: *mut c_void) -> i32 {
+    // `R` at index `R - 1`; `nrow = 1` is the serial decode's own kernel.
+    let table = [&GEMV_BF16, &GEMV_BF16_R2, &GEMV_BF16_R3, &GEMV_BF16_R4];
+    let kernel = by_rows(&table, nrow, 1004);
+    let checked = row_grid(&a, 0).and_then(|geom| {
+        kernel?;
+        if nrow > 1 && a.i_dim % 4 != 0 {
+            return Err(1004);
+        }
+        Ok(geom)
+    });
+    unsafe { run(kernel.unwrap_or(table[0]), checked, stream, &a) }
 }
 
 /// # Safety

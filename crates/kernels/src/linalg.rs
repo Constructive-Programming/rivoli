@@ -93,6 +93,19 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_r2(a: GemvFp8) {
     gemv_fp8_rows::<2>(a);
 }
 
+// R = 3 and 4: the k-row speculative verify (no C twin; `kernel_rows_gemv.rs` holds each
+// row bit-identical to an R = 1 launch on that row alone). `fp8_dot_strided_r` gives every
+// row its own accumulator over the same columns in the same order, so R moves no value.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_r3(a: GemvFp8) {
+    gemv_fp8_rows::<3>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_r4(a: GemvFp8) {
+    gemv_fp8_rows::<4>(a);
+}
+
 /// `gemv_fp8_splitk_impl<R>`: one row per block, every thread striding it, the waves'
 /// partials folded in LDS by one thread per token row in fixed ascending order.
 #[inline(always)]
@@ -212,64 +225,128 @@ fn fma_pair(x: [f32; 2], p: u32, acc: f32) -> f32 {
     crate::gpu::fma(x[1], w1, crate::gpu::fma(x[0], w0, acc))
 }
 
-/// One output row's dot, wave-cooperative: `Σ_i x[i]·bf16(w[i])` over this row's `i_dim`
-/// codes.
+/// One output row's dot for `R` token rows, wave-cooperative: `Σ_i x[r][i]·bf16(w[i])` over
+/// this row's `i_dim` codes, ONE read of the weights shared by every token row.
 ///
 /// **Eight columns per lane per step while BOTH spans are 16-byte aligned** — one 16 B weight
-/// load against two 16 B activation loads, `WAVE·8 = 256` columns per wave step, four steps in
-/// flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The trunk's widths
-/// are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024 — so they run
-/// the vector path end to end with no tail; the MessageGate rank (64) and `d_rel` (16) are the
-/// widths that are tail only.
+/// load against two 16 B activation loads per token row, `WAVE·8 = 256` columns per wave step,
+/// four steps in flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The
+/// trunk's widths are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024 —
+/// so they run the vector path end to end with no tail; the MessageGate rank (64) and `d_rel`
+/// (16) are the widths that are tail only.
 ///
-/// Two accumulators, the low and high four columns of each step, so the two `v_fmac` chains
-/// cannot serialise on one another. The combine (`lo + hi`) and then the ascending scalar tail
-/// leave the columns in order, and `wave_sum` reduces across lanes in its fixed ladder.
+/// Two accumulators per token row, the low and high four columns of each step, so the two
+/// `v_fmac` chains cannot serialise on one another. The combine (`lo + hi`) and then the
+/// ascending scalar tail leave the columns in order, and `wave_sum` reduces across lanes in its
+/// fixed ladder.
+///
+/// **Per-row bit-identity across `R`** (the speculative verify's constraint): row `r`'s chain
+/// reads only `x[r]`, the shared weight values, and its own `lo[r]`/`hi[r]`/`acc[r]`, in the
+/// order `R = 1` uses — `R` adds rows, never reorders a row. The one shared DECISION is the
+/// vector bound, taken on row 0's address; the launcher refuses `R > 1` unless `i_dim % 4 == 0`,
+/// which makes every row's address agree with row 0's modulo 16, so each row takes the path an
+/// `R = 1` launch on it alone would take.
 ///
 /// The alignment test is on BOTH spans and decides the whole row rather than a prefix: a
 /// `global_load_b128` on a misaligned address faults, and `F32x4::load` is UB there, so a row
 /// that is not aligned takes the scalar path for every column.
 #[inline(always)]
-unsafe fn dot_bf16_wave(x: *const f32, w: *const u16, i_dim: usize, lane: usize) -> f32 {
+unsafe fn dot_bf16_wave<const R: usize>(
+    x: RowsView,
+    w: *const u16,
+    i_dim: usize,
+    lane: usize,
+) -> [f32; R] {
     // Columns per wave step: one lane's eight, across the wave.
     const STEP: usize = WAVE * 8;
-    let vector = if w as usize & 15 == 0 && x as usize & 15 == 0 {
+    let vector = if w as usize & 15 == 0 && x.x as usize & 15 == 0 {
         i_dim / STEP * STEP
     } else {
         0
     };
-    let (mut lo, mut hi) = (0.0f32, 0.0f32);
+    // By value through `from_fn`, for the scratch reason `lane_cols` gives.
+    let (mut lo, mut hi) = ([0.0f32; R], [0.0f32; R]);
     for_strided::<4>(lane * 8, vector, STEP, |c| {
-        // SAFETY: `c` is a multiple of 8 and both spans are 16-byte aligned, so the 16 B load
-        // and the two `float4`s it is paired with are aligned and inside the row.
+        // SAFETY: `c` is a multiple of 8 and every span is 16-byte aligned (row 0 tested, the
+        // others by the launcher's `i_dim % 4` rule), so each 16 B load is aligned and inside
+        // its row.
         let wp = U32x4::load(w.add(c)).0;
-        let xl = F32x4::load(x.add(c)).0;
-        let xh = F32x4::load(x.add(c + 4)).0;
-        lo = fma_pair([xl[0], xl[1]], wp[0], fma_pair([xl[2], xl[3]], wp[1], lo));
-        hi = fma_pair([xh[0], xh[1]], wp[2], fma_pair([xh[2], xh[3]], wp[3], hi));
+        let xs: [([f32; 4], [f32; 4]); R] =
+            core::array::from_fn(|r| (F32x4::load(x.at(r, c)).0, F32x4::load(x.at(r, c + 4)).0));
+        lo = core::array::from_fn(|r| {
+            let xl = xs[r].0;
+            fma_pair(
+                [xl[0], xl[1]],
+                wp[0],
+                fma_pair([xl[2], xl[3]], wp[1], lo[r]),
+            )
+        });
+        hi = core::array::from_fn(|r| {
+            let xh = xs[r].1;
+            fma_pair(
+                [xh[0], xh[1]],
+                wp[2],
+                fma_pair([xh[2], xh[3]], wp[3], hi[r]),
+            )
+        });
     });
-    let mut acc = lo + hi;
-    // SAFETY: the tail columns are the ones the vector pass did not take, each inside `x` and
-    // the weight row.
+    let mut acc: [f32; R] = core::array::from_fn(|r| lo[r] + hi[r]);
+    // SAFETY: the tail columns are the ones the vector pass did not take, each inside every
+    // row of `x` and the weight row.
     for_strided::<1>(vector + lane, i_dim, WAVE, |i| {
-        acc = crate::gpu::fma(*x.add(i), bf16f(*w.add(i)), acc);
+        let wi = bf16f(*w.add(i));
+        acc = core::array::from_fn(|r| crate::gpu::fma(*x.at(r, i), wi, acc[r]));
     });
-    wave_sum(acc)
+    acc.map(wave_sum)
 }
 
-/// `y[o] = Σ_i x[i]·bf16(w[o, i])` — one token row through a row-major `[o_dim, i_dim]` bf16
-/// weight, the decode projections' shape (no C twin: `gemm_bf16` stays scalar for bit-identity;
-/// scored by `kernel_gemv_bf16.rs`). See [`dot_bf16_wave`] for the wide path.
+/// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])` — `R` token rows through one read of a
+/// row-major `[o_dim, i_dim]` bf16 weight, the decode projections' shape (no C twin:
+/// `gemm_bf16` stays scalar for bit-identity; scored by `kernel_gemv_bf16.rs`, and each `R > 1`
+/// row against `R = 1` by `kernel_rows_gemv.rs`). See [`dot_bf16_wave`] for the wide path.
 ///
 /// The grid is the GEMV family's row grid (`ceil(o_dim / ROWS_PER_BLOCK)` blocks of
 /// `GEMV_BLOCK`), and `w` must be `o_dim · i_dim` codes: the launcher's extents are the only
 /// bound the kernel has.
+///
+/// **What the R-generic rewrite did to `gemv_bf16` (R = 1), measured 2026-12-03** (`llvm-objdump
+/// -d` of this crate at HEAD `c030200` against this version, same toolchain and flags,
+/// immediates kept): NOT byte-identical — 327 → 341 instructions: 13 added `s_nop` (padding),
+/// the `i_dim` kernarg `s_load_b64` hoisted into the prologue (`s_clause`), SGPRs renamed in the
+/// integer/branch/exec-mask code, and one `global_load_u16`/`global_load_b32` pair issued with
+/// its address registers swapped. All 45 floating-point instructions (`v_*_f32`, `v_fma*`,
+/// `v_cvt*`, the `wave_sum` ladder's DPP adds) are identical in order, operands and registers,
+/// and the global loads are the same loads in the same order — so the arithmetic is R = 1's;
+/// what moved is the schedule and the integer/SGPR bookkeeping. Every other R = 1 kernel this
+/// change touched (`gemv_fp8`, `_r2`, `_splitk`, `_splitk_r2`, and the six fp4 range kernels
+/// `moe_{gateup,down}_f4`, `moe_gateup_f4_situ{,_f32}`, `moe_down_f4_weighted{,_f32}`) is
+/// byte-identical.
+#[inline(always)]
+unsafe fn gemv_bf16_rows<const R: usize>(a: Gemv<*const u16>) {
+    let i_dim = ext(a.i_dim);
+    wave_per_row(&a, |o, lane| {
+        dot_bf16_wave::<R>(x_rows(&a), a.w.add(o * i_dim), i_dim, lane)
+    });
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_bf16(a: Gemv<*const u16>) {
-    let i_dim = ext(a.i_dim);
-    wave_per_row::<*const u16, 1>(&a, |o, lane| {
-        [dot_bf16_wave(a.x, a.w.add(o * i_dim), i_dim, lane)]
-    });
+    gemv_bf16_rows::<1>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r2(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<2>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r3(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<3>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r4(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<4>(a);
 }
 
 /// `gemv_i8_impl<R>`: four columns per lane (one dword of int8 against one `float4` of `x`)

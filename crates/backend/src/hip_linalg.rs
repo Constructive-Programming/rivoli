@@ -187,10 +187,14 @@ launchers! {
 
     /// fp8-e4m3 block-scaled GEMV `y = W·x` (attention/dense projections).
     ///
-    /// `nrow` token rows (1 or 2) share ONE read of the weights: `x[r·i_dim + i]` →
-    /// `y[r·o_dim + o]`. That read is the cost — the attention projections are 165 MB of fp8
-    /// per layer against a 24 KB `x` — so a batched verify pass is where this earns its
-    /// keep. At `nrow == 1` both indices are the single-row ones and nothing changes.
+    /// `nrow` token rows share ONE read of the weights: `x[r·i_dim + i]` → `y[r·o_dim + o]`.
+    /// That read is the cost — the attention projections are 165 MB of fp8 per layer against a
+    /// 24 KB `x` — so a batched verify pass is where this earns its keep. At `nrow == 1` both
+    /// indices are the single-row ones and nothing changes. `nrow` is `1..=4` on the row-grid
+    /// route (`i_dim` below
+    /// [`GEMV_SPLITK_MIN_IDIM`](crate::launch::GEMV_SPLITK_MIN_IDIM)) and `1..=2` on split-K,
+    /// else 1004; each row of a `k`-row launch is bit-identical to an `nrow = 1` launch on that
+    /// row (`kernel_rows_gemv.rs`).
     ///
     /// # Safety
     /// Async device pointers live until the next [`device_sync`]: `x` (`nrow·i_dim` f32),
@@ -297,23 +301,34 @@ launchers! {
         stream: *mut c_void,
     );
 
-    /// bf16 GEMV `y = W·x` at ONE token row — the decode projections' shape, and the only
-    /// bf16 path in the tree that loads 16 bytes per lane.
+    /// bf16 GEMV `y = W·x` — the decode projections' shape, and the only bf16 path in the
+    /// tree that loads 16 bytes per lane.
     ///
     /// NOT a widening of [`launch_gemm_bf16`], which computes the same row at `m = 1`: that
     /// kernel is the scalar port `tests/bit-identity.sh` holds byte-for-byte to hipcc, so its
-    /// inner loop cannot change. A caller with more than one row (`rel_logits` at
-    /// `m = num_heads`) keeps the GEMM; this kernel has no `R` and no `m`.
+    /// inner loop cannot change. A caller with many rows (`rel_logits` at `m = num_heads`)
+    /// keeps the GEMM.
+    ///
+    /// `nrow` token rows (1..=4, the k-row speculative verify) share ONE read of the weights:
+    /// `x[r·i_dim + i]` → `y[r·o_dim + o]`. Row `r` is BIT-IDENTICAL to an `nrow = 1` launch on
+    /// row `r` alone (`kernel_rows_gemv.rs`) **provided the rows keep serial decode's 16-byte
+    /// alignment**: the kernel picks its 16-byte vector path or its scalar path for EVERY row
+    /// from row 0's `x` address mod 16 (and `w`'s), and the two paths fold in different orders.
+    /// So a verify buffer whose row 0 is 16-byte aligned where serial decode's `x` was not (or
+    /// the reverse) computes different bits. Refuses extents (1001), then `nrow` outside
+    /// `1..=4`, or `nrow > 1` at `i_dim % 4 != 0` (1004: row `r`'s alignment would differ from
+    /// row 0's).
     ///
     /// # Safety
-    /// Async device pointers live until `stream`'s completion: `x` (`i_dim` f32), `w`
-    /// (`o_dim·i_dim` u16), `y` (`o_dim` f32), none aliasing another. `stream` is a live
+    /// Async device pointers live until `stream`'s completion: `x` (`nrow·i_dim` f32), `w`
+    /// (`o_dim·i_dim` u16), `y` (`nrow·o_dim` f32), none aliasing another. `stream` is a live
     /// `hipStream_t`, or null for the default stream.
-    launch_gemv_bf16 => rivoli_gemv_bf16(Gemv { x, w, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, stream), "gemv_bf16" (
+    launch_gemv_bf16 => rivoli_gemv_bf16(Gemv { x, w, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, nrow as i32, stream), "gemv_bf16" (
         x: *const f32,
         w: *const u16,
         o_dim: usize as i32,
         i_dim: usize as i32,
+        nrow: usize as i32,
         y: *mut f32,
         stream: *mut c_void,
     );
