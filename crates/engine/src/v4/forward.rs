@@ -27,8 +27,8 @@ use super::engine::V4Engine;
 use super::select::Extent;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_gemm_bf16,
-    launch_hc_head_collapse, launch_hc_post, launch_hc_pre, launch_rmsnorm_batch,
+    NULL_STREAM, launch_embed_bf16_row_bcast, launch_gemm_bf16, launch_hc_head_collapse,
+    launch_hc_post, launch_hc_pre, launch_rmsnorm_batch,
 };
 
 impl V4Engine<'_> {
@@ -131,9 +131,7 @@ impl V4Engine<'_> {
         // ONE join per layer, so layer `L+1`'s first atomic into the accumulator cannot race
         // `L`'s drain. GLM pays the same one for the same reason.
         let t = std::time::Instant::now();
-        device_sync()?;
-        self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        Ok(())
+        crate::seam::sync_ffn_phase(&mut self.prof, t)
     }
 
     /// Bind this step's token ids and bound its position; returns the row count.
@@ -168,6 +166,21 @@ impl V4Engine<'_> {
     /// One forward pass over `ids` starting at `start_pos`, leaving the LAST row's logits in
     /// the logit buffer.
     pub(super) fn forward(&mut self, ids: &[u32], start_pos: usize) -> Result<()> {
+        self.forward_inner(ids, start_pos, None)
+    }
+
+    /// Whole-prompt prefill with the shared per-layer progress clock.
+    pub(super) fn prefill(&mut self, ids: &[u32], enabled: bool) -> Result<()> {
+        let progress = crate::seam::PrefillProgress::new("v4", self.range.len(), 1, enabled);
+        self.forward_inner(ids, 0, Some(&progress))
+    }
+
+    fn forward_inner(
+        &mut self,
+        ids: &[u32],
+        start_pos: usize,
+        progress: Option<&crate::seam::PrefillProgress<'_>>,
+    ) -> Result<()> {
         let m = self.begin_step(ids, start_pos)?;
         let (dim, hc) = (self.cfg.hidden, self.cfg.hc_mult);
         // `h[0]` is where the embedding lands, so every pass starts from the same buffer
@@ -198,8 +211,11 @@ impl V4Engine<'_> {
             seqlen: m,
             start_pos,
         };
-        for l in self.range.clone() {
+        for (i, l) in self.range.clone().enumerate() {
             self.layer(l, at)?;
+            if let Some(p) = progress {
+                p.done(i + 1);
+            }
         }
         self.head_tail(m)
     }

@@ -542,10 +542,7 @@ mod geometry_tests {
         /// A one-tensor artifact directory: layer 0's `q_proj` at `dtype`, and optionally the
         /// `manifest.json` format stamp. Returns `(dir-as-string, opened reader)`.
         fn fixture(tag: &str, dtype: Dtype, manifest: bool) -> Result<(String, Safetensors)> {
-            let dir =
-                std::env::temp_dir().join(format!("rivoli-sniff-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
+            let dir = fresh_test_dir("rivoli-sniff", tag)?;
             let elem = match dtype {
                 Dtype::F32 => 4,
                 Dtype::Bf16 => 2,
@@ -593,6 +590,14 @@ mod geometry_tests {
             let _ = std::fs::remove_dir_all(d);
         }
         Ok(())
+    }
+
+    /// Create a clean per-test temporary directory under `std::env::temp_dir()`.
+    fn fresh_test_dir(prefix: &str, tag: &str) -> Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
     /// A Glimmer-shaped config small enough to reason about, built through serde so the

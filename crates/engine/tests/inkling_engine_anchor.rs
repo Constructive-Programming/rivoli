@@ -154,6 +154,7 @@ fn the_engine_reproduces_the_reference_argmax_on_the_stepped_token() {
     let prompt: Vec<u32> = (0..PROMPT_LEN as u32).collect();
     let spec = GenSpec {
         prompt: &prompt,
+        progress: false,
         ngen: 1,
         eos: &[],
     };

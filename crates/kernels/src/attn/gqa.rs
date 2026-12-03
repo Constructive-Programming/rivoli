@@ -10,7 +10,7 @@ use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::sync_threads;
 use core::intrinsics::{exp, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{GQA_ACC, GQA_THREADS, GQA_TILE};
-use rivoli_abi::kernarg::{Gqa, GqaBlock, GqaRing};
+use rivoli_abi::kernarg::{Gqa, GqaBlock, GqaRing, GqaSelected};
 
 const ACC: usize = GQA_ACC as usize;
 const TILE: i32 = GQA_TILE as i32;
@@ -52,9 +52,14 @@ struct Tile {
 }
 
 /// The cooperative load of positions `j0 .. j0 + cnt`: K and V share the slot, so one index
-/// serves both.
+/// serves both. `slot` maps a logical position to a cache row.
 #[inline(always)]
-unsafe fn stage(g: &Gqa, win: Window, tile: Tile, (j0, cnt): (i32, i32)) {
+unsafe fn stage_with(
+    g: &Gqa,
+    tile: Tile,
+    (j0, cnt): (i32, i32),
+    mut slot: impl FnMut(i32) -> usize,
+) {
     let d = g.d;
     let mut idx = tid() as i32;
     while idx < cnt * d {
@@ -65,17 +70,22 @@ unsafe fn stage(g: &Gqa, win: Window, tile: Tile, (j0, cnt): (i32, i32)) {
         // 2026-11-19). The same rule holds wherever a kernel divides by a runtime value.
         // SAFETY: `d > 0` (1001) and `ring_cap != 0` on this branch.
         let tt = unchecked_div(idx, d);
-        let j = j0 + tt;
-        let slot = if win.ring_cap != 0 {
-            unchecked_rem(j, win.ring_cap) as usize
-        } else {
-            j as usize
-        };
-        let at = (slot * g.hkv as usize + tile.kvh) * d as usize + (idx - tt * d) as usize;
+        let at = (slot(j0 + tt) * g.hkv as usize + tile.kvh) * d as usize + (idx - tt * d) as usize;
         *tile.k.add(idx as usize) = *g.k.add(at);
         *tile.v.add(idx as usize) = *g.v.add(at);
         idx += GQA_THREADS as i32;
     }
+}
+
+#[inline(always)]
+unsafe fn stage(g: &Gqa, win: Window, tile: Tile, span: (i32, i32)) {
+    stage_with(g, tile, span, |j| {
+        if win.ring_cap != 0 {
+            unchecked_rem(j, win.ring_cap) as usize
+        } else {
+            j as usize
+        }
+    });
 }
 
 /// One query row's lane-owned query columns and online-softmax state, all in registers.
@@ -103,9 +113,14 @@ unsafe fn fold(g: &Gqa, tile: Tile, tt: i32, st: &mut Online) {
 
 /// The shared body: stage `GQA_TILE` K/V rows at a time, fold each into the online softmax,
 /// write `acc / l` — unguarded, so a query that attended nothing poisons its row (the C's
-/// argument).
+/// argument). `stage_row` supplies the cache mapping for this row.
 #[inline(always)]
-unsafe fn attend(g: Gqa, row: usize, win: Window) {
+unsafe fn attend_with(
+    g: Gqa,
+    row: usize,
+    total: i32,
+    mut stage_row: impl FnMut(&Gqa, Tile, i32, i32),
+) {
     let d = g.d;
     let kt = lds::<f32>();
     let head = bid() as i32;
@@ -122,10 +137,10 @@ unsafe fn attend(g: Gqa, row: usize, win: Window) {
         r: Running::START,
     };
     each_column(d, |c, i| st.q[c] = *g.q.add(at + i));
-    let mut j0 = win.lo;
-    while j0 <= win.hi {
-        let cnt = TILE.min(win.hi - j0 + 1);
-        stage(&g, win, tile, (j0, cnt));
+    let mut j0 = 0;
+    while j0 < total {
+        let cnt = TILE.min(total - j0);
+        stage_row(&g, tile, j0, cnt);
         sync_threads();
         for tt in 0..cnt {
             fold(&g, tile, tt, &mut st);
@@ -135,6 +150,46 @@ unsafe fn attend(g: Gqa, row: usize, win: Window) {
     }
     let inv = 1.0 / st.r.l;
     each_column(d, |c, i| *g.out.add(at + i) = st.r.acc[c] * inv);
+}
+
+#[inline(always)]
+unsafe fn attend(g: Gqa, row: usize, win: Window) {
+    let total = win.hi - win.lo + 1;
+    attend_with(g, row, total, |g, tile, j0, cnt| {
+        stage(g, win, tile, (j0 + win.lo, cnt));
+    });
+}
+
+/// Stage the token list encoded by a row's selected blocks. Complete blocks are expanded in
+/// ascending order, then the causally visible unscored tail follows, exactly `expand_blocks`.
+#[inline(always)]
+unsafe fn stage_selected(a: &GqaSelected, row: usize, tile: Tile, span: (i32, i32)) {
+    let visible = a.pos0 + row as i32 + 1;
+    let complete = visible / a.ratio;
+    let selected = complete.min(a.block_topk);
+    let block_tokens = selected * a.ratio;
+    stage_with(&a.gqa, tile, span, |ordinal| {
+        if ordinal < block_tokens {
+            let block = *a.blocks.add(row * a.block_topk as usize + ordinal as usize / a.ratio as usize);
+            (block as i32 * a.ratio + ordinal % a.ratio) as usize
+        } else {
+            (complete * a.ratio + ordinal - block_tokens) as usize
+        }
+    });
+}
+
+/// One wave per (row, head), with no gathered K/V copy: the selected-token order is the same
+/// contiguous order the old gather followed, so `fold` and its online-softmax bits are unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gqa_selected_attend(a: GqaSelected) {
+    let row = bid_y() as usize;
+    let visible = a.pos0 + row as i32 + 1;
+    let complete = visible / a.ratio;
+    let selected = complete.min(a.block_topk);
+    let total = visible - (complete - selected) * a.ratio;
+    attend_with(a.gqa, row, total, |_g, tile, j0, cnt| {
+        stage_selected(&a, row, tile, (j0, cnt));
+    });
 }
 
 /// Causal: `[pos − win + 1, pos]` INCLUSIVE of `pos` (trap 14), the whole prefix at `win` 0.

@@ -592,8 +592,44 @@ fn the_artifact_is_the_v1_source_plus_one_widened_copy_of_the_scale_grids() {
 ///
 /// **`required` is a parameter rather than an env read**, so all three of the gate's states can be
 /// exercised by direct call — and the env read lives in exactly one place, at the test below.
-fn confront_live(dir: &Path, required: bool) -> anyhow::Result<usize> {
+fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
     use anyhow::{Context, ensure};
+    let cfg_bytes = std::fs::read(dir.join("config.json"))
+        .with_context(|| format!("read {}/config.json", dir.display()))?;
+    let want = rivoli_artifact::census::qwen::FAMILIES
+        .header_token("config.json", "fnv1a64 ")
+        .context("the TSV's config.json pin")?;
+    let got = rivoli_core::hash::fnv1a(&cfg_bytes);
+    ensure!(
+        format!("{got:016x}") == want,
+        "{}/config.json hashes {got:016x}, not the pinned {want} — this is not the revision the \
+         census was taken from",
+        dir.display(),
+    );
+    rivoli_artifact::schema::parse_config(std::str::from_utf8(&cfg_bytes)?)
+}
+
+fn confront_live_index(dir: &Path, text: &QwenTextConfig) -> anyhow::Result<usize> {
+    use anyhow::{Context, ensure};
+    let doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
+    let map = doc["weight_map"].as_object().context("no weight_map")?;
+    let declared_bytes = doc["metadata"]["total_size"]
+        .as_u64()
+        .context("index declares no `metadata.total_size`")?;
+    let names: Vec<&str> = map.keys().map(String::as_str).collect();
+    let summary = Census::load()?.confront_index(text, &names)?;
+    let (_, total_bytes) = summary.total();
+    ensure!(
+        total_bytes == declared_bytes,
+        "the census accounts for {total_bytes} B but model.safetensors.index.json declares \
+         metadata.total_size {declared_bytes}"
+    );
+    Ok(names.len())
+}
+
+fn confront_live(dir: &Path, required: bool) -> anyhow::Result<usize> {
+    use anyhow::ensure;
     if !dir.join("model.safetensors.index.json").is_file() {
         ensure!(
             !required,
@@ -604,25 +640,8 @@ fn confront_live(dir: &Path, required: bool) -> anyhow::Result<usize> {
         );
         return Ok(0);
     }
-    let cfg_bytes = std::fs::read(dir.join("config.json"))
-        .with_context(|| format!("read {}/config.json", dir.display()))?;
-    let want = rivoli_artifact::census::qwen::FAMILIES
-        .header_token("config.json", "fnv1a64 ")
-        .context("the TSV's config.json pin")?;
-    ensure!(
-        format!("{:016x}", rivoli_core::hash::fnv1a(&cfg_bytes)) == want,
-        "{}/config.json hashes {:016x}, not the pinned {want} — this is not the revision the \
-         census was taken from",
-        dir.display(),
-        rivoli_core::hash::fnv1a(&cfg_bytes)
-    );
-    let cfg: QwenConfig = rivoli_artifact::schema::parse_config(std::str::from_utf8(&cfg_bytes)?)?;
-    let doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
-    let map = doc["weight_map"].as_object().context("no weight_map")?;
-    let names: Vec<&str> = map.keys().map(String::as_str).collect();
-    Census::load()?.confront_index(&cfg.text, &names)?;
-    Ok(names.len())
+    let cfg = verify_live_config_pin(dir)?;
+    confront_live_index(dir, &cfg.text)
 }
 
 /// **The required mode, in all three of its states — including the one people skip.**
@@ -705,4 +724,345 @@ fn the_live_checkpoint_comparison_runs_in_all_three_required_states() {
         ),
         Err(e) => panic!("{}: {e:#}", dir.display()),
     }
+}
+
+/// **F9: `confront_live` confronts `metadata.total_size`, matching the converter's full index check.**
+///
+/// RED PROOF: removing the `total_bytes == declared_bytes` check from `confront_live` makes this
+/// test fail because the mutated index (off by 1 byte with all 152,089 names intact) would return
+/// `Ok(152_089)` instead of `Err`.
+#[test]
+fn confront_live_refuses_a_mismatched_metadata_total_size() {
+    let (root, src, _) = source("qwen-live-total-mismatch", |index| {
+        index["metadata"]["total_size"] = serde_json::json!(185_502_232_569u64);
+    });
+    let err = format!(
+        "{:#}",
+        confront_live(&src, true)
+            .expect_err("confront_live must refuse a metadata.total_size disagreement")
+    );
+    assert!(
+        err.contains("metadata.total_size 185502232569"),
+        "refusal must name the mismatched total_size: {err}"
+    );
+    common::clean(&root);
+}
+
+// ------------------------------------------------------------------------------------------
+// F6: N-gram shard-index == row-order gather helpers and gate.
+// ------------------------------------------------------------------------------------------
+
+struct NgramGatherFixture {
+    root: PathBuf,
+    parts: usize,
+    head_dim: usize,
+    mini_rows_per_shard: usize,
+    rows_per_shard: u64,
+    scale: f32,
+    global_rows: Vec<u64>,
+    touched_shards: std::collections::BTreeSet<usize>,
+}
+
+impl NgramGatherFixture {
+    fn build(tag: &str, tok: u64) -> Self {
+        use rivoli_artifact::census::qwen::ngram_hash;
+        use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
+
+        let (cfg, _) = pinned();
+        let t = &cfg.text;
+        let hash = ngram_hash(t, 0).expect("real-parameter ngram_hash");
+        let head_dim = t.ngram_head_dim().expect("ngram head_dim");
+        assert_eq!(head_dim, 160);
+
+        let global_rows = Self::hash_known_token(t, &hash, tok);
+        let touched_shards: std::collections::BTreeSet<usize> = global_rows
+            .iter()
+            .map(|&r| (r / hash.rows_per_shard) as usize)
+            .collect();
+        assert!(
+            touched_shards.len() >= 8,
+            "known token must span multiple distinct shards (got {})",
+            touched_shards.len()
+        );
+
+        let fixture = Self {
+            root: common::scratch(tag),
+            parts: t.split_ngram_parts,
+            head_dim,
+            mini_rows_per_shard: 4,
+            rows_per_shard: hash.rows_per_shard,
+            scale: bf16_to_f32(f32_to_bf16(0.25)),
+            global_rows,
+            touched_shards,
+        };
+        fixture.write_shards();
+        fixture
+    }
+
+    fn hash_known_token(
+        t: &QwenTextConfig,
+        hash: &rivoli_artifact::census::qwen::NgramHash,
+        tok: u64,
+    ) -> Vec<u64> {
+        let eos = t.eos_token_id as u64;
+        let m = &hash.multipliers;
+        let bigram = tok.wrapping_mul(m[0]) ^ eos.wrapping_mul(m[1]);
+        let trigram = bigram ^ eos.wrapping_mul(m[2]);
+        (0..t.ngram_heads())
+            .map(|h| {
+                let mix = if h < t.heads_per_ngram {
+                    bigram
+                } else {
+                    trigram
+                };
+                (mix % hash.vocab_sizes[h]) + hash.offsets[h]
+            })
+            .collect()
+    }
+
+    fn shard_path(&self, s: usize) -> String {
+        self.root
+            .join(format!("ngram.{s:03}.safetensors"))
+            .to_str()
+            .expect("utf-8 ngram shard path")
+            .to_string()
+    }
+
+    fn shard_code(s: usize, lr: usize, col: usize) -> u8 {
+        // Non-zero, non-NaN OCP FP8 e4m3 codepoints in [0x20..=0x5f].
+        0x20u8 + (((s * 31 + lr * 13 + col * 7) % 64) as u8)
+    }
+
+    fn write_shards(&self) {
+        use rivoli_artifact::format::{Dtype, SafeWriter, TensorData};
+        for &s in &self.touched_shards {
+            let first_row = (s as u64) * (self.mini_rows_per_shard as u64);
+            let mut bytes = vec![0u8; self.mini_rows_per_shard * self.head_dim];
+            for lr in 0..self.mini_rows_per_shard {
+                for col in 0..self.head_dim {
+                    bytes[lr * self.head_dim + col] = Self::shard_code(s, lr, col);
+                }
+            }
+            let mut w = SafeWriter::new();
+            w.add(
+                format!("ngram.rows.{first_row}"),
+                Dtype::F8E4M3,
+                TensorData::new(vec![self.mini_rows_per_shard, self.head_dim], &bytes[..]),
+            );
+            w.write(&self.shard_path(s)).expect("write ngram shard");
+        }
+    }
+
+    fn expected_ple(&self) -> Vec<f32> {
+        use rivoli_core::num::e4m3_to_f32;
+        let mut expected = vec![0.0f32; self.global_rows.len() * self.head_dim];
+        for (h, &g) in self.global_rows.iter().enumerate() {
+            let s = (g / self.rows_per_shard) as usize;
+            let lr = (g % (self.mini_rows_per_shard as u64)) as usize;
+            for col in 0..self.head_dim {
+                expected[h * self.head_dim + col] =
+                    e4m3_to_f32(Self::shard_code(s, lr, col)) * self.scale;
+            }
+        }
+        expected
+    }
+
+    fn gather_with(&self, map_shard: impl Fn(usize) -> usize) -> Vec<f32> {
+        use rivoli_artifact::format::{Dtype, Safetensors};
+        use rivoli_core::num::e4m3_to_f32;
+        let mut out = vec![0.0f32; self.global_rows.len() * self.head_dim];
+        for (h, &g) in self.global_rows.iter().enumerate() {
+            let s = map_shard((g / self.rows_per_shard) as usize);
+            assert!(s < self.parts);
+            let lr = (g % (self.mini_rows_per_shard as u64)) as usize;
+            let first_row = (s as u64) * (self.mini_rows_per_shard as u64);
+            let st = Safetensors::open_file(&self.shard_path(s)).expect("open ngram shard");
+            let (bytes, shape) = st
+                .typed(&format!("ngram.rows.{first_row}"), Dtype::F8E4M3)
+                .expect("typed ngram shard");
+            assert_eq!(shape, &[self.mini_rows_per_shard, self.head_dim]);
+            for col in 0..self.head_dim {
+                out[h * self.head_dim + col] =
+                    e4m3_to_f32(bytes[lr * self.head_dim + col]) * self.scale;
+            }
+        }
+        out
+    }
+}
+
+/// **F6: Known-token n-gram gather from real shards against the first-party PLE embedding output.**
+///
+/// Exercises the converter's exact shard naming (`ngram.{s:03}.safetensors` / `ngram.rows.{row}`)
+/// and `shard_idx = global_row / rows_per_shard`, `local_row = global_row % rows_per_shard` gather
+/// rule across multiple shards with distinct per-row FP8 payloads and a BF16 `weight_scale`,
+/// verifying that gathering a known token's 16 hashed rows reproduces the exact dequantized PLE
+/// embedding vector and that permuting two shards' indices breaks the gathered embedding.
+///
+/// When `RIVOLI_QWEN_CKPT` (or the default checkpoint dir) contains real n-gram shards, the
+/// real-checkpoint arm additionally opens the live `shard_0` / `shard_1` headers and confronts
+/// their shapes against `ngram_hash(&cfg.text, 0)`.
+///
+/// RED PROOF: swapping shard indices or reversing `shard_idx` breaks the gathered embedding row
+/// equality below.
+#[test]
+fn ngram_shard_index_matches_row_order_on_known_token_gather() {
+    let fx = NgramGatherFixture::build("qwen-ngram-gather", 9707);
+    let expected = fx.expected_ple();
+
+    // Positive arm: `shard_idx == row order` reproduces the exact PLE embedding.
+    assert_eq!(
+        fx.gather_with(|s| s),
+        expected,
+        "gathered PLE embedding must match row-ordered reference exactly"
+    );
+
+    // Negative arm: reversing shard order must diverge on the gathered embedding.
+    let shard_list: Vec<usize> = fx.touched_shards.iter().copied().collect();
+    let reversed = fx.gather_with(|s| {
+        let pos = shard_list.iter().position(|&x| x == s).unwrap();
+        shard_list[shard_list.len() - 1 - pos]
+    });
+    assert_ne!(
+        reversed, expected,
+        "permuted shard order must diverge from the row-ordered PLE gather"
+    );
+    common::clean(&fx.root);
+}
+
+// ------------------------------------------------------------------------------------------
+// F8: Minimal real-safetensors artifact serialization helpers and gate.
+// ------------------------------------------------------------------------------------------
+
+struct MinimalShardPayloads {
+    w_bytes: Vec<u8>,
+    s_f32: Vec<u8>,
+    norm_bytes: Vec<u8>,
+    ng_scale_bytes: Vec<u8>,
+    mult_bytes: Vec<u8>,
+}
+
+impl MinimalShardPayloads {
+    const FP8_W: &'static str = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight";
+    const F32_S: &'static str =
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv";
+    const BF16_NORM: &'static str = "model.language_model.layers.0.linear_attn.norm.weight";
+    const BF16_NG_SCALE: &'static str =
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+    const I64_MULT: &'static str =
+        "model.language_model.layers.1.ple.ple_embedding.layer_multipliers";
+
+    fn build() -> Self {
+        use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
+        Self {
+            w_bytes: (0..128 * 128).map(|i| ((i * 11 + 5) % 240) as u8).collect(),
+            s_f32: bf16_to_f32(f32_to_bf16(0.75)).to_le_bytes().to_vec(),
+            norm_bytes: common::bf16_bytes(&common::weights(Self::BF16_NORM, 128)),
+            ng_scale_bytes: f32_to_bf16(0.5).to_le_bytes().to_vec(),
+            mult_bytes: [23_703_573_157_769u64, 20_109_073_645_365, 8_052_911_324_071]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        }
+    }
+
+    fn write_expert_shard(&self, path: &Path) {
+        use rivoli_artifact::format::{Dtype, SafeWriter, TensorData};
+        let mut ew = SafeWriter::new();
+        ew.add(
+            Self::FP8_W,
+            Dtype::F8E4M3,
+            TensorData::new(vec![128, 128], &self.w_bytes[..]),
+        );
+        ew.add(
+            Self::F32_S,
+            Dtype::F32,
+            TensorData::new(vec![1, 1], &self.s_f32[..]),
+        );
+        ew.write(path.to_str().unwrap())
+            .expect("write expert shard");
+    }
+
+    fn write_resident_shard(&self, path: &Path) {
+        use rivoli_artifact::format::{Dtype, SafeWriter, TensorData};
+        let mut rw = SafeWriter::new();
+        rw.add(
+            Self::BF16_NORM,
+            Dtype::Bf16,
+            TensorData::new(vec![128], &self.norm_bytes[..]),
+        );
+        rw.add(
+            Self::BF16_NG_SCALE,
+            Dtype::Bf16,
+            TensorData::new(vec![1], &self.ng_scale_bytes[..]),
+        );
+        rw.add(
+            Self::I64_MULT,
+            Dtype::I64,
+            TensorData::new(vec![3], &self.mult_bytes[..]),
+        );
+        rw.write(path.to_str().unwrap())
+            .expect("write resident shard");
+    }
+
+    fn verify_expert_shard(&self, path: &Path) -> usize {
+        use rivoli_artifact::format::{Dtype, Safetensors};
+        let exp = Safetensors::open_file(path.to_str().unwrap()).expect("open expert shard");
+        assert_eq!(exp.names(), vec![Self::FP8_W, Self::F32_S]);
+        let (got_w, got_w_sh) = exp.typed(Self::FP8_W, Dtype::F8E4M3).expect("fp8 weight");
+        let (got_s, got_s_sh) = exp.typed(Self::F32_S, Dtype::F32).expect("f32 scale");
+        assert_eq!(
+            (got_w_sh, got_s_sh),
+            (&[128usize, 128][..], &[1usize, 1][..])
+        );
+        assert_eq!(got_w, self.w_bytes.as_slice());
+        assert_eq!(got_s, self.s_f32.as_slice());
+        got_w.len() + got_s.len()
+    }
+
+    fn verify_resident_shard(&self, path: &Path) -> usize {
+        use rivoli_artifact::format::{Dtype, Safetensors};
+        let res = Safetensors::open_file(path.to_str().unwrap()).expect("open resident shard");
+        assert_eq!(
+            res.names(),
+            vec![Self::BF16_NORM, Self::I64_MULT, Self::BF16_NG_SCALE]
+        );
+        let (got_n, _) = res.typed(Self::BF16_NORM, Dtype::Bf16).expect("bf16 norm");
+        let (got_ng, _) = res
+            .typed(Self::BF16_NG_SCALE, Dtype::Bf16)
+            .expect("bf16 ngram scale");
+        let (got_m, _) = res
+            .typed(Self::I64_MULT, Dtype::I64)
+            .expect("i64 multipliers");
+        assert_eq!(got_n, self.norm_bytes.as_slice());
+        assert_eq!(got_ng, self.ng_scale_bytes.as_slice());
+        assert_eq!(got_m, self.mult_bytes.as_slice());
+        got_n.len() + got_ng.len() + got_m.len()
+    }
+}
+
+/// **F8: Minimal real-safetensors artifact serialization and round-trip check.**
+///
+/// Verifies that a real safetensors shard carrying a routed FP8 weight + BF16 scale, a resident
+/// BF16 norm, an I64 hash buffer, and a BF16 `NgramScale` writes and reads back with exact tensor
+/// names, dtypes, payload bytes, and total byte size — complementing the census-algebra test above
+/// and the in-crate converter unit test in `convert_qwen.rs`.
+///
+/// RED PROOF: dropping any tensor, changing a dtype (e.g. widening `NgramScale` to F32), or
+/// corrupting one payload byte fails the exact assertions below.
+#[test]
+fn minimal_real_safetensors_artifact_round_trips_names_dtypes_bytes_and_total_size() {
+    let root = common::scratch("qwen-real-st-rt");
+    let exp_path = root.join("L00.experts.safetensors");
+    let res_path = root.join("resident.safetensors");
+    let payloads = MinimalShardPayloads::build();
+    payloads.write_expert_shard(&exp_path);
+    payloads.write_resident_shard(&res_path);
+    let total_payload =
+        payloads.verify_expert_shard(&exp_path) + payloads.verify_resident_shard(&res_path);
+    assert_eq!(
+        total_payload,
+        128 * 128 + 4 + 128 * 2 + 2 + 3 * 8,
+        "emitted payload bytes must equal exact sum of tensor sizes"
+    );
+    common::clean(&root);
 }

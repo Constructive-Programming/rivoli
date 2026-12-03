@@ -32,7 +32,7 @@ use std::os::unix::fs::FileExt;
 
 mod common;
 use common::moe::{Dims, i4_launch_drain};
-use common::{Lcg, assert_close, dev};
+use common::{Lcg, assert_close, dev, matvec_f64};
 
 /// Run ONE int4 expert block through the real GPU path — `moe_gateup_i4` →
 /// `moe_down_i4` → `moe_acc_drain`, weight 1.0 — and return `down(silu(gate·x) ⊙ up·x)`.
@@ -251,23 +251,12 @@ fn moe_i4_real_data_vs_fp8_ground_truth() {
 
     // ── the reference: fp8 → f64, no quantized code in the path ─────────────────
     let wref = fp8_expert_weights(&src, LAYER, &dims, block);
-    let mv64 = |w: &[f32], x: &[f32], o_dim: usize, i_dim: usize| -> Vec<f32> {
-        (0..o_dim)
-            .map(|o| {
-                w[o * i_dim..(o + 1) * i_dim]
-                    .iter()
-                    .zip(x)
-                    .map(|(&a, &b)| a as f64 * b as f64)
-                    .sum::<f64>() as f32
-            })
-            .collect()
-    };
     let mut r = Lcg(0x5A17);
     let x: Vec<f32> = (0..hidden).map(|_| r.f()).collect();
-    let g = mv64(&wref[0], &x, inter, hidden);
-    let u = mv64(&wref[1], &x, inter, hidden);
+    let g = matvec_f64(&wref[0], &x, inter, hidden);
+    let u = matvec_f64(&wref[1], &x, inter, hidden);
     let hv: Vec<f32> = (0..inter).map(|j| silu(g[j]) * u[j]).collect();
-    let want = mv64(&wref[2], &hv, hidden, inter);
+    let want = matvec_f64(&wref[2], &hv, hidden, inter);
 
     // ── what the shipped int4 path produces, on the GPU, from the real bytes ────
     let got = gpu_i4_expert(&blk, &off, &x, d);

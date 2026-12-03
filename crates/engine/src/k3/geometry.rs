@@ -141,17 +141,15 @@ impl Dims {
 /// The KDA layers impose nothing: their state is `[heads][d][d]` regardless of context,
 /// which is the reason `rivoli_core::legality` answers `--ctx` differently on this arm.
 pub fn check_context(max_ctx: usize) -> Result<()> {
-    ensure!(
-        max_ctx >= 2,
-        "--ctx {max_ctx} leaves no room for a prompt and a generated token"
-    );
-    ensure!(
-        max_ctx <= ATTEND_MAX_KV,
-        "--ctx {max_ctx} exceeds {ATTEND_MAX_KV}, the attend kernel's per-launch KV staging \
-         bound (ATTEND_MAX_KV) — this arm scores the whole allocated cache behind a mask, so \
-         the kernel ceiling is the context ceiling. Pass --ctx {ATTEND_MAX_KV} or below.",
-    );
-    Ok(())
+    crate::seam::check_context_bounds(
+        max_ctx,
+        ATTEND_MAX_KV,
+        &format!(
+            "the attend kernel's per-launch KV staging bound (ATTEND_MAX_KV) — this arm scores \
+             the whole allocated cache behind a mask, so the kernel ceiling is the context \
+             ceiling. Pass --ctx {ATTEND_MAX_KV} or below."
+        ),
+    )
 }
 
 #[cfg(test)]

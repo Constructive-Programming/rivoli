@@ -32,12 +32,12 @@ use super::geometry::MLA_LORA_EPS;
 use super::pin::{Attn, Ffn, SituMlp};
 use super::state::{combine_weights, final_sources, fold_at};
 use crate::device::as_le_bytes;
-use crate::resident::Bf16Weight;
+use crate::resident::{Bf16Weight, bproj};
 use crate::routed::Selection;
 use anyhow::{Result, bail, ensure};
 use rivoli_backend::{
     HeadCount, HeadDim, NULL_STREAM, device_sync, launch_attn_res, launch_embed_bf16_row_bcast,
-    launch_gated_delta_recurrent_f32, launch_gemm_bf16, launch_mha_attend, launch_moe_acc_drain_to,
+    launch_gated_delta_recurrent_f32, launch_mha_attend, launch_moe_acc_drain_to,
     launch_moe_expert_range_f4_situ, launch_rmsnorm_gate_heads_f32, launch_rmsnorm_single,
     launch_short_conv_silu_f32, launch_sigmoid_gate, launch_situ_glu_f32, launch_vadd,
     memcpy_dtod_async,
@@ -48,29 +48,6 @@ use rivoli_core::{
     num::Scoring,
     routing::{RoutePolicy, RouteScratch, route_into},
 };
-
-/// One bf16 projection over one row: `out = w · x`, dims from the placed weight. A GEMM at
-/// `m = 1` because there is no bf16 GEMV in the tree and adding one is arithmetic to price,
-/// not to assume (`crate::v4::forward`'s head-tail note carries the wave-shape objection and
-/// its answer).
-///
-/// # Safety
-/// `x` holds `w.i_dim` live f32 on the device, `out` holds `w.o_dim` writable f32, and
-/// neither aliases the other or the weight (all three are `__restrict__` in the kernel).
-unsafe fn bproj(x: *const u8, w: Bf16Weight, out: *mut u8) -> Result<()> {
-    // SAFETY: forwarded verbatim from this function's contract.
-    unsafe {
-        launch_gemm_bf16(
-            x.cast(),
-            w.packed,
-            out.cast(),
-            1,
-            w.o_dim,
-            w.i_dim,
-            NULL_STREAM,
-        )
-    }
-}
 
 /// One RMSNorm's three operands, which always travel together: the weight, its extent, and
 /// WHICH eps — the model-wide 1e-5 or the MLA LoRA norms' 1e-6, this arm's quietest trap.

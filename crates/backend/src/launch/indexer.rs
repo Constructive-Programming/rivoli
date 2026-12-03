@@ -10,6 +10,7 @@ use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{LAYERNORM_BLOCK, LAYERNORM_LDS_BYTES, TOPK_BLOCK, TOPK_LDS_BYTES};
 use rivoli_abi::kernarg::{
     Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, PoolNorm, PoolPush, ScoreBlocks, TopK,
+    TopKRows,
 };
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -22,6 +23,7 @@ static INDEX_SCORE: Kernel<Blocked<IndexScore>> = Kernel::new(c"index_score");
 static INDEX_POOL_PUSH: Kernel<PoolPush> = Kernel::new(c"index_pool_push");
 static INDEX_HEAD_ROUTE: Kernel<Blocked<HeadRoute>> = Kernel::new(c"index_head_route");
 static INDEX_TOPK: Kernel<TopK> = Kernel::new(c"index_topk");
+static INDEX_TOPK_ROWS: Kernel<TopKRows> = Kernel::new(c"index_topk_rows");
 static INDEX_POOL_NORM_F32: Kernel<Blocked<PoolNorm>> = Kernel::new(c"index_pool_norm_f32");
 static INDEX_SCORE_BLOCKS_F32: Kernel<ScoreBlocks> = Kernel::new(c"index_score_blocks_f32");
 
@@ -142,6 +144,20 @@ pub(crate) unsafe fn rivoli_index_topk(mut a: TopK) -> i32 {
         Ok(grid(Rows(1), TOPK_BLOCK, TOPK_LDS_BYTES))
     };
     unsafe { run(&INDEX_TOPK, checked, null_mut(), &a) }
+}
+
+/// One top-k block per query row. `first_visible + row` and `ratio` derive each row's `nt`;
+/// `stride` is the score matrix's row stride and `k` is the output row's slot count.
+///
+/// # Safety
+/// The `launch_index_topk_rows` contract. Null stream.
+pub(crate) unsafe fn rivoli_index_topk_rows(a: TopKRows) -> i32 {
+    let checked = if any_nonpositive(&[a.first_visible, a.rows, a.stride, a.ratio, a.k]) {
+        Err(1001)
+    } else {
+        Ok(grid(Rows(a.rows), TOPK_BLOCK, TOPK_LDS_BYTES))
+    };
+    unsafe { run(&INDEX_TOPK_ROWS, checked, null_mut(), &a) }
 }
 
 /// Extents (1001), the block cap `hd <= 1024` (1002), `ratio >= 2` (1004, trap T8), then a

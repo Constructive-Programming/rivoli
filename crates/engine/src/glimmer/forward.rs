@@ -41,10 +41,10 @@ use super::geometry::{PREFILL_CHUNK, Window, qk_scales};
 use super::pin::{GlimmerLayerPin, ProjPin};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_gemm_bf16,
-    launch_gemv_fp8, launch_gqa_attend, launch_logit_softcap, launch_rmsnorm_centered_single,
-    launch_rmsnorm_single, launch_rmsnorm_weightless_batch, launch_rope_split_half,
-    launch_sigmoid_gate, launch_swiglu, launch_vadd,
+    NULL_STREAM, launch_argmax, launch_embed_bf16_row_bcast, launch_gemm_bf16, launch_gemv_fp8,
+    launch_gqa_attend, launch_logit_softcap, launch_rmsnorm_centered_single, launch_rmsnorm_single,
+    launch_rmsnorm_weightless_batch, launch_rope_split_half, launch_sigmoid_gate, launch_swiglu,
+    launch_vadd,
 };
 
 /// One projection applied to a single row: `out = w · x`, `w` being `[o_dim, i_dim]` in the
@@ -456,10 +456,13 @@ impl GlimmerEngine<'_> {
     /// per-row position on the rope, and it changes the arithmetic — so it belongs to whoever
     /// can re-measure the gates.
     // ponytail: reorder only; batch the math when someone can price the kernel changes.
-    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+    fn prefill(&mut self, tokens: &[u32], enabled: bool) -> Result<()> {
         ensure!(!tokens.is_empty(), "an empty prompt has nothing to prefill");
+        let progress =
+            crate::seam::PrefillProgress::new("glimmer", tokens.len(), PREFILL_CHUNK, enabled);
         for (c, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
             self.prefill_chunk(chunk, c * PREFILL_CHUNK)?;
+            progress.done(c * PREFILL_CHUNK + chunk.len());
         }
         Ok(())
     }
@@ -498,8 +501,8 @@ impl GlimmerEngine<'_> {
     }
 
     /// Prefill `prompt` and sample the token that follows it.
-    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32]) -> Result<u32> {
-        self.prefill(prompt)?;
+    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32], enabled: bool) -> Result<u32> {
+        self.prefill(prompt, enabled)?;
         // The head reads the last position, which is the last row of the last chunk.
         let last = (prompt.len() - 1) % PREFILL_CHUNK;
         // SAFETY: `xs` holds `PREFILL_CHUNK` rows of `hidden` f32 and `last` is inside it.
@@ -566,39 +569,14 @@ impl GlimmerEngine<'_> {
                 (self.pick.ptr() as *mut f32).add(1),
             )?;
         }
-        device_sync()?;
-        self.prof.lap(crate::telemetry::Phase::Head, t);
         self.sampled = true;
-        self.read_pick()
-    }
-
-    /// `pick`'s two words, checked. Split out so [`Self::sample`]'s body stays the launch
-    /// chain and this stays the fault analysis.
-    ///
-    /// **The VALUE is the fault detector, and the index is not.** `argmax_reduce` initialises
-    /// its index to 0 and only ever assigns one of its two candidate indices, so the result is
-    /// always in `[0, n)` — an all-NaN logit vector returns index 0 with no complaint.
-    /// `old:` read `ensure!(idx >= 0, "argmax found no finite logit")` for one commit, which
-    /// is a branch that cannot be taken carrying the message of one that matters: it deleted
-    /// the ONLY post-final-layer fault detector this model has, one launch after
-    /// `logit_softcap` deliberately passes non-finite values through to preserve it.
-    fn read_pick(&self) -> Result<u32> {
-        let mut out = Vec::new();
-        self.pick.copy_out_prefix(&mut out, 8)?;
-        let idx = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-        let val = f32::from_le_bytes([out[4], out[5], out[6], out[7]]);
-        debug_assert!(idx >= 0, "argmax returned {idx}");
-        ensure!(
-            val.is_finite(),
-            "the head produced a non-finite winning logit ({val}) at token index {idx} — \
-             every candidate was NaN or Inf, and an argmax over those picks index 0 silently"
-        );
-        ensure!(
-            (idx as usize) < self.cfg.vocab,
-            "argmax returned {idx}, past the vocabulary of {}",
-            self.cfg.vocab
-        );
-        Ok(idx as u32)
+        let mut host = Vec::with_capacity(8);
+        crate::seam::sync_and_read_argmax(
+            &self.pick,
+            self.cfg.vocab,
+            &mut host,
+            (&mut self.prof, t),
+        )
     }
 
     /// The logit vector the last sample produced — post-softcap, `vocab` long.

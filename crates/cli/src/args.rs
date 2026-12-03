@@ -79,12 +79,23 @@ pub(crate) struct Args {
     // hiding the flag — main.rs stays free of #[cfg], and a visible flag that names its
     // build requirement beats one that vanishes.
     #[arg(long, value_name = "TEXT_FILE", requires = "ppl_out",
-          conflicts_with_all = ["bench", "port", "think", "prompt", "dump_ids", "trace", "mtp"])]
+          conflicts_with_all = ["bench", "port", "think", "prompt", "prompt_file", "dump_ids", "trace", "mtp"])]
     pub(crate) ppl: Option<String>,
 
     /// Where --ppl writes its per-token NLLs (the `# rivoli-nll v1` file bin/ppl reads).
     #[arg(long, value_name = "PATH", requires = "ppl")]
     pub(crate) ppl_out: Option<String>,
+
+    /// Optional second scoring artifact: the device argmax at every forced position, one id per
+    /// line. Kept out of the NLL file so its historical byte format stays unchanged; the parity
+    /// gate compares this against the first-party teacher-forced window.
+    #[arg(long, value_name = "PATH", requires = "ppl")]
+    pub(crate) ppl_ids_out: Option<String>,
+
+    /// Optional third scoring artifact: the top two ids and logits at every forced position.
+    /// Used to distinguish genuine selection defects from near-tie argmax flips.
+    #[arg(long, value_name = "PATH", requires = "ppl")]
+    pub(crate) ppl_top2_out: Option<String>,
 
     /// Serve an OpenAI-compatible HTTP API on 127.0.0.1:PORT until killed — this is how
     /// llama-swap (and any OpenAI client) calls the engine. `POST /v1/chat/completions`
@@ -152,6 +163,13 @@ pub(crate) struct Args {
     #[arg(long, value_name = "TEXT", conflicts_with = "port")]
     pub(crate) prompt: Option<String>,
 
+    /// Read the bench prompt from a UTF-8 file instead of argv, for multi-MB long-context
+    /// prompts that exceed the OS `ARG_MAX` limit.
+    // Conflicts with `--prompt` (two prompt sources) and `--port` (each HTTP request brings its
+    // own prompt).
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["port", "prompt"])]
+    pub(crate) prompt_file: Option<String>,
+
     /// Dump the routed-expert access trace (v2: demand keys plus the ranked candidate
     /// window) for the offline residency sim. Forces a token-major prefill — see the
     /// warning it prints.
@@ -161,6 +179,12 @@ pub(crate) struct Args {
     // read it as a single decode (review 2026-08-16).
     #[arg(long, value_name = "PATH", conflicts_with = "port")]
     pub(crate) trace: Option<String>,
+
+    /// Log each architecture's completed prefill work steps with elapsed time and an ETA.
+    // Unlike `--trace`, this does not change the prefill schedule. The compile-time gate is
+    // deliberate: an instrument must be both built in and explicitly requested.
+    #[arg(long, conflicts_with_all = ["port", "ppl"])]
+    pub(crate) progress: bool,
 
     /// Speculative decode with the multi-token-prediction head. Refused at startup with
     /// the reason: the head is not loaded and the verify pass is not built.

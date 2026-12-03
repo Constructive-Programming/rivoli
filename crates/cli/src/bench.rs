@@ -14,16 +14,16 @@
 //! first caller.
 
 use crate::{BENCH_PROMPT, args::Args};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::Tokenizer;
-use rivoli_core::legality::{ATTNS, Arch, MODES, QWEN_ARM_NOT_BUILT, name_in};
+use rivoli_core::legality::{ATTNS, Arch, MODES, name_in};
 use rivoli_engine::{Engine, GenSpec};
 use std::io::Write as _;
 
 /// The `--bench` arm's fixed input, resolved before any weight is placed.
 pub(crate) struct Bench<'a> {
     /// Printed back on stdout ahead of the completion, so the two read together.
-    text: &'a str,
+    text: std::borrow::Cow<'a, str>,
     ids: Vec<u32>,
     ngen: usize,
 }
@@ -49,6 +49,7 @@ pub(crate) struct Bench<'a> {
 fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
     use rivoli_artifact::glimmer_encoding;
     use rivoli_artifact::inkling_encoding;
+    use rivoli_artifact::qwen_encoding::{JinjaFlag, QwenChatOpts};
     use rivoli_artifact::v4_encoding::{EncodeOpts, Message, ThinkingMode};
     match arch {
         // `ThinkingMode::Chat` — the same default `ChatOpts::thinking` takes and for the same
@@ -105,12 +106,17 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // > carries it). And the cross-reference was dangling: `convert_k3`'s module header
         // > records no such thing; the note lives beside its `AUX` list.
         Arch::KimiK3 => tok.encode(text),
-        // The SECOND door, and it quotes the first one's const. `check_legality` has already
-        // refused every flag a `--bench` invocation asks for on this architecture, so this arm
-        // is reachable only if the table stopped refusing — and the failure it would otherwise
-        // hide is the worst-shaped one available: a prompt framed in SOME model's markers,
-        // encoded, counted against `--ctx`, and reported as a bench that ran.
-        Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        // Qwen's own template, with thinking off: `--bench N` is timing the decode, and a
+        // reasoning block would spend the whole budget in the thinking channel — the Glimmer
+        // arm above takes `reasoning_effort: Some("none")` for exactly that reason.
+        Arch::QwenFlashNext => tok.encode(&rivoli_artifact::qwen_encoding::render(
+            &[serde_json::json!({"role": "user", "content": text})],
+            &QwenChatOpts {
+                add_generation_prompt: true,
+                enable_thinking: JinjaFlag::False,
+                ..QwenChatOpts::default()
+            },
+        )?),
         // Inkling 2 Mini (S5, 2026-11-24): its own chat template, rendered as a STRING and
         // then tokenized — Glimmer's shape, not GLM's id list, and not V4's encoder. That the
         // markers become single ids is the shipped tokenizer's doing; feeding this checkpoint
@@ -139,8 +145,14 @@ pub(crate) fn bench_input<'a>(
     a: &'a Args,
     ngen: usize,
 ) -> Result<Bench<'a>> {
-    let text = a.prompt.as_deref().unwrap_or(BENCH_PROMPT);
-    let ids = frame_prompt(tok, arch, text)?;
+    let text = match (&a.prompt, &a.prompt_file) {
+        (_, Some(path)) => std::borrow::Cow::Owned(
+            std::fs::read_to_string(path).with_context(|| format!("read --prompt-file {path}"))?,
+        ),
+        (Some(p), None) => std::borrow::Cow::Borrowed(p.as_str()),
+        (None, None) => std::borrow::Cow::Borrowed(BENCH_PROMPT),
+    };
+    let ids = frame_prompt(tok, arch, &text)?;
     // The KV slab is sized once from `--ctx`; a run that outgrows it fails somewhere in the
     // token loop, minutes in, so it is refused here instead.
     ensure!(
@@ -172,6 +184,7 @@ pub(crate) fn run_bench(
             prompt: &b.ids,
             ngen: b.ngen,
             eos: &tok.eos,
+            progress: a.progress,
         },
         &mut |_| true,
     )?;
