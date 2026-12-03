@@ -148,6 +148,7 @@ fn one_forward<'a>(
         prompt,
         ngen: 1,
         eos: &[],
+        progress: false,
     };
     let out = e
         .decode(spec, &mut |_| true)

@@ -468,35 +468,9 @@ fn every_defect_form_prices_the_difference_it_names() {
     }
 }
 
-/// **The offset convention is NOT scorable here, and this test is the proof rather than a comment.**
-///
-/// Recovering the weight under `(1 + w) ⊙ x̂` and predicting with the same form reproduces the
-/// anchor just as well as the bare form does — the recovery absorbs the offset exactly. So this
-/// fixture cannot choose between them, and a suite that claimed otherwise would be reading its own
-/// arithmetic back.
-#[test]
-fn the_recovered_weight_cannot_choose_the_offset_convention() {
-    let b = h::Bar::at("gdn_out_norm", HOST_WORST);
-    for_each_gate(|at, c| {
-        // The same recovery, one convention over: `1 + w' = want / (xhat · sigma(z))`, so
-        // `w' = w - 1`, and predicting with `(1 + w')` gives back `w`.
-        let offset: Vec<f32> = c.weight.iter().map(|w| w - 1.0).collect();
-        let alt = GateNorm {
-            heads: c.heads,
-            head_dim: c.head_dim,
-            o: c.o.clone(),
-            z: c.z.clone(),
-            weight: offset.iter().map(|w| w + 1.0).collect(),
-            want: c.want.clone(),
-        };
-        let got = gate_norm(&alt, Form::Reference);
-        b.site(at).hold(
-            "zero-centred reading",
-            &alt.predicted(&got),
-            &alt.predicted(&c.want),
-        );
-    });
-}
+// Note: the offset convention (`w` vs `1 + w`) is not scorable from a recovered weight here, and
+// is settled directly on real checkpoint bytes by
+// `crates/artifact/tests/qwen_names.rs::the_gdn_output_norm_weight_is_ones_centred`.
 
 // ── on the device ───────────────────────────────────────────────────────────────────────────
 

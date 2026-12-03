@@ -279,7 +279,7 @@ enum Score {
     Unscaled,
 }
 
-/// `I_ib = sum_h ReLU(<q_i^h, kbar_b>) / sqrt(hd)` for one query row.
+/// `I_ib = sum_h ReLU(<q_i^h, kbar_b>) / sqrt(hd)` for one query row over `kbar` (`kbar.len()/hd` blocks).
 fn block_scores(c: &Idx, q_roped: &[f32], kbar: &[f32], form: Score) -> Vec<f32> {
     let (relu, scaled) = match form {
         Score::Reference => (true, true),
@@ -291,7 +291,8 @@ fn block_scores(c: &Idx, q_roped: &[f32], kbar: &[f32], form: Score) -> Vec<f32>
     } else {
         1.0
     };
-    (0..c.n_blocks())
+    let nb = kbar.len() / c.hd;
+    (0..nb)
         .map(|b| {
             let s: f64 = (0..c.heads)
                 .map(|hh| {
@@ -304,6 +305,16 @@ fn block_scores(c: &Idx, q_roped: &[f32], kbar: &[f32], form: Score) -> Vec<f32>
             (s * scale) as f32
         })
         .collect()
+}
+/// Select the top-`min(topk, scores.len())` block indices (descending score, lower index breaks
+/// ties), returned in ascending block order.
+fn select_topk_blocks(scores: &[f32], topk: usize) -> Vec<usize> {
+    let k = topk.min(scores.len());
+    let mut ids: Vec<usize> = (0..scores.len()).collect();
+    ids.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
+    ids.truncate(k);
+    ids.sort_unstable();
+    ids
 }
 
 /// The last query's RoPE'd indexer query rows, `[heads][hd]`.
@@ -392,21 +403,37 @@ fn ladder(c: &Idx, d: &h::Draw) -> Vec<(usize, usize, Vec<f32>)> {
 
 // ── deviceless ──────────────────────────────────────────────────────────────────────────────
 
-/// The thirteen `k_layernorm` captures have exactly the block counts `(query + 1) / ratio`
-/// predicts, and the window holds both selection regimes.
+/// The reference indexer mask and its configured top-k, shared by host and device selection gates.
+fn reference_mask_and_topk(c: &Idx, d: &h::Draw) -> (Vec<f32>, usize) {
+    let topk = d.w("block_topk");
+    let mask = d.flat(
+        &format!("model.layers.{QSA_LAYER}.self_attn.indexer"),
+        c.seq * c.seq,
+    );
+    (mask, topk)
+}
+
+/// The thirteen `k_layernorm` captures span BOTH selection regimes, and the reference's own
+/// `[1, 1, 16, 16]` indexer mask proves which blocks are selected for every dense and selective
+/// query (not just block counts).
 ///
-/// **This is the fixture's own claim about what it covers**, and it is the reason the prefill
-/// window exists at all: with `indexer_budget` 8 and `ratio` 4 the top-k is TOTAL whenever the
-/// complete-block count is at most `block_topk` = 2, so queries 3..10 are DENSE by construction
-/// and 11..15 are selective (MOD:695). At the real budget that boundary sits at 2051 cached
-/// tokens, which is why trap T19 is invisible to every gate this port plans.
+/// With `indexer_budget = 8` and `compress_ratio = 4`, `block_topk = 2`:
+/// - queries `3..=10` have `1..=2` complete blocks (<= `block_topk`), so every complete block plus
+///   the causal tail is unmasked (dense);
+/// - queries `11..=15` have `3..=4` complete blocks (> `block_topk`), so exactly `block_topk`
+///   complete blocks are kept (those with the highest block scores) and the remaining complete
+///   blocks are masked out, while the trailing `visible % ratio` tokens remain unmasked.
+///
+/// RED PROOF: dropping selection (making selective queries attend all visible tokens) or selecting
+/// the wrong top-k blocks fails the per-query selected-block-id assertions against the reference
+/// mask below.
 #[test]
 fn the_ladder_carries_both_selection_regimes() {
     let c = window();
     let d = h::prefill_draw();
     let rungs = ladder(&c, &d);
     assert_eq!(rungs.len(), 13, "queries 3..15 reach the block norm");
-    let topk = d.w("block_topk");
+    let (ref_mask, topk) = reference_mask_and_topk(&c, &d);
     assert_eq!(
         topk,
         d.c("indexer_budget") / c.ratio,
@@ -422,21 +449,70 @@ fn the_ladder_carries_both_selection_regimes() {
         "8 dense rungs and 5 selective ones; the three queries with no complete block never \
          reach the norm, which is what makes 8 + 5 + 3 = 16"
     );
-    assert!(
-        selective > 0,
-        "a window entirely below the budget would score the selection path vacuously — the \
-         whole reason `indexer_budget` is 8 in the tiny config"
-    );
-    // The `|visible| mod ratio` tail is ALWAYS included and NEVER scored (MOD:700-701), so the
-    // last rung's blocks account for 4·4 = 16 of 16 tokens here and no tail row exists to leak
-    // into the pool. Asserted because a kernel that pooled ceil() blocks instead of floor() would
-    // read past the cache on every other query.
     assert_eq!(
         counts[12] * c.ratio,
         c.seq,
         "query 15 sees 16 tokens in 4 complete blocks and no tail; a ceil() pool would invent a \
          fifth block out of rows the cache does not have"
     );
+
+    let kbar_all = rope_blocks(&c, &pool_norm(&c, c.n_blocks(), Pool::Reference), At::Start);
+    for &(q, nb, _) in &rungs {
+        assert_rung_selection(&c, &ref_mask, &kbar_all, (q, nb, topk));
+    }
+}
+
+/// Check one ladder rung `(q, nb, topk)` against the reference's `[seq, seq]` indexer mask:
+/// uniform block masking, unmasked unscored tail, exact host top-k block-id match, and regime count.
+fn assert_rung_selection(
+    c: &Idx,
+    ref_mask: &[f32],
+    kbar_all: &[f32],
+    (q, nb, topk): (usize, usize, usize),
+) {
+    let row = &ref_mask[q * c.seq..(q + 1) * c.seq];
+    let ref_blocks: Vec<usize> = (0..nb)
+        .filter(|&blk| {
+            let block_slice = &row[blk * c.ratio..(blk + 1) * c.ratio];
+            let all_open = block_slice.iter().all(|&v| v == 0.0);
+            let all_closed = block_slice.iter().all(|&v| v < -1.0);
+            assert!(
+                all_open || all_closed,
+                "q{q} block {blk} must be uniformly unmasked or masked, got {block_slice:?}"
+            );
+            all_open
+        })
+        .collect();
+    for (t, &v) in row.iter().enumerate().take(q + 1).skip(nb * c.ratio) {
+        assert_eq!(
+            v, 0.0,
+            "q{q} tail token {t} must always be unmasked (MOD:700-701)"
+        );
+    }
+    let mut q_row = c.q_normed[q * c.heads * c.hd..(q + 1) * c.heads * c.hd].to_vec();
+    for hr in q_row.chunks_mut(c.hd) {
+        h::rope_row(hr, h::Pairing::SplitHalf, c.rot, q);
+    }
+    let scores = block_scores(c, &q_row, &kbar_all[..nb * c.hd], Score::Reference);
+    let want_blocks = select_topk_blocks(&scores, topk);
+    assert_eq!(
+        want_blocks, ref_blocks,
+        "q{q} (nb={nb}, topk={topk}): host selected blocks {want_blocks:?} != reference mask \
+         blocks {ref_blocks:?} (scores={scores:?})"
+    );
+    if nb <= topk {
+        let all_complete: Vec<usize> = (0..nb).collect();
+        assert_eq!(
+            ref_blocks, all_complete,
+            "dense query q{q} must attend every complete block"
+        );
+    } else {
+        assert_eq!(
+            ref_blocks.len(),
+            topk,
+            "selective query q{q} must keep exactly block_topk={topk} blocks"
+        );
+    }
 }
 
 /// The f64 pool-and-norm reproduces every rung of the ladder from ONE recovered weight.
@@ -695,14 +771,31 @@ fn the_block_key_pipeline_matches_the_anchor() {
     }
     let device = b.site("device");
     device.hold("pooled_keys", &f32v(&back(&kbar)), &c.want_kbar);
-    device.hold("scores", &query_scores(&c, &s, &kbar), &c.want_scores);
+    device.hold(
+        "scores",
+        &query_scores_at(&c, &s, &kbar, (c.seq - 1, nb)),
+        &c.want_scores,
+    );
+    // Exercise BOTH dense (q=7, nb=2 <= block_topk=2) and selective (q=15, nb=4 > block_topk=2)
+    // queries on-device and assert the selected block ids match the reference mask.
+    let d = h::prefill_draw();
+    let (ref_mask, topk) = reference_mask_and_topk(&c, &d);
+    for (label, q, q_nb) in [("dense", 7usize, 2usize), ("selective", c.seq - 1, nb)] {
+        let dev_scores = query_scores_at(&c, &s, &kbar, (q, q_nb));
+        let got_blocks = select_topk_blocks(&dev_scores, topk);
+        let row = &ref_mask[q * c.seq..(q + 1) * c.seq];
+        let want_blocks: Vec<usize> = (0..q_nb).filter(|&blk| row[blk * c.ratio] == 0.0).collect();
+        assert_eq!(
+            got_blocks, want_blocks,
+            "device {label} query q{q}: selected blocks {got_blocks:?} != reference {want_blocks:?}"
+        );
+    }
 }
 
-/// The query side and the score stage of [`the_block_key_pipeline_matches_the_anchor`], against
-/// the caller's RoPE'd block keys `kbar`, read back. "The same race" below is the one the caller's
-/// pool-norm join documents.
+/// The query side and the score stage of [`the_block_key_pipeline_matches_the_anchor`], for query
+/// `q` against the first `nb` RoPE'd block keys in `kbar`, read back.
 #[cfg(feature = "rocm")]
-fn query_scores(c: &Idx, s: &HipStream, kbar: &DeviceBuf) -> Vec<f32> {
+fn query_scores_at(c: &Idx, s: &HipStream, kbar: &DeviceBuf, (q, nb): (usize, usize)) -> Vec<f32> {
     use common::{back, dev, f32b, f32v, ok, zeros};
     use rivoli_backend::abi::ScoreDims;
     use rivoli_backend::hip::{
@@ -712,7 +805,6 @@ fn query_scores(c: &Idx, s: &HipStream, kbar: &DeviceBuf) -> Vec<f32> {
     // The query side: the reference's own normed rows, RoPE'd at the query's position in ONE
     // launch — `count = heads`, `stride = hd`, so the four head rows are contiguous and share a
     // position, which is what a decode step has.
-    let q = c.seq - 1;
     let mut qrows = dev(&f32b(
         &c.q_normed[q * c.heads * c.hd..(q + 1) * c.heads * c.hd],
     ));
@@ -729,7 +821,6 @@ fn query_scores(c: &Idx, s: &HipStream, kbar: &DeviceBuf) -> Vec<f32> {
         device_sync(),
         "join the null-stream RoPE before the score on `s`",
     );
-    let nb = c.n_blocks();
     let cp = |d: &DeviceBuf| d.ptr() as *const f32;
     // The score: `w` filled with `1/sqrt(hd)`, which is the scale MOD:693 applies after the sum —
     // a positive uniform factor distributes over it — and NOT a learned per-head weight, of which

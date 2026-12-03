@@ -1,0 +1,86 @@
+# rivoli-ids v1 backend=transformers-cpu model=Qwen/Qwen3.8-Flash-Next-FP8 rev=236dfdf285828023ca3bcd3f37366c58a3469b13 mode=teacher-forced tokens=64
+# PROVENANCE. Independent first-party reference window produced on 2026-11-30 by
+# transformers 5.16.1 Qwen4ExpForCausalLM (CPU bf16 with on-demand FP8 shard streaming
+# via transformers.integrations.finegrained_fp8.Fp8Dequantize._dequantize_one; no GPU,
+# no transliteration, attn_implementation=eager, experts_implementation=eager).
+# Stack: python=3.14.4 torch=2.13.0+cpu transformers=5.16.1
+#   modeling_qwen4_exp.py sha256/16=77fec77d87f2a0eb
+#   configuration_qwen4_exp.py sha256/16=26b47995740e3bc5
+#   config.json sha256/16=c22eb0a053eed62e forbidden_absent=fla,kernels,causal_conv1d
+# Command:
+#   PYTHONDONTWRITEBYTECODE=1 /var/cache/rivoli/scratch/qwen-reference/venv/bin/python \
+#     /var/cache/rivoli/scratch/qwen-reference/qwen_ref_runner.py \
+#     --ckpt /var/db/rivoli/qwen38-flash-next-art --mode tf64 --corpus tests/ppl-corpus.txt \
+#     --tf-len 64 --out-json /var/cache/rivoli/scratch/qwen-reference/tf64.json
+# Input: first 64 tokens of tests/ppl-corpus.txt (raw BPE, add_special_tokens=False).
+# input_ids (64): 760 41163 17120 11036 264 11316 539 1118 32328 1754 3817 1083 264 198 77518 4471 11 1179 18253 25936 1782 22166 440 6326 321 61544 13810 1070 440 198 10859 43314 13224 13 59930 14908 1396 2234 1353 506 1396 975 2234 321 9973 11 198 692 1901 11 864 5981 4766 13 8938 279 25936 369 264 35604 2542 4598 1056 264
+# Metrics (positions 0..62 predicting input_ids[1..63]): mean_nll=2.002988 ppl=7.4112
+# Runtime: 82.0s, peak RSS 39.35 GiB (longest completed first-party window: 64 tokens;
+#   first-party 1M-token CPU forward is impractical on this 124 GiB box: full-attention
+#   eager score matrix alone for 1M tokens x 24 heads is O(seq^2) = ~96 TiB, and even
+#   KV cache + chunked GDN state exceeds 124 GiB RAM).
+# Body: 64 greedy next-token argmax ids (one per input position 0..63).
+20438
+17120
+11
+1879
+8240
+539
+1118
+32328
+1754
+3299
+1083
+264
+3299
+1119
+4471
+12669
+3750
+7594
+70696
+1928
+22166
+1472
+638
+321
+5227
+13810
+1070
+198
+198
+10859
+43314
+13224
+13
+561
+369
+1396
+3817
+1353
+506
+1396
+975
+2234
+11
+9973
+198
+198
+28962
+1901
+11
+1204
+10885
+4766
+1379
+561
+6326
+1558
+369
+3521
+35604
+5289
+11
+1056
+264
+2503

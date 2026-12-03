@@ -1,0 +1,212 @@
+//! Layer-major chunked prefill against the token-sequential walk, on the SHIPPED artifact.
+//!
+//! **Opt-in, because the artifact is 40 GiB and the reference arm is a full sequential prefill.**
+//! Set `RIVOLI_QWEN_ARTIFACT=<artifact dir>` to run; unset, the file prints a SKIP line naming
+//! the variable and returns, so a deviceless or artifact-less run cannot mistake silence for
+//! evidence. `RIVOLI_QWEN_PREFILL_MEM_GIB` overrides the pin budget (default: free memory less
+//! the CLI's 16 GiB OS reserve) and `RIVOLI_QWEN_PREFILL_CTX` the context ceiling (default 4096).
+//!
+//! # What it scores, and why each cell can go red
+//!
+//! 1. **The recorded first ids** (`tests/qwen-ngram.ids`, `tests/qwen-bench32.ids`): the chunked
+//!    prefill's last-row argmax must be the recorded first generated id (1919 and 760). A
+//!    chunked path that mis-orders a layer, a residual write or a rank fold moves this id.
+//! 2. **Bitwise equivalence above the indexer's dense ceiling**: a prompt longer than
+//!    `indexer_budget + compress_ratio - 1` (2051) walks QSA's SPARSE regime, where every query
+//!    gathers a different selection; the chunked prefill's final logits must be bit-identical to
+//!    the sequential walk's, and the argmax the same. "Close" is a failure: the tolerance is
+//!    zero, and the assertion reports the first differing logit index.
+//!
+//! Both arms run the SAME engine instance (the pin is 40 GiB of expert streaming — building it
+//! twice would dominate the run), reset between arms, and each cell asserts its own examined
+//! count so a vacuous pass is impossible.
+
+#![cfg(feature = "rocm")]
+#![allow(clippy::expect_used)] // a gate: a broken fixture must panic, not return quietly
+
+#[path = "../../oracles/tests/common/qwen_anchor_read.rs"]
+mod anchor_read;
+
+use rivoli_engine::device::mem_info;
+use rivoli_engine::qwen::engine::QwenEngine;
+use rivoli_engine::qwen::geometry::PREFILL_CHUNK;
+use rivoli_engine::qwen::indexer::IndexerGeom;
+use rivoli_engine::qwen::pin::QwenPin;
+use rivoli_engine::resident::PinCfg;
+use rivoli_engine::seam::GenSpec;
+
+/// `tests/qwen-ngram.ids`: the 45-token chat-framed n-gram prompt, and its recorded first id.
+const NGRAM_PROMPT: [u32; 45] = [
+    248045, 846, 198, 814, 20139, 3069, 48971, 2330, 2319, 321, 479, 47478, 12269, 8826, 506, 6000,
+    799, 26370, 3357, 4779, 87363, 286, 440, 6000, 6942, 12204, 11, 321, 9845, 660, 2943, 18270,
+    639, 53843, 59883, 13, 248046, 198, 248045, 74455, 198, 248068, 271, 248069, 271,
+];
+const NGRAM_FIRST_ID: u32 = 1919;
+
+/// `tests/qwen-bench32.ids`: the 17-token bench prompt, and its recorded first id.
+const BENCH_PROMPT: [u32; 17] = [
+    248045, 846, 198, 760, 12515, 369, 6105, 1521, 248046, 198, 248045, 74455, 198, 248068, 271,
+    248069, 271,
+];
+const BENCH_FIRST_ID: u32 = 760;
+
+/// The prompt that crosses the indexer's dense ceiling: 2300 rows of the recorded n-gram prompt
+/// cycled, so every token id is one the reference lane actually used.
+const LONG_ROWS: usize = 2300;
+
+/// Host argmax with the device kernel's tie-break: the lowest index wins a tie.
+fn argmax(row: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, &v) in row.iter().enumerate() {
+        if v > row[best] {
+            best = i;
+        }
+    }
+    best
+}
+
+/// Refuse any difference at all, naming the first logit that moved.
+fn assert_bit_identical(seq: &[f32], chunked: &[f32], what: &str) {
+    assert_eq!(seq.len(), chunked.len(), "{what}: logit row length");
+    assert!(!seq.is_empty(), "{what}: empty logit row");
+    for (i, (a, b)) in seq.iter().zip(chunked.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "{what}: logit {i} differs ({a} sequential vs {b} chunked)"
+        );
+    }
+}
+
+/// The chunked prefill through the production door: `decode` with a zero-token budget resets,
+/// runs `prefill_chunked`, samples once and stops — leaving the prefill's logits in place.
+fn chunked_logits(engine: &mut QwenEngine<'_>, prompt: &[u32]) -> Vec<f32> {
+    let spec = GenSpec {
+        prompt,
+        ngen: 0,
+        eos: &[],
+        progress: false,
+    };
+    engine
+        .decode(spec, &mut |_| true)
+        .expect("decode-door chunked prefill");
+    engine.logits().expect("decode-door chunked logits")
+}
+
+/// The chunked prefill driven DIRECTLY at a chosen chunk size — the arm that proves a chunk seam
+/// is invisible to the arithmetic. `chunk` must not exceed `PREFILL_CHUNK` (the buffers' size),
+/// which the engine refuses rather than overruns.
+fn chunked_logits_with(engine: &mut QwenEngine<'_>, prompt: &[u32], chunk: usize) -> Vec<f32> {
+    engine.reset().expect("reset");
+    engine
+        .prefill_chunked(prompt, chunk, false)
+        .expect("direct chunked prefill");
+    engine.logits().expect("direct chunked logits")
+}
+
+/// The two recorded prompts' first ids, through the decode door's chunked prefill: the ids the
+/// shipped decode path was pinned against, so a chunk-seam defect reddens here first.
+fn recorded_first_ids(engine: &mut QwenEngine<'_>, vocab: usize) -> usize {
+    let mut rows = 0usize;
+    for (prompt, want, what) in [
+        (&NGRAM_PROMPT[..], NGRAM_FIRST_ID, "ngram"),
+        (&BENCH_PROMPT[..], BENCH_FIRST_ID, "bench32"),
+    ] {
+        let row = chunked_logits(engine, prompt);
+        assert_eq!(row.len(), vocab, "{what}: logit row width");
+        assert_eq!(
+            argmax(&row),
+            want as usize,
+            "{what}: chunked prefill's first id differs from the recorded reference"
+        );
+        rows += prompt.len();
+    }
+    rows
+}
+
+/// The equivalence cell: the sequential walk against a full-chunk prefill and against a
+/// second chunk size, so the seam between chunks is scored and not just the dense/sparse
+/// boundary — 2300 rows in 512-row chunks walk four seams, and every one of them must leave
+/// the logits bit-identical to the sequential walk.
+fn equivalence_cell(engine: &mut QwenEngine<'_>, long: &[u32], dense_ceiling: usize) -> usize {
+    assert!(
+        long.len() > dense_ceiling,
+        "the equivalence cell must cross the indexer's dense ceiling ({dense_ceiling})"
+    );
+    let checkpoints = [45, 512, 2048, 2051, 2052, long.len()];
+    let mut seq = Vec::new();
+    engine.reset().expect("reset before sequential checkpoints");
+    for (pos, &tok) in long.iter().enumerate() {
+        engine.forward(tok, pos).expect("sequential checkpoint row");
+        let n = pos + 1;
+        if checkpoints.contains(&n) {
+            seq.push((n, engine.logits().expect("sequential checkpoint logits")));
+        }
+    }
+    assert_eq!(seq.len(), checkpoints.len(), "checkpoint census");
+    for &(n, ref want) in &seq {
+        let got = chunked_logits_with(engine, &long[..n], PREFILL_CHUNK);
+        assert_bit_identical(want, &got, &format!("prefix {n}"));
+    }
+    let (_, seq_last) = seq.last().expect("final checkpoint");
+    let split = chunked_logits_with(engine, long, 512);
+    assert_bit_identical(seq_last, &split, "long prompt, 512-row chunks");
+    assert_eq!(argmax(seq_last), argmax(&split), "long prompt: argmax");
+    let seams = long.len().div_ceil(512) - 1;
+    assert!(
+        seams >= 4,
+        "the multi-chunk arm must cross chunk seams ({seams})"
+    );
+    long.len() + checkpoints.iter().sum::<usize>() + long.len()
+}
+
+#[test]
+fn chunked_prefill_is_bitwise_the_sequential_walk_on_the_shipped_artifact() {
+    let Ok(dir) = std::env::var("RIVOLI_QWEN_ARTIFACT") else {
+        eprintln!(
+            "qwen_prefill: SKIP — RIVOLI_QWEN_ARTIFACT is unset; this gate needs the converted \
+             artifact (its 40 GiB of FP8 experts) and the sequential reference arm"
+        );
+        return;
+    };
+    let ctx: usize = std::env::var("RIVOLI_QWEN_PREFILL_CTX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    let capacity = match std::env::var("RIVOLI_QWEN_PREFILL_MEM_GIB") {
+        Ok(gib) => (gib.parse::<usize>().expect("RIVOLI_QWEN_PREFILL_MEM_GIB")) << 30,
+        Err(_) => {
+            let (free, _total) = mem_info().expect("device memory");
+            free.saturating_sub(16 << 30)
+        }
+    };
+
+    let cfg: rivoli_artifact::qwen_config::QwenConfig =
+        rivoli_artifact::schema::parse_config(anchor_read::REAL_CONFIG).expect("config parses");
+    let dense_ceiling = IndexerGeom::from_config(&cfg.text, ctx)
+        .expect("indexer geometry")
+        .dense_token_ceiling();
+    assert_eq!(dense_ceiling, 2051, "indexer budget 2048 / ratio 4 ceiling");
+
+    let pin = QwenPin::build(&dir, &cfg.text, PinCfg::stock(capacity), ctx).expect("qwen pin");
+    let mut engine = QwenEngine::new(pin, &cfg.text, ctx).expect("qwen engine");
+
+    let long: Vec<u32> = (0..LONG_ROWS)
+        .map(|i| NGRAM_PROMPT[i % NGRAM_PROMPT.len()])
+        .collect();
+    let mut rows_examined = recorded_first_ids(&mut engine, cfg.text.vocab);
+    rows_examined += equivalence_cell(&mut engine, &long, dense_ceiling);
+
+    // ── The census: loud, and non-vacuous by assertion ─────────────────────────────────────
+    assert!(rows_examined > 2 * dense_ceiling, "examined rows");
+    let chunked_rows = rows_examined - long.len() - 62;
+    eprintln!(
+        "qwen_prefill: examined {rows_examined} prompt rows ({} sequential, {chunked_rows} \
+         chunked across C={} and C=512, {} chunk seams), dense ceiling {dense_ceiling}, \
+         R={}, zero differing logits",
+        long.len(),
+        rivoli_engine::qwen::geometry::PREFILL_CHUNK,
+        long.len().div_ceil(512) - 1,
+        rivoli_engine::qwen::geometry::PREFILL_ROWS,
+    );
+}

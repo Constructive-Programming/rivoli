@@ -448,10 +448,7 @@ impl RoutedPool {
     /// nothing keeps in the same order (the duplication gate reported exactly that
     /// restatement, 2026-08-21).
     pub fn fetched(&self) -> crate::seam::Fetched {
-        crate::seam::Fetched {
-            hits: self.hits,
-            misses: self.misses,
-        }
+        crate::seam::Fetched::new(self.hits, self.misses)
     }
 
     /// XOR-fold the pool slots of `experts` into `out` — the `se` column, taken at END OF LAYER on

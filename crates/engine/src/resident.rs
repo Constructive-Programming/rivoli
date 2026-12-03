@@ -98,6 +98,26 @@ pub fn place_bf16(tier: &mut DeviceTier, st: &Safetensors, name: &str) -> Result
     })
 }
 
+/// One bf16 projection over one row (`out = w · x`), dims from the placed [`Bf16Weight`].
+///
+/// Shared by arms that run single-row bf16 projections on the null stream (`k3`, `qwen`).
+///
+/// # Safety
+/// `x` holds `w.i_dim` live f32 on device, `out` holds `w.o_dim` writable f32, non-aliasing.
+pub(crate) unsafe fn bproj(x: *const u8, w: Bf16Weight, out: *mut u8) -> Result<()> {
+    unsafe {
+        rivoli_backend::launch_gemm_bf16(
+            x.cast(),
+            w.packed,
+            out.cast(),
+            1,
+            w.o_dim,
+            w.i_dim,
+            rivoli_backend::NULL_STREAM,
+        )
+    }
+}
+
 /// Place an fp8-e4m3 block-scaled weight (`<name>.weight` F8E4M3 + `.weight_scale_inv` F32)
 /// into the tier. Dims come from the weight's `[o_dim, i_dim]` shape.
 ///

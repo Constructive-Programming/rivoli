@@ -576,6 +576,29 @@ const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
     // `gemm_bf16` could not simply be widened instead).
     ("gemv_bf16", "kernel_gemv_bf16.rs"),
+    // Qwen's layer-major prefill rows are new Rust entry points with no C entry at the tagged
+    // reference. Their oracle is stronger than a transliterated C twin: each row is compared
+    // bit-for-bit with the shipped single-row Rust kernel it batches, over ragged row counts,
+    // real widths, adversarial inputs and explicit red proofs.
+    ("index_topk_rows", "kernel_qwen_indexer_topk_rows.rs"),
+    ("gqa_selected_attend", "qwen_qsa_tile.rs"),
+    ("gemm_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
+    ("gemm_fp8_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
+    ("moe_combine_rows", "kernel_qwen_prefill_gemm.rs"),
+    ("moe_gather_rows", "kernel_qwen_prefill_ops.rs"),
+    ("moe_scatter_rows", "kernel_qwen_prefill_ops.rs"),
+    ("gated_residual_write_rows", "kernel_qwen_prefill_gr.rs"),
+    ("rmsnorm_centered_cycle_rows", "kernel_qwen_prefill_gr.rs"),
+    ("rope_split_half_tile", "kernel_qwen_prefill_qsa.rs"),
+    (
+        "gated_residual_collapse_rows_f32",
+        "kernel_qwen_prefill_ops.rs",
+    ),
+    ("rmsnorm_centered_rows_f32", "kernel_qwen_prefill_ops.rs"),
+    ("rope_split_half_rows", "kernel_qwen_prefill_ops.rs"),
+    ("split_q_gate_rows", "kernel_qwen_prefill_ops.rs"),
+    ("topk_rows_i32", "kernel_qwen_prefill_ops.rs"),
+    ("vaxpy_rows", "kernel_qwen_prefill_ops.rs"),
 ];
 
 /// The bit-identity gate's `ROWS` table: each entry's kernel name, and whether its row

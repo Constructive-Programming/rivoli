@@ -12,7 +12,7 @@ use rivoli_abi::geom::{
     MLA_MAX_SPLITS, MLA_TILE, WAVE,
 };
 use rivoli_abi::kernarg::{
-    GatherAttn, Gqa, GqaBlock, GqaRing, MhaAttend, MlaAttend, MlaCombine, MlaIo,
+    GatherAttn, Gqa, GqaBlock, GqaRing, GqaSelected, MhaAttend, MlaAttend, MlaCombine, MlaIo,
 };
 use std::{ffi::c_void, ptr::null_mut};
 
@@ -20,6 +20,7 @@ static MLA_LATENT_ATTEND: Kernel<MlaAttend> = Kernel::new(c"mla_latent_attend");
 static MLA_ATTEND_COMBINE: Kernel<MlaCombine> = Kernel::new(c"mla_attend_combine");
 static GATHER_ATTN_SHARED_KV: Kernel<GatherAttn> = Kernel::new(c"gather_attn_shared_kv");
 static GQA_ATTEND: Kernel<GqaRing> = Kernel::new(c"gqa_attend");
+static GQA_SELECTED_ATTEND: Kernel<GqaSelected> = Kernel::new(c"gqa_selected_attend");
 static GQA_BLOCK_ATTEND: Kernel<GqaBlock> = Kernel::new(c"gqa_block_attend");
 static MHA_ATTEND: Kernel<MhaAttend> = Kernel::new(c"mha_attend");
 
@@ -191,6 +192,24 @@ fn gqa_ring_checked(tq: Rows, a: &GqaRing) -> Checked2 {
 /// The `launch_gqa_attend` contract.
 pub(crate) unsafe fn rivoli_gqa_attend(tq: Rows, a: GqaRing, stream: *mut c_void) -> i32 {
     unsafe { run_2d(&GQA_ATTEND, gqa_ring_checked(tq, &a), stream, &a) }
+}
+
+/// # Safety
+/// The `launch_gqa_selected_attend` contract.
+pub(crate) unsafe fn rivoli_gqa_selected_attend(
+    tq: Rows,
+    a: GqaSelected,
+    stream: *mut c_void,
+) -> i32 {
+    let bad = a.pos0 < 0 || a.ratio <= 0 || a.block_topk <= 0;
+    unsafe {
+        run_2d(
+            &GQA_SELECTED_ATTEND,
+            gqa_checked(&a.gqa, tq, [bad, false]),
+            stream,
+            &a,
+        )
+    }
 }
 
 /// `gqa_block_attend`'s own checks: `kv_len ≤ 0`, `q_offset < 0`, and `win ≤ 0` — a

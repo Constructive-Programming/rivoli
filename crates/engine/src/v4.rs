@@ -95,9 +95,9 @@ pub mod pin;
 // > resident set and opens the `.f4` pool; [`engine`], [`kvcompress`], [`attn`], [`moe`],
 // > [`forward`] and [`decode`] are the loop; `Engine::V4` and
 // > `rivoli_core::legality::deepseek_v4` landed in the SAME commit, which they had to —
-// > `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` asserts
-// > `!refused == has_arm` over every architecture, so a row without a loop and a loop without
-// > a row are each a red tree.
+// > `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` asserts that every
+// > architecture's default invocation is accepted, so a loop without a row is a red tree; a
+// > row without a loop is a compile error in `main`'s exhaustive `match`.
 //
 // **What is still NOT here, and each is a decision rather than an omission:** the
 // reference's per-phase `Profile` and its four split instruments, and the probe API its

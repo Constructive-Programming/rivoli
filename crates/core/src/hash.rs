@@ -47,11 +47,11 @@ pub fn fnv1a_u64s(vals: impl Iterator<Item = u64>) -> u64 {
 /// The `hash_rows` KERNEL carries a fourth copy in HIP, which no Rust-side factoring can
 /// remove — that one is pinned instead, by scoring the kernel against
 /// `xor_fold` below in `crates/engine/tests/fwd_kernel.rs`.
-pub fn splitmix_finalize(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
+// Include the one no_std definition instead of linking `rivoli-abi`: rivoli-core must not depend
+// on a backend crate, and jscpd must not see a second copy of the helper.
+#[path = "../../abi/src/splitmix.rs"]
+mod splitmix;
+pub use splitmix::splitmix_finalize;
 
 /// One element's contribution to an XOR fold over an f32 array's exact BITS: splitmix64's
 /// avalanche over `(index, bits)`. PRIVATE — [`xor_fold`] is the only caller, and the device
