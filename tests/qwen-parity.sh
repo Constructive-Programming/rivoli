@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # S7 parity window: Qwen3.8-Flash-Next against the pinned first-party 256-token TF window.
+# Reference: tests/qwen-reference/sequential_golden.py, one input token per forward with
+# use_cache=True, using the fixture headers' declared BF16-dequantized eager expert arithmetic.
 #
 #   tests/qwen-parity.sh [--expect-red[=FRAGMENT]] <artifact-dir> [max-mem-GiB]
 #
@@ -55,6 +57,14 @@ red() {
 
 for f in "$CORPUS" "$REF_IDS" "$REF_NLL" "$REF_TOP2"; do
     [ -f "$f" ] || red setup "reference file missing: $f — a missing oracle is never a skip"
+done
+for f in "$REF_IDS" "$REF_NLL" "$REF_TOP2"; do
+    grep -qF '# execution=sequential use_cache=True past_key_values, one input token per forward' "$f" ||
+        red setup "reference is not sequential-cache first-party execution: $f"
+    grep -qF '# expert_arithmetic=bf16-dequantized eager F.linear; no FP8 activation emulation' "$f" ||
+        red setup "reference does not declare its BF16 expert arithmetic: $f"
+    grep -qF 'rev=236dfdf285828023ca3bcd3f37366c58a3469b13' "$f" ||
+        red setup "reference does not carry the full pinned model revision: $f"
 done
 
 echo "== cell: first-party 256-token TF parity window"
