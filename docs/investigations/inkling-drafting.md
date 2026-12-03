@@ -1,12 +1,12 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN (2026-12-01): D0 and D1 read from code; D1's expert union measured on both members. Speculative decoding for Inkling 2, Mini first — the vendor's DSpark block drafter (mtp.safetensors) plus prompt lookup, ids identical to serial greedy as the gate; motivated by halogen serving Mini at about 54 tok/s against rivoli's 29.1 serial (reference/halogen-flash-server.md). D0: no first-party drafter code is public; the only implementations are vLLM's (Inferact-authored per its commit; "Numerics follow the reference implementation's draft", which is unpublished) and SGLang's (a Thinking Machines engineer among its co-authors), both pinned, so D0 stops unless the owner admits a vendor-co-authored port as the anchor. DSpark is not Glimmer's DFlash and gqa_block_attend is not reusable as shipped. D1: the legality refusal's claim that the loop cannot be verified as a batch is wrong from the code — the loop recurs over depth and only the linear KV cache and the short-conv windows cross positions — and rivoli had no multi-row path (the row-batched kernels it needed now exist, per-row bit-identical to their single-row twins on device, windows 18-19; the engine k-row forward and its verify-probe instrument are built, not yet run on device); the instrument built is the expert union over k-token windows from a serial --trace (now Support on Mini), which prices the expert bytes of an all-accepted step and nothing else. D1 bytes (unions measured, break-evens derived): an 8-row step reads 3.55x one row's Mini experts (4.59x Small); the vendor drafter's derived per-round read is 2.17 GB on Mini, so k = 8 breaks even on bytes only at 2.56 committed tokens per round (prompt lookup 2.02, Small about 3); Mini is not bandwidth-bound, so the batched forward's wall time decides.
+verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public, only vendor-co-authored vLLM/SGLang ports (pinned), so the drafter stops unless the owner admits one as the golden anchor. D1 measured (windows 23-24): the k-row verify from a cached state is bit-exact against serial greedy in every cell and plant, but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps, capping prompt lookup at 1.31-1.49x per round even at perfect acceptance (k <= 4). About 17 ms of a 36 ms serial token (derived) is per-row latency-bound work the batched path still repeats, so a per-kernel profile and a cheaper verify come before D3.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status: D0 and D1 read (2026-12-01); D1's expert union measured (window 12).** A hypothesis to
+**Status (2026-12-03): D0 stopped pending the owner's ruling; D1 measured (windows 23–24); D3 waits on a per-kernel profile and a cheaper verify.** A hypothesis to
 test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
@@ -178,7 +178,8 @@ from a cached state is a batch shape — but rivoli has no multi-row path to run
   range takes `nrow` 1..4; each R ≥ 2 is per-row bit-identical to its R = 1 launch on device,
   windows 18–19, `kernel_rows_gemv` / `kernel_rows_moe_f4`, census `gate-red-proofs.md` §23, the
   suites' own device plants §24, windows 21–22. UPDATED 2026-12-03: the engine k-row forward is
-  BUILT, not yet run on device — `InklingEngine` verify over k ≤ 4 rows from the cached state
+  BUILT (measured 2026-12-03, windows 23–24, bit-exact; see "Measured — the k-row verify on
+  device" below) — `InklingEngine` verify over k ≤ 4 rows from the cached state
   (`crates/engine/src/inkling/verify.rs`: per-position state in k row slots swapped into the live
   scratch, rows inner at every visit; a PerRow arm on the single-row kernels and a Batched arm
   reading the fp8 q/k/v/gate/o projections, the f4 MoE union and lm_head once for all rows;
@@ -327,7 +328,9 @@ and a* for the code prompt agree with prose to within 1%.
   the f4 MoE path's own ceiling is unmeasured). The rest is
   launch and small-kernel time, about 2,200 launches per token. A batched forward amortizes
   launches as well as bytes, so the wall-time break-even could sit below a*. Only the k-row
-  forward can measure it.
+  forward can measure it. (CORRECTED 2026-12-03: measured, it sits ABOVE a*. A 4-row step costs
+  2.68 serial steps against a* = 1.57 for prompt lookup, because per-row latency-bound work does
+  not amortize. See "Measured — the k-row verify on device" below.)
 - **Small's NVMe misses amortize little, and that is argued, not measured.** A verify step saves
   DRAM re-reads of hits and of the trunk. Its misses are the k rows' new experts, which serial
   decode also loads once each, unless serial evicts one before its reuse inside the window. The
@@ -343,6 +346,119 @@ and a* for the code prompt agree with prose to within 1%.
   about 36 misses, 0.62 GB per token. Rejected rows add misses.
 - **The unions are of all-accepted windows.** A rejected row routes on a wrong token, so a real
   round's union is likely larger, which would raise every a*. Unmeasured.
+
+**Measured — the k-row verify on device (2026-12-03, coordinator windows 23–24, commit f422796).**
+Setup:
+- **Artifact and binaries:** promoted to hot storage for this; binaries prebuilt from clean
+  archives of f422796.
+- **Windows:** window 23 (`/var/cache/rivoli/scratch/loom-hrx/window23.log`, outputs
+  `/var/cache/rivoli/scratch/inkling-drafting/gpu-d1/`) was DISCARDED at `rel-prose-k3`, when an
+  unflocked foreign `/dev/kfd` tenant appeared. Window 24 (`window24.log`, `gpu-d1b/`) re-ran
+  k3/k4 and the plants.
+- **Conditions:** every reported arm was witness-clean. The release timing arms ran at host load
+  2.8–4.0; the profile arm cited below ran at 9.2.
+
+1. **The serial path regressed nothing.**
+   - Stock P1 ids are IDENTICAL to 248cc1a's
+     `/var/cache/rivoli/scratch/inkling-drafting/gpu/mini-code.ids`, at 27.79 tok/s.
+   - `inkling_engine_anchor`, `inkling_mini_mxfp8` and `inkling_small_mxfp8` passed 3/3 each.
+2. **Placement is unchanged by the feature.** Stock and a verify-probe build without the flag both
+   pin "3072 of 3072 … beyond the 8 batch slots", at 27.76 vs 27.65 tok/s, with identical ids.
+3. **Correctness: the verify is BIT-EXACT.** Dev, K = 2, 3, 4 × P1/P2: every cell rc 0, mismatches
+   [batched 0, per-row 0, continuation 0]. Rows examined (batched / per-row / continuation):
+
+   | K | batched | per-row | continuation |
+   |---|---|---|---|
+   | 2 | 127 | 127 | 64 |
+   | 3 | 189 | 189 | 64 |
+   | 4 | 250 | 250 | 64 |
+4. **Timing (release).** Each cell is one run: a k-row step is timed over 125–127 positions and
+   compared with that run's own mean serial step (≈ 36.1–36.3 ms per token), so the ratio is taken
+   within one process at one host load. Batched ms per step ÷ serial ms per token:
+
+   | prompt | k = 2 | k = 3 | k = 4 | measured k = 4 step |
+   |---|---|---|---|---|
+   | P1, code | 1.522 | 2.055 | 2.682 | 97.33 ms |
+   | P2, prose | 1.527 | 2.089 | 2.689 | 97.14 ms |
+
+   Mismatches were [0, 0, 0] in every timing cell too. The pool batch grew to 16/24/32 slots,
+   with all 3072 experts still pinned. The k = 1 batched path costs 1.010–1.019 serial steps.
+5. **Plants.**
+
+   | plant | K | rc | mismatches [batched, per-row, continuation] | first mismatch |
+   |---|---|---|---|---|
+   | skip-restore | 2 | 1 | [125, 125, 64] | Continuation, position 0 |
+   | skip-restore | 4 | 1 | [246, 246, 64] | Continuation, position 0 |
+   | batched-row1 | 2 | 1 | [63, 0, 0] | Batched, position 1 |
+   | batched-row1 | 4 | 1 | [186, 0, 0] | Batched, position 1 |
+   | batched-row1 | 1 | 0 | [0, 0, 0] | — (green control) |
+
+   Each matches the expectation in its patch header, written before the run
+   (`/var/cache/rivoli/scratch/inkling-drafting/engine/plants/`).
+
+**D1(a) is closed: verification is exact,** so greedy identity is available as the gate.
+
+**D1(b): a k-row step is sublinear, but far from the bytes model.** A 4-row step costs 2.68 serial
+steps, against the bytes break-even of 1.57 derived above. A round pays only if it commits more
+tokens than its ratio. Even at perfect acceptance the gain per round caps at:
+
+| k | cap (k ÷ ratio) |
+|---|---|
+| 2 | 1.31× |
+| 3 | 1.46× |
+| 4 | 1.49× |
+
+Larger k is unmeasured. The model below would give 1.64× at k = 8 and tends to 36/17.2 = 2.09×.
+
+**Where the 2.68 goes (DERIVED, not yet measured per kernel).**
+- **The serial profile cannot split device time.** The stock run's profile (`gpu-d1/stock-code.err`)
+  gives a serial token 35.98 ms = attend 2.1 + ffn 29.4 + head 4.3 (+ other 0.2). Head is lm_head's
+  0.92 GB in 4.3 ms, ≈ 214 GB/s, at the measured peak. Attention's device time lands in ffn at the
+  router's blocking readback.
+- **The model:** `11.2 + 7.56·u(k)/8 + 17.2·k` ms.
+  - 11.2 ms is the experts-free trunk (2.41 GB) at 215 GB/s.
+  - 7.56 ms is one row's experts at 215 GB/s, scaled by the measured union u(k).
+  - 17.2 ms per row is the remainder, 36.0 − 18.8.
+
+  With the measured u(k) it predicts 57.7 / 78.3 / 98.5 ms against the measured 55.0 / 74.3 /
+  97.3 ms (P1, k = 2/3/4), within 6%.
+- **So about 17 ms of a 36 ms serial token is per-row work the batched path still repeats k times.**
+  That is the latency-bound kernels left per row (norms, sconv, the attends, message gates, router
+  and small projections, residual) and their launch drain. As a count, 2,182 launches per token
+  (`loom-hrx.md`) minus the 240 fp8 projections, 96 MoE kernels and the lm_head that are now
+  batched leaves ≈ 1,845 per row.
+- **Measuring that term per kernel is decision step 1.**
+
+**Prompt lookup's acceptance is not measured yet.** A replay of N = K = 3 lookup
+(`/var/cache/rivoli/scratch/inkling-drafting/d3/lookup_sim.py`, scratch, not durable). Its method:
+greedy is deterministic and the verify exact, so acceptance IS the longest common prefix with the
+serial continuation, and each round is costed at the P1 ratios above. It ran over D1's P1 capture
+and window 12's P2 capture and found only 6 and 2 lookup hits in 128 tokens. But neither capture
+can measure lookup:
+- **Both lie entirely in the model's reasoning channel** ("The user asks …"), as detokenized by
+  `/var/cache/rivoli/scratch/inkling-drafting/d3/detok.py`, scratch.
+- **Neither records the prompt as a lookup source.** `--dump-ids` writes a `# prompt-ids` header
+  line from the commit after f422796.
+- **A finding beside it:** the bench framing's comment (`crates/cli/src/bench.rs`) says
+  `reasoning_effort: Some("none")` keeps the decode out of the thinking channel. On Mini it does
+  not: both captures open `<|message_model|><|content_thinking|>`. Long captures must therefore run
+  past the reasoning block to reach any answer that copies.
+
+**Decision (2026-12-03): measure, then cheapen the verify, then D3.**
+1. **Measure.** Two pieces:
+   - a per-kernel device-time split of one k = 4 verify step against one serial step
+     (`rocprofv3 --kernel-trace`);
+   - long serial captures with prompt ids that reach the answer, on copy-heavy and copy-free
+     prompts, replayed offline for lookup's real acceptance and the speedup it would buy at the
+     measured ratios.
+2. **A cheaper verify.** Give k-row forms to the per-row kernels the profile ranks first: one
+   launch for all k rows, each per-row bit-identical, as the heavy readers already are.
+   Illustration (DERIVED): if row 1 kept its 17.2 ms and each further row cost ~5 ms, the ratios
+   would fall to ≈ 1.26 at k = 2 and ≈ 1.72 at k = 4, and lookup would pay above ~1.3 committed
+   per round at k = 2. If the change also cut the serial step's own 17.2 ms, the same arithmetic
+   gives ≈ 1.40 at k = 2. The serial path shares that term; `loom-hrx.md` already names launch
+   count its larger lever.
+3. **Then D3,** on top of the proven verify.
 
 ### D2 — rollback
 
