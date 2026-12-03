@@ -1,12 +1,12 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public; the owner admitted the vendor-co-authored SGLang port as the golden reference only if it runs on CPU fp32, and it does not (its anchored attention window and mix_rmsnorm exist only as CUDA/HIP kernels), so the drafter stays stopped. D1 measured: the k-row verify from a cached state is bit-exact against serial greedy (windows 23-24), but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps. Replayed on long captures, prompt lookup gains at most 1.08x on copy-heavy text and nothing on prose at that cost (window 25). Per kernel (window 26), each verify row repeats ~8 ms of small kernels plus up to ~8 ms of launch gaps and copies, and the k-row MoE computes unrouted rows. A cheaper-verify design (batch the small projections; a row-sparse MoE) derives 1.30/1.81 at k = 2/4 and ~1.2x lookup on copy-heavy text; fusing the per-row chain for serial instead is the owner's scope call.
+verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public; the owner admitted the vendor-co-authored SGLang port as the golden reference only if it runs on CPU fp32, and it does not (its anchored attention window and mix_rmsnorm exist only as CUDA/HIP kernels), so the drafter stays stopped. D1: the k-row verify from a cached state is bit-exact against serial greedy (windows 23-24); after stage B1 (small projections and router readback batched, window 27) a 2/3/4-row step costs 1.46/1.93/2.48 serial steps and replayed prompt lookup gains 1.07-1.10x on copy-heavy text, ~1.0x on prose. B1 saved ~2.2-2.4 ms per extra row; an extra row still costs ~17 ms, ~8 ms of it the k-row MoE (~3.3 ms unrouted rows; removing them: lookup ~1.10-1.14x) and ~10 ms the per-row chain; fusing that chain versus more verify batching is the owner's call.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status (2026-12-03): D0 stopped (SGLang not runnable on CPU fp32 under the owner's ruling); D1 measured (windows 23–24); prompt-lookup acceptance and the per-row cost measured (windows 25–26); a cheaper-verify design awaits the owner's scope call.** A hypothesis to
+**Status (2026-12-03): D0 stopped (SGLang not runnable on CPU fp32 under the owner's ruling); D1 measured (windows 23–24); prompt-lookup acceptance and per-row cost measured (25–26); B1 built and measured (27); A, B2, bank-copy batching, and fusing the per-row chain await the owner's scope call.** A hypothesis to
 test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
@@ -518,6 +518,9 @@ install lacks `librocprof-trace-decoder.so`, a system package defect (window 25)
   is NOT paired: it comes from window 23 at 128 tokens, while this run decoded 64 at context ≤ 108,
   where the unshimmed token is faster. So 5.6 µs may be too small, and net too high. Net is an
   estimate of unknown sign. A same-window A-vs-A with and without the shim is owed (GPU).
+  (PAID 2026-12-03, window 27: 5.88 µs per launch, within that window's own ±0.28 µs plain-run
+  spread of 5.58. `ktime_rank.py` was since parametrized on the two walls (now sha256
+  `df40fc1cf4cb9ae2`); this table's output still reproduces with walls 48.271 / 36.1.)
 
 Stock serial, per forward (107 forwards = 44 prefill + 63 decode, all at context ≤ 108, so the
 attends are short-context figures). From `d3/ktime_rank.py` (sha256 `8841c31a13aa8f02`) →
@@ -563,19 +566,22 @@ measured with the probe under `ktime`):**
   BUILT 2026-12-03, in the commit that adds this note: all of the above,
   rel logits included, argued per-element identical from `gemm_bf16`'s source
   (`crates/engine/src/inkling/attention.rs` header). Batching saves 448 small GEMVs, 48 rel-logit
-  GEMMs and 48 blocking router readbacks per extra row per forward. Per-row identity and the
-  resulting ratios are not yet measured on device.
+  GEMMs and 48 blocking router readbacks per extra row per forward. (MEASURED 2026-12-03, window
+  27: bit-exact; 1.461 / 1.931 / 2.483 — see "Measured — B1" below.)
 - **A, row-sparse MoE union, if D3 settles on k > 2.** Launch each union expert only for the rows
   that routed to it, bucketed by row count, with per-row `x` and `h` addressing. That is a new
   kernel ABI, owed row suites, plants and bit-identity rows. Each row's dot keeps its order, so
   identity is expected but must be shown. One row's MoE runs at ≈ 163 GB/s (33.8 MB in
   0.207 ms), so the 82 MB union should take ≈ 0.50–0.55 ms per visit, against 0.71 ms today:
   saving ≈ 8–10 ms per k = 4 step. At k = 2, 53.8 MB against the measured 0.384 ms per visit
-  saves ≈ 1–3 ms (one sampled step).
+  saves ≈ 1–3 ms (one sampled step). (CORRECTED 2026-12-03: window 26's 15-step k = 2 sample is
+  0.353 ms per visit, so the k = 2 saving is ≈ 1 ms — see "Measured — B1".)
 - **B2, only on the owner's go:** a k-row block-residual attend (120 of the 168 attend launches per
   row; one launch over the k rows' own banks). The norms, the elementwise tail and `sconv` hold
   ≈ 1.3 ms of net work per row together, and the token attend's KV reads do not amortize. Kernels
-  for those are not worth their suites yet.
+  for those are not worth their suites yet. (REVISED 2026-12-03 after B1: their launches still cost
+  up to ≈ 4.4 ms of non-kernel time per extra row, so the A + B projection below needs B2 widened
+  to them, plus the bank-copy batching — see "Measured — B1".)
 - **Expected with A + B.** Assume ≈ 5 ms per extra row survives (an assumption: chiefly the token
   attends at longer context) plus the union's extra experts at 163 GB/s:
   - k = 2 ≈ 36.1 + 5.9 + 5 = 47.0 ms → **1.30**;
@@ -587,6 +593,69 @@ measured with the probe under `ktime`):**
   decode. Fusing the per-row chain would speed EVERY token, verify rows included, but it shrinks
   the serial denominator too, so it may not improve the verify RATIO. Batching across k rows helps
   only the verify. Which to do first is the owner's decision.
+
+**Measured — B1 (2026-12-03, coordinator window 27, commit c01ea4f, witness-clean; binaries from a
+clean archive of c01ea4f, release verify sha256 `9e9f1dff…`, stock `d66af924…`; outputs
+`/var/cache/rivoli/scratch/inkling-drafting/gpu-b1/`, `/var/cache/rivoli/scratch/loom-hrx/window27.log`).**
+1. **The serial path is unchanged.** Stock P1 ids (128 tokens) are IDENTICAL to the recorded
+   `gpu/mini-code.ids`.
+2. **The verify is still bit-exact.** Dev, K = 1–4 × P1/P2: all 8 cells rc 0, mismatches
+   [0, 0, 0], examined counts exact.
+3. **Ratios** (release; one run per cell, batched ms per step ÷ that run's serial ms per token,
+   ≈ 36.1 ms at 128 tokens). The pre-B1 row is window 23's (`gpu-d1/`); its 55.0 ms is derived
+   (1.522 × 36.1), the others measured. P1 against P2 differ by up to 0.034 in window 23 and 0.026
+   in window 27, so the k = 2 change (0.061) is about twice that spread.
+
+   | prompt | k = 2 | k = 3 | k = 4 |
+   |---|---|---|---|
+   | P1 code | 1.461 (52.8 ms) | 1.931 | 2.483 (89.8 ms) |
+   | P2 prose | 1.470 | 1.939 | 2.457 |
+   | pre-B1, P1 | 1.522 (55.0 ms) | 2.055 | 2.682 (97.3 ms) |
+
+   **At B1's measured ratios, replayed prompt lookup reaches 1.073× / 1.102× / 1.006×** on code /
+   module / prose (pre-B1 1.056× / 1.082× / 1.003×). The replay is `d3/replay_tables.py` (sha256
+   `87f8fe6c2380e320`), output `d3/replay_tables.out`.
+4. **Plants, each as its patch header predicted** (`engine/plants/`, headers written before the
+   run). skip-restore and batched-row1 reproduce window 24's vectors exactly. New: router-row1 and
+   sink-row1 each give [63, 0, 0] at K = 2 and [186, 0, 0] at K = 4 (rc 1, first Batched at
+   position 1), and rc 0 [0, 0, 0] at K = 1.
+5. **The shim pair** (5.88 µs per launch; see the window-26 note above). Re-derived with it from
+   this window's shimmed stock run (`d3/ktime_rank.py`, sha256
+   `df40fc1cf4cb9ae2`, given the two walls; output `d3/ktime_rank_b1.out`), the serial per-row
+   kernels do 7.27 ms of net work per forward: attends 4.44, small projections 1.21, norms 0.95,
+   rel logits 0.66, the rest ≈ 0.
+
+**What B1 bought, and what an extra row now costs (DERIVED from the above).**
+- **The saving.** Normalized by each run's serial step, B1 took ≈ 2.2 ms off a k = 2 step and
+  ≈ 7.2 ms off a k = 4 step. That is ≈ 4.4–4.8 µs for each removed launch-plus-its-share-of-the-48
+  removed readbacks.
+- **The cost of an extra row is now** 16.7 ms (k = 2) to 17.9 ms (k = 4).
+- **The k-row MoE's share.** At k = 4 it costs (0.710 − 0.207) ms per visit × 48 ÷ 3 = 8.1 ms per
+  extra row (bracketed means; the stock one-row 0.207 ms reproduces in this window). Union bytes
+  predict 2.43× one row against the measured 3.43×, so ≈ 3.3 ms of that is unrouted-row compute
+  at bracketed rates (≈ 3.6 ms if the union's bytes are priced at the shim-net ≈ 173 GB/s). At k = 2, window 26's 15-step sample (0.353 ms per visit against 0.214 one-row in the
+  same run) gives ≈ 6.7 ms per extra row, of which only ≈ 0.6–1.1 ms is waste.
+- **The remainder is the per-row chain:** ≈ 9.8 ms per extra row at k = 4.
+  - ≈ 5.4 ms is net kernel work, mostly `sink_attend` (4.44 ms; token and block-residual attends
+    share one kernel name, so their split is not measured).
+  - That leaves ≈ 4.4 ms for the ≈ 1,350 launches still issued per row plus the bank copies, an
+    average of at most ≈ 3.3 µs per launch with the copies free.
+
+**What that says about A and B2, and what is cheaper.**
+- **A (row-sparse MoE).** It removes ≈ 3.3–3.6 ms per extra row at k = 4 and ≈ 1 ms at k = 2.
+  - Ratios ≈ 1.44 / 1.79 / 2.20. The k = 3 figure rests on a one-step window-26 r3 sample.
+  - Lookup → 1.097× / 1.138× / 1.007×.
+  - So a new kernel ABI buys ≈ 2–4 points of lookup speedup, and only at k ≥ 3.
+- **B2 widened plus the bank-copy batching, at their combined bound.** Together they can remove at
+  most the ≈ 4.4 ms of non-kernel time per extra row (B2 widened to the norms, elementwise kernels
+  and `sconv`; the copies batched across contiguous row slots), not the attends' work. With A, the
+  per-row chain falls to its ≈ 5.4 ms of net kernel work:
+  - ratios ≈ 1.31 / 1.55 / 1.83;
+  - lookup → 1.164× / 1.209× / 1.014× (`d3/replay_tables.py`). This restates the design block's
+    1.30 / 1.57 / 1.81, which needs that widening.
+- **The cheapest remaining candidate is the bank-copy batching:** engine-only, 458 copies per
+  forward per row by code census, cost unmeasured.
+- **The serial token pays the same chain:** 35.3 ms, of which ≈ 20 ms is the heavy readers.
 
 ### D2 — rollback
 
