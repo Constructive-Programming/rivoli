@@ -11,7 +11,7 @@ use crate::seam::Fetched;
 use crate::telemetry::Phases;
 use anyhow::{Context as _, Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
-use rivoli_core::num::f32s_le;
+use rivoli_core::num::{bf16_to_f32, f32_to_bf16, f32s_le};
 use rivoli_core::routing::softmax;
 use rivoli_backend::NULL_STREAM;
 use rivoli_artifact::quant::FP8_BLOCK;
@@ -704,6 +704,11 @@ pub(super) fn check_router_sum(l: usize, top_k: usize, sum: f32) -> Result<()> {
     Ok(())
 }
 
+/// The reference's normalized router weight: division in f32, then narrowing to BF16.
+pub(super) fn normalized_weight(prob: f32, sum: f32) -> f32 {
+    bf16_to_f32(f32_to_bf16(prob / sum))
+}
+
 /// Fold one row's top-k readback into `weights`: `probs[e] / sum`, `sum` in rank order.
 ///
 /// Returns `sum` so the caller can refuse a degenerate router row once, with the layer named.
@@ -725,7 +730,7 @@ fn topk_weight_row(
     }
     for (k, w) in weights.iter_mut().enumerate().take(top_k) {
         let e = topk_index(sel, k)?;
-        *w = probs[e] / sum;
+        *w = normalized_weight(probs[e], sum);
     }
     Ok(sum)
 }
@@ -736,4 +741,19 @@ fn topk_index(sel: &[u8], k: usize) -> Result<usize> {
     let e = i32::from_le_bytes([sel[b], sel[b + 1], sel[b + 2], sel[b + 3]]);
     ensure!(e >= 0, "top-k returned a negative expert id {e}");
     Ok(e as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_weights_narrow_to_bf16_after_division() {
+        let prob = 0.1f32;
+        let sum = 0.3f32;
+        let got = normalized_weight(prob, sum);
+        let want = bf16_to_f32(f32_to_bf16(prob / sum));
+        assert_eq!(got, want);
+        assert_ne!(got, prob / sum);
+    }
 }

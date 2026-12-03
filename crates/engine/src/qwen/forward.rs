@@ -528,7 +528,7 @@ impl QwenEngine<'_> {
         }
         for idx in 0..self.sel.len() {
             let e = self.sel[idx];
-            let weight = self.scores[e] / sum;
+            let weight = super::engine::normalized_weight(self.scores[e], sum);
             let slot = self.pin.pool.resolve(l, e)?;
             unsafe {
                 fp8_proj(self.x_in.ptr(), slot.gate, self.exp_gate.ptr_mut())?;
