@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Census of which other models can use the multi-row verify machinery built for Inkling Mini (2026-12-03; every payoff is DERIVED; device data: window 28's Mini prefill baseline and V4 routing trace, window 29's Small prefill baseline and V4 `--max-mem` sweep). FIRST, Muse Glimmer: dense, so one verify pass reads every weight once for any row count and no expert union exists; its vendor drafter (DFlash, 5 layers, block 16) is converted and its first-party reference already anchors on CPU; derived 1.8-2.0x at 3 tokens accepted a round and 2.4-2.7x at 4, break-even about 1.7, acceptance on rivoli numerics unmeasured; the existing fp8 gemv stops at 2 rows for any projection 4096 or wider, so Glimmer fp8 needs new split-K row kernels and no device drafter forward exists yet. SECOND, prefill on Inkling (a serial single-row loop today): wide layer-major prefill has a DERIVED ceiling of 12-47x on Mini by route (48 layer passes a token, about 8.7 GFLOP; hipBLASLt has bf16 but no fp8 on gfx1151; attention needs a new chunked kernel; the NPU is a candidate route judged on energy per token, its DRAM bandwidth unknown; Small's serial prefill MEASURED at 126-133 ms a token in window 29, and layer-major is DERIVED at about 1.4x at 512 rows and 4.6x at 2048 by bytes), 4-row chunks (2.48 serial steps on Mini) give about 1.6x for short prompts and 1.3-1.6x at 3.7k, and Mini prefill MEASURED in window 28 runs at 32.3 to 38.2 ms a token from 232 to 3,669 prompt tokens; Small is capped at 2 rows until the same kernels exist. The streamed models do not pay on the derived fetch-bound model: GLM-5.2 reads 2.68 one-row expert sets for 4 rows (computed from its trace), ceiling 1.23x at k=2 and nondeterministic so the greedy-identity gate is inexpressible; DeepSeek-V4 ships first-party DSpark code but, if its token is dominated by routed-expert reads, needs about 3.75 of at most 6 tokens a round (its routing union MEASURED in window 28, 3.53 one-row sets at k=6; whether the token is fetch bound is UNRESOLVED: its fetch-wait bucket is structurally zero, and window 29's sweep was inconclusive); Kimi-K3 has no draft head; Qwen3.8-Flash-Next has no arm; Inkling Small rides on Mini. The launch-bound chain is a resident-model lever.
+verdict: Census of which other models can use the multi-row verify machinery built for Inkling Mini (2026-12-03; every end-to-end payoff is DERIVED; device data: window 28's Mini prefill baseline and V4 routing trace, window 29's Small prefill baseline and V4 `--max-mem` sweep, windows 30-34's W0 GPU GEMM and N0 NPU probes). FIRST, Muse Glimmer: dense, so one verify pass reads every weight once for any row count and no expert union exists; its vendor drafter (DFlash, 5 layers, block 16) is converted and its first-party reference already anchors on CPU; derived 1.8-2.0x at 3 tokens accepted a round and 2.4-2.7x at 4, break-even about 1.7, acceptance on rivoli numerics unmeasured; the existing fp8 gemv stops at 2 rows for any projection 4096 or wider, so Glimmer fp8 needs new split-K row kernels and no device drafter forward exists yet. SECOND, prefill on Inkling (a serial single-row loop today): wide layer-major prefill has a DERIVED ceiling of 12-47x on Mini by route (48 layer passes a token, about 8.7 GFLOP; hipBLASLt has bf16 but no fp8 on gfx1151; attention needs a new chunked kernel; Small's serial prefill MEASURED at 126-133 ms a token in window 29, and layer-major is DERIVED at about 1.4x at 512 rows and 4.6x at 2048 by bytes), 4-row chunks (2.48 serial steps on Mini) give about 1.6x for short prompts and 1.3-1.6x at 3.7k, and Mini prefill MEASURED in window 28 runs at 32.3 to 38.2 ms a token from 232 to 3,669 prompt tokens; Small is capped at 2 rows until the same kernels exist. W0 MEASURED the vendor bf16 GEMMs plus an f4 dequant every pass at 3.1-3.2 ms a token at 512 rows (about 10-12x over serial, attention, router, norms and lm_head excluded; 1.4-1.5 ms with a resident bf16 copy). N0: the NPU's stock bf16 GEMM costs 1.6-1.8x the GPU's energy and runs about 15x slower, so the NPU route fails at stock kernels. The streamed models do not pay on the derived fetch-bound model: GLM-5.2 reads 2.68 one-row expert sets for 4 rows (computed from its trace), ceiling 1.23x at k=2 and nondeterministic so the greedy-identity gate is inexpressible; DeepSeek-V4 ships first-party DSpark code but, if its token is dominated by routed-expert reads, needs about 3.75 of at most 6 tokens a round (its routing union MEASURED in window 28, 3.53 one-row sets at k=6; whether the token is fetch bound is UNRESOLVED: its fetch-wait bucket is structurally zero, and window 29's sweep was inconclusive); Kimi-K3 has no draft head; Qwen3.8-Flash-Next has no arm; Inkling Small rides on Mini. The launch-bound chain is a resident-model lever.
 ---
 
 # Which models can use multi-row verify, and how much
@@ -14,7 +14,9 @@ below. Window 29 (added 2026-12-03) measured the Small prefill baseline and a V4
 seven arms (three Small, four V4), every witness empty, every arm rc=0, host load 5.8-11.6 on 32
 cores, the same stock binary `d66af924…`; commands in
 `/var/cache/rivoli/scratch/inkling-multirow-models/win29/payload.sh`, log
-`/var/cache/rivoli/scratch/loom-hrx/window29.log`. The "does not pay" rows are derived verdicts,
+`/var/cache/rivoli/scratch/loom-hrx/window29.log`. Windows 30-34 (added 2026-12-03) ran the W0
+and N0 probes, built in scratch and sha256-checked by each payload (`win30`..`win34/payload.sh`
+beside `win29`); results are in the W0 and N0 blocks. The "does not pay" rows are derived verdicts,
 each with what would overturn it.
 
 Sources: `inkling-drafting.md` (Mini cost model, B1 ratios, Mini/Small unions, lookup replay),
@@ -187,6 +189,33 @@ CORRECTED 2026-12-03 from "none is measured").
   what a route actually achieves. A 232-token prompt is a single chunk of 232 rows, which about
   doubles the bytes term a token.
 
+> **W0 MEASURED 2026-12-03, windows 33 and 34.** Four arms (w0-a, w0-b in each), rc=0,
+> witnesses empty, host load 3.2-3.7. Vendor hipBLAS bf16 GEMM with fp32 accumulate on its default
+> backend; which library served it (rocBLAS or hipBLASLt, both Tensile) was not instrumented, so
+> the route table's "hipBLASLt" rows read as "vendor bf16 GEMM". One GEMM an expert at an even
+> top-8 split (m = rows x 8 / 128), plus one e2m1-to-bf16 dequant of all 128 experts each pass.
+> A host fp32 check of one output passed (rel. err. 8.5e-4). Window 34's figures (binary
+> `e37d6012…`; random GEMM weights, while the dequant still ran on zero scales):
+>
+> | item, per pass | 512 rows | 2048 rows |
+> |---|---|---|
+> | dequant, all 128 experts | 18.16 ms | same |
+> | grouped experts, gate_up + down | 14.32-15.37 ms (4.2-4.6 TFLOPS) | 14.69-14.73 ms (17.7-17.8 TFLOPS) |
+> | attention projections (gate assumed equal to o, not timed) | 0.65-0.76 ms | 2.94-3.90 ms |
+> | **ms a token over 48 passes, dequant every pass** | **3.12-3.20** | 0.84-0.86 |
+> | ms a token, resident bf16 copy | 1.41-1.50 | 0.41-0.44 |
+>
+> Window 33's arms ran on all-zero weights (the probe's scale buffer was zero) and gave
+> 3.11-3.14 and 1.41-1.43 ms: within window 34's spread. The expert GEMMs take the same time at
+> 512 and 2048 rows, which fits a bandwidth bound: 2.04 GB of bf16 weights a pass at 133-143 GB/s,
+> about 65 percent of the 215 GB/s the table assumed (256 launches a pass were not timed apart).
+> The derived 1.5 ms for the resident route matches only because that lower rate and the
+> overlapped compute offset each other. The dequant is the largest cost at 512 rows. **Excluded:**
+> the chunked attention kernel (new), router, norms, the short convolution, the lm_head, and
+> uneven expert loads. The probe read 0.64 GB of codes and fp32 scales a pass; the real file's
+> 0.54 GB uses smaller scales. Only windows 33 and 34 are cited: earlier W0 arms ran a defective
+> probe.
+
 **Kernel census (checked 2026-12-03):**
 
 - The tree has no tiled GEMM. `gemm_bf16` is one wave per output element
@@ -246,13 +275,17 @@ the GEMM's tile choice could follow it too, and the text would move with the mem
 Therefore the width is fixed, the GEMM algorithm is pinned, and W2b gates ids equal across two
 widths.
 
-**NPU: a candidate route, on energy (scope inkling).** CORRECTED 2026-12-03, from "not pursued
-for prefill; reopens if wide prefill measures compute bound": the owner ruled that a lower power
-profile with the matrix units needed makes it worth doing.
+**NPU: fails its energy gate at stock kernels (scope inkling; N0 below).** CORRECTED 2026-12-03,
+from "not pursued for prefill; reopens if wide prefill measures compute bound": the owner ruled
+that a lower power profile with the matrix units needed makes it worth doing. CORRECTED again
+2026-12-03, from "a candidate route, on energy", after N0.
 
 - On this box, XRT and `/dev/accel/accel0` are present (old: `docs/investigations/npu-offload.md`,
-  whose `closed-negative` covered GLM's DSA indexer only). No AIE compiler toolchain is installed
-  (OBSERVED 2026-12-03: no `aiecc.py`, `xchesscc`, `peano` or `/opt/xilinx`).
+  whose `closed-negative` covered GLM's DSA indexer only). The open AIE toolchain IS installed
+  system-wide: `dev-util/mlir-aie-1.3.4` (`aiecc`, `aie-opt` under the Python 3.14
+  site-packages), `dev-util/llvm-aie` (`/usr/lib/llvm-aie`) and XRT 2.21 with `pyxrt`.
+  CORRECTED 2026-12-03, from "No AIE compiler toolchain is installed (OBSERVED: no `aiecc.py`,
+  `xchesscc`, `peano` or `/opt/xilinx`)": that check looked only at pip and `/opt/xilinx`.
 - PUBLISHED, for XDNA2 on Strix Point, not this box: native int8, bf16 and block-FP16 matrix units,
   and a BF16-INT4 GEMM (arXiv 2511.16041). One paper reports an end-to-end LLM forward at 3.62
   TFLOP/s, at 2K tokens or more, with 5.3-7.2x the iGPU's energy efficiency (arXiv 2611.00487).
@@ -262,9 +295,48 @@ profile with the matrix units needed makes it worth doing.
   at 512 rows divided by the NPU's DRAM read bandwidth B, which is **unknown**. At B = 50 GB/s
   (ASSUMED, illustrative) the total is 3.4 ms, a 9-11x ceiling against 32-38 ms. Matching the first
   GPU route (2.6 ms) would need B of at least 50.8 MB / 0.2 ms = 254 GB/s, above the 215 GB/s
-  measured on Mini.
+  measured on Mini. CORRECTED 2026-12-03: both assumptions are now measured by N0 for the stock
+  kernels, 2.7 TFLOPS bf16 and B of at least 37 GB/s, so this ceiling is superseded.
 - Known risk: every route reads the same DRAM, and splitting a pass across GPU and NPU would add a
   handoff each pass. N0 therefore times the NPU alone.
+
+> **N0 MEASURED 2026-12-03, window 34** (repeat in window 32; DRAM rate and 1152-wide shapes in
+> window 30). Probes are mlir-aie v1.3.4's stock `whole_array` GEMM (8 columns, tiles 64x64x32),
+> bf16, and int8 in with int16 out, each passing its sampled host check; and the stock `memcpy`
+> (64 MB of int32). The shape 512x2304x2304 is the fused gate_up over 512 dense rows; the GPU
+> comparator is the W0 binary's dense loop at that shape (`--sustain 12 dense`), not W0's grouped
+> form. Every witness empty.
+>
+> Energy: amdgpu hwmon `power1_average`, label PPT, sampled every 0.1 s. That it covers the NPU
+> rail is ASSUMED; it rose 6-15 W over idle during the NPU arms. `energy.py` in the scratch
+> directory scores every arm one way: the median of the middle 60 percent of the arm's work span,
+> minus each idle file's median, times the time a GEMM. Window 34's idles were 41.6-42.5 W, and
+> ranges run over them.
+>
+> | arm, 512x2304x2304, window 34 | load | time a GEMM | rate | energy a GEMM over idle |
+> |---|---|---|---|---|
+> | NPU bf16, a / b | 2.8-2.9 | 2.03 / 2.00 ms | 2.68 / 2.71 TFLOPS | 25.8-27.6 / 27.5-29.2 mJ |
+> | NPU int8, a / b | 2.9-3.1 | 1.18 / 1.18 ms | 4.60 / 4.59 TOPS | 9.9-10.9 / 6.9-7.9 mJ |
+> | GPU hipBLAS bf16, a / b | 3.1-3.3 | 0.137 / 0.137 ms | 39.7 / 39.7 TFLOPS | 16.0-16.1 / 15.9-16.0 mJ |
+>
+> Window 32's NPU arms repeat the timing within 1 percent; their energy (bf16 22.8-38.1, int8
+> 6.2-11.6 mJ) is noisier: its bf16 pair differed by 5.5 W of arm power on identical work. Window 33's GPU energy is
+> not cited: zero weights. The 1152-wide shapes ran at 2.31 TFLOPS bf16 and 4.11 TOPS int8 in
+> window 30, at load 5-6 with a host check on every iteration, about 10 percent slow on its own
+> 2304 control. The memcpy took 1.77-1.82 ms for 64 MiB each way: **B is at least about 37 GB/s**.
+>
+> **Verdict (scope inkling, the stock example harness):** the NPU's bf16 GEMM costs 1.6-1.8x the
+> GPU's energy a GEMM and runs about 15x slower, so N0 FAILS its gate. Not separated: the NPU
+> harness syncs the host on every iteration while the GPU loop syncs every 100, and the NPU
+> re-reads its operands from DRAM while the GPU's 15 MB working set fits its cache (32 MB,
+> ASSUMED from the vendor figure). To flip the verdict, these would have to account for about
+> 11-15 mJ a GEMM (the gap plus the 1.7 mJ bf16 A-vs-A spread). int8 is 5.0-9.2 mJ below the
+> GPU's bf16, more than its 3.0 mJ A-vs-A spread, but it is different arithmetic: reported, not
+> scored. That spread is partly order: the PPT reading lags about 3 s, and int8 arm a, 6 s long,
+> followed a bf16 arm. Not measured: the GPU's int8 GEMM, and the INT4-weight NPU GEMM (v1.3.4 has no example).
+> **Reopens if** a non-stock NPU kernel at Mini's shapes passes the plan's energy gate, or an
+> int8 route passes W1's dNLL band and beats a GPU int8 comparator. Window 31's NPU arms were
+> discarded: the host check ran inside the sampled span.
 
 ### GLM-5.2: does not pay
 
@@ -347,7 +419,7 @@ anchor and drafter exist, while wide prefill needs new kernels before its first 
 | rank | candidate | derived payoff | acceptance risk | verdict |
 |---|---|---|---|---|
 | 1 | Muse Glimmer DFlash | 1.8-2.7x at a = 3-4 | yes: the missing number | plan below |
-| 2 | Wide layer-major prefill, Inkling | Mini ceiling 12-47x by GPU route; NPU about 9-11x at an assumed bandwidth, judged on energy; Small about 1.4x at 512 rows, 4.6x at 2048 by bytes (CORRECTED 2026-12-03 from 1.2-4.7x) | none | plan below; owner's chosen focus |
+| 2 | Wide layer-major prefill, Inkling | Mini ceiling 12-47x by GPU route; W0 MEASURED 10-12x at 512 rows with dequant, attention, router, norms and lm_head excluded; NPU fails its energy gate at stock kernels (CORRECTED 2026-12-03 from "about 9-11x at an assumed bandwidth, judged on energy"); Small about 1.4x at 512 rows, 4.6x at 2048 by bytes (CORRECTED 2026-12-03 from 1.2-4.7x) | none | plan below; owner's chosen focus |
 | 2b | 4-row chunked prefill, Inkling | Mini about 1.6x short prompts, 1.3-1.6x at 3.7k | none | superseded by 2 unless needed as a scaffold |
 | 3 | Inkling Mini drafter | lookup 1.01-1.10x today; vendor drafter unmeasured | yes | in flight, `inkling-drafting.md` |
 | 4 | DeepSeek-V4 DSpark | at most 1.60x at t = 0; regime unresolved | yes | not now; next, split the expert-stream wait out of ffn (CORRECTED 2026-12-03 from "`--max-mem` sweep first"; the sweep ran in window 29) |
@@ -396,7 +468,9 @@ chunks through the verify forward) is optional scaffolding and not on the path t
   2304x1152 and 1152x2304 at 16-256 rows; attention 2304x3072 at 512-2048 rows) and an f4-to-bf16
   dequant pass. **Fails if** GEMM plus dequant, summed over 48 passes at 512 rows, is over 20 ms
   a token: that is C1's derived cost (32.3 / 1.6), and above it wide prefill cannot beat the cheap
-  path even before attention. The result informs the owner's dependency call.
+  path even before attention. The result informs the owner's dependency call. **DONE 2026-12-03,
+  PASS** (W0 block above). CORRECTED 2026-12-03, from "times hipBLASLt": it ran through hipBLAS,
+  backend not instrumented.
 - **W1, oracle first.** On the CPU fp32 reference, measure the gap between a GEMM-order and a
   serial-order reduction for every position's logits, on at least 2 weight draws, before any
   kernel exists. That gives the dNLL band. Capture the serial prefill's per-position logits and
@@ -410,20 +484,22 @@ chunks through the verify forward) is optional scaffolding and not on the path t
   against NVMe reads. In the same window, run a paired serial baseline at the same prompt length,
   at least 2 runs an arm. **Fails if** the chunked prefill is not below serial by more than the
   larger of the two arms' run-to-run spreads.
-- **N0, NPU probe.** Planned alongside W0, with its arms serialized in its own witnessed window.
-  Install the open toolchain (mlir-aie/IRON with llvm-aie) into
-  `/var/cache/rivoli/scratch/inkling-multirow-models/npu-venv`; nothing goes into the tree. Build
-  three probes outside the lock: a bf16 GEMM and an INT4-weight GEMM at Mini's expert shapes and
-  512 rows (the f4 expansion kernel is new AIE work and comes after), plus a DRAM read bandwidth
-  probe. The comparator is W0's hipBLASLt bf16 GEMM at the same shapes and row count.
-  - **Energy measurement.** `intel-rapl:0` is a package energy counter (ASSUMED to include the iGPU
-    and NPU; to be checked). Score both devices' arms with it as energy deltas. Record amdgpu
-    `power1_average` (an averaged power reading) only as a cross-check. Each window first records
-    idle energy over the same duration and subtracts it, runs an A-vs-A pair per device, and logs
-    host load per arm.
+- **N0, NPU probe. DONE 2026-12-03, FAIL at stock kernels** (N0 block above). Nothing went into
+  the tree. CORRECTED 2026-12-03, from "install mlir-aie/IRON with llvm-aie into a scratch venv;
+  build bf16, INT4-weight and DRAM-bandwidth probes": the toolchain was already installed, and
+  the INT4-weight probe was not built (v1.3.4 has no example for it).
+  - **Energy measurement.** amdgpu `power1_average` (PPT), each idle median subtracted, an A-vs-A
+    pair per device in one window, host load logged per arm. CORRECTED 2026-12-03, from "score
+    with `intel-rapl:0` energy deltas, `power1_average` as a cross-check": `energy_uj` is
+    root-only here and perf's `power/energy-pkg` is not offered to the user.
   - **Fails if** the NPU's joules per GEMM at 512 rows are not below the GPU comparator's by more
     than the larger A-vs-A spread. Speed is reported, not gated: W0's 20 ms bar would fail the NPU
     only if B were under 2.9 GB/s, so it is not applied to N0.
+- **Probes check their own inputs (rule for the next probe).** Added 2026-12-03: three defects in
+  the W0 probe (an unallocated input, an undersized one, all-zero weights) cost windows 30-33. A
+  new probe asserts, before timing, that its weights and scales are nonzero and in range and that
+  every buffer covers its largest use. The W0 probe does not: its scales are still zero, so its
+  grouped `--sustain` mode (unused so far) still runs on zero weights.
 
 ## The cross-model lever: the launch-bound chain
 
