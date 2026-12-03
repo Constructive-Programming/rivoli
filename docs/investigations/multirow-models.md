@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Census of which other models can use the multi-row verify machinery built for Inkling Mini (2026-12-03; every payoff is DERIVED; the only device data is coordinator window 28's Mini prefill baseline and V4 routing trace). FIRST, Muse Glimmer: dense, so one verify pass reads every weight once for any row count and no expert union exists; its vendor drafter (DFlash, 5 layers, block 16) is converted and its first-party reference already anchors on CPU; derived 1.8-2.0x at 3 tokens accepted a round and 2.4-2.7x at 4, break-even about 1.7, acceptance on rivoli numerics unmeasured; the existing fp8 gemv stops at 2 rows for any projection 4096 or wider, so Glimmer fp8 needs new split-K row kernels and no device drafter forward exists yet. SECOND, chunked prefill on Inkling (a serial single-row loop today): 4 rows cost 2.48 serial steps on Mini, so about 1.6x prefill with no draft and no acceptance risk for short prompts and 1.3-1.6x at 3.7k (Mini prefill MEASURED in window 28 at 32.3 to 38.2 ms a token from 232 to 3,669 prompt tokens; the growth is unattributed); Small is capped at 2 rows until the same kernels exist. The streamed models do not pay on the derived fetch-bound model: GLM-5.2 reads 2.68 one-row expert sets for 4 rows (computed from its trace), ceiling 1.23x at k=2 and nondeterministic so the greedy-identity gate is inexpressible; DeepSeek-V4 ships first-party DSpark code but, if its token is dominated by routed-expert reads, needs about 3.75 of at most 6 tokens a round (its routing union MEASURED in window 28, 3.53 one-row sets at k=6; whether the token is fetch bound is UNRESOLVED, its profile shows zero fetch-wait at 100 GiB); Kimi-K3 has no draft head; Qwen3.8-Flash-Next has no arm; Inkling Small rides on Mini. The launch-bound chain is a resident-model lever.
+verdict: Census of which other models can use the multi-row verify machinery built for Inkling Mini (2026-12-03; every payoff is DERIVED; the only device data is coordinator window 28's Mini prefill baseline and V4 routing trace). FIRST, Muse Glimmer: dense, so one verify pass reads every weight once for any row count and no expert union exists; its vendor drafter (DFlash, 5 layers, block 16) is converted and its first-party reference already anchors on CPU; derived 1.8-2.0x at 3 tokens accepted a round and 2.4-2.7x at 4, break-even about 1.7, acceptance on rivoli numerics unmeasured; the existing fp8 gemv stops at 2 rows for any projection 4096 or wider, so Glimmer fp8 needs new split-K row kernels and no device drafter forward exists yet. SECOND, prefill on Inkling (a serial single-row loop today): wide layer-major prefill has a DERIVED ceiling of 12-47x on Mini by route (48 layer passes a token, about 8.7 GFLOP; hipBLASLt has bf16 but no fp8 on gfx1151; attention needs a new chunked kernel; NPU not pursued for prefill), 4-row chunks (2.48 serial steps on Mini) give about 1.6x for short prompts and 1.3-1.6x at 3.7k, and Mini prefill MEASURED in window 28 runs at 32.3 to 38.2 ms a token from 232 to 3,669 prompt tokens; Small is capped at 2 rows until the same kernels exist. The streamed models do not pay on the derived fetch-bound model: GLM-5.2 reads 2.68 one-row expert sets for 4 rows (computed from its trace), ceiling 1.23x at k=2 and nondeterministic so the greedy-identity gate is inexpressible; DeepSeek-V4 ships first-party DSpark code but, if its token is dominated by routed-expert reads, needs about 3.75 of at most 6 tokens a round (its routing union MEASURED in window 28, 3.53 one-row sets at k=6; whether the token is fetch bound is UNRESOLVED, its profile shows zero fetch-wait at 100 GiB); Kimi-K3 has no draft head; Qwen3.8-Flash-Next has no arm; Inkling Small rides on Mini. The launch-bound chain is a resident-model lever.
 ---
 
 # Which models can use multi-row verify, and how much
@@ -118,7 +118,7 @@ no trace on this box, so its value below was ASSUMED to be GLM's.
 - **Gate.** Glimmer decode is byte-identical to itself, so "ids equal serial greedy with and
   without drafting" is expressible here and is not on GLM.
 
-### Chunked prefill, Inkling (rank 2; needs no drafter)
+### Chunked prefill, Inkling (rank 2b; needs no drafter)
 
 `prefill_and_sample` is a loop of single-row steps, so Mini prefills at about its decode rate
 (28 tok/s; a 4,000-token prompt is about 2.4 minutes). The k-row verify is a k-row prefill chunk
@@ -126,8 +126,7 @@ from a cached state. On Mini at the measured B1 cost, **4 rows take 2.48 serial 
 prefill with no draft, no acceptance and no rollback** (short prompts; 1.3-1.6x at 3.7k, below), a loop over code that exists. Small's
 fp8 projections are 4608 wide, so its chunk is capped at 2 rows until the split-K R>=3 kernels
 exist (the gain at k=2 is not derived: Small's k=2 union is not in the tree); its k=4 gain
-would be about 1.4x from the 2.80-set union. Real prefill wants 16-64 rows and compute-bound
-kernels, a separate kernel decision. Glimmer has the same single-row prefill ("every launch stays
+would be about 1.4x from the 2.80-set union. Wider chunks are the next section. Glimmer has the same single-row prefill ("every launch stays
 `m = 1`"); GLM and V4 already batch it. Gate: last-position logits and the continuation ids
 bit-identical to the serial prefill, by the verify probe's FNV fold, with examined counts.
 
@@ -151,8 +150,74 @@ bit-identical to the serial prefill, by the verify probe's FNV fold, with examin
 > 36.1 ms serial step at P1's contexts of at most 172 tokens, window 27; window 28's short-prompt
 > step is 32.3 ms). If it amortizes, about 1.6x at every length. One run per length, no A-vs-A
 > control; C1's measured chunk settles it. Prompts are `p256/p1024/p4096.txt` beside the payload,
-> run with `--dump-ids`. Small was not measured (not in hot storage).
+> run with `--dump-ids`. Small was not measured (not in hot storage; promoted and run in window 29).
 
+### Wide prefill, Inkling: the larger lever (rank 2; added 2026-12-03, owner request)
+
+Today a Mini token is about 15 ms of small-kernel chain plus about 21 ms of weights re-read for
+that token alone (trunk 11.2 ms plus one row's experts 7.56 ms at 215 GB/s,
+`inkling-drafting.md:450`; chain, the launch-bound lever below). Prefill pays both per token.
+Running each layer over a wide chunk reads each weight once per chunk and replaces the chain with
+GEMMs. Every figure below is DERIVED and none is measured.
+
+- **Passes:** Mini loops layers 6-17 three times (`loop_config` core 6..18, `num_passes` 3), so a
+  token makes 48 layer passes, not 24.
+- **Compute:** per pass, the experts (8 x 3 x 2304 x 1152 x 2) are 127 MFLOP and the attention
+  block is 54 MFLOP (q, k, v, o, `o_proj.gate_proj` and the rel-bias linear, 26.8 M parameters
+  from the safetensors header). That is 181 MFLOP x 48 = **8.7 GFLOP a token**. The lm_head runs
+  on the last position only. At an ASSUMED 15 TFLOPS achieved bf16 (vendor peak about 59, unsourced,
+  equal to 40 CU x 2.9 GHz x 512), that is 0.58 ms a token.
+- **Bytes per chunk** that touches every expert (top-8 of 128: about 32 rows an expert at 512
+  rows). Rates are the 215 GB/s measured on Mini (`inkling2-port.md:457`). There are three routes:
+
+| route | bytes a chunk | ms a token at 512 rows | ceiling against 32-38 ms |
+|---|---|---|---|
+| hipBLASLt, dequant f4 to bf16 every pass | 48 x (0.54 + 2 x 2.04) GB, about 222 GB | 2.0 + 0.58 compute = 2.6 | 12-15x |
+| hipBLASLt, resident bf16 expert copy (+49 GB, a P6 pin decision) | 48 x 2.04 GB, about 98 GB | 0.9 + 0.58 = 1.5 | 21-25x |
+| own f4 WMMA kernel, dequant in LDS | 48 x 0.54 GB, about 26 GB | 0.24 + 0.58 = 0.8 | 40-47x |
+
+  The f4 expert file is 541.6 MB a layer (516.5 MiB). Trunk bytes are left out because they are
+  small at this width. A ceiling is a bandwidth and compute bound, not a forecast: W0 measures
+  what a route actually achieves. A 232-token prompt is a single chunk of 232 rows, which about
+  doubles the bytes term a token.
+
+**Kernel census (checked 2026-12-03):**
+
+- The tree has no tiled GEMM. `gemm_bf16` is one wave per output element
+  (`crates/kernels/src/kvcompress.rs:34`), and no WMMA appears in `crates/kernels/src`.
+- hipBLASLt for gfx1151 ships bf16, f16, f32, f64 and int8 Tensile libraries and **no fp8**
+  (listing of `/usr/lib64/hipblaslt/library/gfx1151`, 2026-12-03). RDNA3.5 has no fp8 WMMA.
+  Taking it on is a runtime library dependency, which is the owner's call.
+- Attention: Inkling attends through `sink_attend` (`crates/kernels/src/activation.rs:376`), one
+  block per head and one query row per launch, so even verify launches it once per row
+  (`verify_layer.rs:191`). `gqa_attend` has no sink and no rel bias. A chunked attention kernel
+  with sink, rel bias and KV tiles shared across rows is **new**.
+- Router, norms, the short convolution (window 4) and the attn-res bank are elementwise or a short
+  window. Each needs an R=N form.
+
+**Small** is streamed: its f4 experts are 311.9 GB. The pin is a function of free memory (P6):
+`inkling2-port.md` records 2849 of 18432 experts pinned at `--max-mem 100` (15.5 percent) and 5722
+(31 percent) in its verdict's configuration, so 215-264 GB stream per chunk. Layer-major cuts the per-token fetch to a
+per-chunk one; this is the old tree's GLM 2.15x mechanism (old: `docs/measurement/benchmarks.md`,
+"Layer-major prefill", streamed and byte-identical), which applies here and not to resident Mini.
+NVMe was measured at 12.39-14.76 GB/s at the expert shape (old: `docs/investigations/glimmer-port.md`)
+and 7.0 GB/s in another setup (old: `docs/investigations/other-models.md`). So a chunk is about
+15-38 s: **29-74 ms a token at 512 rows, 7-18 at 2048.** The speed-up waits on Small's serial
+baseline (window 29).
+
+**Numerics:** layer-major order over the existing row kernels can stay bit-identical, as it did
+on GLM. A GEMM reorders the reduction and cannot. **P4:** if the chunk width followed free memory,
+the GEMM's tile choice could follow it too, and the text would move with the memory knob.
+Therefore the width is fixed, the GEMM algorithm is pinned, and W2b gates ids equal across two
+widths.
+
+**NPU: not pursued for prefill (DERIVED, scope inkling; reopens if wide prefill measures compute
+bound).** XRT and `/dev/accel/accel0` are present (old: `docs/investigations/npu-offload.md`). No
+AIE compiler toolchain was found (OBSERVED 2026-12-03: no `aiecc.py`, `xchesscc`, `peano` or
+`/opt/xilinx`). Every route above is bound by bytes on DRAM the NPU shares, and a split would add
+a cross-device handoff each pass. The old tree's `closed-negative` covered GLM's DSA indexer only.
+
+### GLM-5.2: does not pay
 ### GLM-5.2: does not pay
 
 Fetch-bound ratio `u(k)/8`: **1.63 / 2.18 / 2.68 serial steps at k = 2 / 3 / 4**. One MTP layer
@@ -202,10 +267,14 @@ if that defect closes and measured MTP acceptance exceeds 1.8.
 
 ## Ranking
 
+Ranked by evidence in hand against cost to the next measurement, not by payoff size: Glimmer's
+anchor and drafter exist, while wide prefill needs new kernels before its first number.
+
 | rank | candidate | derived payoff | acceptance risk | verdict |
 |---|---|---|---|---|
 | 1 | Muse Glimmer DFlash | 1.8-2.7x at a = 3-4 | yes: the missing number | plan below |
-| 2 | Chunked prefill, Inkling | Mini about 1.6x short prompts, 1.3-1.6x at 3.7k; Small capped at 2 rows | none | plan below, cheapest |
+| 2 | Wide layer-major prefill, Inkling | Mini ceiling 12-47x by route (unmeasured); Small 29-74 ms a token at 512 rows, baseline pending | none | plan below; owner's chosen focus |
+| 2b | 4-row chunked prefill, Inkling | Mini about 1.6x short prompts, 1.3-1.6x at 3.7k | none | superseded by 2 unless needed as a scaffold |
 | 3 | Inkling Mini drafter | lookup 1.01-1.10x today; vendor drafter unmeasured | yes | in flight, `inkling-drafting.md` |
 | 4 | DeepSeek-V4 DSpark | at most 1.60x at t = 0; regime unresolved | yes | not now; `--max-mem` sweep first |
 | 5 | GLM-5.2 MTP | at most 1.23x; nondeterministic | yes | no |
@@ -241,11 +310,29 @@ serial on a fixed set (copy-heavy, prose, tool-call) with accepted and scored co
 release tok/s A/B interleaved and witnessed, fp8 and bf16. `--mtp` turns legal in the commit
 that passes it; `MTP_DEFERRED` is rewritten for what is true.
 
-## Plan: chunked prefill
+## Plan: prefill (Inkling)
 
-**C0** DONE for Mini (window 28, above); Small owes a hot copy (the owner's call). **C1** feed 4-row chunks (2 on Small) through the existing
-verify forward, tail as 1-3 rows; gate as above. **Fails if** a measured 4-row chunk is not
-below 3 serial steps (then it is within noise of the loop).
+**C0** DONE for Mini (window 28). CORRECTED 2026-12-03, from "Small owes a hot copy (the owner's
+call)": the owner chose to promote Small inside window 29, which runs its baseline. **C1** (4-row
+chunks through the verify forward) is optional scaffolding and not on the path to W.
+
+- **W0, probe first.** Build outside the lock; one witnessed arm under flock with `run_arm`; the
+  probe lives in scratch. It times hipBLASLt bf16 GEMM at Mini's real shapes (per expert
+  2304x1152 and 1152x2304 at 16-256 rows; attention 2304x3072 at 512-2048 rows) and an f4-to-bf16
+  dequant pass. **Fails if** GEMM plus dequant, summed over 48 passes at 512 rows, is over 20 ms
+  a token: that is C1's derived cost (32.3 / 1.6), and above it wide prefill cannot beat the cheap
+  path even before attention. The result informs the owner's dependency call.
+- **W1, oracle first.** On the CPU fp32 reference, measure the gap between a GEMM-order and a
+  serial-order reduction for every position's logits, on at least 2 weight draws, before any
+  kernel exists. That gives the dNLL band. Capture the serial prefill's per-position logits and
+  the continuation ids on a fixed prompt set (copy-heavy, prose, tool-call; 0.2k, 1k and 4k
+  tokens). Gate mode runs the lm_head on every row, so the dNLL is scored over all positions.
+- **W2a, layer-major over the existing row kernels.** Gate: bit-identical to serial (FNV fold,
+  examined counts). This proves the reordering before any numerics change.
+- **W2b, GEMM, chunked attention, batched router.** Mini resident. Gate: dNLL inside W1's band,
+  plus ids equal across two chunk widths.
+- **W3, Small.** Fix the chunk width; it trades the activation buffer (rows x 4608 x 4 bytes)
+  against NVMe reads.
 
 ## The cross-model lever: the launch-bound chain
 
