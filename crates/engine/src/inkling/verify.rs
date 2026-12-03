@@ -27,7 +27,7 @@
 //!
 //! **No KV rollback, and the reads that prove it.** A verify writes K/V at `pos0 .. pos0 + k` of
 //! every cache layer; a rejected suffix leaves those slots stale. Every reader of the cache is
-//! `forward::attend_gqa`, which reads `[pos + 1 − n, pos]` — never past its own position — and
+//! `attention::attend_gqa`, which reads `[pos + 1 − n, pos]` — never past its own position — and
 //! every position's attend is preceded, in the same `attend_row` and on the same stream, by
 //! `kv_paths`'s `launch_kv_scatter` at that position. So the next step at position `q` overwrites
 //! slot `q` before anything reads it, and slots above `q` are read only after their own scatter.
@@ -35,18 +35,19 @@
 //! so they get [`InklingEngine::snapshot_windows`]/[`InklingEngine::restore_windows`] — a
 //! [`WindowSnap`] that only a snapshot can produce, so a restore without one does not compile.
 
-use super::decode::{LayerIn, LayerStep, LoopCtx, joined};
+use super::attention::{AttnBufs, SmallRows};
+use super::decode::{LoopCtx, joined};
 use super::engine::{InklingEngine, InklingScratch, PICK_BYTES, sconv_states};
-use super::forward::{
-    AttnCall, AttnRows, Shape, attend_row, attn_output, attn_project, copy_dev, p, pc, proj_rows,
-};
-use super::geometry::{F32, ScratchSizes, Slot, Visit};
-use super::moe_mxfp8::{MoeRows, Stage, stage_pool};
-use super::pin::DenseWeight;
+use super::forward::{Shape, copy_dev, p, pc, proj_rows};
+use super::geometry::{F32, ScratchSizes};
+use super::passes::GateBufs;
+use super::pin::{DenseWeight, InklingLayerPin, LayerSconv};
+use super::verify_layer::RowRoute;
 use super::verify_tally::{Arm, MAX_ROWS, VerifyRows, check_span};
 use crate::device::DeviceBuf;
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::RoutedFmt;
+use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::{
     GEMV_SPLITK_MIN_IDIM, NULL_STREAM, launch_argmax, launch_logit_softcap, launch_rmsnorm_single,
 };
@@ -54,9 +55,11 @@ use rivoli_backend::{
 /// Which k-row forward to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyPath {
-    /// The five fp8 attention projections, the routed MoE (one union range) and the lm_head read
-    /// their weights once for all `k` rows; everything else runs per row with the single-row
-    /// kernels, in row order.
+    /// Every weight reader runs once for all `k` rows: the five fp8 attention projections, the
+    /// small bf16 projections (router, MessageGates, rel states, sink, sconv taps), the rel-logit
+    /// GEMM, the routed MoE (one union range) and the lm_head. Everything else — the block
+    /// queries, norms, elementwise kernels and every cache-crossing write — runs per row with the
+    /// single-row kernels, in row order (`verify_layer.rs`).
     Batched,
     /// Every visit as `k` single-row visits — no amortization, the state machinery alone.
     PerRow,
@@ -110,25 +113,6 @@ impl RowState {
     }
 }
 
-/// One row's routing, saved between its router readback and the union dispatch.
-#[derive(Default)]
-struct RowRoute {
-    sel: Vec<usize>,
-    /// `scores[sel[j]] · scale` — the product the serial staging writes, computed the same way.
-    w: Vec<f32>,
-}
-
-impl RowRoute {
-    /// This row's weight on expert `e`: exactly `0` when it did not route there, which the range
-    /// kernel skips.
-    fn weight_of(&self, e: usize) -> f32 {
-        self.sel
-            .iter()
-            .position(|&s| s == e)
-            .map_or(0.0, |j| self.w[j])
-    }
-}
-
 /// The k-row batch buffers, `[MAX_ROWS][width]` each from its own allocation, addressed by the
 /// pointers taken when they were allocated (a `DeviceBuf`'s device address never moves).
 /// `hipMalloc` bases are 256-aligned and every activation width is a multiple of 4 f32 —
@@ -137,23 +121,38 @@ impl RowRoute {
 /// 16-aligned past row 0, which only the lm_head GEMV's OUTPUT and the two scalar kernels after it
 /// (`logit_softcap`, `argmax`) see.
 #[derive(Clone, Copy)]
-struct Batch {
-    xq: *mut f32,
-    xk: *mut f32,
-    xv: *mut f32,
-    q: *mut f32,
-    k: *mut f32,
-    v: *mut f32,
-    attn: *mut f32,
-    gate: *mut f32,
-    out: *mut f32,
-    xn: *mut f32,
-    moe: *mut f32,
-    logits: *mut f32,
-    pick: *mut f32,
+pub(super) struct Batch {
+    pub xq: *mut f32,
+    pub xk: *mut f32,
+    pub xv: *mut f32,
+    /// The attention sub-block's rows, small projections included.
+    pub attn: AttnBufs,
+    /// The block queries (`3·hidden` per row) and the MessageGates' outputs (q/k/v; the MLP's
+    /// reuses `tmp[0]`) and scratch.
+    pub res: *mut f32,
+    pub tmp: [*mut f32; 3],
+    pub gates: GateBufs,
+    pub xn: *mut f32,
+    /// The router's logits, `n_routed_experts` per row.
+    pub router: *mut f32,
+    pub moe: *mut f32,
+    pub logits: *mut f32,
+    pub pick: *mut f32,
+    /// The activation row width every `[k][hidden]` buffer is laid out at.
+    pub hidden: usize,
 }
 
 impl Batch {
+    /// Row `r` of a `[k][hidden]` buffer.
+    pub fn row(&self, base: *mut f32, r: usize) -> *mut f32 {
+        base.wrapping_add(r * self.hidden)
+    }
+
+    /// Row `r` of the block queries, `3·hidden` per row (a full layer's three).
+    pub fn res_row(&self, r: usize) -> *mut f32 {
+        self.res.wrapping_add(r * 3 * self.hidden)
+    }
+
     /// Allocate every row buffer into `owned` and keep its address.
     fn new(s: &ScratchSizes, owned: &mut Vec<DeviceBuf>) -> Result<Self> {
         let mut rows = |w: usize| -> Result<*mut f32> {
@@ -166,27 +165,37 @@ impl Batch {
             xq: rows(s.residual)?,
             xk: rows(s.residual)?,
             xv: rows(s.residual)?,
-            q: rows(s.qd)?,
-            k: rows(s.kv_vec)?,
-            v: rows(s.kv_vec)?,
-            attn: rows(s.qd)?,
-            gate: rows(s.qd)?,
-            out: rows(s.residual)?,
+            attn: AttnBufs {
+                q: rows(s.qd)?,
+                k: rows(s.kv_vec)?,
+                v: rows(s.kv_vec)?,
+                attn: rows(s.qd)?,
+                gate: rows(s.qd)?,
+                out: rows(s.residual)?,
+                small: SmallRows {
+                    states: rows(s.rel_states)?,
+                    sink: rows(s.sink)?,
+                    dyn_k: rows(s.dyn_taps)?,
+                    dyn_v: rows(s.dyn_taps)?,
+                    logits: rows(s.rel_logits)?,
+                },
+            },
+            res: rows(3 * s.residual)?,
+            tmp: [rows(s.residual)?, rows(s.residual)?, rows(s.residual)?],
+            gates: GateBufs {
+                cat: rows(2 * s.residual)?,
+                low: rows(s.gate_low)?,
+                f: rows(s.residual)?,
+                g: rows(s.residual)?,
+            },
             xn: rows(s.residual)?,
+            router: rows(s.router)?,
             moe: rows(s.residual)?,
             logits: rows(s.logits)?,
             pick: rows(PICK_BYTES)?,
+            hidden: s.residual / F32,
         })
     }
-}
-
-/// One row's attention front: its window and τ, its three normed inputs, and its messages.
-#[derive(Clone, Copy)]
-struct Front {
-    n: usize,
-    tau: Option<f32>,
-    inputs: [*const f32; 3],
-    msg: Option<*const f32>,
 }
 
 /// Every cache layer's four windows, copied aside — produced only by
@@ -246,14 +255,14 @@ impl InklingEngine<'_> {
 /// a multi-GiB placement.
 // ponytail: uncharged to `ScratchSizes`; charge it there when the verify leaves the probe.
 pub struct Verifier<'e, 'a> {
-    eng: &'e mut InklingEngine<'a>,
+    pub(super) eng: &'e mut InklingEngine<'a>,
     rows: Vec<RowState>,
-    batch: Batch,
+    pub(super) batch: Batch,
     /// Owns every buffer `batch` points into.
     _owned: Vec<DeviceBuf>,
-    routes: Vec<RowRoute>,
-    union: Vec<usize>,
-    host: Vec<u8>,
+    pub(super) routes: Vec<RowRoute>,
+    pub(super) union: Vec<usize>,
+    pub(super) host: Vec<u8>,
     /// The last verify's row count, so a logit read cannot name a row it did not write.
     last_k: usize,
 }
@@ -324,7 +333,9 @@ impl<'e, 'a> Verifier<'e, 'a> {
     /// - a pool batch sized for `k` rows (`--verify-probe K` sizes it at open);
     /// - no fp8 projection that `launch_gemv_fp8` would run split-K at `k > 2` (it refuses there);
     /// - every batched activation width a multiple of 4 f32, so each row of a `[k][width]` buffer
-    ///   keeps serial decode's 16-byte alignment (`launch_gemv_bf16`'s per-row contract).
+    ///   keeps serial decode's 16-byte alignment (`launch_gemv_bf16`'s per-row contract);
+    /// - every layer's small projections producing exactly the row stride their consumers read
+    ///   (`row_strides`).
     fn batchable(&self, k: VerifyRows) -> Result<()> {
         let (eng, k) = (&*self.eng, k.get());
         ensure!(
@@ -346,16 +357,22 @@ impl<'e, 'a> Verifier<'e, 'a> {
             "a {k}-row verify reaches an fp8 projection launch_gemv_fp8 runs split-K (≤ 2 rows)"
         );
         let cfg = eng.cfg;
+        // hidden (q/k/v/gate, rel, sink, taps, router, lm_head) and q (o_proj) — every input a
+        // batched GEMV reads by rows; the gates' 2·hidden and rank are checked per layer below.
         let widths = [cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim];
         ensure!(
-            widths.iter().all(|w| w % 4 == 0),
+            widths.iter().all(|w| w.is_multiple_of(4)),
             "batched activation widths {widths:?} must be multiples of 4 f32"
         );
-        Ok(())
+        eng.pin
+            .layers
+            .iter()
+            .enumerate()
+            .try_for_each(|(l, lp)| row_strides(lp, cfg).with_context(|| format!("layer {l}")))
     }
 
     /// Run `f` with row `r`'s slot swapped into the live scratch, then swap it back.
-    fn with_row<T>(
+    pub(super) fn with_row<T>(
         &mut self,
         r: usize,
         f: impl FnOnce(&mut InklingEngine<'a>) -> Result<T>,
@@ -440,151 +457,42 @@ impl<'e, 'a> Verifier<'e, 'a> {
     }
 }
 
-/// The batched layer (stage 2): the per-row fronts, the heavy readers once for all rows, the
-/// per-row backs — each per-row piece the serial code's own, on the row swapped in.
-impl<'a> Verifier<'_, 'a> {
-    fn layer_rows(&mut self, v: Visit, slot: Slot, ctx: &mut [LoopCtx]) -> Result<()> {
-        let steps: Vec<LayerStep> = ctx.iter().map(|c| self.eng.step_at(slot, c.pos)).collect();
-        let fronts = ctx
-            .iter()
-            .zip(&steps)
-            .enumerate()
-            .map(|(r, (c, &s))| self.front(v, s, (r, c)))
-            .collect::<Result<Vec<Front>>>()?;
-        // The batched projections read row `r` at `inputs₀ + r·hidden`: every row of one visit
-        // takes the same T11 branch, so its inputs are the same buffers one row down.
-        let hidden = self.eng.cfg.hidden_size;
-        for (r, f) in fronts.iter().enumerate() {
-            ensure!(
-                (0..3).all(|w| f.inputs[w] == fronts[0].inputs[w].wrapping_add(r * hidden)),
-                "row {r}'s attention inputs are not row {r} of the batch"
-            );
-        }
-        self.attn_rows(&steps, ctx, &fronts)?;
-        self.mlp_rows(&steps, ctx, &fronts)
+/// One layer's batched small projections against the row stride each consumer assumes — the
+/// output rows land at `r·stride` and the next kernel reads them there, so a placed weight whose
+/// `o_dim` disagreed would shift every row past the first. The MessageGate rank is read off the
+/// placed tensors, as `message_gate_rows` reads it, and must keep its `[k][rank]` rows aligned.
+fn row_strides(lp: &InklingLayerPin, cfg: &InklingTextConfig) -> Result<()> {
+    let (heads, hidden) = (cfg.num_attention_heads, cfg.hidden_size);
+    let taps = cfg.num_key_value_heads * cfg.sconv_kernel_size;
+    let mut want = vec![
+        ("rel_linear", lp.rel_linear.o_dim, heads * cfg.d_rel),
+        ("sink", lp.sink.o_dim, heads),
+        ("router", lp.router.o_dim, cfg.n_routed_experts),
+    ];
+    if let LayerSconv::Dynamic { k_proj, v_proj, .. } = lp.sconv {
+        want.extend([
+            ("k taps", k_proj.o_dim, taps),
+            ("v taps", v_proj.o_dim, taps),
+        ]);
     }
-
-    /// Row `r`'s serial attention front into row `r` of the input batch: its messages on a looped
-    /// visit, the block query, the gates and the norms (T11).
-    fn front(&mut self, v: Visit, s: LayerStep, (r, c): (usize, &LoopCtx)) -> Result<Front> {
-        let dst = [self.batch.xq, self.batch.xk, self.batch.xv]
-            .map(|base| base.wrapping_add(r * self.eng.cfg.hidden_size));
-        self.with_row(r, |e| {
-            let msg = match v {
-                Visit::Looped { i, .. } => Some(e.messages(i, c)?),
-                Visit::Plain { .. } | Visit::SavePreLoop | Visit::PassStart { .. } => None,
-            };
-            let input = LayerIn::of(c, msg);
-            let (n, tau, inputs) = e.attn_norms(s, input, dst)?;
-            Ok(Front {
-                n,
-                tau,
-                inputs,
-                msg,
-            })
-        })
+    for g in lp.message_gates.iter().flatten() {
+        let rank = g.forget.i_dim;
+        ensure!(
+            rank.is_multiple_of(4),
+            "MessageGate rank {rank} is not a multiple of 4 f32"
+        );
+        want.extend([
+            ("gate down", g.down.o_dim, rank),
+            ("gate gain rank", g.gain.i_dim, rank),
+            ("gate forget", g.forget.o_dim, hidden),
+            ("gate gain", g.gain.o_dim, hidden),
+        ]);
     }
-
-    /// The q/k/v projections once, each row's attend, the gate and o projections once, then each
-    /// row's post-attention convolution and residual (T7) on its own state.
-    fn attn_rows(
-        &mut self,
-        steps: &[LayerStep],
-        ctx: &mut [LoopCtx],
-        fronts: &[Front],
-    ) -> Result<()> {
-        let (b, hidden, layer) = (self.batch, self.eng.cfg.hidden_size, steps[0].layer);
-        let rows = AttnRows {
-            nrow: ctx.len(),
-            inputs: fronts[0].inputs,
-            q: b.q,
-            k: b.k,
-            v: b.v,
-            attn: b.attn,
-            gate: b.gate,
-            out: b.out,
-        };
-        let eng = &mut *self.eng;
-        // SAFETY: every batch buffer holds `MAX_ROWS ≥ k` rows of its width; the pin is live.
-        unsafe { attn_project(&eng.pin.layers[layer], &rows, hidden)? };
-        for (r, (&step, f)) in steps.iter().zip(fronts).enumerate() {
-            let dims = eng.layer_dims(step, f.tau);
-            let call = AttnCall {
-                step,
-                n: f.n,
-                tau: f.tau,
-                inputs: f.inputs,
-                out: b.out.wrapping_add(r * hidden),
-            };
-            let io = eng.layer_call(layer, &call, &dims);
-            // SAFETY: row `r`'s q/k/v were projected above; its attn row is writable.
-            unsafe { attend_row(&io, rows.row(r, &dims.attn))? };
-        }
-        let dims = eng.layer_dims(steps[0], None);
-        // SAFETY: as `attn_project`; `attn` now holds every row's attention output.
-        unsafe { attn_output(&eng.pin.layers[layer], &rows, &dims.attn, hidden)? };
-        for (r, (c, &s)) in ctx.iter_mut().zip(steps).enumerate() {
-            let br = b.out.wrapping_add(r * hidden);
-            self.with_row(r, |e| e.attn_back(s, c, br))?;
-        }
-        Ok(())
+    for (name, got, stride) in want {
+        ensure!(
+            got == stride,
+            "{name} projects {got} per row; its consumer reads rows of {stride}"
+        );
     }
-
-    /// Each row's MLP front and router, ONE union MoE dispatch, each row's MLP back.
-    fn mlp_rows(&mut self, steps: &[LayerStep], ctx: &[LoopCtx], fronts: &[Front]) -> Result<()> {
-        let (b, hidden) = (self.batch, self.eng.cfg.hidden_size);
-        for (r, (c, f)) in ctx.iter().zip(fronts).enumerate() {
-            let xn = b.xn.wrapping_add(r * hidden);
-            let input = LayerIn::of(c, f.msg);
-            let s = steps[r];
-            let scale = self.with_row(r, |e| e.mlp_front(s, input, xn))?;
-            self.save_route(r, scale);
-        }
-        self.moe_union(steps[0].layer, ctx.len())?;
-        for (r, &s) in steps.iter().enumerate() {
-            let moe = b.moe.wrapping_add(r * hidden);
-            self.with_row(r, |e| e.mlp_back(s, moe))?;
-        }
-        Ok(())
-    }
-
-    fn save_route(&mut self, r: usize, scale: f32) {
-        let (sel, scores) = (&self.eng.route_sel, &self.eng.route_scores);
-        let rr = &mut self.routes[r];
-        rr.sel.clear();
-        rr.sel.extend_from_slice(sel);
-        rr.w.clear();
-        rr.w.extend(sel.iter().map(|&e| scores[e] * scale));
-    }
-
-    /// ONE range over the union of the `k` rows' picks at `nrow = k`, each row's weight `0` on the
-    /// experts it did not pick; per-token accumulators, drained at `k · hidden` per lane.
-    fn moe_union(&mut self, layer: usize, k: usize) -> Result<()> {
-        self.union.clear();
-        for rr in &self.routes[..k] {
-            rr.sel.iter().for_each(|&e| push_unique(&mut self.union, e));
-        }
-        let (routes, union, eng) = (&self.routes[..k], &self.union, &mut *self.eng);
-        let st = Stage {
-            layer,
-            experts: union,
-            choice: &eng.route_choice,
-            rows: k,
-            weight: |i: usize, t: usize| routes[t].weight_of(union[i]),
-        };
-        let n_res = stage_pool((&mut eng.moe8, &mut eng.pin), st)?;
-        let rows = MoeRows {
-            x: self.batch.xn,
-            out: self.batch.moe,
-            rows: k,
-        };
-        eng.dispatch_moe8(n_res, rows)
-    }
-}
-
-/// Append `e` unless `v` already holds it — the union keeps each expert's first appearance.
-fn push_unique(v: &mut Vec<usize>, e: usize) {
-    if !v.contains(&e) {
-        v.push(e);
-    }
+    Ok(())
 }

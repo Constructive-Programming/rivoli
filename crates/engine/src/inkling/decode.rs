@@ -1,26 +1,27 @@
-//! Inkling 2's decode driver: the per-position layer loop (the prefix, the core's passes with
-//! their per-pass messages, the suffix), the block-residual bank's lifecycle, the routed MoE, and
-//! the seam's [`decode`](InklingEngine::decode)/[`score`](InklingEngine::score) entry points.
+//! Inkling 2's decode driver: the per-position loop over the schedule's visits, the attention
+//! half's order (block query, gates, norms — **T11** — the attention call, the post-attention
+//! conv and **T7**'s boundary rule: a boundary's residual is the attention output alone), the
+//! block-residual bank, the logit tail, and the seam's
+//! [`decode`](InklingEngine::decode)/[`score`](InklingEngine::score) entry points.
 //!
-//! `forward.rs` owns the launch composition (one attention block, one MLP block); this file owns
-//! the ORDER the blocks run in, which is where the loop's own traps live — **T7** a boundary's
-//! residual is the attention output alone, **T8** an extra pass restarts from the pre-loop states
-//! and skips the layer-`core_start` boundary, **T16** each pass has its own cache layers, **T5**
-//! the router divides by `Σ scores + 1e-20`.
+//! The attention sub-block's launches are `attention.rs`'s; the MLP half, the router (**T5**: it
+//! divides by `Σ scores + 1e-20`) and the routed MoE are `decode_mlp.rs`'s; the loop passes
+//! (**T8** an extra pass restarts from the pre-loop states, **T16** each pass has its own cache
+//! layers) and the MessageGates are `passes.rs`'s.
 
+use super::attention::attention;
 use super::engine::InklingEngine;
 use super::forward::{
-    AttnCall, BlockRes, LayerCall, LayerDims, LogitTail, MsgIo, attention, copy_dev, logit_tail, p,
-    pc, proj,
+    AttnCall, BlockRes, LayerCall, LayerDims, LogitTail, copy_dev, logit_tail, p, pc,
 };
 use super::geometry::{is_block_boundary, log_scale_tau, sconv_static_divisor};
+use super::passes::{Gate, GateRow, GateWhich};
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, fill_u32, launch_argmax, launch_embed_bf16_row_bcast,
-    launch_rmsnorm_single, launch_sconv, launch_situ_glu_f32, launch_vadd, launch_vaxpy,
+    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_rmsnorm_single,
+    launch_sconv, launch_vadd,
 };
-use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
 
 /// One stored layer's application: stored layer, cache layer (T16), position, full-attention flag.
 #[derive(Clone, Copy)]
@@ -50,9 +51,20 @@ impl LayerIn {
 
 /// Where the attention inputs' norms land, and whether one shared norm serves all three (T11).
 #[derive(Clone, Copy)]
-struct NormDst {
-    shared: bool,
-    dst: [*mut f32; 3],
+pub(super) struct NormDst {
+    pub shared: bool,
+    pub dst: [*mut f32; 3],
+}
+
+impl NormDst {
+    /// T11's rule: a sliding layer whose inputs were not gated norms ONE vector (its three inputs
+    /// are the same block-query row); a full layer, or any gated input, norms three.
+    pub(super) fn for_step(s: LayerStep, gated: bool, dst: [*mut f32; 3]) -> Self {
+        Self {
+            shared: !s.full && !gated,
+            dst,
+        }
+    }
 }
 
 /// Run `res`'s producer's error path through a device join, so an error returned mid-layer never
@@ -118,7 +130,7 @@ impl InklingEngine<'_> {
         let input = LayerIn::of(c, msg);
         let dst = [p(&self.sc.xn), p(&self.sc.xn_k), p(&self.sc.xn_v)];
         let (n, tau, inputs) = self.attn_norms(s, input, dst)?;
-        let dims = self.layer_dims(s, tau);
+        let dims = self.layer_dims(s);
         let call = AttnCall {
             step: s,
             n,
@@ -147,11 +159,9 @@ impl InklingEngine<'_> {
         }
     }
 
-    /// One call's geometry, with this position's τ.
-    pub(super) fn layer_dims(&self, s: LayerStep, tau: Option<f32>) -> LayerDims {
-        let mut dims = LayerDims::of(self.cfg, s.full, self.n_ctx);
-        dims.rel.tau = tau;
-        dims
+    /// One call's geometry (τ rides each row's [`AttnCall`]).
+    pub(super) fn layer_dims(&self, s: LayerStep) -> LayerDims {
+        LayerDims::of(self.cfg, s.full, self.n_ctx)
     }
 
     /// After the attention: the post-attention convolution IN PLACE on `br` (this row's attention
@@ -191,7 +201,7 @@ impl InklingEngine<'_> {
     /// One post convolution `src → out`: this cache layer's window state, `hidden` channels,
     /// divisor `√(k+1)`. `src` is either distinct from `out` or `out` itself — the attention conv
     /// is in place — which the kernel's read-then-write order allows.
-    fn post_sconv(
+    pub(super) fn post_sconv(
         &self,
         conv: *const f32,
         state: *mut f32,
@@ -216,7 +226,7 @@ impl InklingEngine<'_> {
 
     /// The block-residual sources a query reads: the bank, the partial row, and the `nq`-row query
     /// bank at `query`. ONE author, so no two queries can disagree about which buffers they read.
-    fn block_res(&self, n_bank: usize, query: *const f32, nq: usize) -> BlockRes {
+    pub(super) fn block_res(&self, n_bank: usize, query: *const f32, nq: usize) -> BlockRes {
         BlockRes {
             bank: pc(&self.sc.block_bank),
             n_bank,
@@ -239,6 +249,29 @@ impl InklingEngine<'_> {
         dst: [*mut f32; 3],
     ) -> Result<(usize, Option<f32>, [*const f32; 3])> {
         let cfg = self.cfg;
+        let (n, tau) = self.window(s)?;
+        let x = pc(&self.sc.x);
+        if s.layer == 0 {
+            // No `attention_input` (the boundary opens the bank); one shared norm.
+            let (xn, ln0, eps) = (
+                dst[0],
+                self.pin.layers[0].input_ln[0],
+                cfg.rms_norm_eps as f32,
+            );
+            // SAFETY: `x` is `hidden` f32 into the `hidden`-f32 `xn`.
+            unsafe { launch_rmsnorm_single(x, ln0, cfg.hidden_size, eps, xn)? };
+            return Ok((n, tau, [xn as *const f32; 3]));
+        }
+        let out = p(&self.sc.res_out);
+        self.block_query(s, n_bank, out)?;
+        let gated = self.gate_inputs(s, out, msg)?;
+        let norm = NormDst::for_step(s, msg.is_some(), dst);
+        Ok((n, tau, self.norm_inputs(s, gated, norm)?))
+    }
+
+    /// A position's attention window and LogScale τ (T9; τ only on full layers).
+    pub(super) fn window(&self, s: LayerStep) -> Result<(usize, Option<f32>)> {
+        let cfg = self.cfg;
         let tau = s
             .full
             .then(|| log_scale_tau(s.pos, cfg.log_scaling_alpha as f32, cfg.log_scaling_n_floor));
@@ -255,34 +288,17 @@ impl InklingEngine<'_> {
             s.pos,
             rivoli_backend::abi::SINK_ATTEND_MAX_N
         );
-        let x = pc(&self.sc.x);
-        if s.layer == 0 {
-            // No `attention_input` (the boundary opens the bank); one shared norm.
-            let (xn, ln0, eps) = (
-                dst[0],
-                self.pin.layers[0].input_ln[0],
-                cfg.rms_norm_eps as f32,
-            );
-            // SAFETY: `x` is `hidden` f32 into the `hidden`-f32 `xn`.
-            unsafe { launch_rmsnorm_single(x, ln0, cfg.hidden_size, eps, xn)? };
-            return Ok((n, tau, [xn as *const f32; 3]));
-        }
-        let out = self.block_query(s, n_bank)?;
-        let gated = self.gate_inputs(s, out, msg)?;
-        let shared = !s.full && msg.is_none();
-        Ok((n, tau, self.norm_inputs(s, gated, NormDst { shared, dst })?))
+        Ok((n, tau))
     }
 
-    /// The block-residual query: 3 rows on a full layer, 1 on a sliding one.
-    fn block_query(&mut self, s: LayerStep, n_bank: usize) -> Result<*mut f32> {
+    /// The block-residual query into `out`: 3 rows on a full layer, 1 on a sliding one.
+    pub(super) fn block_query(&mut self, s: LayerStep, n_bank: usize, out: *mut f32) -> Result<()> {
         let nq = match s.full {
             true => 3,
             false => 1,
         };
         let br = self.block_res(n_bank, self.pin.layers[s.layer].attn_query, nq);
-        let out = p(&self.sc.res_out);
-        self.block_res_attend(&br, out)?;
-        Ok(out)
+        self.block_res_attend(&br, out)
     }
 
     /// Apply the layer's MessageGates to the query rows in `(q, k, v)` order (T13); without
@@ -319,30 +335,27 @@ impl InklingEngine<'_> {
         gated: &mut [*const f32; 3],
         m: *const f32,
     ) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
         let tmp = [
             p(&self.sc.xn_q_tmp),
             p(&self.sc.xn_k_tmp),
             p(&self.sc.xn_v_tmp),
         ];
-        for which in 0..3 {
-            let io = MsgIo {
-                layer,
-                which,
-                hidden: gated[which],
-                // SAFETY: the message bank holds 4 rows of `hidden` (T13).
-                message: unsafe { m.add(which * hidden) },
-                out: tmp[which],
+        for which in GateWhich::QKV {
+            let w = which.index();
+            let row = GateRow {
+                hidden: gated[w],
+                messages: m,
+                out: tmp[w],
             };
-            self.message_gate(&io)?;
-            gated[which] = tmp[which] as *const f32;
+            self.message_gate_rows(Gate { layer, which }, &[row], self.gate_bufs())?;
+            gated[w] = tmp[w] as *const f32;
         }
         Ok(())
     }
 
     /// The input norms (T11): a sliding layer's ONE shared norm (a single vector when nothing was
     /// gated), a full layer's three distinct q/k/v norms.
-    fn norm_inputs(
+    pub(super) fn norm_inputs(
         &mut self,
         s: LayerStep,
         gated: [*const f32; 3],
@@ -367,170 +380,6 @@ impl InklingEngine<'_> {
             unsafe { launch_rmsnorm_single(gated[which], norms[which], hidden, eps, dsts[which])? };
         }
         Ok(dsts.map(|d| d.cast_const()))
-    }
-}
-
-/// The MLP half: block-residual query, optional message gate, pre-MLP norm, the routed MoE, the
-/// post-MLP convolution, and the residual add.
-///
-/// **Two `Ffn` spans with the MoE's own stamps between them**, so every millisecond of the half
-/// lands in exactly one bucket: the MoE reports its launches as `Ffn` and, on the miss path, the
-/// residual miss-stream wait as `FetchWait` (see `moe_mxfp8`). The dispatch call itself is the
-/// only unstamped gap, and it is a call.
-impl InklingEngine<'_> {
-    fn mlp_phase(&mut self, s: LayerStep, front: LayerIn) -> Result<()> {
-        let t = std::time::Instant::now();
-        let scale = self.mlp_front(s, front, p(&self.sc.xn))?;
-        self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        self.moe(s.layer, scale)?;
-        let t = std::time::Instant::now();
-        let r = self.mlp_back(s, pc(&self.sc.moe_acc));
-        self.lap_ffn(t, r)
-    }
-
-    /// Before the MoE: the block-residual query, the message gate, the pre-MLP norm into `xn`, and
-    /// the router reading it. Returns the router's combine scale.
-    pub(super) fn mlp_front(
-        &mut self,
-        s: LayerStep,
-        LayerIn { n_bank, msg }: LayerIn,
-        xn: *mut f32,
-    ) -> Result<f32> {
-        let cfg = self.cfg;
-        let (hidden, eps) = (cfg.hidden_size, cfg.rms_norm_eps as f32);
-        let lp = &self.pin.layers[s.layer];
-        let (mlp_query, post_ln) = (lp.mlp_query, lp.post_attn_ln);
-        let br = self.block_res(n_bank, mlp_query, 1);
-        let out = p(&self.sc.res_out);
-        self.block_res_attend(&br, out)?;
-        let mlp_in = match msg {
-            Some(m) => {
-                let io = MsgIo {
-                    layer: s.layer,
-                    which: 3, // T13: the fourth message is the MLP's
-                    hidden: out,
-                    // SAFETY: the message bank holds 4 rows of `hidden`; this is the MLP's (T13).
-                    message: unsafe { m.add(3 * hidden) },
-                    out: p(&self.sc.xn_q_tmp),
-                };
-                self.message_gate(&io)?;
-                pc(&self.sc.xn_q_tmp)
-            }
-            None => out as *const f32,
-        };
-        // SAFETY: `mlp_in` is `hidden` f32 into the `hidden`-f32 `xn`.
-        unsafe { launch_rmsnorm_single(mlp_in, post_ln, hidden, eps, xn)? };
-        self.route(s.layer, xn)
-    }
-
-    /// After the MoE: the post-MLP convolution `moe → branch` (distinct), then the residual add.
-    pub(super) fn mlp_back(&mut self, s: LayerStep, moe: *const f32) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
-        let (conv, state) = (
-            self.pin.layers[s.layer].post_mlp_conv,
-            p(&self.sc.sconv[s.cache_layer][3]),
-        );
-        let br = p(&self.sc.branch);
-        self.post_sconv(conv, state, (moe, br))?;
-        // SAFETY: `x` and `branch` are distinct `hidden`-f32 buffers.
-        unsafe { launch_vadd(p(&self.sc.x), br, hidden) }
-    }
-
-    /// The router: a bf16 gate GEMV on the normed input, one blocking D2H, then host top-k.
-    /// Returns the combine scale `route_scale / (Σ scores + 1e-20)` (T5's epsilon); the bias
-    /// shifts SELECTION only.
-    fn route(&mut self, layer: usize, xn: *const f32) -> Result<f32> {
-        let hidden = self.cfg.hidden_size;
-        let router = self.pin.layers[layer].router;
-        // SAFETY: `xn` is `hidden` f32, `router_logits` is `n_routed_experts` writable.
-        unsafe { proj(xn, &router, p(&self.sc.router_logits), hidden)? };
-        // The layer's one blocking readback; it also drains the null stream, so the attention half
-        // has retired before the host picks experts.
-        self.sc.router_logits.copy_out_into(&mut self.router_host)?;
-        let policy = RoutePolicy {
-            top_k: self.cfg.num_experts_per_tok,
-            scoring: rivoli_core::num::Scoring::Sigmoid, // the config's `scoring_func` default, pinned (INV-1)
-        };
-        route_into(
-            &self.router_host,
-            &self.pin.router_bias_host[layer],
-            policy,
-            RouteScratch {
-                scores: &mut self.route_scores,
-                choice: &mut self.route_choice,
-                sel: &mut self.route_sel,
-            },
-        );
-        let sum: f32 = self
-            .route_sel
-            .iter()
-            .map(|&e| self.route_scores[e])
-            .sum::<f32>();
-        Ok(self.cfg.route_scale as f32 / (sum + 1e-20))
-    }
-
-    /// The routed MoE — the ONE branch the two members take differently.
-    ///
-    /// Mini's whole-layer slabs are sliced on the host ([`Self::moe_bf16`]); Small's `.mxfp8`
-    /// experts come from the pool's slots, their fills overlapped on two streams when the layer
-    /// misses at least one expert and on the null stream alone when it misses none
-    /// ([`Self::moe_mxfp8`]). Everything before and after this call — the router, the norms, the
-    /// post-MLP convolution, the residual — is the same code for both.
-    fn moe(&mut self, layer: usize, scale: f32) -> Result<()> {
-        if self.pin.is_mxfp8() {
-            return self.moe_mxfp8(layer, scale);
-        }
-        self.moe_bf16(layer, scale)
-    }
-
-    /// Mini's MoE: per expert `situ_glu(gate_up · x)`, then `down`, accumulated in fp32 with
-    /// `scores[e] · scale`. The softcaps are K3's SiTU-GLU at b1=4, b2=25 — the sigmoid sees the
-    /// RAW gate (T6).
-    fn moe_bf16(&mut self, layer: usize, scale: f32) -> Result<()> {
-        let t = std::time::Instant::now();
-        let (hidden, inter) = (self.cfg.hidden_size, self.cfg.intermediate_size);
-        let (b1, b2) = (
-            self.cfg.mlp_gate_softcap as f32,
-            self.cfg.mlp_up_softcap as f32,
-        );
-        let acc = p(&self.sc.moe_acc);
-        // SAFETY: `moe_acc` is `hidden` f32, zeroed by an async memset on the null stream.
-        unsafe { fill_u32(acc as *mut u8, 0, hidden * 4)? };
-        let xn = pc(&self.sc.xn);
-        // **The accumulation ORDER deliberately follows `route_sel` (descending router score),
-        // while the reference torch path folds in ASCENDING expert id.** fp32 addition is not
-        // associative, so the two sums differ in the last bits — and this is why the MoE is
-        // scored against a relative floor rather than bit-identity. The same applies to the
-        // weighting: `score[e] · (route_scale / (Σ + 1e-20))` is applied per expert here, where
-        // torch normalises the scores first; the interval the tolerance carries is calibrated on
-        // that difference (`docs/measurement/how-to-measure.md`).
-        for i in 0..self.route_sel.len() {
-            let e = self.route_sel[i];
-            let w = self.route_scores[e] * scale;
-            let (gate_up, down) = self.pin.expert_weights(layer, e)?;
-            // SAFETY: `moe_gu` is `2·inter`, `moe_h` `inter`, `moe_out`/`moe_acc` `hidden` f32;
-            // `proj` checks each weight's input width against the activation.
-            unsafe {
-                proj(xn, &gate_up, p(&self.sc.moe_gu), hidden)?;
-                let gu = p(&self.sc.moe_gu);
-                launch_situ_glu_f32(
-                    gu,
-                    gu.add(inter),
-                    inter,
-                    b1,
-                    b2,
-                    p(&self.sc.moe_h),
-                    NULL_STREAM,
-                )?;
-                proj(pc(&self.sc.moe_h), &down, p(&self.sc.moe_out), inter)?;
-                launch_vaxpy(acc, pc(&self.sc.moe_out), w, hidden, NULL_STREAM)
-            }?;
-        }
-        // Launch time, not execution: nothing on this arm joins before the next router
-        // readback, so the span is the enqueue cost — the same semantics GLM's resident half
-        // carries, and the reason Mini's `fetch-wait` stays 0 (its experts are pinned weights,
-        // not pooled fills).
-        self.lap_ffn(t, Ok(()))
     }
 }
 

@@ -10,8 +10,14 @@
 pub mod geometry;
 pub mod names;
 
+/// The attention sub-block over `nrow` rows — serial decode at one, the k-row verify at `k`.
+#[cfg(feature = "rocm")]
+pub mod attention;
 #[cfg(feature = "rocm")]
 pub mod decode;
+/// The MLP half, split out of `decode` by the 800-line soft cap.
+#[cfg(feature = "rocm")]
+pub mod decode_mlp;
 #[cfg(feature = "rocm")]
 pub mod engine;
 #[cfg(feature = "rocm")]
@@ -30,6 +36,8 @@ pub mod pin;
 /// against serial greedy (`verify_probe`) — both behind the feature AND the flag.
 #[cfg(all(feature = "rocm", feature = "verify-probe"))]
 pub mod verify;
+#[cfg(all(feature = "rocm", feature = "verify-probe"))]
+pub mod verify_layer;
 #[cfg(all(feature = "rocm", feature = "verify-probe"))]
 pub mod verify_probe;
 /// The probe's host half — the bit fold, the row bounds, the examined-count verdict. Ungated, so

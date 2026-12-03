@@ -1,12 +1,12 @@
 ---
 status: live
 scope: inkling
-verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public, only vendor-co-authored vLLM/SGLang ports (pinned), so the drafter stops unless the owner admits one as the golden anchor. D1 measured: the k-row verify from a cached state is bit-exact against serial greedy (windows 23-24), but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps. Replayed on long captures, prompt lookup gains at most 1.08x on copy-heavy text and nothing on prose at that cost (window 25). Per kernel (window 26), each verify row repeats ~8 ms of small kernels plus up to ~8 ms of launch gaps and copies, and the k-row MoE computes unrouted rows. A cheaper-verify design (batch the small projections; a row-sparse MoE) derives 1.30/1.81 at k = 2/4 and ~1.2x lookup on copy-heavy text; fusing the per-row chain for serial instead is the owner's scope call.
+verdict: OPEN (2026-12-03). Speculative decoding for Inkling 2 Mini (motivated by halogen's ~54 tok/s against rivoli's 29.1 serial, reference/halogen-flash-server.md). D0: no first-party DSpark drafter code is public; the owner admitted the vendor-co-authored SGLang port as the golden reference only if it runs on CPU fp32, and it does not (its anchored attention window and mix_rmsnorm exist only as CUDA/HIP kernels), so the drafter stays stopped. D1 measured: the k-row verify from a cached state is bit-exact against serial greedy (windows 23-24), but a 2/3/4-row step costs 1.52/2.06/2.68 serial steps. Replayed on long captures, prompt lookup gains at most 1.08x on copy-heavy text and nothing on prose at that cost (window 25). Per kernel (window 26), each verify row repeats ~8 ms of small kernels plus up to ~8 ms of launch gaps and copies, and the k-row MoE computes unrouted rows. A cheaper-verify design (batch the small projections; a row-sparse MoE) derives 1.30/1.81 at k = 2/4 and ~1.2x lookup on copy-heavy text; fusing the per-row chain for serial instead is the owner's scope call.
 ---
 
 # Speculative decoding for Inkling 2
 
-**Status (2026-12-03): D0 stopped pending the owner's ruling; D1 measured (windows 23–24); prompt-lookup acceptance and the per-row cost measured (windows 25–26); a cheaper-verify design awaits the owner's scope call.** A hypothesis to
+**Status (2026-12-03): D0 stopped (SGLang not runnable on CPU fp32 under the owner's ruling); D1 measured (windows 23–24); prompt-lookup acceptance and the per-row cost measured (windows 25–26); a cheaper-verify design awaits the owner's scope call.** A hypothesis to
 test, not a spec to satisfy. Every stage below
 names what would make it fail; a stage that ends in a measured "this does not pay" or "this
 cannot be built here" is a result, recorded in place, and the plan stops or reshapes there.
@@ -60,7 +60,7 @@ kernel. **Fails if:** no first-party implementation can be found. Then the draft
 recorded as such, and the plan continues with prompt lookup alone (D3), which needs no drafter.
 
 **Result (2026-12-01): NO FIRST-PARTY IMPLEMENTATION IS PUBLIC. D0 stops on its own fail
-condition unless the owner rules that a vendor-co-authored port may anchor goldens.** Every file
+condition unless the owner rules that a vendor-co-authored port may anchor goldens.** (The owner ruled 2026-12-01: SGLang only if runnable on CPU fp32; applied 2026-12-03, it is not — see "Owner's ruling applied" below.) Every file
 below was downloaded, never executed, into `/var/cache/rivoli/scratch/inkling-drafting/d0/`; each
 sha256 is of that copy.
 
@@ -141,6 +141,37 @@ point a port would reuse:
 
 `gqa_block_attend`'s per-row window is not DSpark's block-anchored one. Reusing it would need a new
 mask rule and its own gate.
+
+**Owner's ruling applied (2026-12-03): the SGLang port cannot anchor the drafter's goldens, so the
+drafter stays stopped.** The ruling (2026-12-01) admitted SGLang 38fe63b1 (`inkling2_mtp.py`
+`8466e549…`, `dspark.py` `bdf8339a…`; tree tarball sha256 `4b318f5e…`) only if its drafter runs on
+CPU fp32, with Triton/CUDA ops replaced only by SGLang's own documented reference ops. The module
+imports on CPU (a venv with SGLang's own `pyproject_cpu.toml` pins: torch 2.14.0+cpu, triton 3.8.0,
+transformers 5.19.0). But two operations have no admissible CPU form:
+- **The local layers' block-anchored bidirectional window** (`inkling2_mtp.py:164` sets
+  `window_anchor_at_start`) exists only in the FA4 backend (`flashattention_backend.py:1940-2030`,
+  CUDA-only) and the HIP Triton backend (`triton_backend_hip.py:410-470`). On CPU,
+  `_get_dflash_attention_type` (`dflash.py:326-333`) maps the drafter's `is_causal = False` to
+  `ENCODER_ONLY`, and `torch_native_backend.py:314-340` then runs non-causal with
+  `sliding_window_size=None`, never reading the anchor flag. So the local layers would silently
+  become global. The anchored window's only numeric test (`test_inkling2_attention_kernels.py`)
+  checks FA4 against FA4 on CUDA; `test_flashattention_return_lse.py:203` only asserts that an FA4
+  decode refuses it.
+- **`mix_rmsnorm`** (`kernels/ops/speculative/inkling2_mtp.py:62-82`, called at
+  `inkling2_mtp.py:251`), the per-layer context mix plus norm and the Markov `f_rnn`, is Triton-only
+  with no torch reference. It was Triton-only at the landing commit 6515ac29 too.
+
+`rnn_gates` points at plain-torch ops that are not in the tree. Only `rnn_inputs` (docstring at `kernels/ops/speculative/inkling2_mtp.py:164`)
+and `MarkovSampleStep` (its own torch path) have admissible references. On CPU tensors all three
+Inkling Triton ops fail with `0 active drivers` (reported by the feasibility probe
+`oracle/probe/op_probe.py`; its output was not captured to a file). Replacing the window or `mix_rmsnorm` would mean
+transliterating the reference, which the ruling forbids. Probes, venv freeze and fetched files are
+in `/var/cache/rivoli/scratch/inkling-drafting/oracle/`. The one comparison made along the way
+agrees with vLLM: the local window is `sliding_window_size` keys before the block plus the block
+(`dflash_utils.py:358-359` with `flashattention_backend.py:1995-2010`, against vLLM
+`dspark.py:173`). **An option for the owner, not taken here:** SGLang's HIP Triton backend
+implements the anchored window, and its Triton ops target ROCm. So the reference may be runnable on
+this box's GPU (gfx1151), at the cost of the ruling's CPU-fp32 condition.
 
 ### D1 — can Mini verify k tokens in one pass? (tests the refusal's claim 2)
 
@@ -529,6 +560,11 @@ measured with the probe under `ktime`):**
   message gates, and the rel/sink/tap projections. Then the rel logits through `gemm_bf16` at
   m = 24k, after a per-element identity check. This targets 496 launches per row, and part of
   the bank copies and readbacks.
+  BUILT 2026-12-03, in the commit that adds this note: all of the above,
+  rel logits included, argued per-element identical from `gemm_bf16`'s source
+  (`crates/engine/src/inkling/attention.rs` header). Batching saves 448 small GEMVs, 48 rel-logit
+  GEMMs and 48 blocking router readbacks per extra row per forward. Per-row identity and the
+  resulting ratios are not yet measured on device.
 - **A, row-sparse MoE union, if D3 settles on k > 2.** Launch each union expert only for the rows
   that routed to it, bucketed by row count, with per-row `x` and `h` addressing. That is a new
   kernel ABI, owed row suites, plants and bit-identity rows. Each row's dot keeps its order, so

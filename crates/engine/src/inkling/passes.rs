@@ -10,7 +10,7 @@
 use super::decode::LayerStep;
 use super::decode::LoopCtx;
 use super::engine::InklingEngine;
-use super::forward::{BlockRes, MsgIo, copy_dev, p, pc, proj};
+use super::forward::{BlockRes, Shape, copy_dev, p, pc, proj_rows};
 use super::geometry::{ScratchSizes, Slot, Visit, is_block_end};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
@@ -63,38 +63,114 @@ impl InklingEngine<'_> {
         }
     }
 
-    /// One MessageGate (MOD:172–190): `(1−tanh(forget))·hidden + tanh(gain)·message`, fed by
-    /// `cat[norm(hidden), norm(message)]` through the rank-width down projection.
-    pub(super) fn message_gate(&mut self, io: &MsgIo) -> Result<()> {
-        let hidden = self.cfg.hidden_size;
-        let eps = self.cfg.rms_norm_eps as f32;
-        let gates = self.pin.layers[io.layer]
-            .message_gates
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("layer {} carries no MessageGates", io.layer))?;
-        let g = &gates[io.which];
-        let (cat, low) = (p(&self.sc.gate_cat), p(&self.sc.gate_low));
-        let rank = g.forget.i_dim;
-        // SAFETY: `gate_cat` is `2·hidden`, `gate_low` `rank`, `gate_f`/`gate_g` `hidden` f32,
-        // and the gate's weights are live bf16 in the pin.
-        unsafe {
-            copy_dev(cat, io.hidden, hidden)?;
-            copy_dev(cat.add(hidden), io.message, hidden)?;
-            launch_rmsnorm_weightless_batch(cat, 2, hidden, eps, 1.0, NULL_STREAM)?;
-            proj(cat, &g.down, low, 2 * hidden)?;
-            proj(low, &g.forget, p(&self.sc.gate_f), rank)?;
-            proj(low, &g.gain, p(&self.sc.gate_g), rank)?;
-            launch_message_gate(
-                pc(&self.sc.gate_f),
-                pc(&self.sc.gate_g),
-                io.hidden,
-                io.message,
-                hidden,
-                io.out,
-                NULL_STREAM,
-            )
+    /// The serial step's MessageGate scratch — one row of each.
+    pub(super) fn gate_bufs(&self) -> GateBufs {
+        GateBufs {
+            cat: p(&self.sc.gate_cat),
+            low: p(&self.sc.gate_low),
+            f: p(&self.sc.gate_f),
+            g: p(&self.sc.gate_g),
         }
     }
+
+    /// One MessageGate (MOD:172–190) over `rows.len()` rows: per row
+    /// `(1−tanh(forget))·hidden + tanh(gain)·message`, fed by `cat[norm(hidden), norm(message)]`
+    /// through the rank-width down projection. The three projections read their weights ONCE for
+    /// all rows (`gemv_bf16` at `nrow`, each row bit-identical to its one-row launch when every
+    /// row keeps the 16-byte alignment — checked here); the norm and the gate run per row.
+    pub(super) fn message_gate_rows(
+        &mut self,
+        gate: Gate,
+        rows: &[GateRow],
+        b: GateBufs,
+    ) -> Result<()> {
+        let Gate { layer, which } = gate;
+        let hidden = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps as f32;
+        let gates = self.pin.layers[layer]
+            .message_gates
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("layer {layer} carries no MessageGates"))?;
+        let g = &gates[which.index()];
+        let msg_off = which.index() * hidden;
+        let (rank, nrow) = (g.forget.i_dim, rows.len());
+        ensure!(
+            g.down.o_dim == rank
+                && (nrow == 1 || (rank.is_multiple_of(4) && hidden.is_multiple_of(4))),
+            "MessageGate rows: down {} → rank {rank}, hidden {hidden} at {nrow} rows",
+            g.down.o_dim
+        );
+        let sh = |i_dim| Shape { i_dim, nrow };
+        // SAFETY: `cat` is `nrow·2·hidden`, `low` `nrow·rank`, `f`/`g` `nrow·hidden` f32, each
+        // row's vectors are `hidden` f32, and the gate's weights are live bf16 in the pin.
+        unsafe {
+            for (r, row) in rows.iter().enumerate() {
+                let cat = b.cat.add(r * 2 * hidden);
+                copy_dev(cat, row.hidden, hidden)?;
+                copy_dev(cat.add(hidden), row.messages.add(msg_off), hidden)?;
+                launch_rmsnorm_weightless_batch(cat, 2, hidden, eps, 1.0, NULL_STREAM)?;
+            }
+            proj_rows(b.cat, &g.down, b.low, sh(2 * hidden))?;
+            proj_rows(b.low, &g.forget, b.f, sh(rank))?;
+            proj_rows(b.low, &g.gain, b.g, sh(rank))?;
+            for (r, row) in rows.iter().enumerate() {
+                let (f, gg) = (b.f.add(r * hidden), b.g.add(r * hidden));
+                let m = row.messages.add(msg_off);
+                launch_message_gate(f, gg, row.hidden, m, hidden, row.out, NULL_STREAM)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which of a looped layer's four MessageGates, in T13's order: the bank's message rows are
+/// `(q, k, v, mlp)`, and the gate reads row [`Self::index`].
+#[derive(Clone, Copy)]
+pub(super) enum GateWhich {
+    Q,
+    K,
+    V,
+    Mlp,
+}
+
+impl GateWhich {
+    /// The attention's three, in order.
+    pub const QKV: [Self; 3] = [Self::Q, Self::K, Self::V];
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Q => 0,
+            Self::K => 1,
+            Self::V => 2,
+            Self::Mlp => 3,
+        }
+    }
+}
+
+/// One MessageGate: the stored layer and which of its four.
+#[derive(Clone, Copy)]
+pub(super) struct Gate {
+    pub layer: usize,
+    pub which: GateWhich,
+}
+
+/// One MessageGate row's vectors: the hidden it gates, its row's four-message bank (T13 — the gate
+/// reads its own message row), where its output lands.
+#[derive(Clone, Copy)]
+pub(super) struct GateRow {
+    pub hidden: *const f32,
+    pub messages: *const f32,
+    pub out: *mut f32,
+}
+
+/// The MessageGate scratch rows: `cat` `[n][2·hidden]`, `low` `[n][rank]`, and the forget/gain
+/// logits `f`/`g` `[n][hidden]`.
+#[derive(Clone, Copy)]
+pub(super) struct GateBufs {
+    pub cat: *mut f32,
+    pub low: *mut f32,
+    pub f: *mut f32,
+    pub g: *mut f32,
 }
 
 /// A position's schedule, one visit at a time.

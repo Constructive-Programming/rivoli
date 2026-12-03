@@ -13,7 +13,7 @@
 //! `ScratchSizes` counts — one author, so a buffer added here cannot be a floor the partition
 //! never saw.
 
-use super::geometry::{ScratchSizes, Visit, visit_schedule};
+use super::geometry::{ScratchSizes, Visit, gate_rank, visit_schedule};
 use super::pin::InklingPin;
 use crate::device::{DeviceBuf, VmmBuf};
 use crate::resident::PinCfg;
@@ -343,6 +343,29 @@ impl MxFp8MoeScratch {
     }
 }
 
+/// Every placed MessageGate against the scratch it writes into: `gate_low` holds
+/// `geometry::gate_rank` f32 per row and `gate_f`/`gate_g` `hidden`, so a gate whose rank or
+/// output width disagreed would write past them — refused at open, before any step, serial or
+/// verify.
+fn check_gate_dims(pin: &InklingPin, cfg: &InklingTextConfig) -> Result<()> {
+    let (rank, hidden) = (gate_rank(cfg), cfg.hidden_size);
+    for (l, lp) in pin.layers.iter().enumerate() {
+        for g in lp.message_gates.iter().flatten() {
+            let dims = [g.down.o_dim, g.forget.i_dim, g.gain.i_dim];
+            ensure!(
+                dims.iter().all(|&d| d == rank)
+                    && g.forget.o_dim == hidden
+                    && g.gain.o_dim == hidden,
+                "layer {l}: MessageGate down/forget/gain rank {dims:?} and outputs {}/{} against the \
+                 configured gate_rank {rank} and hidden {hidden} the scratch is sized for",
+                g.forget.o_dim,
+                g.gain.o_dim
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The Inkling 2 text engine: the placed weights, the activation scratch, and the loop's host-side
 /// routing workspace.
 pub struct InklingEngine<'a> {
@@ -450,6 +473,7 @@ impl<'a> InklingEngine<'a> {
 
     /// Build the engine over an already-placed `pin`.
     pub fn new(pin: InklingPin, cfg: &'a InklingTextConfig, n_ctx: usize) -> Result<Self> {
+        check_gate_dims(&pin, cfg)?;
         let n_experts = cfg.n_routed_experts;
         // The pool's streams and descriptor table exist only where the pool does — for `.mxfp8`
         // and `.f4` both, since they share it. `is_mxfp8` is read off the pin the caller just

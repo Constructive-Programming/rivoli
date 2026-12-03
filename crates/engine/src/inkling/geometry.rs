@@ -129,6 +129,16 @@ pub fn qk_scale(head_dim: usize) -> f32 {
     1.0 / (head_dim as f32).sqrt()
 }
 
+/// The MessageGate rank the scratch is sized for: the loop's `gate_rank`, at least one element
+/// (a member without a loop still allocates the scratch). The engine refuses a pin whose placed
+/// gates disagree with it (`InklingEngine::new`), since every gate writes `[rank]` rows into it.
+pub fn gate_rank(text: &InklingTextConfig) -> usize {
+    text.loop_config
+        .as_ref()
+        .map_or(1, |lc| lc.gate_rank)
+        .max(1)
+}
+
 /// The cache-layer offset for an extra loop pass (T16; LOOP:542). Pass 0 (the main forward) uses
 /// offset 0; extra pass `loop_idx` (1-based, `1..num_passes`) appends its own cache copies after
 /// the model's layers: `num_layers + (loop_idx−1)·(core_end−core_start) − core_start`. Mini:
@@ -202,8 +212,11 @@ pub struct ScratchSizes {
     pub qd: usize,
     /// One KV projection (`kv_heads·head_dim`).
     pub kv_vec: usize,
-    /// One dynamic short-convolution's per-KV-head taps (`kv_heads·k`). NOT `kv_vec`: the tap
-    /// vectors are `k` wide, so charging the projection's width over-reserved the buffer 32×.
+    /// One side's dynamic short-convolution taps (`kv_heads·k`). NOT `kv_vec`: the tap vectors
+    /// are `k` wide, so charging the projection's width over-reserved the buffer 32×.
+    pub dyn_taps: usize,
+    /// Both sides' taps, k then v (`2·dyn_taps`): both are projected before either conv runs
+    /// (`attention::attn_project`).
     pub dyn_w: usize,
     /// Cache layers, each with its own KV pair and its own four sconv states (T16).
     pub n_cache: usize,
@@ -239,11 +252,7 @@ impl ScratchSizes {
             .loop_config
             .as_ref()
             .map(|lc| (lc.core_start, lc.core_end, lc.num_passes));
-        let gate_rank = text
-            .loop_config
-            .as_ref()
-            .map_or(1, |lc| lc.gate_rank)
-            .max(1);
+        let gate_rank = gate_rank(text);
         // ONE computation, and `div_ceil`: floor division loses a partial block
         // (`num_hidden_layers % block != 0`), which leaves the LAST boundary — plus the partial
         // row — past a bank sized on the quotient, so `block_res_attend` writes out of bounds.
@@ -254,7 +263,8 @@ impl ScratchSizes {
             bank: bank_slots * residual_bytes(hidden),
             qd: heads * hd * F32,
             kv_vec: kv_heads * hd * F32,
-            dyn_w: kv_heads * text.sconv_kernel_size * F32,
+            dyn_taps: kv_heads * text.sconv_kernel_size * F32,
+            dyn_w: 2 * kv_heads * text.sconv_kernel_size * F32,
             n_cache: cache_layer_count(text.num_hidden_layers, core),
             kv_tensor: kv_tensor_bytes(kv_heads, hd, n_ctx),
             sconv_kv: sconv_state_bytes(kv_heads * hd, text.sconv_kernel_size),
