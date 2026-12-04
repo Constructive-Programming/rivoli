@@ -24,15 +24,33 @@ fn hip_runtime_dir() -> Option<&'static str> {
 mod device;
 
 fn main() {
+    // Declared unconditionally (the deviceless arm included) so `warnings = deny` never
+    // meets the cfg undeclared, and before the `rustc-cfg` that may set it.
+    println!("cargo::rustc-check-cfg=cfg(has_secondary_kernels)");
     if std::env::var("CARGO_FEATURE_ROCM").is_err() {
         return; // CPU-only build: no HIP toolchain required.
     }
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR set by cargo");
+    let out_dir = Path::new(&out_dir);
     // `src/module.rs` embeds it with `include_bytes!(env!("RIVOLI_KERNELS_HSACO"))`.
     println!(
         "cargo:rustc-env=RIVOLI_KERNELS_HSACO={}",
-        device::rivoli_kernels(Path::new(&out_dir)).display()
+        device::rivoli_kernels(out_dir).display()
     );
+    println!(
+        "cargo:rustc-env=RIVOLI_PRIMARY_ARCH={}",
+        device::offload_arch()
+    );
+    // The optional second object: a machine with two incompatible GPUs gets one code object
+    // per arch, each loaded on the devices whose `gcnArchName` it matches.
+    if let Some((arch, elf)) = device::rivoli_secondary_kernels(out_dir) {
+        println!("cargo:rustc-env=RIVOLI_SECONDARY_ARCH={arch}");
+        println!(
+            "cargo:rustc-env=RIVOLI_SECONDARY_KERNELS_HSACO={}",
+            elf.display()
+        );
+        println!("cargo:rustc-cfg=has_secondary_kernels");
+    }
     if let Some(dir) = hip_runtime_dir() {
         println!("cargo:rustc-link-search=native={dir}");
     }

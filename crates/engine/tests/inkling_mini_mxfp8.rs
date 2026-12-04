@@ -51,6 +51,9 @@ use rivoli_engine::seam::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 const ONE_GIB: OpenSpec = OpenSpec {
     max_mem_gib: Some(1),
     max_ctx: N_CTX,
+    // The seam gate is about which PIN the manifest chooses, not about a second device: this
+    // fixture runs on one card and a spec without the field could not be written.
+    secondary_gpu: true,
 };
 
 /// One greedy run through the SEAM — the same request the direct arms make, so the only variable

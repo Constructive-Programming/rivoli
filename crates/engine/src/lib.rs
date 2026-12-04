@@ -47,6 +47,11 @@ pub mod routed;
 // argument. The per-arm `score()` loops stay behind the feature — they name a device.
 pub mod score;
 pub mod seam;
+/// Option 2's execution half: the logit head (and later a layer suffix) on a second, discrete
+/// GPU. Gated because every item names a `DeviceId`/`DeviceBuf`, which do not exist without the
+/// backend; the plan itself is ungated in `rivoli_core::secondary`.
+#[cfg(feature = "rocm")]
+pub mod secondary;
 pub mod telemetry;
 // Ungated at the module and gated inside it, unlike `glm`: this arm's layer classes, rotary
 // tables and row selection are arithmetic over a config that touches no device, and they are

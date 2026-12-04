@@ -1,12 +1,19 @@
-//! The Rust kernels' code object, loaded once, and the one launch path every Rust launcher
-//! takes.
+//! The Rust kernels' code objects, loaded once per active device, and the one launch path
+//! every Rust launcher takes.
 //!
-//! `build.rs` builds `crates/kernels` with the pinned nightly and hands the code object over
-//! as `RIVOLI_KERNELS_HSACO`; it is embedded here and loaded with `hipModuleLoadData` the
-//! first time any Rust kernel launches. A [`Kernel`] is a name plus its lazily resolved
-//! `hipFunction_t`; [`Kernel::launch`] is `hipModuleLaunchKernel` with the kernel's one
-//! `rivoli_abi::kernarg` block — the struct the kernel itself takes, so no host-side list
-//! restates a kernel's parameters.
+//! `build.rs` builds `crates/kernels` with the pinned nightly once per architecture and hands
+//! the images over as `RIVOLI_KERNELS_HSACO` (the primary arch, `RIVOLI_PRIMARY_ARCH`) and —
+//! when the secondary arch's device libraries exist — `RIVOLI_SECONDARY_KERNELS_HSACO`
+//! (`RIVOLI_SECONDARY_ARCH`). They are embedded here and loaded with `hipModuleLoadData` the
+//! first time any Rust kernel launches ON THAT DEVICE: a module belongs to the device that
+//! loaded it, so a second GPU gets its own `hipModule_t` and its own `hipFunction_t` per
+//! kernel, and a device whose arch this build embedded nothing for is refused with
+//! `hipErrorNoBinaryForGpu` rather than launched on a wrong image.
+//!
+//! A [`Kernel`] is a name plus its lazily resolved `hipFunction_t` per device;
+//! [`Kernel::launch`] is `hipModuleLaunchKernel` with the kernel's one `rivoli_abi::kernarg`
+//! block — the struct the kernel itself takes, so no host-side list restates a kernel's
+//! parameters.
 //!
 //! Return convention: `0`, or `-(hipError_t)` — the C launchers' convention, so a Rust
 //! `rivoli_*` launcher drops into `launchers!` exactly where the extern one stood.
@@ -14,17 +21,64 @@
 #![cfg(feature = "rocm")]
 
 use crate::hiprt::{
-    HipError, hipModuleGetFunction, hipModuleLaunchKernel, hipModuleLoad, hipModuleLoadData,
+    HIP_ERROR_INVALID_DEVICE, HIP_ERROR_NO_BINARY_FOR_GPU, HipError, hipModuleGetFunction,
+    hipModuleLaunchKernel, hipModuleLoad, hipModuleLoadData, rivoli_device_arch, rivoli_get_device,
 };
 use std::ffi::{CStr, c_void};
 use std::marker::PhantomData;
 use std::sync::OnceLock;
+
+/// How many HIP devices one process can drive. A bound rather than the device count: the
+/// caches below are arrays, and `hipGetDeviceCount` is a runtime answer. Four covers this
+/// box's Phase 1 pair — the Strix Halo APU plus one discrete secondary — with room to spare.
+pub const MAX_DEVICES: usize = 4;
+
+/// The cache slot for device `dev`, or `hipErrorInvalidDevice` when it is negative or past
+/// [`MAX_DEVICES`]. The one place the bound is applied, so the module cache and the function
+/// cache cannot disagree about which devices are addressable.
+fn device_slot(dev: i32) -> Result<usize, HipError> {
+    match usize::try_from(dev) {
+        Ok(i) if i < MAX_DEVICES => Ok(i),
+        _ => Err(HIP_ERROR_INVALID_DEVICE),
+    }
+}
+
+/// The architecture the primary code object was built for. `build.rs` sets it from the arch it
+/// actually passed to the device build, so the lookup key and the image cannot drift.
+const PRIMARY_ARCH: &str = env!("RIVOLI_PRIMARY_ARCH");
 
 /// The code object, 8-aligned: `hipModuleLoadData` reads it as an ELF image in place.
 #[repr(C, align(8))]
 struct Image<const N: usize>([u8; N]);
 static CODE: &Image<{ include_bytes!(env!("RIVOLI_KERNELS_HSACO")).len() }> =
     &Image(*include_bytes!(env!("RIVOLI_KERNELS_HSACO")));
+
+/// The secondary arch's code object, embedded only when `build.rs` found that arch's device
+/// libraries (`has_secondary_kernels`). A GPU of any other arch is enumerated and refused.
+#[cfg(has_secondary_kernels)]
+const SECONDARY_ARCH: &str = env!("RIVOLI_SECONDARY_ARCH");
+#[cfg(has_secondary_kernels)]
+static SECONDARY_CODE: &Image<{ include_bytes!(env!("RIVOLI_SECONDARY_KERNELS_HSACO")).len() }> =
+    &Image(*include_bytes!(env!("RIVOLI_SECONDARY_KERNELS_HSACO")));
+
+/// The embedded image for `arch`, if this build has one — the ONE place the arch → code object
+/// mapping lives, so [`has_embedded_arch`] and the load path cannot disagree.
+fn code_for_arch(arch: &str) -> Option<&'static [u8]> {
+    if arch == PRIMARY_ARCH {
+        return Some(&CODE.0[..]);
+    }
+    #[cfg(has_secondary_kernels)]
+    if arch == SECONDARY_ARCH {
+        return Some(&SECONDARY_CODE.0[..]);
+    }
+    None
+}
+
+/// Whether this build can drive a device of `arch` — the question the engine asks BEFORE it
+/// places work on a secondary GPU. `false` here is a refusal, never a fallback.
+pub fn has_embedded_arch(arch: &str) -> bool {
+    code_for_arch(arch).is_some()
+}
 
 /// A `hipModule_t`/`hipFunction_t` — opaque runtime handles, immutable once created and
 /// usable from any host thread (HIP's contract), which is the whole case for `Send + Sync`.
@@ -35,14 +89,27 @@ unsafe impl Send for Handle {}
 // SAFETY: as above; nothing mutates through the handle on the host.
 unsafe impl Sync for Handle {}
 
-/// Load the module once per process. A failure is remembered, not retried: every later
-/// launch reports the same `hipError_t`, which is the honest answer.
-fn module() -> Result<Handle, HipError> {
-    static MODULE: OnceLock<Result<Handle, HipError>> = OnceLock::new();
-    *MODULE.get_or_init(|| {
+/// Load the module for device `dev`, once. A failure is remembered, not retried: every later
+/// launch on that device reports the same `hipError_t`, which is the honest answer.
+///
+/// `dev` must be the CALLING thread's current device: `hipModuleLoadData` binds the module to
+/// the current device, and that binding is what makes one cache slot per device correct. The
+/// only caller ([`Kernel::func`]) reads the current device and passes it straight through, so
+/// no `hipSetDevice` is spent here.
+fn module(dev: i32) -> Result<Handle, HipError> {
+    static MODULES: [OnceLock<Result<Handle, HipError>>; MAX_DEVICES] =
+        [const { OnceLock::new() }; MAX_DEVICES];
+    let index = device_slot(dev)?;
+    *MODULES[index].get_or_init(|| {
+        let arch = rivoli_device_arch(dev)?;
+        let image = match code_for_arch(&arch) {
+            Some(image) => image,
+            None => return Err(HIP_ERROR_NO_BINARY_FOR_GPU),
+        };
         let mut m = std::ptr::null_mut();
-        // SAFETY: `CODE` is a complete, 'static, aligned code object.
-        let e = unsafe { hipModuleLoadData(&mut m, CODE.0.as_ptr().cast()) };
+        // SAFETY: `image` is a complete, 'static, aligned code object, and `dev` is the
+        // current device (the caller's invariant).
+        let e = unsafe { hipModuleLoadData(&mut m, image.as_ptr().cast()) };
         if e == 0 { Ok(Handle(m)) } else { Err(e) }
     })
 }
@@ -55,7 +122,9 @@ fn module() -> Result<Handle, HipError> {
 /// (`fn(A)`, not `A`, so the handle stays `Sync` although the blocks hold raw pointers.)
 pub(crate) struct Kernel<A> {
     name: &'static CStr,
-    func: OnceLock<Result<Handle, HipError>>,
+    /// One slot per device: a `hipFunction_t` is bound to the module it came from, and that
+    /// module is bound to one device. Device 0 — every single-GPU run — touches slot 0 only.
+    funcs: [OnceLock<Result<Handle, HipError>>; MAX_DEVICES],
     args: PhantomData<fn(A)>,
 }
 
@@ -87,14 +156,21 @@ impl<A: Copy> Kernel<A> {
     pub(crate) const fn new(name: &'static CStr) -> Self {
         Self {
             name,
-            func: OnceLock::new(),
+            funcs: [const { OnceLock::new() }; MAX_DEVICES],
             args: PhantomData,
         }
     }
 
+    /// The kernel's `hipFunction_t` on the CALLING thread's current device, resolved once per
+    /// device. `hipGetDevice` is a thread-local read inside the HIP runtime rather than a
+    /// device query, which is why it is on the launch path instead of cached beside the
+    /// handle: a cached index would be a second copy of HIP's state, stale the moment a
+    /// [`crate::hip::DeviceGuard`] moves the thread.
     fn func(&self) -> Result<Handle, HipError> {
-        *self.func.get_or_init(|| {
-            let m = module()?;
+        let dev = rivoli_get_device()?;
+        let index = device_slot(dev)?;
+        *self.funcs[index].get_or_init(|| {
+            let m = module(dev)?;
             let mut f = std::ptr::null_mut();
             // SAFETY: a live module and a NUL-terminated name.
             let e = unsafe { hipModuleGetFunction(&mut f, m.0, self.name.as_ptr()) };

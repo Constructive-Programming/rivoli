@@ -427,6 +427,9 @@ impl<'a> K3Engine<'a> {
             "no forward has completed on this engine, so the logit buffer is uninitialised \
              allocator memory"
         );
+        if let Some(head) = self.pin.secondary_head.as_ref() {
+            return head.logits();
+        }
         let raw = self.logits.copy_out()?;
         rivoli_core::num::f32s_le(&raw).context("a logit buffer of whole f32s")
     }

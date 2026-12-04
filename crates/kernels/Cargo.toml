@@ -26,6 +26,12 @@ crate-type = ["cdylib"]
 # `tests/bit-identity.sh --build-probes` makes, never shipped.
 probes = []
 
+# GFX10 spells one instruction differently: `global_atomic_xor_b64` is GFX11-only and does
+# not assemble for gfx1010, whose encoding of the same operation is `global_atomic_xor_x2`
+# (`src/fwd.rs::agent_xor`). Set only by the secondary object
+# `crates/backend/build/device.rs` requests; the primary gfx1151 build never sees it.
+gfx10 = []
+
 [dependencies]
 rivoli-abi = { path = "../abi" }
 

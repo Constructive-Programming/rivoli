@@ -21,6 +21,9 @@ impl GlmEngine<'_> {
     fn argmax_rows(&mut self, n: usize) -> Result<[u32; MAXROW]> {
         debug_assert!((1..=MAXROW).contains(&n));
         let t = std::time::Instant::now();
+        if self.pin.secondary_head.is_some() {
+            return self.argmax_secondary(n, t);
+        }
         for r in 0..n {
             // SAFETY: logits is MAXROW·vocab device f32 (written + joined); argmax_dev
             // owns ARGMAX_BYTES, and r < n ≤ MAXROW keeps both slots in bounds.
@@ -55,24 +58,40 @@ impl GlmEngine<'_> {
             if !val.is_finite() {
                 // The tag rode the same D2H, so this costs nothing and turns
                 // "somewhere in 78 layers x every position" into a coordinate.
-                let tag = u32::from_le_bytes(word(MAXROW * 8));
-                let where_ = if tag == 0 {
-                    "no layer residual was non-finite — the fault is AFTER the last \
-                     layer (final rmsnorm, lm_head or argmax itself), not in the \
-                     MoE/attention stack"
-                        .to_string()
-                } else {
-                    format!(
-                        "first non-finite residual at pos={} layer={}",
-                        (tag - 1) / 256,
-                        (tag - 1) % 256
-                    )
-                };
-                bail!("logits are non-finite (NaN/Inf in the GPU forward pass), row {r}: {where_}");
+                bail!(
+                    "{}",
+                    nonfinite_message(r, u32::from_le_bytes(word(MAXROW * 8)))
+                );
             }
             debug_assert!(idx >= 0, "argmax returned negative index {idx}");
             *o = idx as u32;
         }
+        Ok(out)
+    }
+
+    /// The offloaded head's argmax: the reduction ran on the secondary device and its own
+    /// blocking D2H is the join, so there is nothing to launch or copy here. The primary's
+    /// non-finite tag is still the coordinate a NaN gets, because the residual that poisoned
+    /// the head came from the primary.
+    fn argmax_secondary(&mut self, n: usize, t: std::time::Instant) -> Result<[u32; MAXROW]> {
+        ensure!(
+            n == 1,
+            "the secondary head returns one logit row, but argmax asked for {n}"
+        );
+        let Some(head) = self.pin.secondary_head.as_mut() else {
+            bail!("secondary head disappeared between the check and the launch");
+        };
+        let (idx, val) = head.argmax()?;
+        self.prof.lap(crate::telemetry::Phase::Head, t);
+        if !val.is_finite() {
+            self.argmax_dev
+                .copy_out_prefix(&mut self.argmax_host, ARGMAX_BYTES)?;
+            let o = MAXROW * 8;
+            let tag = u32::from_le_bytes(self.argmax_host[o..o + 4].try_into()?);
+            bail!("{}", nonfinite_message(0, tag));
+        }
+        let mut out = [0u32; MAXROW];
+        out[0] = idx;
         Ok(out)
     }
 
@@ -200,10 +219,16 @@ impl GlmEngine<'_> {
             let f0 = self.fetched();
             for (i, &target) in ids.iter().enumerate().skip(1) {
                 let own = self.argmax()?;
-                // Row 0 of the logits buffer — the row `argmax` just reduced.
-                self.logits.copy_out_prefix(&mut raw, vocab * 4)?;
-                let row = rivoli_core::num::f32s_le(&raw).context("ragged logit row")?;
-                tally.push(&row, own, target)?;
+                if let Some(head) = self.pin.secondary_head.as_ref() {
+                    // The offloaded head's buffer is the one `argmax` just reduced.
+                    let row = head.logits()?;
+                    tally.push(&row, own, target)?;
+                } else {
+                    // Row 0 of the logits buffer — the row `argmax` just reduced.
+                    self.logits.copy_out_prefix(&mut raw, vocab * 4)?;
+                    let row = rivoli_core::num::f32s_le(&raw).context("ragged logit row")?;
+                    tally.push(&row, own, target)?;
+                }
                 if i + 1 < ids.len() {
                     self.forward(target, pos).await?;
                     self.flush_trace()?;
@@ -213,4 +238,23 @@ impl GlmEngine<'_> {
             tally.into_scored(self.fetched().since(f0))
         })
     }
+}
+
+/// The non-finite refusal both argmax paths share. The tag rode the primary's flag buffer in
+/// either case, so it names the first non-finite `(pos, layer)` whatever device reduced the
+/// head — and the message cannot drift between the two paths.
+fn nonfinite_message(row: usize, tag: u32) -> String {
+    let where_ = if tag == 0 {
+        "no layer residual was non-finite — the fault is AFTER the last \
+         layer (final rmsnorm, lm_head or argmax itself), not in the \
+         MoE/attention stack"
+            .to_string()
+    } else {
+        format!(
+            "first non-finite residual at pos={} layer={}",
+            (tag - 1) / 256,
+            (tag - 1) % 256
+        )
+    };
+    format!("logits are non-finite (NaN/Inf in the GPU forward pass), row {row}: {where_}")
 }

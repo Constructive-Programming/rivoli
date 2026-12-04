@@ -5,48 +5,47 @@
 //! Ported from `old:src/glimmer_gpu.rs::Glimmer::new` under this tree's split of authorship.
 //! `old:` had the constructor subtract a runtime footprint from the budget and hand the
 //! remainder to a pin that partitioned it — two authors, and the CLI could not reach the
-//! refusal that lived between them. Here [`GlimmerEngine::open`] states the footprint once,
-//! `partition()` decides placement, and this constructor allocates what the floor charged for.
+//! refusal that lived between them. Here [`GlimmerEngine::open_cfg`] states the footprint
+//! once, `partition()` decides placement, and this constructor allocates what the floor
+//! charged for.
+//!
+//! **The KV cache is allocated for the layers THIS device owns**, which is
+//! [`GlimmerPin::primary_layers`] — the whole model on a single-GPU run, and the primary's
+//! prefix when Option 2 moved a contiguous suffix to a second card. The tail allocates its own
+//! caches on its own device; neither side sizes a buffer for a layer the other runs.
 //!
 //! # This model's traps, and which file answers each
 //!
 //! | trap | where |
 //! |---|---|
 //! | `qk_scale_factor` 3.87 on **Q alone**, K gets 1.0 | `geometry::qk_scales`, one call each in `forward.rs` |
-//! | the gate reads the LAYER INPUT, not the attend output | `forward.rs::attention` |
-//! | two eps three orders apart, assigned by POSITION | [`GlimmerEngine::eps_pre`] vs `eps_post` |
-//! | post-norms sit on the BRANCH, before the residual add | `forward.rs::branch_add` |
-//! | `layer_types`, never `l % 4 == 3` | [`GlimmerEngine::attn_window`] |
-//! | NoPE on full layers — `layer_rope_theta` read as a boolean | [`GlimmerEngine::rotated`] |
+//! | the gate reads the LAYER INPUT, not the attend output | `layer.rs::LayerWork::attention` |
+//! | two eps three orders apart, assigned by POSITION | [`LayerWork::of`](super::layer::LayerWork::of) vs `branch_add` |
+//! | post-norms sit on the BRANCH, before the residual add | `layer.rs::LayerWork::branch_add` |
+//! | `layer_types`, never `l % 4 == 3` | [`LayerWork::of`](super::layer::LayerWork::of) |
+//! | NoPE on full layers — `layer_rope_theta` read as a boolean | [`LayerWork::of`](super::layer::LayerWork::of) |
 //! | the window is a RING on sliding layers and linear on full ones | `geometry::window_of` |
 //! | centered norm (`1+w`) per layer, plain (`w`) at the head | two launchers, never a flag |
 
-use super::geometry::{PREFILL_CHUNK, Window, check_footprint_inputs, slots_of, window_of};
+use super::geometry::{PREFILL_CHUNK, check_footprint_inputs, slots_of};
 use super::pin::{GlimmerPin, GlimmerPinCfg, scratch};
+use super::tail::GlimmerTail;
 use crate::device::DeviceBuf;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rivoli_artifact::glimmer_config::GlimmerTextConfig;
 
 /// The Muse Glimmer decode path: weights, activations, KV cache, and the geometry the loop
 /// over them reads.
 pub struct GlimmerEngine<'a> {
     pub(super) pin: GlimmerPin,
+    /// The offloaded suffix and `lm_head`, on the secondary card — `None` on every single-GPU
+    /// run, and the only thing that decides whether the primary's head path or the tail's runs.
+    pub(super) tail: Option<GlimmerTail>,
     pub(super) cfg: &'a GlimmerTextConfig,
-    pub(super) hq: usize,
-    pub(super) hkv: usize,
-    pub(super) hd: usize,
-    /// `head_dim^-0.5`, the softmax scale. Applies IN ADDITION to `qk_scale_factor`.
-    pub(super) attn_scale: f32,
     /// 1e-5 — the two pre-norms, the weightless QK-norm, the embedding norm, the final norm.
+    /// The per-layer pre/post norms take their epsilons from
+    /// [`LayerWork`](super::layer::LayerWork), which resolves the same two config fields.
     pub(super) eps_pre: f32,
-    /// 1e-8 — the two POST norms, and nothing else. Three orders of magnitude from `eps_pre`,
-    /// assigned by position rather than by name.
-    pub(super) eps_post: f32,
-    /// Whether layer `l` rotates, from `layer_rope_theta != 0` — the boolean that field really
-    /// is, resolved once at construction so no call site re-reads it as a per-layer base. The
-    /// first-party code builds ONE table from `rope_parameters.rope_theta` and passes it or
-    /// `None`, so a port that builds 52 tables is doing arithmetic nobody asked for.
-    pub(super) rotated: Vec<bool>,
 
     // Activations. One set, reused every layer and every token.
     /// The residual stream for ONE position — the decode path's. A prefill reads its last row
@@ -71,7 +70,7 @@ pub struct GlimmerEngine<'a> {
     /// `argmax`'s two outputs, one i32 then one f32.
     pub(super) pick: DeviceBuf,
 
-    /// Per layer, keys then values, sized by that layer's own window.
+    /// Per layer the PRIMARY owns, keys then values, sized by that layer's own window.
     pub(super) kc: Vec<DeviceBuf>,
     pub(super) vc: Vec<DeviceBuf>,
     /// How many positions the linear (full-attention) layers can hold. A sliding layer's
@@ -95,14 +94,14 @@ impl<'a> GlimmerEngine<'a> {
     /// `max_position_embeddings` — this model's is 131072, and a full-attention layer's cache
     /// is linear in it, so sizing from the config would ask for 3.5 GB of cache to decode
     /// twelve tokens.
-    pub fn new(pin: GlimmerPin, cfg: &'a GlimmerTextConfig, n_ctx: usize) -> Result<Self> {
+    pub fn new(mut pin: GlimmerPin, cfg: &'a GlimmerTextConfig, n_ctx: usize) -> Result<Self> {
         check_footprint_inputs(cfg, n_ctx)?;
         // **The geometry is asserted here rather than inherited from
         // `GlimmerTextConfig::validate`, WHICH THIS CONSTRUCTOR DOES NOT CALL.** `new` is
         // `pub` on a `pub` type, so a caller can hand it a config the artifact loader never
         // saw. The KV vectors below are built by iterating `layer_types` while everything that
-        // indexes them runs `0..n_layers`, so a short array is an index panic mid-token after
-        // the pin is already placed.
+        // indexes them runs `0..primary_layers()`, so a short array is an index panic
+        // mid-token after the pin is already placed.
         ensure!(
             cfg.layer_types.len() == cfg.n_layers && cfg.layer_rope_theta.len() == cfg.n_layers,
             "the config declares {} layers but carries {} layer_types and {} layer_rope_theta",
@@ -110,36 +109,36 @@ impl<'a> GlimmerEngine<'a> {
             cfg.layer_types.len(),
             cfg.layer_rope_theta.len()
         );
-        let (hq, hkv, hd) = (cfg.n_heads, cfg.num_key_value_heads, cfg.head_dim);
-        let (qd, kvd) = (hq * hd, hkv * hd);
+        // **The tail is MOVED out of the pin, not borrowed from it.** The layer loop holds
+        // `&mut self.pin` across a token while the tail's own loop holds `&mut` of itself; two
+        // fields of one struct is a borrow the compiler cannot split, and a `RefCell` for it
+        // would be a runtime check standing where a move is enough.
+        let tail = pin.take_tail();
+        let n_primary = pin.primary_layers();
+        let kvd = cfg.num_key_value_heads * cfg.head_dim;
         // **The allocation is sized BY `window_of`, not alongside it.** A ring the loop
         // indexes modulo `cap` and a buffer sized from a second copy of that expression is a
         // device write past the end the first time the two disagree, and neither the launcher
         // nor HIP would say so.
-        let mut kc = Vec::with_capacity(cfg.n_layers);
-        let mut vc = Vec::with_capacity(cfg.n_layers);
-        for &k in &cfg.layer_types {
+        let mut kc = Vec::with_capacity(n_primary);
+        let mut vc = Vec::with_capacity(n_primary);
+        for &k in cfg.layer_types.iter().take(n_primary) {
             let slots = slots_of(k, cfg.sliding_window, n_ctx)?;
             kc.push(scratch(slots * kvd)?);
             vc.push(scratch(slots * kvd)?);
         }
         Ok(Self {
             pin,
+            tail,
             cfg,
-            hq,
-            hkv,
-            hd,
-            attn_scale: (hd as f64).powf(-0.5) as f32,
             eps_pre: cfg.rms_norm_eps as f32,
-            eps_post: cfg.post_norm_eps as f32,
-            rotated: cfg.layer_rope_theta.iter().map(|t| *t != 0.0).collect(),
             x: scratch(cfg.hidden)?,
             xs: scratch(PREFILL_CHUNK.min(n_ctx) * cfg.hidden)?,
             xn: scratch(cfg.hidden)?,
             br: scratch(cfg.hidden)?,
-            q: scratch(qd)?,
-            attn: scratch(qd)?,
-            gate: scratch(qd)?,
+            q: scratch(cfg.n_heads * cfg.head_dim)?,
+            attn: scratch(cfg.n_heads * cfg.head_dim)?,
+            gate: scratch(cfg.n_heads * cfg.head_dim)?,
             mg: scratch(cfg.inter)?,
             mu: scratch(cfg.inter)?,
             mh: scratch(cfg.inter)?,
@@ -153,37 +152,40 @@ impl<'a> GlimmerEngine<'a> {
         })
     }
 
-    /// Open `dir` as a Glimmer engine: let `partition()` place the weights against a floor
-    /// derived from `(cfg, n_ctx)`, then allocate what that floor charged for.
+    /// Open `dir` as a Glimmer engine with an explicit pin configuration — the entry
+    /// `seam.rs` uses, because it is where `OpenSpec::secondary_gpu` reaches the pin.
     ///
     /// **`n_ctx` reaches the pin rather than two byte counts computed here.** The KV cache and
-    /// the activation scratch are charges the floor must cover AND allocations
-    /// [`Self::new`] then makes, and both sides derive them from `geometry`'s one pair of
-    /// functions — so the bytes the partition was refused or granted against are the bytes
-    /// that get allocated, by construction rather than by two call sites agreeing.
+    /// the activation scratch are charges the floor must cover AND allocations [`Self::new`]
+    /// then makes, and both sides derive them from `geometry`'s one pair of functions — so the
+    /// bytes the partition was refused or granted against are the bytes that get allocated,
+    /// by construction rather than by two call sites agreeing.
+    pub fn open_cfg(dir: &str, cfg: &'a GlimmerTextConfig, pin: GlimmerPinCfg) -> Result<Self> {
+        let n_ctx = pin.n_ctx;
+        let pin = GlimmerPin::build(dir, cfg, pin)?;
+        Self::new(pin, cfg, n_ctx)
+    }
+
+    /// Open `dir` as a Glimmer engine on the primary device alone.
+    ///
+    /// The single-GPU spelling of [`Self::open_cfg`], kept as its own signature so every
+    /// existing caller — the anchor and fp8 decode gates included — compiles and behaves
+    /// exactly as it did before Option 2 existed.
     pub fn open(
         dir: &str,
         cfg: &'a GlimmerTextConfig,
         capacity: usize,
         n_ctx: usize,
     ) -> Result<Self> {
-        let pin = GlimmerPin::build(dir, cfg, GlimmerPinCfg { capacity, n_ctx })?;
-        Self::new(pin, cfg, n_ctx)
-    }
-
-    /// This layer's window — [`window_of`] against its kind from `layer_types`.
-    ///
-    /// **`layer_types[l]`, never `l % 4 == 3`.** The `[s,s,s,full]` period is a fact about
-    /// this checkpoint and not a rule about the architecture, so a loop that computes it is
-    /// right until the first checkpoint whose pattern differs — and wrong fluently when one
-    /// does.
-    pub(super) fn attn_window(&self, l: usize, pos: usize) -> Result<Window> {
-        let kind = *self
-            .cfg
-            .layer_types
-            .get(l)
-            .with_context(|| format!("layer {l} is past this model's layer_types"))?;
-        window_of(kind, self.cfg.sliding_window, self.n_ctx, pos)
+        Self::open_cfg(
+            dir,
+            cfg,
+            GlimmerPinCfg {
+                capacity,
+                n_ctx,
+                secondary_gpu: false,
+            },
+        )
     }
 
     /// The KV ceiling this engine allocated for, in tokens — see
@@ -208,7 +210,8 @@ impl<'a> GlimmerEngine<'a> {
         crate::seam::Fetched { hits, misses }
     }
 
-    /// How many layers the budget pinned, and how many stream.
+    /// How many layers are resident (the primary's prefix plus any offloaded suffix), and how
+    /// many stream through the primary's slots.
     pub fn residency(&self) -> (usize, usize) {
         (self.pin.pinned_layers(), self.pin.streamed_layers())
     }

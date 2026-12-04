@@ -249,6 +249,8 @@ pub struct OpenSpec {
     pub max_mem_gib: Option<u64>,
     /// KV-slab capacity in tokens — a hard per-run ceiling, allocated once at startup.
     pub max_ctx: usize,
+    /// `--no-secondary-gpu`'s inverse: may a discovered secondary device hold the pinned hot tail + `lm_head`?
+    pub secondary_gpu: bool,
 }
 
 /// The routed-expert pool's startup knobs — the ones that describe a POOL, which every routed
@@ -449,32 +451,34 @@ impl<'a> Engine<'a> {
     /// than on an `Arch` handed alongside it.
     #[cfg(feature = "rocm")]
     pub fn open(dir: &str, cfg: ArchCfg<'a>, spec: OpenSpec) -> Result<Engine<'a>> {
+        tracing::info!("secondary-GPU offload enabled: {}", spec.secondary_gpu);
         // One budget for every arm, computed before the match: a budget that differed by
         // architecture would look like a residency difference in every log line it produced.
         let capacity = device_budget(spec.max_mem_gib)?;
         match cfg {
             ArchCfg::Glm(cfg, fmt, knobs) => {
-                let pin = crate::glm::pin::GlmPin::build(dir, cfg, fmt, pin_cfg(capacity, knobs))?;
+                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+                let pin = crate::glm::pin::GlmPin::build(dir, cfg, fmt, pin)?;
                 let e = crate::glm::engine::GlmEngine::new(pin, cfg, spec.max_ctx)?;
                 Ok(Engine::Glm(e))
             }
-            // `open` rather than a pin-then-new pair: Glimmer's floor CHARGES for its KV
-            // cache and activation scratch, so the two footprints must be computed once and
-            // used by both the partition and the allocation. Splitting the call here would
-            // hand the pin one number and the constructor another.
+            // `open_cfg` rather than a pin-then-new pair: Glimmer's floor CHARGES for its KV
+            // cache and scratch, so one call computes the footprints that both the partition
+            // and the allocation use.
             ArchCfg::Glimmer(cfg) => {
-                let e = crate::glimmer::engine::GlimmerEngine::open(
-                    dir,
-                    &cfg.text,
+                let pin = crate::glimmer::pin::GlimmerPinCfg {
                     capacity,
-                    spec.max_ctx,
-                )?;
+                    n_ctx: spec.max_ctx,
+                    secondary_gpu: spec.secondary_gpu,
+                };
+                let e = crate::glimmer::engine::GlimmerEngine::open_cfg(dir, &cfg.text, pin)?;
                 Ok(Engine::Glimmer(e))
             }
             ArchCfg::V4(cfg, knobs) => {
                 // No context door since M15: the scored selection lifted the positional
                 // ceiling, and what remains (`max_ctx >= 2`) is `V4Engine::new`'s to say.
-                let pin = crate::v4::pin::V4Pin::build(dir, cfg, pin_cfg(capacity, knobs))?;
+                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+                let pin = crate::v4::pin::V4Pin::build(dir, cfg, pin)?;
                 let e = crate::v4::engine::V4Engine::new(pin, cfg, spec.max_ctx)?;
                 Ok(Engine::V4(e))
             }
@@ -483,32 +487,27 @@ impl<'a> Engine<'a> {
                 // kernel's staging bound, and the pin behind it reads a terabyte-class
                 // artifact — the most expensive load in the tree to refuse late.
                 crate::k3::geometry::check_context(spec.max_ctx)?;
-                let pin = crate::k3::pin::K3Pin::build(dir, &cfg.text, pin_cfg(capacity, knobs))?;
+                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+                let pin = crate::k3::pin::K3Pin::build(dir, &cfg.text, pin)?;
                 let e = crate::k3::engine::K3Engine::new(pin, &cfg.text, spec.max_ctx)?;
                 Ok(Engine::K3(e))
             }
-            // The same shape as Glimmer's `open`: the arm's floor CHARGES for its KV cache,
-            // the block state and the activation scratch, so the bytes the partition may use
-            // are decided once by the constructor rather than split across a pin and a new.
-            //
-            // **Which pin is the ARTIFACT's answer** (bf16 slabs, `.mxfp8` pool, `.f4` pool), so
-            // the container choice lives in [`open_inkling`] rather than here: this arm is one
-            // statement, and the body it shares with nothing keeps `build.rs`'s duplication gate
-            // out of the argument. Small's arm below spends the same statement for the same
-            // reason.
+            // Same shape as Glimmer's `open_cfg`: the constructor decides the floor's KV and
+            // scratch once. **Which pin is the ARTIFACT's answer** (bf16 slabs, `.mxfp8`,
+            // `.f4`), so the container choice lives in [`open_inkling`]: this arm stays one
+            // statement, which also keeps `build.rs`'s duplication gate out of the argument.
             ArchCfg::InklingLoop(cfg, knobs) => {
-                let e = open_inkling(dir, &cfg.text, (capacity, knobs), spec.max_ctx)?;
+                let budget = (capacity, knobs, spec.secondary_gpu);
+                let e = open_inkling(dir, &cfg.text, budget, spec.max_ctx)?;
                 Ok(Engine::Inkling(e))
             }
-            // Small's floor charges KV and activation scratch before the pool is sized, and its
-            // experts stream through a pool — so it takes the SAME container sniff Mini's arm
-            // does: `.mxfp8` and `.f4` are both pools, and which one an artifact holds is its
-            // manifest's statement. Naming `open_mxfp8` here (as this arm did until the `.f4`
-            // container existed) made an `.f4` Small artifact a load error.
+            // Small's floor charges KV and scratch before the pool is sized, and its experts
+            // stream through a pool — the SAME container sniff Mini's arm does. Naming one
+            // `open_*` here made the other container a load error.
             ArchCfg::Inkling(cfg, knobs) => Ok(Engine::Inkling(open_inkling(
                 dir,
                 &cfg.text,
-                (capacity, knobs),
+                (capacity, knobs, spec.secondary_gpu),
                 spec.max_ctx,
             )?)),
         }
@@ -731,33 +730,35 @@ impl<'a> Engine<'a> {
 fn open_inkling<'a>(
     dir: &str,
     text: &'a InklingTextConfig,
-    budget: (usize, PoolKnobs<'_>),
+    budget: (usize, PoolKnobs<'_>, bool),
     n_ctx: usize,
 ) -> Result<crate::inkling::engine::InklingEngine<'a>> {
     use crate::inkling::engine::InklingEngine;
     use rivoli_artifact::format::{has_f4_source, has_mxfp8_source};
 
-    let (capacity, knobs) = budget;
+    let (capacity, knobs, secondary_gpu) = budget;
     // `.f4` is asked FIRST and the two are mutually exclusive by construction: no converter
     // writes both provenance keys, and a directory carrying both would be an artifact two runs
     // half-built — refused by `ExpertSet::open_routed`'s own dims check rather than guessed at
     // here, because `.f4` is the smaller container and the one a re-quantization produces.
     if has_f4_source(dir) {
-        InklingEngine::open_f4(dir, text, pin_cfg(capacity, knobs), n_ctx)
+        InklingEngine::open_f4(dir, text, pin_cfg(capacity, knobs, secondary_gpu), n_ctx)
     } else if has_mxfp8_source(dir) {
-        InklingEngine::open_mxfp8(dir, text, pin_cfg(capacity, knobs), n_ctx)
+        InklingEngine::open_mxfp8(dir, text, pin_cfg(capacity, knobs, secondary_gpu), n_ctx)
     } else {
-        InklingEngine::open(dir, text, capacity, n_ctx)
+        InklingEngine::open_bf16(dir, text, (capacity, secondary_gpu), n_ctx)
     }
 }
 
-/// The run's budget joined to the pool knobs — what a routed pin takes.
-///
-/// One function because every routed arm builds the identical value out of the same two inputs,
-/// and the literal is five lines under rustfmt's `struct_lit_width` — enough for `build.rs`'s
-/// duplication gate to match a second copy.
+/// The run's budget joined to the pool knobs and the secondary-device gate — what a routed pin
+/// takes. One function because every routed arm builds the identical value out of the same
+/// inputs, and a second literal is what `build.rs`'s duplication gate reports.
 #[cfg(feature = "rocm")]
-fn pin_cfg(capacity: usize, knobs: PoolKnobs<'_>) -> crate::resident::PinCfg<'_> {
+fn pin_cfg(
+    capacity: usize,
+    knobs: PoolKnobs<'_>,
+    secondary_gpu: bool,
+) -> crate::resident::PinCfg<'_> {
     crate::resident::PinCfg {
         arena_refresh: knobs.arena_refresh,
         copy_via_cpu: knobs.copy_via_cpu,
@@ -765,6 +766,7 @@ fn pin_cfg(capacity: usize, knobs: PoolKnobs<'_>) -> crate::resident::PinCfg<'_>
         cache_policy: knobs.cache_policy,
         two_q: knobs.two_q,
         trace_path: knobs.trace_path,
+        secondary_gpu,
     }
 }
 

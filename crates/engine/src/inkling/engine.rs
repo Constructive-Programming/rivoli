@@ -387,7 +387,23 @@ impl<'a> InklingEngine<'a> {
         capacity: usize,
         n_ctx: usize,
     ) -> Result<Self> {
-        Self::open_with(cfg, n_ctx, || InklingPin::build(dir, cfg, capacity, n_ctx))
+        Self::open_bf16(dir, cfg, (capacity, false), n_ctx)
+    }
+
+    /// The bf16 Mini artifact's open with Option 2's flag: `secondary_gpu` lets the pin move the
+    /// head's `final_norm` + `lm_head` to the secondary card and pin the freed primary bytes as
+    /// extra resident expert layers (P6). `false` is [`Self::open`], byte for byte — the flag
+    /// reaches only [`InklingPin::build_with_secondary`], which short-circuits before it reads a
+    /// tensor.
+    pub fn open_bf16(
+        dir: &str,
+        cfg: &'a InklingTextConfig,
+        (capacity, secondary_gpu): (usize, bool),
+        n_ctx: usize,
+    ) -> Result<Self> {
+        Self::open_with(cfg, n_ctx, || {
+            InklingPin::build_with_secondary(dir, cfg, capacity, (n_ctx, secondary_gpu))
+        })
     }
 
     open_routed! {

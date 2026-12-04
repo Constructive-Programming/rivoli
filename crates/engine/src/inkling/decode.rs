@@ -621,6 +621,14 @@ impl InklingEngine<'_> {
     /// The final norm, the lm_head, the softcap, and the device argmax — the token's ONE join.
     pub(super) fn sample_x(&mut self) -> Result<u32> {
         let t = std::time::Instant::now();
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            // SAFETY: `res_out` is the final query's `hidden` row on the primary; the head's
+            // peer copy joins the primary before it reads, and its own D2H is the join.
+            let (tok, _) = unsafe { head.sample_from_primary(pc(&self.sc.res_out))? };
+            self.prof.lap(crate::telemetry::Phase::Head, t);
+            self.sampled = true;
+            return Ok(tok);
+        }
         let cfg = self.cfg;
         let tail = LogitTail {
             norm_w: self.pin.globals.final_norm,
@@ -677,6 +685,9 @@ impl InklingEngine<'_> {
             self.sampled,
             "logits() before sample_x — no forward has produced a row"
         );
+        if let Some(head) = self.pin.secondary_head.as_ref() {
+            return head.logits();
+        }
         self.sc.logits.copy_out_into(&mut self.row_host)?;
         rivoli_core::num::f32s_le(&self.row_host).ok_or_else(|| {
             anyhow::anyhow!(

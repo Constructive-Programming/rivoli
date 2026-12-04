@@ -134,6 +134,20 @@ pub(crate) struct Args {
     #[arg(long, value_name = "GIB", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) max_mem: Option<u64>,
 
+    /// Keep the whole run on the primary device: no secondary-GPU discovery, no pinned
+    /// hot-tail or `lm_head` offload.
+    ///
+    /// By default `rivoli` auto-discovers a supported secondary GPU (a discrete ROCm card
+    /// beside the primary), pins the hot tail and `lm_head` there, and streams the rest from
+    /// the primary's unified memory (Option 2). Pass this for an A/B arm — secondary offload
+    /// on versus off — or for a single-GPU run.
+    // No `Flag` variant in `rivoli_core::legality`: the table's rule is that a flag earns a
+    // row when some ARCHITECTURE would answer it differently, and every decode arm either
+    // offloads or does not. It is architecture-independent like `--think`, which is likewise
+    // a plain clap boolean rather than a legality cell.
+    #[arg(long)]
+    pub(crate) no_secondary_gpu: bool,
+
     /// The context window, in tokens. The KV cache is allocated ONCE at startup (there is
     /// no paging here), so this is a hard ceiling on prompt + generated: a `--bench` run
     /// that does not fit is refused before any weight is placed, and under `--port` a

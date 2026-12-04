@@ -37,10 +37,12 @@
 
 use crate::abi::ScoreDims;
 use crate::hiprt::{
-    rivoli_device_sync, rivoli_fill_u32, rivoli_memcpy_dtod, rivoli_memcpy_dtod_async,
+    rivoli_device_arch, rivoli_device_count, rivoli_device_mem_info, rivoli_device_name,
+    rivoli_device_sync, rivoli_fill_u32, rivoli_get_device, rivoli_memcpy_dtod,
+    rivoli_memcpy_dtod_async, rivoli_memcpy_peer, rivoli_set_device,
 };
 use crate::launch::{rivoli_index_score_blocks, rivoli_index_score_blocks_f32};
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use rivoli_abi::kernarg::ScoreBlocks;
 use std::ffi::c_void;
 
@@ -259,8 +261,15 @@ pub(crate) fn ensure_hip_status(r: i32, name: &str) -> Result<()> {
     } else if r > 0 {
         bail!("{name}: argument guard rejected ({r})")
     } else {
-        bail!("{name}: HIP error {}", -r)
+        Err(hip_error(name, r))
     }
+}
+
+/// The one spelling of a `hiprt` failure: `-(hipError_t)` → `"<name>: HIP error <code>"`.
+/// Shared with [`device_result`] so a `Result`-returning FFI call and a status-returning one
+/// report a failure the same way.
+fn hip_error(name: &str, r: i32) -> anyhow::Error {
+    anyhow!("{name}: HIP error {}", -r)
 }
 
 /// The block scorers' kernel argument block from the host's two groups: the four extents narrowed
@@ -515,4 +524,162 @@ pub struct HashSpan {
     /// and still be sensitive to which buffer each element came from; pass 0 for a single
     /// buffer. The reference is `rivoli_core::hash::xor_fold_from`.
     pub i_base: u64,
+}
+
+// ── multi-device: ids, discovery, guards, peer copies ───────────────────────────────────
+//
+// Phase 1 (2026-12-04). Everything above this line is single-device: it acts on whatever
+// device the calling thread has current, which is what the launchers and the decode loop want.
+// What follows is the handful of entry points that NAME a device, and they exist so the engine
+// never carries a bare `i32` around a device choice — a device id beside a pointer, a size and
+// a stream is the fourth `i32` in a row, and no type check would catch a swap.
+
+/// Whether this build embedded a code object for `arch` — re-exported so a caller above the
+/// waist asks the backend one question instead of reaching below it. A `false` is a refusal:
+/// a device of that arch can be enumerated and reported, but not launched on. [`MAX_DEVICES`]
+/// rides along because it is the other half of the same refusal.
+pub use crate::module::{MAX_DEVICES, has_embedded_arch};
+
+/// A HIP device index. Newtyped for the reason [`HeadDim`]/[`HeadCount`] are: a bare `i32` in
+/// a positional argument list is transposable with every other `i32` beside it, and a
+/// transposed device id addresses real memory on the wrong GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceId(pub i32);
+
+impl DeviceId {
+    /// The device the engine decodes on unless a plan says otherwise.
+    pub const PRIMARY: DeviceId = DeviceId(0);
+}
+
+/// What [`discover_devices`] learned about one device. `supported` answers "can this BUILD
+/// launch a kernel there" — an embedded code object for the arch AND a cache slot for the
+/// index — which is the question that decides whether a secondary GPU is usable at all.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub id: DeviceId,
+    pub name: String,
+    pub arch: String,
+    pub free_bytes: usize,
+    pub total_bytes: usize,
+    pub supported: bool,
+}
+
+/// `hiprt`'s `Result<T, -(hipError_t)>` → this module's `Result<T>`, through the same
+/// [`hip_error`] spelling the launchers' status check uses, so a caller cannot tell which form
+/// a failure came through.
+fn device_result<T>(r: std::result::Result<T, i32>, name: &str) -> Result<T> {
+    r.map_err(|code| hip_error(name, code))
+}
+
+/// Whether this build can drive the device at `index`: an embedded code object for its arch
+/// AND a cache slot to hold it. The second half is `module`'s array bound, and a device this
+/// reports as supported must not fail there at launch time.
+fn launchable(index: i32, arch: &str) -> bool {
+    has_embedded_arch(arch) && usize::try_from(index).is_ok_and(|i| i < MAX_DEVICES)
+}
+
+/// Enumerate every device this process can see, in HIP's index order — device 0 first.
+///
+/// A device of an arch this build embedded no code object for is LISTED with
+/// `supported: false` rather than hidden: the engine decides where work goes, and its decision
+/// is then visible in the report instead of in a device count that quietly shrank.
+pub fn discover_devices() -> Result<Vec<DeviceInfo>> {
+    let count = device_result(rivoli_device_count(), "device_count")?;
+    let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+    for index in 0..count {
+        let arch = device_result(rivoli_device_arch(index), "device_arch")?;
+        let name = device_result(rivoli_device_name(index), "device_name")?;
+        let (free_bytes, total_bytes) =
+            device_result(rivoli_device_mem_info(index), "device_mem_info")?;
+        let supported = launchable(index, &arch);
+        devices.push(DeviceInfo {
+            id: DeviceId(index),
+            name,
+            arch,
+            free_bytes,
+            total_bytes,
+            supported,
+        });
+    }
+    Ok(devices)
+}
+
+/// Make `dev` current for the calling thread.
+pub fn set_device(dev: DeviceId) -> Result<()> {
+    ensure_hip_status(rivoli_set_device(dev.0), "set_device")
+}
+
+/// The calling thread's current device.
+pub fn current_device() -> Result<DeviceId> {
+    device_result(rivoli_get_device(), "current_device").map(DeviceId)
+}
+
+/// A device that is current only for this scope: the previous device is restored on drop.
+///
+/// [`enter`](Self::enter) issues NO `hipSetDevice` when the thread is already on `dev` — the
+/// single-GPU decode re-enters the primary guard around every device-scoped call — so the
+/// sentinel below is the common path rather than an optimisation for a rare one.
+pub struct DeviceGuard {
+    /// The device to restore, or `NO_RESTORE` when `enter` found `dev` already current and
+    /// there is nothing to undo.
+    prev: i32,
+}
+
+/// "This guard did not switch devices" — a valid HIP index is `>= 0`.
+const NO_RESTORE: i32 = -1;
+
+impl DeviceGuard {
+    /// Enter `dev`'s scope, switching only if it is not already current.
+    pub fn enter(dev: DeviceId) -> Result<Self> {
+        let prev = device_result(rivoli_get_device(), "current_device")?;
+        if prev == dev.0 {
+            return Ok(Self { prev: NO_RESTORE });
+        }
+        ensure_hip_status(rivoli_set_device(dev.0), "set_device")?;
+        Ok(Self { prev })
+    }
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        // Teardown has no one to report to, and a `Drop` that panicked would abort. A failed
+        // restore leaves the thread on the device it entered, which the next `enter` corrects
+        // from the runtime's own answer — never from a cached one.
+        if self.prev != NO_RESTORE {
+            let _ = rivoli_set_device(self.prev);
+        }
+    }
+}
+
+/// Block until every kernel on `dev` retires — [`device_sync`] for a device that is not
+/// necessarily current.
+pub fn device_sync_on(dev: DeviceId) -> Result<()> {
+    let _guard = DeviceGuard::enter(dev)?;
+    device_sync()
+}
+
+/// A peer copy's destination: the device and the pointer, welded so a call cannot take the
+/// pointer from one buffer and the id from another, nor transpose the two ends.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerDst {
+    pub dev: DeviceId,
+    pub ptr: *mut u8,
+}
+
+/// A peer copy's source. See [`PeerDst`] for why the pair is one argument.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerSrc {
+    pub dev: DeviceId,
+    pub ptr: *const u8,
+}
+
+/// Copy `bytes` from `src`'s device to `dst`'s device, blocking until the copy completes.
+///
+/// # Safety
+/// `dst.ptr` owns `bytes` bytes of `dst.dev`'s memory, `src.ptr` is `bytes` bytes of
+/// `src.dev`'s, and both regions are live for the call.
+pub unsafe fn memcpy_peer(dst: PeerDst, src: PeerSrc, bytes: usize) -> Result<()> {
+    // SAFETY: the caller's contract, restated by the typed pairs.
+    let r = unsafe { rivoli_memcpy_peer((dst.ptr, dst.dev.0), (src.ptr, src.dev.0), bytes) };
+    ensure_hip_status(r, "memcpy_peer")
 }

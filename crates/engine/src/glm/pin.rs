@@ -20,10 +20,11 @@ use crate::device::DeviceTier;
 // three (M8) — same types, same bodies, one home. Re-exported below so every
 // `crate::glm::pin::Fp8Weight` path in this arm is unchanged.
 use crate::resident::{
-    Batch, Fp8Source, PinCfg, PoolPlan, dims2, place_f32, place_fp8, safetensors_bytes,
-    stream_units,
+    Batch, Fp8Source, PinCfg, PoolPlan, dims2, head_spec, place_f32, place_fp8, safetensors_bytes,
+    split_offload, stream_units, tier_after_offload, try_offload_int8_head,
 };
 use crate::routed::{ExpertSlot, RoutedGeom, RoutedPool, slot_at};
+use crate::secondary::SecondaryHead;
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::{
     Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, load_codebooks,
@@ -81,6 +82,9 @@ pub struct GlmPin<'a> {
     #[allow(dead_code)]
     tier: DeviceTier,
     pub embed: Int8Weight,
+    /// Present when the head was offloaded: the primary's `lm_head`/`final_norm` are null and
+    /// the tail and logits read this instead.
+    pub secondary_head: Option<SecondaryHead>,
     pub lm_head: Int8Weight,
     pub final_norm: *const f32,
     pub layers: Vec<LayerPin>,
@@ -180,6 +184,24 @@ fn expert_units(cfg: &ModelConfig, unit: usize) -> Vec<Unit> {
     stream_units((cfg.n_layers - cfg.dense_layers) * cfg.n_experts, unit)
 }
 
+/// The three per-projection codebooks (gate/up/down), narrowed f32 → fp16 at load. VQ
+/// only — int4 decodes without a codebook, and its three pointers stay null.
+fn place_codebooks(tier: &mut DeviceTier, dir: &str, fmt: RoutedFmt) -> Result<[*const u16; 3]> {
+    let mut codebooks = [std::ptr::null(); 3];
+    if fmt != RoutedFmt::Vq3 {
+        return Ok(codebooks);
+    }
+    let cbs = load_codebooks(dir)?;
+    for (i, cb) in cbs.iter().enumerate() {
+        let half: Vec<u8> = cb
+            .iter()
+            .flat_map(|&v| rivoli_core::num::f32_to_f16(v).to_le_bytes())
+            .collect();
+        codebooks[i] = tier.place(&half)? as *const u16;
+    }
+    Ok(codebooks)
+}
+
 impl<'a> GlmPin<'a> {
     /// Build the resident set from the artifact directory `dir`, placing by
     /// `partition()`. See the module doc for the split of authorship.
@@ -199,12 +221,24 @@ impl<'a> GlmPin<'a> {
         let src = ExpertSet::open_routed(dir, fmt, dims)?;
         let geom = RoutedGeom::new(&src)?;
 
+        // Option 2: the head goes to a secondary device when one has room, and its weight
+        // bytes come OUT of the resident set BEFORE the partition sees it — that freed
+        // primary GTT is what pins extra experts (P6).
+        let spec = head_spec(cfg.hidden, cfg.vocab, cfg.rms_norm_eps as f32);
+        let head = try_offload_int8_head(
+            pin.secondary_gpu,
+            &st,
+            ("model.norm.weight", "lm_head.weight"),
+            spec,
+        )?;
+        let (secondary_head, freed) = split_offload(head);
+
         // THE PLACEMENT DECISION — one call, one author, and it runs before any device
         // allocation. The tier's SLACK is per-reservation alignment padding, which
         // `DeviceTier::place` charges at 256 B a placement.
         const SLACK: usize = 256 << 20; // 256 MiB
         let resident = resident_bytes(dir, cfg, fmt)?;
-        let tier_cap = resident + SLACK;
+        let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         let unit = src.expert_slot();
         let units = expert_units(cfg, unit);
         // A batched forward submits the UNION of every token row's picks, and folds the ONE
@@ -215,24 +249,28 @@ impl<'a> GlmPin<'a> {
         let (_, pool) = PoolPlan::new("GLM", &units, tier_cap, batch).decide(pin)?;
         let mut tier = DeviceTier::new(tier_cap)?;
 
-        // Codebooks resident (gate/up/down), narrowed f32 → fp16 at load. VQ only —
-        // int4 decodes without a codebook.
-        let mut codebooks = [std::ptr::null(); 3];
-        if fmt == RoutedFmt::Vq3 {
-            let cbs = load_codebooks(dir)?;
-            for (i, cb) in cbs.iter().enumerate() {
-                let half: Vec<u8> = cb
-                    .iter()
-                    .flat_map(|&v| rivoli_core::num::f32_to_f16(v).to_le_bytes())
-                    .collect();
-                codebooks[i] = tier.place(&half)? as *const u16;
-            }
-        }
+        // Codebooks resident (gate/up/down), narrowed f32 → fp16 at load.
+        let codebooks = place_codebooks(&mut tier, dir, fmt)?;
 
-        // Global tensors.
+        // Global tensors. With the head offloaded neither it nor the final norm is placed on
+        // the primary — the null pointers are the type-level statement that no launch here
+        // may read them.
         let embed = place_i8(&mut tier, &st, "model.embed_tokens.weight")?;
-        let lm_head = place_i8(&mut tier, &st, "lm_head.weight")?;
-        let final_norm = place_f32(&mut tier, &st, "model.norm.weight")?;
+        let (lm_head, final_norm) = match &secondary_head {
+            Some(_) => (
+                Int8Weight {
+                    packed: std::ptr::null(),
+                    scale: std::ptr::null(),
+                    o_dim: cfg.vocab,
+                    i_dim: cfg.hidden,
+                },
+                std::ptr::null(),
+            ),
+            None => (
+                place_i8(&mut tier, &st, "lm_head.weight")?,
+                place_f32(&mut tier, &st, "model.norm.weight")?,
+            ),
+        };
         let (layers, moe_bias) = place_layers(Fp8Source::new(&mut tier, &st, block), cfg, &src)?;
 
         let routed = RoutedPool::new(pool, geom)?;
@@ -241,6 +279,7 @@ impl<'a> GlmPin<'a> {
             cfg,
             tier,
             embed,
+            secondary_head,
             lm_head,
             final_norm,
             layers,

@@ -712,9 +712,19 @@ impl K3Engine<'_> {
              expects {want} sources — the boundary schedule and the loop have diverged"
         );
         self.fold_into_h(self.pin.output_fold, want)?;
-        self.norm_h_into_xn(self.pin.final_norm)?;
-        // SAFETY: `xn` holds the normed `hidden` row; `logits` is `vocab` writable.
-        unsafe { bproj(self.xn.ptr(), self.pin.head, self.logits.ptr_mut())? };
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            // Same two kernels the primary would run — `launch_rmsnorm_single` then
+            // `launch_gemm_bf16` at `m = 1` — over the same `hbuf` bytes, so the logits are
+            // bit-identical; only the device changed.
+            //
+            // SAFETY: `hbuf` holds the fold's `hidden` f32, written on the null stream;
+            // the peer copy joins that stream before reading.
+            unsafe { head.project_from_primary(self.hbuf.ptr().cast())? };
+        } else {
+            self.norm_h_into_xn(self.pin.final_norm)?;
+            // SAFETY: `xn` holds the normed `hidden` row; `logits` is `vocab` writable.
+            unsafe { bproj(self.xn.ptr(), self.pin.head, self.logits.ptr_mut())? };
+        }
         self.stepped = true;
         self.prof.lap(crate::telemetry::Phase::Head, t);
         Ok(())

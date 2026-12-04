@@ -39,6 +39,7 @@ impl V4Engine<'_> {
     /// pooling state.
     fn pre_norm(&mut self, layer: usize, ffn: bool, m: usize) -> Result<()> {
         let (dim, hc) = (self.cfg.hidden, self.cfg.hc_mult);
+        let eps = self.dims.norm_eps;
         let lp = self.pin.layer(layer)?;
         let (hcw, norm) = match ffn {
             true => (lp.hc_ffn, lp.ffn_norm),
@@ -72,14 +73,7 @@ impl V4Engine<'_> {
             // statistic over every token and read the norm weight past its allocation. V4's
             // `RMSNorm` returns bf16 and this kernel rounds, so the requirement is satisfied by
             // SELECTION rather than by editing a shared kernel.
-            launch_rmsnorm_batch(
-                self.xw.ptr_mut().cast(),
-                norm,
-                m,
-                dim,
-                self.dims.norm_eps,
-                NULL_STREAM,
-            )?;
+            launch_rmsnorm_batch(self.xw.ptr_mut().cast(), norm, m, dim, eps, NULL_STREAM)?;
         }
         Ok(())
     }
@@ -219,8 +213,8 @@ impl V4Engine<'_> {
         let last = m - 1;
         let h_last = self.h[self.cur].ptr();
         // SAFETY: `h[cur]` row `last` is `hc * dim` f32 within an `m * hc * dim` allocation;
-        // `head_pre` is `hc` writable, `head_x` is `dim`, `logits` is `vocab`. None aliases
-        // another, which every parameter of these three launchers requires.
+        // `head_pre` is `hc` writable and `head_x` is `dim`. None aliases another, which every
+        // parameter of these launchers requires.
         unsafe {
             launch_hc_head_collapse(
                 h_last.cast::<f32>().add(last * hc * dim),
@@ -248,6 +242,16 @@ impl V4Engine<'_> {
                 self.dims.norm_eps,
                 NULL_STREAM,
             )?;
+        }
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            // The norm STAYED on the primary, deliberately: `launch_rmsnorm_batch` rounds to
+            // bf16, and handing the secondary the pre-rounding f32 would move every logit.
+            // The peer copy joins the primary's null stream, so the normed row is settled.
+            //
+            // SAFETY: `head_x` is `dim` live f32 written by the launch above; the head reads
+            // it as `hidden` f32 and writes only its own secondary buffers.
+            unsafe { head.project_pre_normed_from_primary(self.head_x.ptr().cast())? };
+        } else {
             // `head.weight` is bf16 in the artifact and there is no int8 head to reach for.
             // `launch_gemm_bf16` computes exactly this at `m = 1`: a runtime `(m, n, k)` over a
             // bf16 `[n, k]` weight IS a head GEMV at `m = 1, n = vocab, k = hidden`.
@@ -256,15 +260,20 @@ impl V4Engine<'_> {
             // over a one-row activation is a `vocab`-wide wave launch. That is a performance
             // argument with no measurement attached in this tree, so the honest instruction is
             // the reference's — call it first, then price it.
-            launch_gemm_bf16(
-                self.head_x.ptr().cast(),
-                self.pin.head.packed,
-                self.logits.ptr_mut().cast(),
-                1,
-                self.cfg.vocab,
-                dim,
-                NULL_STREAM,
-            )?;
+            //
+            // SAFETY: `head_x`/`logits` are distinct `dim`/`vocab` f32 buffers and the weight
+            // is resident; no parameter aliases another.
+            unsafe {
+                launch_gemm_bf16(
+                    self.head_x.ptr().cast(),
+                    self.pin.head.packed,
+                    self.logits.ptr_mut().cast(),
+                    1,
+                    self.cfg.vocab,
+                    dim,
+                    NULL_STREAM,
+                )?;
+            }
         }
         self.prof.lap(crate::telemetry::Phase::Head, t);
         Ok(())

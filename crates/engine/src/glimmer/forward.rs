@@ -1,11 +1,15 @@
-//! Muse Glimmer's forward pass: one layer's sandwich-normed attention and MLP, the
-//! layer-major prefill that feeds them, and the logit tail. Ported from
-//! `old:src/glimmer_gpu.rs`.
+//! Muse Glimmer's forward pass: the layer-major prefill, the decode step, and the logit
+//! tail. Ported from `old:src/glimmer_gpu.rs`.
 //!
 //! Everything here consumes [`GlimmerPin::layer`](super::pin::GlimmerPin::layer)'s contract
 //! and the launcher family. Nothing here decides residency: `layer(l)` returns the same shape
 //! whether the budget pinned that layer or streamed it, and the write-after-read fence that
 //! makes streaming safe lives inside it.
+//!
+//! **The layer body itself is [`super::layer::LayerWork`]**, not code in this file. It is the
+//! one launch chain both devices run — the primary here, the secondary card's suffix in
+//! `super::tail` — and this file is what drives it: which layers, in which order, over which
+//! rows, with the phase stamps around it.
 //!
 //! # This loop runs entirely on the NULL stream, and that is a decision
 //!
@@ -37,314 +41,33 @@
 //! > `hip_linalg.rs` on this date, all thirteen launchers this file drives.
 
 use super::engine::GlimmerEngine;
-use super::geometry::{PREFILL_CHUNK, Window, qk_scales};
-use super::pin::{GlimmerLayerPin, ProjPin};
-use anyhow::{Result, ensure};
+use super::geometry::PREFILL_CHUNK;
+use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs, check_pick, proj, read_f32};
+use super::pin::ProjPin;
+use super::tail::Chunk;
+use anyhow::{Result, bail, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_gemm_bf16,
-    launch_gemv_fp8, launch_gqa_attend, launch_logit_softcap, launch_rmsnorm_centered_single,
-    launch_rmsnorm_single, launch_rmsnorm_weightless_batch, launch_rope_split_half,
-    launch_sigmoid_gate, launch_swiglu, launch_vadd,
+    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_logit_softcap,
+    launch_rmsnorm_single, launch_rmsnorm_weightless_batch,
 };
 
-/// One projection applied to a single row: `out = w · x`, `w` being `[o_dim, i_dim]` in the
-/// pin's own format — **the only place the layer loop looks inside a [`ProjPin`].**
-///
-/// The bf16 arm is a GEMM at `m = 1` rather than a GEMV because there is no bf16 GEMV in the
-/// tree and adding one is arithmetic to price, not to assume. The fp8 arm is
-/// [`launch_gemv_fp8`] at `nrow = 1` — the same f32-in/f32-out contract with the block scales
-/// applied inside, and the launcher GLM's resident projections already ride. **Deliberately
-/// NOT [`rivoli_backend::launch_gemv_fp8_bf16`]**: that one rounds its output to bf16 because
-/// V4's reference does; Glimmer's reference keeps f32 activations end to end, and adding a
-/// rounding the bf16 arm doesn't have would put arithmetic between the two rungs that the
-/// paired-dNLL gate could not attribute to the weights. Both launchers enqueue on the default
-/// stream — the same stream every `NULL_STREAM` launch in this file uses, so ordering is
-/// unchanged.
-///
-/// The shape check is here rather than trusted: every caller below passes a buffer sized from
-/// the config, and a projection whose `i_dim` disagrees with the activation it is handed
-/// reads past the end of a live allocation and stays fluent.
-///
-/// # Safety
-/// `x` is the projection's `i_dim` live f32, `out` its `o_dim` writable f32, the two do not
-/// alias, and both outlive the next [`device_sync`].
-unsafe fn proj(x: *const f32, w: &ProjPin, out: *mut f32, i_dim: usize) -> Result<()> {
-    let want = match w {
-        ProjPin::Bf16(w) => w.i_dim,
-        ProjPin::Fp8(w) => w.i_dim,
-    };
-    ensure!(
-        want == i_dim,
-        "projection expects an activation of {want} but was handed {i_dim} — a shape mismatch \
-         here reads past the end of a live buffer and produces fluent wrong text"
-    );
-    // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
-    match w {
-        ProjPin::Bf16(w) => unsafe {
-            launch_gemm_bf16(x, w.packed, out, 1, w.o_dim, w.i_dim, NULL_STREAM)
-        },
-        ProjPin::Fp8(w) => unsafe {
-            launch_gemv_fp8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, 1, out)
-        },
-    }
-}
-
-/// One layer's twelve device handles, resolved from the pin ONCE per layer.
-///
-/// **This exists to make [`GlimmerPin::layer`](super::pin::GlimmerPin::layer)'s narrowest rule
-/// structural.** That contract says in as many words: *do not launch from pointers captured
-/// across a `layer()` call* — the fence it performs syncs kernels already enqueued and cannot
-/// see a caller that captures layer `l`'s addresses, requests another layer, and only then
-/// launches. `old:`'s first loop requested the pin three times per layer and launched from the
-/// first request's pointers after the second and third, which was safe only because all three
-/// asked for the SAME `l` and a repeat request takes the hit path. Safe by accident is the
-/// state a prefetch turns into wrong text, so the request happens once and the handles are
-/// passed down.
-///
-/// It also fixes a live measurement defect: the pin's `hits` counter is documented as the way
-/// to tell a working partition from a thrashing one, and three requests per layer inflated it
-/// threefold.
-///
-/// A copy of [`GlimmerLayerPin`] rather than a borrow, because holding the borrow would keep
-/// `pin` mutably borrowed across every `&mut self` call in the layer body.
-pub(super) struct Handles {
-    input_ln: *const f32,
-    post_attn_ln: *const f32,
-    pre_ffn_ln: *const f32,
-    post_ffn_ln: *const f32,
-    q: ProjPin,
-    k: ProjPin,
-    v: ProjPin,
-    o: ProjPin,
-    attn_gate: ProjPin,
-    mlp_gate: ProjPin,
-    mlp_up: ProjPin,
-    mlp_down: ProjPin,
-}
-
-impl Handles {
-    fn of(p: &GlimmerLayerPin) -> Self {
-        Self {
-            input_ln: p.input_ln,
-            post_attn_ln: p.post_attn_ln,
-            pre_ffn_ln: p.pre_ffn_ln,
-            post_ffn_ln: p.post_ffn_ln,
-            q: p.q,
-            k: p.k,
-            v: p.v,
-            o: p.o,
-            attn_gate: p.attn_gate,
-            mlp_gate: p.mlp_gate,
-            mlp_up: p.mlp_up,
-            mlp_down: p.mlp_down,
-        }
-    }
-}
-
-/// Where in the model a launch is: which layer, and the absolute position of the token row.
-///
-/// **Two bare `usize` side by side that index different axes.** `layer(x, &h, l, pos)`
-/// transposed still compiles, still addresses real memory, and produces fluent wrong text —
-/// the KV slot would be derived from the layer id and the weights indexed by position. Named
-/// fields move that mistake to the construction site, where it has a name. Same argument, and
-/// the same shape, as `glm::forward`'s `Rows`.
-///
-/// CodeScene also reads it: `attention` and `layer` were 5-argument functions before this
-/// (Excess Number of Function Arguments, 1.0 penalty). **A tuple parameter would have scored
-/// the same green and fixed nothing** — `(usize, usize)` is exactly the transposition hazard
-/// with a shorter spelling.
-#[derive(Clone, Copy)]
-pub(super) struct At {
-    pub layer: usize,
-    pub pos: usize,
-}
-
-/// The first `n` f32 of a device buffer, on the host.
-///
-/// Shared by the two readbacks — jscpd rejected the second copy in `old:`, and it is right
-/// about the substance too: the `copy_out_prefix` length and the `chunks_exact` width are one
-/// fact written twice, and a pair that disagreed would return a shorter vector rather than an
-/// error.
-fn read_f32(b: &crate::device::DeviceBuf, n: usize) -> Result<Vec<f32>> {
-    let mut raw = Vec::new();
-    b.copy_out_prefix(&mut raw, n * 4)?;
-    Ok(rivoli_artifact::quant::read_f32(&raw))
-}
-
 impl GlimmerEngine<'_> {
-    /// The attention block for layer `l` at absolute position `pos`, reading `xn` and leaving
-    /// the gated, projected output in `br`.
-    ///
-    /// Order is **norm → scale → rope → cache → attend**, so the cache holds post-QK-norm,
-    /// post-RoPE keys. Each projection writes where its result is consumed: `k` and `v` go
-    /// STRAIGHT into their cache slot, so the norm and the rotation run in place on the cache
-    /// and no copy exists to get wrong.
-    fn attention(&mut self, at: At, w: &Window, h: &Handles) -> Result<()> {
-        let (qd, kvd) = (self.hq * self.hd, self.hkv * self.hd);
-        let xn = self.xn.ptr() as *const f32;
-        // SAFETY: `w.slot` is inside this layer's cache by `attn_window`'s construction, which
-        // is also what sized the allocation.
-        let kslot = unsafe { (self.kc[at.layer].ptr() as *mut f32).add(w.slot * kvd) };
-        // SAFETY: as above.
-        let vslot = unsafe { (self.vc[at.layer].ptr() as *mut f32).add(w.slot * kvd) };
-        // SAFETY: `xn` is `hidden` live f32 written by this layer's pre-norm; each destination
-        // is its projection's `o_dim` f32 inside a live allocation — `q` its own buffer,
-        // `k`/`v` one `hkv·hd` slot of a cache with at least `slot+1` slots. None aliases `xn`
-        // or another. All outlive the `device_sync` in `sample`.
-        unsafe {
-            proj(xn, &h.q, self.q.ptr() as *mut f32, self.cfg.hidden)?;
-            proj(xn, &h.k, kslot, self.cfg.hidden)?;
-            proj(xn, &h.v, vslot, self.cfg.hidden)?;
-            // **The 3.87 is Q's alone**, and it arrives here by NAME — see `qk_scales`, which
-            // also records what a swap actually costs (nothing: only the product enters the
-            // score). What is NOT free is dropping or doubling the factor.
-            let s = qk_scales(self.cfg.qk_scale_factor as f32);
-            launch_rmsnorm_weightless_batch(
-                self.q.ptr() as *mut f32,
-                self.hq,
-                self.hd,
-                self.eps_pre,
-                s.q,
-                NULL_STREAM,
-            )?;
-            launch_rmsnorm_weightless_batch(
-                kslot,
-                self.hkv,
-                self.hd,
-                self.eps_pre,
-                s.k,
-                NULL_STREAM,
-            )?;
-            // NoPE: the full-attention layers carry no rotation at all. `rotated` is the
-            // boolean `layer_rope_theta` really is; the base comes from the ONE
-            // `rope_parameters` table.
-            if self.rotated[at.layer] {
-                let theta = self.cfg.rope_parameters.rope_theta;
-                let qp = self.q.ptr() as *mut f32;
-                launch_rope_split_half(qp, self.hq, self.hd, self.hd, at.pos, theta)?;
-                launch_rope_split_half(kslot, self.hkv, self.hd, self.hd, at.pos, theta)?;
-            }
-            launch_gqa_attend(
-                self.q.ptr() as *const f32,
-                self.kc[at.layer].ptr() as *const f32,
-                self.vc[at.layer].ptr() as *const f32,
-                self.hq,
-                self.hkv,
-                self.hd,
-                1,
-                at.pos,
-                w.win,
-                w.ring_cap,
-                self.attn_scale,
-                self.attn.ptr() as *mut f32,
-                NULL_STREAM,
-            )?;
-            // **The gate reads the layer input, not the attend output.** `attn_gate` consumes
-            // `xn`; a gate built from `self.attn` has the right shapes, the right tensor and
-            // the wrong model.
-            proj(
-                xn,
-                &h.attn_gate,
-                self.gate.ptr() as *mut f32,
-                self.cfg.hidden,
-            )?;
-            launch_sigmoid_gate(
-                self.attn.ptr() as *mut f32,
-                self.gate.ptr() as *const f32,
-                qd,
-                NULL_STREAM,
-            )?;
-            proj(
-                self.attn.ptr() as *const f32,
-                &h.o,
-                self.br.ptr() as *mut f32,
-                qd,
-            )
-        }
+    /// This engine's activation buffers for one layer body, with `x` as the residual row.
+    fn act_bufs(&self, x: *mut f32, l: usize) -> ActBufs {
+        act_bufs!(
+            self,
+            x,
+            self.kc[l].ptr() as *mut f32,
+            self.vc[l].ptr() as *mut f32
+        )
     }
 
-    /// A sandwich norm's PRE half: `xn = centered_norm(x, w, eps_pre)`, leaving the residual
-    /// stream untouched for the add that closes the block.
-    ///
-    /// # Safety
-    /// `w` is `hidden` live f32 and stays valid until the next `pin.layer` call.
-    unsafe fn pre_norm(&mut self, x: *mut f32, w: *const f32) -> Result<()> {
-        // SAFETY: `x` is `hidden` live f32 and `xn` is this struct's own; `w` is the caller's
-        // obligation.
-        unsafe {
-            launch_rmsnorm_centered_single(
-                x,
-                w,
-                self.cfg.hidden,
-                self.eps_pre,
-                self.xn.ptr() as *mut f32,
-                NULL_STREAM,
-            )
-        }
-    }
-
-    /// A sandwich norm's POST half: `br = centered_norm(br, w, eps_post); x += br`.
-    ///
-    /// **This is the shape of the whole trap.** The norm runs on the BRANCH, before the
-    /// residual add — not on the sum, and not on the stream. One function rather than two
-    /// copies because the attention block and the MLP close identically, and two copies of
-    /// "which operand does the post-norm take" is the pair that can drift with only one of
-    /// them wrong.
-    ///
-    /// `eps_post` is 1e-8 against `eps_pre`'s 1e-5, and the assignment is by POSITION: both
-    /// halves take it from the field rather than from a parameter, so no call site can pass
-    /// the other.
-    ///
-    /// # Safety
-    /// `w` is `hidden` live f32 and stays valid until the next `pin.layer` call.
-    unsafe fn branch_add(&mut self, x: *mut f32, w: *const f32) -> Result<()> {
-        // SAFETY: `br` and `x` are each `hidden` f32 this struct owns; the centered norm's own
-        // contract permits `y` aliasing `x`, which is what makes the in-place form legal.
-        unsafe {
-            launch_rmsnorm_centered_single(
-                self.br.ptr() as *const f32,
-                w,
-                self.cfg.hidden,
-                self.eps_post,
-                self.br.ptr() as *mut f32,
-                NULL_STREAM,
-            )?;
-            launch_vadd(x, self.br.ptr() as *const f32, self.cfg.hidden)
-        }
-    }
-
-    /// The MLP: `down(silu(gate(xn)) · up(xn))`, leaving its output in `br` for the post-norm.
-    fn mlp(&mut self, h: &Handles) -> Result<()> {
-        let xn = self.xn.ptr() as *const f32;
-        let (hidden, inter) = (self.cfg.hidden, self.cfg.inter);
-        // SAFETY: `xn` is `hidden` live f32 from the pre-norm; `mg`/`mu`/`mh` are each `inter`
-        // and `br` is `hidden`, all owned by this struct. `swiglu` writes `mh`, which aliases
-        // neither of its operands. The three weights are live until the next `pin.layer` call.
-        unsafe {
-            proj(xn, &h.mlp_gate, self.mg.ptr() as *mut f32, hidden)?;
-            proj(xn, &h.mlp_up, self.mu.ptr() as *mut f32, hidden)?;
-            launch_swiglu(
-                self.mg.ptr() as *const f32,
-                self.mu.ptr() as *const f32,
-                inter,
-                self.mh.ptr() as *mut f32,
-                NULL_STREAM,
-            )?;
-            proj(
-                self.mh.ptr() as *const f32,
-                &h.mlp_down,
-                self.br.ptr() as *mut f32,
-                inter,
-            )
-        }
-    }
-
-    /// One decoder layer: sandwich norms around an attention block and an MLP.
+    /// One decoder layer on the primary.
     ///
     /// # The pin invariant this body relies on, stated as what actually holds
     ///
     /// The twelve device handles in `h` are resolved from the pin ONCE and then held across
-    /// every launch below. The pin's own doc names that as the hazard its fence does NOT
+    /// every launch of the body. The pin's own doc names that as the hazard its fence does NOT
     /// cover: the fence syncs kernels already enqueued, and cannot see a caller that captures
     /// layer `l`'s pointers, calls `layer(l + 1)`, and only then launches.
     ///
@@ -352,33 +75,25 @@ impl GlimmerEngine<'_> {
     /// request may be issued between resolving `h` and the last launch that reads it.** This
     /// function makes no pin calls at all, so nothing it does can violate the rule — which
     /// means reading the rule here and checking only this body proves nothing.
-    /// [`Self::prefill`] resolves `h` once and then runs up to [`PREFILL_CHUNK`] layer bodies
-    /// from it; [`Self::hidden_state`] resolves it per layer. A prefetch of `l + 1` from
-    /// inside `prefill`'s inner loop would satisfy every word of a rule stated about `layer`
-    /// and break the real one — position-dependent wrong text, no compile error, no fence to
-    /// catch it. The `Handles` resolution is the only thing keeping that unreachable today.
+    /// [`Self::prefill_chunk`] resolves `h` once and then runs up to [`PREFILL_CHUNK`] layer
+    /// bodies from it; [`Self::hidden_state`] resolves it per layer. A prefetch of `l + 1`
+    /// from inside `prefill_chunk`'s inner loop would satisfy every word of a rule stated
+    /// about `layer` and break the real one — position-dependent wrong text, no compile error,
+    /// no fence to catch it. The `Handles` resolution is the only thing keeping that
+    /// unreachable today.
     fn layer(&mut self, x: *mut f32, h: &Handles, at: At) -> Result<()> {
         use crate::telemetry::Phase;
-        let w = self.attn_window(at.layer, at.pos)?;
+        let w = LayerWork::of(self.cfg, self.n_ctx, at)?;
+        let b = self.act_bufs(x, at.layer);
         // Phase stamps: LAUNCH time only on this arm — the whole chain is null-stream
         // with no per-layer join (see the module header), so execution drains at
         // `sample`'s `device_sync` and lands in `head`. The split is still worth its
         // two stamps: launch cost is real host time, and the moment this loop gains a
         // per-layer join the buckets are already standing where it will land.
         let t = std::time::Instant::now();
-        // SAFETY: every pointer in `h` is live in the pin and stays at its address for as long
-        // as its slot holds layer `l` — which is the whole of this function, per the section
-        // above.
-        unsafe { self.pre_norm(x, h.input_ln)? };
-        self.attention(at, &w, h)?;
-        // SAFETY: as above.
-        unsafe { self.branch_add(x, h.post_attn_ln)? };
+        w.attend_block(&b, h, at.pos)?;
         let t = self.prof.lap(Phase::Attend, t);
-        // SAFETY: as above.
-        unsafe { self.pre_norm(x, h.pre_ffn_ln)? };
-        self.mlp(h)?;
-        // SAFETY: as above.
-        let r = unsafe { self.branch_add(x, h.post_ffn_ln) };
+        let r = w.ffn_block(&b, h);
         self.prof.lap(Phase::Ffn, t);
         r
     }
@@ -419,11 +134,13 @@ impl GlimmerEngine<'_> {
         }
     }
 
-    /// One token at `pos`, every layer, leaving the hidden state in `x`.
+    /// One token at `pos`, every layer the PRIMARY owns — and then the secondary card's
+    /// suffix plus its head, if this run offloaded one.
     pub(super) fn hidden_state(&mut self, token: u32, pos: usize) -> Result<()> {
         let x = self.x.ptr() as *mut f32;
         self.embed(token, x)?;
-        for l in 0..self.cfg.n_layers {
+        let cfg = self.cfg;
+        for l in 0..self.pin.primary_layers() {
             // The pin request is where a STREAMED layer pays its synchronous 967.942 MB
             // host memcpy (a pinned layer returns immediately) — this arm's real
             // fetch-wait, and the number P6's partition trades against.
@@ -431,6 +148,16 @@ impl GlimmerEngine<'_> {
             let h = Handles::of(self.pin.layer(l)?);
             self.prof.lap(crate::telemetry::Phase::FetchWait, t);
             self.layer(x, &h, At { layer: l, pos })?;
+        }
+        if let Some(tail) = &mut self.tail {
+            // **One peer copy in and one 8-byte pick out per token**, whatever the suffix
+            // length. The span covers the tail's whole drain — its own `sample_row` D2H is
+            // this token's only join on that device — so it lands in the bucket that already
+            // means "everything still in flight".
+            let t = std::time::Instant::now();
+            tail.decode(cfg, pos, x as *const f32)?;
+            self.prof.lap(crate::telemetry::Phase::Head, t);
+            self.sampled = true;
         }
         Ok(())
     }
@@ -480,7 +207,8 @@ impl GlimmerEngine<'_> {
             // SAFETY: `xs` is `PREFILL_CHUNK · hidden` f32 and `i < chunk.len() <= CHUNK`.
             self.embed(tok, unsafe { xs.add(i * hidden) })?;
         }
-        for l in 0..self.cfg.n_layers {
+        let cfg = self.cfg;
+        for l in 0..self.pin.primary_layers() {
             // **ONE pin request per layer per chunk** — the saving, and also what keeps the
             // captured-pointer rule satisfied: no other layer is requested between this
             // capture and the launches that read it.
@@ -494,6 +222,18 @@ impl GlimmerEngine<'_> {
                 self.layer(unsafe { xs.add(i * hidden) }, &h, at)?;
             }
         }
+        if let Some(tail) = &mut self.tail {
+            // The chunk's rows cross in ONE peer copy — the same reorder that makes a streamed
+            // layer's fetch once-per-chunk also makes the tail's transfer once-per-chunk.
+            tail.prefill(
+                cfg,
+                Chunk {
+                    base,
+                    rows: chunk.len(),
+                },
+                xs as *const f32,
+            )?;
+        }
         Ok(())
     }
 
@@ -502,6 +242,13 @@ impl GlimmerEngine<'_> {
         self.prefill(prompt)?;
         // The head reads the last position, which is the last row of the last chunk.
         let last = (prompt.len() - 1) % PREFILL_CHUNK;
+        if let Some(tail) = &mut self.tail {
+            // The last row is ALREADY on the secondary card — the tail's own `xs` — so this is
+            // the head chain with no transfer at all.
+            tail.sample_row(last)?;
+            self.sampled = true;
+            return tail.token();
+        }
         // SAFETY: `xs` holds `PREFILL_CHUNK` rows of `hidden` f32 and `last` is inside it.
         let x = unsafe { (self.xs.ptr() as *const f32).add(last * self.cfg.hidden) };
         self.sample(x)
@@ -509,6 +256,9 @@ impl GlimmerEngine<'_> {
 
     /// The hidden state `hidden_state` left, for the decode path's sampler.
     pub(super) fn sample_x(&mut self) -> Result<u32> {
+        if let Some(tail) = &self.tail {
+            return tail.token();
+        }
         self.sample(self.x.ptr() as *const f32)
     }
 
@@ -530,22 +280,25 @@ impl GlimmerEngine<'_> {
         // chain — stated on `telemetry::ProfileSummary`'s field table.
         let t = std::time::Instant::now();
         let (hidden, vocab) = (self.cfg.hidden, self.cfg.vocab);
-        // SAFETY: `x` is the `hidden` f32 the layer loop left; `final_norm` is `hidden` f32 in
-        // the pin; `logits` is `vocab` writable f32; `pick` is 8 bytes taking one i32 then one
+        // **The absence is the type's job.** An offloaded run deliberately did not place
+        // either tensor here, so reaching this function would read a slab that was never
+        // allocated; the guard turns that into the message naming the real cause.
+        let (Some(norm), Some(head)) = (self.pin.final_norm, self.pin.head) else {
+            bail!(
+                "the primary's head path ran with `lm_head` on the secondary GPU — that run's \
+                 tail owns the final norm and the logits"
+            );
+        };
+        // SAFETY: `x` is the `hidden` f32 the layer loop left; `norm` is `hidden` f32 in the
+        // pin; `logits` is `vocab` writable f32; `pick` is 8 bytes taking one i32 then one
         // f32.
         unsafe {
-            launch_rmsnorm_single(
-                x,
-                self.pin.final_norm,
-                hidden,
-                self.eps_pre,
-                self.xn.ptr() as *mut f32,
-            )?;
+            launch_rmsnorm_single(x, norm, hidden, self.eps_pre, self.xn.ptr() as *mut f32)?;
             // The head stays bf16 in BOTH artifact formats — requantizing a tensor read once
             // per token is a quality question `--fp8` deliberately does not take up — so it is
             // wrapped rather than stored as a `ProjPin`: the pin's field says what the
             // artifact guarantees, and this site says how the shared helper consumes it.
-            let head = ProjPin::Bf16(self.pin.head);
+            let head = ProjPin::Bf16(head);
             proj(
                 self.xn.ptr() as *const f32,
                 &head,
@@ -572,33 +325,11 @@ impl GlimmerEngine<'_> {
         self.read_pick()
     }
 
-    /// `pick`'s two words, checked. Split out so [`Self::sample`]'s body stays the launch
-    /// chain and this stays the fault analysis.
-    ///
-    /// **The VALUE is the fault detector, and the index is not.** `argmax_reduce` initialises
-    /// its index to 0 and only ever assigns one of its two candidate indices, so the result is
-    /// always in `[0, n)` — an all-NaN logit vector returns index 0 with no complaint.
-    /// `old:` read `ensure!(idx >= 0, "argmax found no finite logit")` for one commit, which
-    /// is a branch that cannot be taken carrying the message of one that matters: it deleted
-    /// the ONLY post-final-layer fault detector this model has, one launch after
-    /// `logit_softcap` deliberately passes non-finite values through to preserve it.
+    /// `pick`'s two words, read and judged by [`check_pick`].
     fn read_pick(&self) -> Result<u32> {
         let mut out = Vec::new();
         self.pick.copy_out_prefix(&mut out, 8)?;
-        let idx = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-        let val = f32::from_le_bytes([out[4], out[5], out[6], out[7]]);
-        debug_assert!(idx >= 0, "argmax returned {idx}");
-        ensure!(
-            val.is_finite(),
-            "the head produced a non-finite winning logit ({val}) at token index {idx} — \
-             every candidate was NaN or Inf, and an argmax over those picks index 0 silently"
-        );
-        ensure!(
-            (idx as usize) < self.cfg.vocab,
-            "argmax returned {idx}, past the vocabulary of {}",
-            self.cfg.vocab
-        );
-        Ok(idx as u32)
+        check_pick(&out, self.cfg.vocab)
     }
 
     /// The logit vector the last sample produced — post-softcap, `vocab` long.
@@ -609,11 +340,18 @@ impl GlimmerEngine<'_> {
     /// their being wrong or absent; every probability, NLL and confidence value is wrong
     /// regardless.
     ///
+    /// **On an offloaded run this reads the SECONDARY card's buffer**, after the pick readback
+    /// that already joined that device — the same bytes, the same post-softcap values, one
+    /// device over.
+    ///
     /// **Not an instrument in the sense `CLAUDE.md` puts behind a feature and a flag.** Those
     /// are gated because they perturb what they measure. This is a D2H of a buffer that
     /// already exists, after the `device_sync` `sample` already performs, and nothing on the
     /// decode path calls it.
     pub fn logits(&self) -> Result<Vec<f32>> {
+        if let Some(tail) = &self.tail {
+            return tail.logits();
+        }
         // `DeviceBuf::new` is a bare `hipMalloc` with no zero-fill, so before the first
         // `sample` this buffer is whatever the allocator handed back. Returning that is worse
         // than useless for the one thing this accessor exists for — a garbage-but-plausible
@@ -640,7 +378,12 @@ impl GlimmerEngine<'_> {
     /// **Which layer's branch it holds is the CALLER's arrangement** — the engine keeps one
     /// branch buffer and every layer overwrites it, so reading a particular layer means
     /// running a model truncated to end there. That is also why this needs no layer argument.
+    /// On an offloaded run it holds the LAST TAIL layer's branch, which is the last completed
+    /// layer — the same question answered one device over.
     pub fn branch(&self) -> Result<Vec<f32>> {
+        if let Some(tail) = &self.tail {
+            return tail.branch();
+        }
         ensure!(
             self.sampled,
             "no branch yet: no forward has completed on this engine"
