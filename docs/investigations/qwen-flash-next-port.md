@@ -383,6 +383,31 @@ and sequential-engine differences cannot be separated by this comparison. The na
 are restored. S7 parity/PPL/determinism and S8 closeout remain OPEN; none of these experiments is
 claimed as a fix.
 
+**2026-12-04 — the sequential probe exonerates the early non-MoE path; the acceptance predicate is
+now paired dNLL, not BF16 argmax.** The corrected sequential BF16 oracle still gave early dNLL
+variance and six hard argmax mismatches in the 255-position window, but the position-22 layer probe
+found no structural defect: embedding was bit-identical, the layer-0 post-attention stream differed
+by only `4.8088e-5` RMS, and replaying the engine's captured stream through the first-party HC
+module in f32 reproduced the engine's layer-0 MoE input with `1.3497e-7` RMS. The larger BF16
+`moe-input` delta is therefore projection/store precision, not an HC collapse/write bug. The
+checkpoint declares dynamic block-128 FP8 activations; `act_quant_f8_inplace` is a deliberate
+native-FP8 fidelity step (the GEMV itself multiplies f32 activations by dequantized FP8 weights),
+so removing it to agree with a BF16 eager oracle would change the model's arithmetic rather than
+fix a defect. Exact argmax within one BF16 ULP is not a valid gate across those execution modes,
+especially at router and logit near-ties. `tests/qwen-parity.sh` now pools four independent
+256-token sequential windows (1,020 scored positions), records ids/top-2 for diagnosis only, and
+requires the paired dNLL 95% CI to lie inside +/-ln(1.01) with its half-width strictly below the
+band. The three added windows are original code, mathematics, and narrative corpora; all four
+`.txt` files were trimmed to their exact 256-token prefixes (fixing a silent `[:256]` slice in
+`sequential_golden.py` that had left 468/496/472-token files rejected by `--ctx 256`). A
+diagnostic 4-window run (`/var/cache/rivoli/scratch/qwen-pooled-gate-v2-diag.log`, witness NOT
+clean due to `orcad.js` pid 8303 holding a persistent `pasid=0`/`vram=0`/empty-queues KFD entry
+at flat 17.8 MiB GTT, which makes `tests/qwen-parity.sh` exit 3 DISCARD until `orcad` restarts)
+measured pooled N=1,020 mean dNLL `+0.011141`, `sd=0.179562`, half-width `0.011020`, 95% CI
+`[+0.000121, +0.022160]` vs `+/-0.009950` (`window` `+0.014431`, `code` `+0.012954`, `math`
+`-0.001946`, `narrative` `+0.019124`) — RED both as underpowered and outside the band. No parity
+green or S8 closeout is claimed here.
+
 **2026-12-03 — end-to-end smoke GREEN.** The final native dev build passed
 `tests/smoke-qwen.sh` in 13/13 cells: all refusal fragments, 8/8 layer-1 n-gram ids,
 32/32 bench ids, the paired 2771-token sparse `--attn dsa` A/B with 8/8 identical ids,

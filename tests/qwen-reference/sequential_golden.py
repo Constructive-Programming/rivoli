@@ -24,6 +24,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--ckpt', required=True)
 parser.add_argument('--corpus', required=True)
 parser.add_argument('--out-dir', required=True)
+parser.add_argument('--name', default='qwen-reference-window-256')
 parser.add_argument('--threads', type=int, default=1)
 parser.add_argument('--runner', default=os.path.join(os.path.dirname(__file__), 'qwen_ref_runner.py'))
 args = parser.parse_args()
@@ -36,8 +37,13 @@ ckpt = args.ckpt
 prompt_path = args.corpus
 out_dir = args.out_dir
 os.makedirs(out_dir, exist_ok=True)
-ids = AutoTokenizer.from_pretrained(ckpt).encode(open(prompt_path, encoding='utf-8').read(), add_special_tokens=False)[:256]
-assert len(ids) == 256, len(ids)
+tokenizer = AutoTokenizer.from_pretrained(ckpt)
+ids = tokenizer.encode(open(prompt_path, encoding='utf-8').read(), add_special_tokens=False)
+# The gate feeds the corpus FILE to rivoli, which refuses a corpus past --ctx. A silent
+# [:256] here let three fixtures be generated from the head of 468/496/472-token files
+# (2026-12-04): the oracle scored 256 tokens while the gate's own run scored the whole
+# file and died before position 0. The corpus must BE 256 tokens, never be cut to them.
+assert len(ids) == 256, f'{prompt_path}: {len(ids)} tokens, want exactly 256 — truncate the corpus, never the token list'
 print('PREFLIGHT', r.preflight(ckpt), flush=True)
 model, store = r.load_streaming_model(ckpt, dtype=torch.bfloat16)
 past = None
@@ -72,21 +78,21 @@ provenance = [
     f'# torch={torch.__version__} transformers={r.transformers.__version__} threads={threads}',
     f'# modeling_sha256_16={r.EXPECTED_MODELING_SHA} config_sha256_16={r.EXPECTED_CONFIG_MOD_SHA}',
     f'# corpus={prompt_path} tokens=256',
-    '# generator=tests/qwen-reference/sequential_golden.py --ckpt <checkpoint> --corpus tests/qwen-reference-window-256.txt --out-dir tests --threads 1',
+    f'# generator=tests/qwen-reference/sequential_golden.py --ckpt <checkpoint> --corpus {prompt_path} --out-dir {out_dir} --name {args.name} --threads {threads}',
 ]
 ids_lines = provenance + [str(row['argmax']) for row in rows]
-with open(os.path.join(out_dir, 'qwen-reference-window-256.ids'), 'w', encoding='utf-8') as f:
+with open(os.path.join(out_dir, f'{args.name}.ids'), 'w', encoding='utf-8') as f:
     f.write('\n'.join(ids_lines) + '\n')
 nll_lines = ['# rivoli-nll v1'] + provenance + [str(row['nll']) for row in rows[:-1]]
-with open(os.path.join(out_dir, 'qwen-reference-window-256.nll'), 'w', encoding='utf-8') as f:
+with open(os.path.join(out_dir, f'{args.name}.nll'), 'w', encoding='utf-8') as f:
     f.write('\n'.join(nll_lines) + '\n')
 top_lines = ['# rivoli-tf-top2 v1 tokens=255'] + provenance
 for row in rows[:-1]:
     a, b = row['top2_ids']
     x, y = row['top2_logits']
     top_lines.append(f"{row['position']} {a} {x} {b} {y} {row['margin']}")
-with open(os.path.join(out_dir, 'qwen-reference-window-256.top2'), 'w', encoding='utf-8') as f:
+with open(os.path.join(out_dir, f'{args.name}.top2'), 'w', encoding='utf-8') as f:
     f.write('\n'.join(top_lines) + '\n')
-with open(os.path.join(out_dir, 'qwen-reference-window-256.json'), 'w', encoding='utf-8') as f:
+with open(os.path.join(out_dir, f'{args.name}.json'), 'w', encoding='utf-8') as f:
     json.dump({'provenance': provenance, 'rows': rows}, f, indent=2)
 print('WROTE', out_dir, 'elapsed_s', time.time() - started, flush=True)

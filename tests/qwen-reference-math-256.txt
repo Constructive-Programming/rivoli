@@ -1,0 +1,16 @@
+Suppose a sequence of real values converges to a limit L. Convergence means that for
+any positive tolerance, no matter how small, there is an index after which every term
+lies within that tolerance of L. The definition does not require the sequence to move
+toward L at every step, nor does it forbid early terms from being arbitrarily distant.
+It constrains the eventual tail, and that distinction matters in nearly every proof.
+
+Now let another sequence converge to M. Their sum converges to L plus M. To prove this,
+split the allowed error into two equal parts. Beyond some index the first sequence is
+within half the tolerance of L, and beyond another index the second is within half the
+tolerance of M. After the larger index, the triangle inequality bounds the error of the
+sum by the sum of the two errors, which is exactly the requested tolerance.
+
+A similar argument shows that a convergent sequence is bounded. Only finitely many terms
+lie before the chosen index, and finite sets have maxima. The remaining terms lie inside
+a bounded interval around the limit. Taking the largest of those finite bounds gives a
+bound for the entire sequence. This result is simple, but it prevents an invalid appeal
