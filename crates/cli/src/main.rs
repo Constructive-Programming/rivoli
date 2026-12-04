@@ -316,6 +316,7 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
         OpenSpec {
             max_mem_gib: a.max_mem,
             max_ctx: a.ctx,
+            secondary_gpu: !a.no_secondary_gpu,
         },
     )?;
     match inv {
@@ -632,5 +633,29 @@ mod tests {
                 "{name}: legality and the format mapping disagree"
             );
         }
+    }
+
+    /// **The secondary-GPU opt-out is a default, not an `Option` a run must fill.**
+    ///
+    /// `open_and_run` passes `secondary_gpu: !a.no_secondary_gpu`, so a stock invocation
+    /// must DISCOVER a secondary device and only a typed flag may suppress it. Both
+    /// directions are parsed through the same clap door the binary uses: a test that only
+    /// checked the flag would not notice the default inverting, which is the failure a user
+    /// meets as a silent offload they never asked for.
+    #[test]
+    fn secondary_gpu_is_on_unless_the_opt_out_is_typed() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rivoli", "DIR", "--bench", "1"];
+            argv.extend_from_slice(extra);
+            <Args as clap::Parser>::try_parse_from(argv).expect("invocation must parse")
+        };
+        assert!(
+            !parse(&[]).no_secondary_gpu,
+            "default keeps secondary GPU on"
+        );
+        assert!(
+            parse(&["--no-secondary-gpu"]).no_secondary_gpu,
+            "--no-secondary-gpu must set the opt-out"
+        );
     }
 }

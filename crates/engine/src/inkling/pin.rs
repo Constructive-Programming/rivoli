@@ -19,6 +19,7 @@ use crate::device::{DeviceBuf, DeviceTier};
 use crate::resident::{Bf16Weight, place_bf16, place_f32};
 use crate::routed::RoutedPool;
 use crate::seam::Fetched;
+use crate::secondary::SecondaryHead;
 use anyhow::{Context, Result, bail, ensure};
 use core::ptr;
 use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors};
@@ -37,6 +38,10 @@ const PIN_SLACK: usize = 4 << 20;
 /// module for the 800-line soft cap, split along "what the dense weights are stored in and what
 /// that costs" (see its own doc).
 mod dense;
+/// Option 2's head — whether the secondary GPU takes `final_norm` + `lm_head`, and its copy
+/// when it does. A child module for the 800-line cap; the cohesion line is "what the second
+/// device holds", which the parent and `mxfp8` never touch.
+mod head;
 /// One layer's dense placement — the walk that reads `dense`'s widths against this file's pin.
 mod layer;
 /// Small's `.mxfp8` construction — the pool-backed half of this pin, split out when the file
@@ -46,6 +51,7 @@ mod mxfp8;
 
 pub use dense::DenseWeight;
 use dense::{measure_resident, sniff};
+use head::plan_head;
 pub use layer::{LayerSpec, place_layer};
 
 /// One decoder layer's short-convolution form. The SLIDING layers carry a self-contained static
@@ -188,9 +194,8 @@ pub enum ExpertBackend {
     },
 }
 
-/// What [`InklingPin::assemble`] needs to place the resident set — bundled because it is five
-/// values travelling together into one call and two of them are byte counts a positional list
-/// would let transpose.
+/// What [`InklingPin::assemble`] needs to place the resident set — bundled because they travel
+/// together into one call and two of them are byte counts a positional list would let transpose.
 pub(super) struct Parts<'a> {
     pub text: &'a InklingTextConfig,
     pub st: Safetensors,
@@ -198,6 +203,9 @@ pub(super) struct Parts<'a> {
     pub tier_bytes: usize,
     /// The dense trunk's fp8 block, sniffed once per artifact (`None` on a bf16 trunk).
     pub fp8_block: Option<usize>,
+    /// The Option 2 head when the secondary GPU took it. `Some` also means the globals skip
+    /// `final_norm` and `lm_head`: one fact, so the placement cannot disagree with the plan.
+    pub head: Option<SecondaryHead>,
 }
 
 /// One Inkling 2 member's weight set: the placed globals and dense layers, and the routed
@@ -220,6 +228,10 @@ pub struct InklingPin {
     /// and the bias shifts SELECTION only (T5).
     pub router_bias_host: Vec<Vec<f32>>,
     backend: ExpertBackend,
+    /// The logit head on the secondary GPU when Option 2 took it. `Some` exactly when
+    /// [`Self::globals`]' `final_norm`/`lm_head` are null — the decode driver branches on this
+    /// one field rather than on a second flag that could drift from the placement.
+    pub secondary_head: Option<SecondaryHead>,
     pub hidden: usize,
     pub inter: usize,
     n_experts: usize,
@@ -246,11 +258,15 @@ fn expert_units(n_layers: usize, unit: usize) -> Result<Vec<Unit>> {
         .collect())
 }
 
-/// Place the six global tensors.
+/// Place the six global tensors — or four of them when `offload_head` says the secondary GPU
+/// already holds `final_norm` and `lm_head`. Nulls rather than absent fields, so the primary
+/// tier's slab is the one the floor was stated from and a stray reader faults instead of
+/// silently reading a neighbour.
 fn place_globals(
     tier: &mut DeviceTier,
     st: &Safetensors,
     text: &InklingTextConfig,
+    offload_head: bool,
 ) -> Result<InklingGlobalPin> {
     let g = |i: usize| names::GLOBAL_SUFFIXES[i];
     let embed = place_bf16(tier, st, g(0))?;
@@ -260,17 +276,30 @@ fn place_globals(
         embed.o_dim,
         text.vocab_size
     );
-    let lm_head = place_bf16(tier, st, g(5))?;
-    ensure!(
-        lm_head.o_dim == text.unpadded_vocab_size,
-        "lm_head has {} rows against the config's {} live rows (T14)",
-        lm_head.o_dim,
-        text.unpadded_vocab_size
-    );
+    let (final_norm, lm_head) = match offload_head {
+        true => (
+            ptr::null(),
+            Bf16Weight {
+                packed: ptr::null(),
+                o_dim: text.unpadded_vocab_size,
+                i_dim: text.hidden_size,
+            },
+        ),
+        false => {
+            let lm_head = place_bf16(tier, st, g(5))?;
+            ensure!(
+                lm_head.o_dim == text.unpadded_vocab_size,
+                "lm_head has {} rows against the config's {} live rows (T14)",
+                lm_head.o_dim,
+                text.unpadded_vocab_size
+            );
+            (place_f32(tier, st, g(2))?, lm_head)
+        }
+    };
     Ok(InklingGlobalPin {
         embed,
         embed_norm: place_f32(tier, st, g(1))?,
-        final_norm: place_f32(tier, st, g(2))?,
+        final_norm,
         final_query: place_f32(tier, st, g(3))?,
         message_query: if text.loop_config.is_some() {
             place_f32(tier, st, g(4))?
@@ -384,13 +413,32 @@ impl InklingPin {
         capacity: usize,
         n_ctx: usize,
     ) -> Result<Self> {
+        Self::build_with_secondary(dir, text, capacity, (n_ctx, false))
+    }
+
+    /// [`Self::build`] with Option 2's flag: when `secondary_gpu` is set and a secondary card has
+    /// room, the head's `final_norm` + `lm_head` move there and the primary floor stops charging
+    /// them, so [`partition`] pins that many more expert layers (P6).
+    ///
+    /// **`false` is the old path, byte for byte.** The head plan returns `None` before it reads
+    /// a tensor, `globals` is unmodified, and `place_globals` places all six globals.
+    pub fn build_with_secondary(
+        dir: &str,
+        text: &InklingTextConfig,
+        capacity: usize,
+        (n_ctx, secondary_gpu): (usize, bool),
+    ) -> Result<Self> {
         let path = format!("{dir}/resident.safetensors");
         let st = Safetensors::open_file(&path).with_context(|| format!("open {path}"))?;
         let (hidden, inter) = (text.hidden_size, text.intermediate_size);
         let n_layers = text.num_hidden_layers;
         let flags = layer_flags(text);
         let fp8_block = sniff(dir, &st)?;
+        let head = plan_head(&st, text, secondary_gpu)?;
         let (globals, dense) = measure_resident(&st, text, &flags)?;
+        // The head's weight bytes are no longer the primary's, so the partition must not see
+        // them: this one subtraction is what turns the offload into pinned expert layers.
+        let globals = globals.saturating_sub(head.as_ref().map_or(0, |(_, freed)| *freed));
         let (n_pinned, tier_bytes) = plan_partition(text, (capacity, n_ctx), (globals, dense))?;
         let n_streamed = n_layers - n_pinned;
         let counts = (n_layers, n_pinned);
@@ -401,6 +449,7 @@ impl InklingPin {
             flags: &flags,
             tier_bytes,
             fp8_block,
+            head: head.map(|(head, _)| head),
         };
         Self::assemble(parts, move |tier, st| {
             let experts = place_expert_sources(tier, st, counts, dims)?;
@@ -426,7 +475,8 @@ impl InklingPin {
     ///
     /// **One author for the tail both members' constructors end with.** What differs is only the
     /// tier's SIZE (Mini adds its pinned slabs and staging slot, Small only the scratch charge
-    /// the pool's budget excludes) and which [`ExpertBackend`] rides out — never the placement.
+    /// the pool's budget excludes), which [`ExpertBackend`] rides out, and whether `parts.head`
+    /// moved the final norm and the lm_head to the secondary device — never the placement.
     /// The closure runs with the fresh tier so Mini can place its expert slabs into the same
     /// slab as the dense weights, and ignores it on Small, whose experts live in the pool.
     pub(super) fn assemble<F>(parts: Parts<'_>, make_backend: F) -> Result<Self>
@@ -439,9 +489,10 @@ impl InklingPin {
             flags,
             tier_bytes,
             fp8_block,
+            head,
         } = parts;
         let mut tier = DeviceTier::new(tier_bytes)?;
-        let globals = place_globals(&mut tier, &st, text)?;
+        let globals = place_globals(&mut tier, &st, text, head.is_some())?;
         let (layers, router_bias_host) = place_dense(&mut tier, &st, flags, fp8_block)?;
         let backend = make_backend(&mut tier, &st)?;
         Ok(Self {
@@ -451,6 +502,7 @@ impl InklingPin {
             layers,
             router_bias_host,
             backend,
+            secondary_head: head,
             hidden: text.hidden_size,
             inter: text.intermediate_size,
             n_experts: text.n_routed_experts,

@@ -20,6 +20,14 @@ impl K3Engine<'_> {
     fn argmax(&mut self) -> Result<u32> {
         // Head bucket: the sync below drains the head chain (`head_tail`'s launches).
         let t = std::time::Instant::now();
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            // The offloaded head's own blocking D2H is the join; `head_tail` launched the
+            // norm and projection on the secondary device.
+            let (idx, val) = head.argmax()?;
+            self.prof.lap(crate::telemetry::Phase::Head, t);
+            finite_logit(val)?;
+            return Ok(idx);
+        }
         // SAFETY: `logits` holds `vocab` f32; `argmax_out` is an i32 then an f32, the
         // second pointer offset by exactly the first's width.
         unsafe {
@@ -49,10 +57,7 @@ impl K3Engine<'_> {
         );
         let idx = i32::from_le_bytes([host[0], host[1], host[2], host[3]]);
         let val = f32::from_le_bytes([host[4], host[5], host[6], host[7]]);
-        ensure!(
-            val.is_finite(),
-            "the top logit is {val} — NaN/inf left the forward pass"
-        );
+        finite_logit(val)?;
         u32::try_from(idx).context("device argmax handed back a negative row")
     }
 
@@ -129,4 +134,14 @@ impl K3Engine<'_> {
         let spent = self.fetched().since(f0);
         tally.into_scored(spent)
     }
+}
+
+/// The K3 refusal for a NaN/inf top logit — one authority, so the offloaded path and the
+/// primary path cannot drift apart.
+fn finite_logit(val: f32) -> Result<()> {
+    ensure!(
+        val.is_finite(),
+        "the top logit is {val} — NaN/inf left the forward pass"
+    );
+    Ok(())
 }

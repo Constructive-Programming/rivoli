@@ -33,9 +33,11 @@
 use super::geometry::Dims;
 use crate::device::{DeviceTier, as_le_bytes};
 use crate::resident::{
-    Batch, Bf16Weight, PinCfg, PoolPlan, place_bf16, safetensors_bytes, stream_units,
+    Batch, Bf16Weight, PinCfg, PoolPlan, head_spec, no_bf16_weight, place_bf16, safetensors_bytes,
+    split_offload, stream_units, tier_after_offload, try_offload_bf16_head_bytes,
 };
 use crate::routed::{RoutedGeom, RoutedPool};
+use crate::secondary::SecondaryHead;
 // `Context as _`: the trait for `with_context`, imported anonymously — the named form
 // reproduces `v4/pin.rs`'s preamble token for token and the jscpd gate reports the pair
 // (an import list is the one duplication Rust gives no way to factor; `golden_read.rs`'s
@@ -166,7 +168,10 @@ pub struct K3Pin {
     /// so the pin and the loop cannot disagree on a width.
     pub(super) d: Dims,
     pub embed: Bf16Weight,
+    /// Null when the head was offloaded; [`Self::secondary_head`] is then its reader.
     pub head: Bf16Weight,
+    /// Present when the 2.35 GB head went to a secondary device.
+    pub secondary_head: Option<SecondaryHead>,
     pub final_norm: *const f32,
     /// The model-level fold (`output_attn_res_{norm,proj}` collapsed) — §7's third
     /// aggregation, whose omission is silent.
@@ -205,9 +210,14 @@ impl K3Pin {
         )?;
         let geom = RoutedGeom::new(&f4)?;
 
+        // Option 2: the norm is widened ONCE, and the head may then move off the primary —
+        // its 2.35 GB leaves the resident set BEFORE the partition (P6).
+        let (norm, secondary_head, freed) = prepare_head(&st, cfg, pin.secondary_gpu)?;
+
         // The placement decision, before any allocation (P6: a function of free memory,
         // never architecture).
-        let tier_cap = safetensors_bytes(dir, None)? + PIN_SLACK;
+        let resident = safetensors_bytes(dir, None)?;
+        let tier_cap = tier_after_offload(resident, freed)? + PIN_SLACK;
         let unit = f4.expert_slot();
         let units = stream_units(moe_layers.len() * cfg.n_experts, unit);
         let batch = Batch::union(cfg.top_k, super::ROWS, 0, unit)?;
@@ -227,24 +237,19 @@ impl K3Pin {
             tier: &mut tier,
             st: &st,
         };
-        let embed = p.bf16("language_model.model.embed_tokens.weight")?;
-        let head = p.bf16("language_model.lm_head.weight")?;
-        ensure!(
-            embed.o_dim == cfg.vocab && head.o_dim == cfg.vocab,
-            "embed/head vocab {} / {} against the config's {} — no tied embeddings to fall \
-             back to",
-            embed.o_dim,
-            head.o_dim,
-            cfg.vocab
-        );
-        let final_norm = p.widen("language_model.model.norm.weight".into(), cfg.hidden)?;
-        let output_fold = p.fold("language_model.model.output_attn_res")?;
+        let Globals {
+            embed,
+            head,
+            final_norm,
+            output_fold,
+        } = Globals::place(&mut p, cfg, &norm, secondary_head.is_some())?;
         let layers = place_layers(&mut p, cfg, &d, moe_layers.end.min(cfg.n_layers))?;
         Ok(Self {
             tier,
             d,
             embed,
             head,
+            secondary_head,
             final_norm,
             output_fold,
             layers,
@@ -335,6 +340,84 @@ impl Placer<'_, '_> {
             "{name}: {shape:?}, expected {want:?} — {why}"
         );
         Ok(self.tier.place(bytes)? as *const f32)
+    }
+}
+
+/// Widen the model-level norm ONCE, then — when `allow` says a secondary device has room —
+/// hand the head and that same widened norm to it. The freed primary bytes are the GTT the
+/// pinned `.f4` experts are sized from, so this runs before the partition (P6).
+fn prepare_head(
+    st: &Safetensors,
+    cfg: &K3TextConfig,
+    allow: bool,
+) -> Result<(Vec<f32>, Option<SecondaryHead>, usize)> {
+    let norm = read_bf16_1d(st, "language_model.model.norm.weight")?;
+    ensure!(
+        norm.len() == cfg.hidden,
+        "language_model.model.norm.weight: [{}], expected [{}]",
+        norm.len(),
+        cfg.hidden
+    );
+    let (head, freed) = split_offload(if allow {
+        let (head_bytes, _) = st.typed("language_model.lm_head.weight", Dtype::Bf16)?;
+        try_offload_bf16_head_bytes(
+            true,
+            as_le_bytes(&norm),
+            head_bytes,
+            head_spec(cfg.hidden, cfg.vocab, cfg.rms_norm_eps as f32),
+        )?
+    } else {
+        None
+    });
+    Ok((norm, head, freed))
+}
+
+/// The model-scope resident tensors: the two embeddings, the final norm, and §7's
+/// output fold. Four names and one offload branch, split from [`K3Pin::build`] so the
+/// placement arithmetic and the tensor census do not share a body.
+struct Globals {
+    embed: Bf16Weight,
+    head: Bf16Weight,
+    final_norm: *const f32,
+    output_fold: *const f32,
+}
+
+impl Globals {
+    /// `head_offloaded` places neither the 2.35 GB matrix nor the norm on the primary — the
+    /// null pointers say no launch here may read them. `norm` is the widening done once at
+    /// the top of `build`; placing it here avoids widening it twice.
+    fn place(
+        p: &mut Placer<'_, '_>,
+        cfg: &K3TextConfig,
+        norm: &[f32],
+        head_offloaded: bool,
+    ) -> Result<Self> {
+        let embed = p.bf16("language_model.model.embed_tokens.weight")?;
+        ensure!(
+            embed.o_dim == cfg.vocab,
+            "embed vocab {} against the config's {} — no tied embeddings to fall back to",
+            embed.o_dim,
+            cfg.vocab
+        );
+        let (head, final_norm) = if head_offloaded {
+            (no_bf16_weight(), std::ptr::null())
+        } else {
+            let head = p.bf16("language_model.lm_head.weight")?;
+            ensure!(
+                head.o_dim == cfg.vocab,
+                "head vocab {} against the config's {} — no tied embeddings to fall \
+                 back to",
+                head.o_dim,
+                cfg.vocab
+            );
+            (head, p.tier.place(as_le_bytes(norm))? as *const f32)
+        };
+        Ok(Self {
+            embed,
+            head,
+            final_norm,
+            output_fold: p.fold("language_model.model.output_attn_res")?,
+        })
     }
 }
 

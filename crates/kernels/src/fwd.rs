@@ -236,8 +236,12 @@ pub unsafe extern "gpu-kernel" fn hash_rows(a: HashRows) {
     }
 }
 
-/// `atomicXor(out, v)` as hipcc emits it: one relaxed, agent-scope `global_atomic_xor_b64`,
-/// no return. Core's atomics are system scope, and LLVM expands a system-scope 64-bit XOR into a
+/// `atomicXor(out, v)` as hipcc emits it: one relaxed, agent-scope 64-bit global XOR, no
+/// return. GFX11 spells it `global_atomic_xor_b64`; GFX10's identical operation is
+/// `global_atomic_xor_x2` (same operands, `vaddr, vdata, saddr=off`) — the `b64` form does
+/// not assemble for `gfx1010`, confirmed with `hipcc --offload-arch=gfx1010`, so the
+/// secondary object is built with `--features gfx10` and takes the renamed encoding. Core's
+/// atomics are system scope, and LLVM expands a system-scope 64-bit XOR into a
 /// load + `global_atomic_cmpswap_b64` retry loop, which timed `hash_rows` at 1.9× hipcc
 /// (rust-kernels.md §5, "Perf follow-up"); nightly 1.102 has no syncscope route.
 ///
@@ -253,10 +257,25 @@ pub unsafe extern "gpu-kernel" fn hash_rows(a: HashRows) {
 /// `out` is a valid, 8-byte-aligned device address.
 #[inline(always)]
 unsafe fn agent_xor(out: *mut u64, v: u64) {
+    // The two encodings take the same operands; only the mnemonic moves. Using one asm! call
+    // via `concat!` keeps the operand list written once (zero jscpd clone) and leaves the
+    // default gfx1151 encoding byte-for-byte unchanged.
+    #[cfg(feature = "gfx10")]
+    macro_rules! xor_op {
+        () => {
+            "global_atomic_xor_x2 {a}, {v}, off"
+        };
+    }
+    #[cfg(not(feature = "gfx10"))]
+    macro_rules! xor_op {
+        () => {
+            "global_atomic_xor_b64 {a}, {v}, off"
+        };
+    }
     // SAFETY: the caller's contract; the instruction writes only `*out`.
     unsafe {
         core::arch::asm!(
-            "global_atomic_xor_b64 {a}, {v}, off",
+            xor_op!(),
             a = in(vgpr64) out,
             v = in(vgpr64) v,
             options(nostack, preserves_flags)

@@ -120,6 +120,22 @@ unsafe extern "C" {
     fn hipMemUnmap(p: *mut c_void, size: usize) -> HipError;
     fn hipMemRelease(h: *mut c_void) -> HipError;
     fn hipMemAddressFree(p: *mut c_void, size: usize) -> HipError;
+    fn hipGetDeviceCount(count: *mut i32) -> HipError;
+    fn hipSetDevice(device_id: i32) -> HipError;
+    fn hipGetDevice(device_id: *mut i32) -> HipError;
+    fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> HipError;
+    fn hipDeviceGetName(name: *mut c_char, len: i32, device: i32) -> HipError;
+    // The R0600 spelling is the only one `libamdhip64` exports unversioned on ROCm 10
+    // (`hipGetDevicePropertiesR0600@@hip_6.0`); the struct is opaque here — see
+    // `rivoli_device_arch`.
+    fn hipGetDevicePropertiesR0600(prop: *mut u8, device_id: i32) -> HipError;
+    fn hipMemcpyPeer(
+        dst: *mut c_void,
+        dst_dev: i32,
+        src: *const c_void,
+        src_dev: i32,
+        bytes: usize,
+    ) -> HipError;
 }
 
 /// `0` or `-(hipError_t)` — the launcher convention.
@@ -140,6 +156,148 @@ fn handle_or_null(f: impl FnOnce(*mut *mut c_void) -> HipError) -> *mut c_void {
     } else {
         std::ptr::null_mut()
     }
+}
+
+// ── the multi-device half: enumeration, arch, peer copies ───────────────────────────────
+//
+// Phase 1 (2026-12-04): a process may drive up to `module::MAX_DEVICES` HIP devices, so every
+// per-device answer has to be ASKED FOR rather than assumed to be device 0's.
+// `hipGetDeviceProperties` is called in its R0600 spelling — the only one `libamdhip64`
+// exports unversioned on ROCm 10 — into an OPAQUE byte buffer, because the struct is 1472
+// bytes and this crate reads two of its fields. The offsets below are the header's, measured
+// 2026-12-04 with an `offsetof` probe against `/usr/include/hip/hip_runtime_api.h`:
+// `sizeof(hipDeviceProp_t)` 1472, `name` 0, `totalGlobalMem` 288, `gcnArchName` 1160. A probe
+// is three lines and cheaper to re-run than a gate is to carry; the constants below are
+// asserted against the buffer, which is what a wrong offset would corrupt.
+
+/// `hipErrorNoBinaryForGpu` (hip_runtime_api.h): no code object for the device's arch.
+pub(crate) const HIP_ERROR_NO_BINARY_FOR_GPU: HipError = 209;
+/// `hipErrorInvalidDevice` — an index outside `0..device_count`, or outside `MAX_DEVICES`.
+pub(crate) const HIP_ERROR_INVALID_DEVICE: HipError = 101;
+
+/// `hipDeviceProp_tR0600`'s size, measured above.
+const PROP_R0600_BYTES: usize = 1472;
+/// Larger than the struct ON PURPOSE: the API writes its own idea of the size, so a header
+/// that grew the struct must not write past this frame — the fields read here stay where the
+/// header puts them, and the tail is padding.
+const PROP_BUFFER_BYTES: usize = 2048;
+const GCN_ARCH_OFFSET: usize = 1160;
+const GCN_ARCH_BYTES: usize = 256;
+/// `hipDeviceGetName`'s documented capacity, terminator included.
+const NAME_BYTES: usize = 256;
+const _: () = assert!(PROP_BUFFER_BYTES >= PROP_R0600_BYTES);
+const _: () = assert!(GCN_ARCH_OFFSET + GCN_ARCH_BYTES <= PROP_BUFFER_BYTES);
+
+/// `Ok(v)` on `hipSuccess`, else `Err(-(hipError_t))` — [`neg`]'s convention as a `Result`, so
+/// a caller can tell "the query failed" from "the answer is 0".
+fn checked<T>(e: HipError, v: T) -> Result<T, i32> {
+    if e == 0 { Ok(v) } else { Err(-e) }
+}
+
+/// A NUL-terminated `char[len]` field of an opaque properties buffer, as a `String`.
+fn prop_string(prop: &[u8], offset: usize, len: usize) -> String {
+    let field = &prop[offset..offset + len];
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+/// How many HIP devices this process can see.
+pub fn rivoli_device_count() -> Result<i32, i32> {
+    let mut n = 0;
+    // SAFETY: out-parameter only.
+    let e = unsafe { hipGetDeviceCount(&mut n) };
+    checked(e, n)
+}
+
+/// The CALLING thread's current device. HIP keeps it in thread-local state, which is why
+/// `module`'s per-launch lookup is a read and not a device-wide query.
+pub fn rivoli_get_device() -> Result<i32, i32> {
+    let mut d = 0;
+    // SAFETY: out-parameter only.
+    let e = unsafe { hipGetDevice(&mut d) };
+    checked(e, d)
+}
+
+/// Make `dev` current for the calling thread: `0` or `-(hipError_t)`.
+pub fn rivoli_set_device(dev: i32) -> i32 {
+    // SAFETY: an integer argument.
+    neg(unsafe { hipSetDevice(dev) })
+}
+
+/// `dev`'s architecture with the feature suffix stripped: `gfx1151:xnack-` → `gfx1151`.
+///
+/// The suffix describes the INSTANCE (its xnack/sramecc state), not the code object, and two
+/// devices of one arch can disagree about it — so it must not reach `module`'s lookup, whose
+/// key is what `crates/kernels` was compiled for.
+pub fn rivoli_device_arch(dev: i32) -> Result<String, i32> {
+    let mut prop = [0u8; PROP_BUFFER_BYTES];
+    // SAFETY: `prop` is larger than the struct the API writes (PROP_R0600_BYTES).
+    let e = unsafe { hipGetDevicePropertiesR0600(prop.as_mut_ptr(), dev) };
+    if e != 0 {
+        return Err(-e);
+    }
+    let raw = prop_string(&prop, GCN_ARCH_OFFSET, GCN_ARCH_BYTES);
+    let arch = match raw.split_once(':') {
+        Some((base, _)) => base,
+        None => raw.as_str(),
+    };
+    Ok(arch.to_owned())
+}
+
+/// `dev`'s marketing name, e.g. `"AMD Radeon 8060S Graphics"`.
+pub fn rivoli_device_name(dev: i32) -> Result<String, i32> {
+    let mut name: [c_char; NAME_BYTES] = [0; NAME_BYTES];
+    // SAFETY: a writable buffer of the length passed.
+    let e = unsafe { hipDeviceGetName(name.as_mut_ptr(), NAME_BYTES as i32, dev) };
+    if e != 0 {
+        return Err(-e);
+    }
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    // SAFETY: `c_char` is `i8` on this target, and `[..end]` excludes the terminator.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), end) };
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// `(free, total)` device memory on `dev`, in bytes — DEVICE-SCOPED, unlike `hipMemGetInfo`,
+/// which answers for whatever is current. The previous device is restored, and a failure to
+/// restore is reported rather than swallowed: a caller holding a device pin must learn that
+/// the pin moved.
+pub fn rivoli_device_mem_info(dev: i32) -> Result<(usize, usize), i32> {
+    let prev = rivoli_get_device()?;
+    let switched = prev != dev;
+    if switched {
+        let e = rivoli_set_device(dev);
+        if e != 0 {
+            return Err(e);
+        }
+    }
+    let mut free = 0;
+    let mut total = 0;
+    // SAFETY: out-parameters only.
+    let e = unsafe { hipMemGetInfo(&mut free, &mut total) };
+    let restored = if switched { rivoli_set_device(prev) } else { 0 };
+    if e != 0 {
+        return Err(-e);
+    }
+    if restored != 0 {
+        return Err(restored);
+    }
+    Ok((free, total))
+}
+
+// The peer copies take each end as a TYPED PAIR — `(pointer, device)`, pointer first — rather
+// than five positionals: `(dst, dst_dev, src, src_dev, bytes)` compiles after transposing src
+// and dst, and its wrong answer is a copy in the wrong direction. `hip.rs`'s `PeerDst` /
+// `PeerSrc` are the caller-facing form of the same pairs; this is the FFI's.
+
+/// # Safety
+/// `dst.0` owns `bytes` bytes of `dst.1`'s device memory; `src.0` is `bytes` bytes of
+/// `src.1`'s.
+pub unsafe fn rivoli_memcpy_peer(dst: (*mut u8, i32), src: (*const u8, i32), bytes: usize) -> i32 {
+    let (dst_ptr, dst_dev) = dst;
+    let (src_ptr, src_dev) = src;
+    // SAFETY: the caller's contract.
+    neg(unsafe { hipMemcpyPeer(dst_ptr.cast(), dst_dev, src_ptr.cast(), src_dev, bytes) })
 }
 
 // ── linalg.hip's host half ──────────────────────────────────────────────────────────────

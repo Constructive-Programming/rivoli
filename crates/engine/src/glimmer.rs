@@ -44,5 +44,18 @@ pub mod decode;
 pub mod engine;
 #[cfg(feature = "rocm")]
 mod forward;
+// `layer` is the ONE layer launch chain, shared by the primary engine and the secondary-card
+// tail. Its own file because both callers would otherwise import their execution half from
+// the other, and because `forward.rs` was at its soft line cap when Option 2 arrived.
+#[cfg(feature = "rocm")]
+mod layer;
 #[cfg(feature = "rocm")]
 pub mod pin;
+#[cfg(feature = "rocm")]
+mod place;
+// `tail` is the Option 2 half: `lm_head` plus a contiguous layer suffix on a second card. A
+// child module rather than more of `pin.rs` because that file is at its soft line cap, and
+// because the tail owns device state the pin deliberately does not: a second card's slab, its
+// KV caches and its scratch.
+#[cfg(feature = "rocm")]
+mod tail;

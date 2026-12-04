@@ -28,7 +28,7 @@ fn device_libs() -> PathBuf {
 /// RIVOLI_OFFLOAD_ARCH. (An env var — the build-script carve-out argument from the old tree
 /// applies verbatim: cargo already configures this script through the environment, and
 /// rerun-if-env-changed puts the toggle inside cargo's fingerprint.)
-fn offload_arch() -> String {
+pub fn offload_arch() -> String {
     println!("cargo:rerun-if-env-changed=RIVOLI_OFFLOAD_ARCH");
     std::env::var("RIVOLI_OFFLOAD_ARCH").unwrap_or_else(|_| "gfx1151".into())
 }
@@ -80,14 +80,14 @@ fn device_rustflags(arch: &str, libs: &Path) -> Vec<String> {
     f
 }
 
-/// Build `crates/kernels` with its pinned nightly into its own target dir under OUT_DIR,
-/// and return the code object. `rustup run` names the toolchain explicitly, and the outer
-/// cargo's environment is scrubbed of everything that would otherwise reach the nested one
-/// — above all `CARGO_TARGET_DIR` (the per-checkout dir this outer build is using; sharing
-/// it is the `gate-red-proofs.md` §7e-bis defect) and the outer `CARGO_ENCODED_RUSTFLAGS`
-/// (host flags), which is REPLACED rather than removed because it outranks `RUSTFLAGS`.
-pub fn rivoli_kernels(out_dir: &Path) -> PathBuf {
-    let kdir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernels");
+/// `crates/kernels` itself: the one crate both device objects are built from.
+fn kernels_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernels")
+}
+
+/// Everything the nested build reads, so a kernel edit rebuilds every code object. Both
+/// objects are built from the same tree, hence one spelling here rather than two lists.
+fn watch_sources(kdir: &Path) {
     for p in [
         "src",
         "Cargo.toml",
@@ -100,17 +100,35 @@ pub fn rivoli_kernels(out_dir: &Path) -> PathBuf {
     ] {
         println!("cargo:rerun-if-changed={}", kdir.join(p).display());
     }
-    let target_dir = out_dir.join("kernels-target");
-    let flags = device_rustflags(&offload_arch(), &device_libs()).join("\x1f");
-    // The same flags, for `tests/bit-identity.sh --build-probes`: the gate builds the probe
-    // object (`--features probes`, from a copy of this crate that may carry a plant patch)
-    // outside cargo, and reads the one spelling of the device flags from here rather than
-    // restating ROCm's bitcode paths.
-    std::fs::write(out_dir.join("device-rustflags"), &flags).expect("write device-rustflags");
+}
+
+/// One nested build's parameters. The primary and secondary objects differ only in these,
+/// so `build_for_arch` is their one spelling of the `rustup run … cargo build` line.
+struct DeviceBuild<'a> {
+    kdir: &'a Path,
+    target_dir: &'a Path,
+    arch: &'a str,
+    libs: &'a Path,
+}
+
+/// Build `crates/kernels` with its pinned nightly for one arch into `b.target_dir`, and
+/// return the code object. `rustup run` names the toolchain explicitly, and the outer
+/// cargo's environment is scrubbed of everything that would otherwise reach the nested one
+/// — above all `CARGO_TARGET_DIR` (the per-checkout dir this outer build is using; sharing
+/// it is the `gate-red-proofs.md` §7e-bis defect) and the outer `CARGO_ENCODED_RUSTFLAGS`
+/// (host flags), which is REPLACED rather than removed because it outranks `RUSTFLAGS`.
+/// `flags_file` is where the device rustflags are also written, for the primary build only:
+/// `tests/bit-identity.sh --build-probes` reads them from there rather than restating ROCm's
+/// bitcode paths.
+fn build_for_arch(b: &DeviceBuild<'_>, flags_file: Option<&Path>) -> PathBuf {
+    let flags = device_rustflags(b.arch, b.libs).join("\x1f");
+    if let Some(path) = flags_file {
+        std::fs::write(path, &flags).expect("write device-rustflags");
+    }
     let mut cmd = Command::new("rustup");
     cmd.args([
         "run",
-        &device_toolchain(&kdir),
+        &device_toolchain(b.kdir),
         "cargo",
         "build",
         "--release",
@@ -122,9 +140,15 @@ pub fn rivoli_kernels(out_dir: &Path) -> PathBuf {
         "-Zbuild-std=core",
         "--target-dir",
     ])
-    .arg(&target_dir)
+    .arg(b.target_dir)
     .arg("--manifest-path")
-    .arg(kdir.join("Cargo.toml"));
+    .arg(b.kdir.join("Cargo.toml"));
+    // GFX10 spells one atomic differently; `crates/kernels/Cargo.toml`'s `gfx10` feature
+    // selects the encoding and is absent from every GFX11+ build, so those objects do not
+    // move.
+    if b.arch.starts_with("gfx10") {
+        cmd.args(["--features", "gfx10"]);
+    }
     for v in [
         "CARGO_TARGET_DIR",
         "RUSTFLAGS",
@@ -146,5 +170,61 @@ pub fn rivoli_kernels(out_dir: &Path) -> PathBuf {
         "device crate build failed (crates/kernels)"
     );
     // rustc names the code object `.elf`; it is the image `hipModuleLoadData` takes as-is.
-    target_dir.join("amdgcn-amd-amdhsa/release/rivoli_kernels.elf")
+    b.target_dir
+        .join("amdgcn-amd-amdhsa/release/rivoli_kernels.elf")
+}
+
+/// The primary code object, always built. `OUT_DIR/kernels-target` and
+/// `OUT_DIR/device-rustflags` are fixed paths: `tests/bit-identity.sh` reads both.
+pub fn rivoli_kernels(out_dir: &Path) -> PathBuf {
+    let arch = offload_arch();
+    let flags = out_dir.join("device-rustflags");
+    compile_arch(out_dir, "kernels-target", &arch, Some(&flags))
+}
+
+fn compile_arch(out_dir: &Path, subdir: &str, arch: &str, flags_file: Option<&Path>) -> PathBuf {
+    let kdir = kernels_dir();
+    watch_sources(&kdir);
+    let libs = device_libs();
+    let target_dir = out_dir.join(subdir);
+    build_for_arch(
+        &DeviceBuild {
+            kdir: &kdir,
+            target_dir: &target_dir,
+            arch,
+            libs: &libs,
+        },
+        flags_file,
+    )
+}
+
+/// `RIVOLI_SECONDARY_ARCH`'s two spellings for "no second card": the empty string and `none`.
+fn secondary_arch_disabled(arch: &str) -> bool {
+    matches!(arch, "" | "none")
+}
+
+/// The optional second code object, for a machine with a second, incompatible GPU (the
+/// default pair here is `gfx1151` + `gfx1010`). `RIVOLI_SECONDARY_ARCH` names it;
+/// `"none"`/empty disables it, and so does an arch equal to the primary's. It is skipped
+/// rather than fatal when ROCm ships no `oclc_isa_version_<isa>.bc` for it, so a box with
+/// one GPU still builds.
+pub fn rivoli_secondary_kernels(out_dir: &Path) -> Option<(String, PathBuf)> {
+    println!("cargo:rerun-if-env-changed=RIVOLI_SECONDARY_ARCH");
+    let arch = std::env::var("RIVOLI_SECONDARY_ARCH").unwrap_or_else(|_| "gfx1010".into());
+    if secondary_arch_disabled(&arch) {
+        return None;
+    }
+    // A second card that is the primary's own arch has nothing to add.
+    if arch == offload_arch() {
+        return None;
+    }
+    let isa = arch.trim_start_matches("gfx");
+    if !device_libs()
+        .join(format!("oclc_isa_version_{isa}.bc"))
+        .exists()
+    {
+        return None;
+    }
+    let elf = compile_arch(out_dir, "kernels-target-secondary", &arch, None);
+    Some((arch, elf))
 }

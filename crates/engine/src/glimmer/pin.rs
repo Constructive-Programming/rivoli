@@ -35,19 +35,23 @@
 //! while accepting `--max-mem`, and why nothing in this file consults residency to decide
 //! anything. `partition()`'s prefix shape is that policy already.
 
-use super::geometry::{PIN_SLACK, ProjFmt, STREAM_SLOTS, floor_of, global_bytes, layer_bytes};
+use super::geometry::{PIN_SLACK, ProjFmt, STREAM_SLOTS, layer_bytes};
+use super::place::{Schema, layer_tails, layer_tensor_name, place_global, place_layer, place_norm};
+use super::tail::{self, GlimmerTail, Offload};
 use crate::device::{DeviceBuf, DeviceTier};
 use anyhow::{Result, ensure};
-use rivoli_artifact::format::{Dtype, Safetensors};
-use rivoli_artifact::glimmer::{GLIMMER_LAYER_PREFIX, GLIMMER_LAYER_TENSORS};
-use rivoli_artifact::glimmer_config::GlimmerTextConfig;
-use rivoli_core::residency::{Bytes, Partition, Refusal, Unit, UnitId, partition};
+use rivoli_artifact::{
+    format::{Dtype, Safetensors},
+    glimmer::{GLIMMER_LAYER_PREFIX, GLIMMER_LAYER_TENSORS},
+    glimmer_config::GlimmerTextConfig,
+};
+use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, Unit, UnitId, partition};
 
 /// A bf16 weight matrix resolved to a device address, with the dims the launch site needs.
 ///
 /// Moved to [`crate::resident`] at M8, when V4's `embed`/`head` needed the identical three
 /// fields; re-exported here so every `crate::glimmer::pin::Bf16Weight` path is unchanged.
-/// What did NOT move is this arm's [`place_proj`] — it checks the tensor against the shape
+/// What did NOT move is this arm's [`super::place::place_proj`] — it checks the tensor against the shape
 /// its config implies, which is Glimmer's own artifact contract rather than the intersection
 /// the shared module holds. The refill path casts to `*const u8` at
 /// [`GlimmerLayerPin::addrs`], where the unit genuinely IS the byte.
@@ -64,51 +68,11 @@ use crate::resident::Fp8Weight;
 /// An enum per weight rather than a generic pin, because the two variants genuinely differ in
 /// what a launch needs (the fp8 one carries a scale grid and its block) while EVERYTHING else
 /// about the layer — names, order, the slot lifecycle, the partition — is format-blind. The
-/// launch-site dispatch in `super::forward::proj` is the only consumer that looks inside.
+/// launch-site dispatch in `super::layer::proj` is the only consumer that looks inside.
 #[derive(Clone, Copy)]
 pub enum ProjPin {
     Bf16(Bf16Weight),
     Fp8(Fp8Weight),
-}
-
-/// The two facts every layer placement reads together: the config's shape table and the
-/// artifact's sniffed [`ProjFmt`].
-///
-/// One value because they are ONE claim about the artifact — "these names, these shapes, this
-/// storage" — and because it keeps every placer below at four parameters where threading `fmt`
-/// beside `cfg` would widen five of them to the same `(tier, st, cfg, fmt, …)` run that
-/// `v4/pin.rs`'s placers already open with — and would put [`place_layer`] at **five**
-/// parameters, which `crates/cli/tests/codescene.rs` fails on its own (the arity rule fires
-/// at 5) whatever jscpd thinks. Two gates, one of them checkable by counting; a reader who
-/// deletes this struct after satisfying themselves about the other still breaks the build.
-/// The same rule fired on [`place_proj`] itself 2026-08-21 — it sat AT five with `Schema` in
-/// place — which is what [`Source`] exists to absorb.
-///
-/// > **TRIMMED 2026-08-16, by review.** This carried two more sentences and neither survives.
-/// > It said jscpd "promptly reported" that widened run as a clone: **that measurement was not
-/// > reproduced in this session** — jscpd is green over `crates/` as written, which says
-/// > nothing either way about the shape that is not written — so the claim is removed rather
-/// > than repeated, per the rule against inheriting a number nobody re-derived. It also said
-/// > the pair "cannot be transposed the way two loose parameters of one kind can", which is
-/// > vacuous: `&GlimmerTextConfig` and `ProjFmt` are different types, so the compiler already
-/// > refuses the transposition the sentence claimed credit for preventing. What is left above
-/// > is the arity argument, which is checkable by reading the five signatures.
-#[derive(Clone, Copy)]
-struct Schema<'a> {
-    cfg: &'a GlimmerTextConfig,
-    fmt: ProjFmt,
-}
-
-/// The opened artifact beside the [`Schema`] describing it — the pair a byte-reading placer
-/// consumes together, since every byte it reads is read under the shapes the schema implies.
-///
-/// Bundled for `Schema`'s own arity reason (see its doc): [`place_proj`] needs the tier, both
-/// artifact-side values and the tensor's two-part name, and the loose spelling of that is the
-/// five-parameter signature the arity gate refuses.
-#[derive(Clone, Copy)]
-struct Source<'a> {
-    st: &'a Safetensors,
-    s: Schema<'a>,
 }
 
 /// One Muse Glimmer decoder layer's weights, resolved — **whether the budget pinned it or a
@@ -128,7 +92,7 @@ struct Source<'a> {
 /// does NOT stop is extracting a field:** `Bf16Weight` is `Copy` and the four norms are bare
 /// pointers, so `let q = pin.layer(5)?.q;` yields a handle that outlives the borrow. The type
 /// narrows the mistake; it does not forbid it, and the invariant on [`GlimmerPin::layer`] is
-/// what a caller actually has to honour — see `super::forward::Handles`, which is this tree's
+/// what a caller actually has to honour — see `super::layer::Handles`, which is this tree's
 /// structural answer to it.
 pub struct GlimmerLayerPin {
     /// Pre-attention, `rms_norm_eps`.
@@ -220,142 +184,6 @@ struct Slot {
     /// this one is that the argument has nowhere to arrive from. The name is carried rather
     /// than re-derived per visit because `fill` runs on the streaming hot path.
     tensors: Vec<(String, usize)>,
-}
-
-/// Place one Glimmer f32 norm, with its LENGTH checked against `hidden`.
-///
-/// **The check is the whole reason this exists rather than a bare `place`.**
-/// [`GlimmerLayerPin`]'s norm fields are bare `*const f32` carrying no extent, so a norm
-/// shorter than `hidden` is accepted, sized into a tier that has room to spare, and handed to
-/// the RMSNorm launcher as a `hidden`-long array. It then reads inter-placement padding and
-/// the next tensor's bytes: a scaled-wrong residual stream, in bounds of the slab, with no
-/// error anywhere. Found by two independent reviews in `old:`, 2026-08-11.
-fn place_norm(
-    tier: &mut DeviceTier,
-    st: &Safetensors,
-    hidden: usize,
-    name: &str,
-) -> Result<*const f32> {
-    let (bytes, shape) = st.typed(name, Dtype::F32)?;
-    ensure!(
-        shape == [hidden],
-        "{name} is {shape:?}, but this config implies [{hidden}] — the artifact and the \
-         config describe different models"
-    );
-    Ok(tier.place(bytes)? as *const f32)
-}
-
-/// Place one Glimmer layer projection, with the shape the config implies, in the format the
-/// artifact was sniffed to carry.
-///
-/// The shape comes from [`GlimmerTextConfig::layer_tensor_shape`] rather than from the caller,
-/// so the eight call sites below cannot each get it slightly wrong — and it is checked from
-/// the HEADER, once, before either arm reads a byte, so both formats refuse a transposed
-/// tensor with the same message.
-///
-/// The pairs are why a shape check is not enough on its own: `q_proj` and `self_attn.gate_proj`
-/// are both `[n_heads·head_dim, hidden]` and `k_proj`/`v_proj` are both
-/// `[kv_heads·head_dim, hidden]`, so within each pair only the NAME separates them. What this
-/// DOES catch is the transposition: a `q_proj` stored `[hidden, n_heads·head_dim]` is
-/// byte-identical in length and would otherwise be accepted outright — a transposed matrix,
-/// fluent wrong text, no error.
-///
-/// The fp8 arm delegates to [`crate::resident::place_fp8`], which adds the check this shape
-/// one cannot make: the SCALE GRID's extent against the weight's dims — the check `old:`'s
-/// review found running zero times on exactly this path.
-fn place_proj(
-    tier: &mut DeviceTier,
-    src: Source<'_>,
-    prefix: &str,
-    tensor: &str,
-) -> Result<ProjPin> {
-    let want = src.s.cfg.layer_tensor_shape(tensor)?;
-    let name = format!("{prefix}.{tensor}.weight");
-    let (_, _, shape) = src.st.raw(&name)?;
-    ensure!(
-        *shape == want[..],
-        "{name} is {shape:?}, but this config implies {want:?} — the artifact and the config \
-         describe different models"
-    );
-    match src.s.fmt {
-        ProjFmt::Bf16 => {
-            let (bytes, _) = src.st.typed(&name, Dtype::Bf16)?;
-            Ok(ProjPin::Bf16(Bf16Weight {
-                packed: tier.place(bytes)? as *const u16,
-                o_dim: want[0],
-                i_dim: want[1],
-            }))
-        }
-        ProjFmt::Fp8 { block } => Ok(ProjPin::Fp8(crate::resident::place_fp8(
-            tier,
-            src.st,
-            &format!("{prefix}.{tensor}"),
-            block,
-        )?)),
-    }
-}
-
-/// One layer's tensor-name TAILS (the part after `{GLIMMER_LAYER_PREFIX}.{l}.`), in
-/// [`GLIMMER_LAYER_TENSORS`] order — with each fp8 projection's `weight_scale_inv`
-/// immediately after its `weight`, the same expansion [`GlimmerLayerPin::addrs`] applies to
-/// the addresses.
-///
-/// Spelled once here rather than at each of the two call sites (pinned placement and slot
-/// refill), because the two must agree tensor-for-tensor or a streamed layer would be a
-/// permutation of a pinned one — and a permutation of correctly-shaped tensors is exactly the
-/// silent wrongness this port keeps finding. Whether a tensor has a grid is decided by its
-/// RANK from the config's own shape table — the same discriminator [`check_layer_headers`]
-/// and `geometry::layer_bytes` use, so the three cannot disagree.
-fn layer_tails(s: Schema<'_>) -> Result<Vec<String>> {
-    let mut tails = Vec::new();
-    for t in GLIMMER_LAYER_TENSORS {
-        tails.push(format!("{t}.weight"));
-        if matches!(s.fmt, ProjFmt::Fp8 { .. }) && s.cfg.layer_tensor_shape(t)?.len() == 2 {
-            tails.push(format!("{t}.weight_scale_inv"));
-        }
-    }
-    Ok(tails)
-}
-
-/// Tail → the FULL tensor name for layer `l`. The one place the prefix joins the two.
-///
-/// Named for what it returns, not for what it takes: in a file whose central hazard is one
-/// tensor's identity being mistaken for another's, `tail_name` read as "the name of the tail"
-/// (review, 2026-08-16).
-fn layer_tensor_name(l: usize, tail: &str) -> String {
-    format!("{GLIMMER_LAYER_PREFIX}.{l}.{tail}")
-}
-
-/// Place one whole layer into the tier — the pinned path.
-///
-/// Extracted so [`Slot::new`] can build the same twelve-FIELD pin over slot-relative
-/// addresses. Both go through [`place_norm`] and [`place_proj`], so both keep the extent and
-/// shape checks.
-fn place_layer(
-    tier: &mut DeviceTier,
-    st: &Safetensors,
-    s: Schema<'_>,
-    l: usize,
-) -> Result<GlimmerLayerPin> {
-    let p = format!("{GLIMMER_LAYER_PREFIX}.{l}");
-    let norm = |tier: &mut DeviceTier, t: &str| {
-        place_norm(tier, st, s.cfg.hidden, &format!("{p}.{t}.weight"))
-    };
-    let proj = |tier: &mut DeviceTier, t: &str| place_proj(tier, Source { st, s }, &p, t);
-    Ok(GlimmerLayerPin {
-        input_ln: norm(tier, "input_layernorm")?,
-        post_attn_ln: norm(tier, "post_attention_layernorm")?,
-        pre_ffn_ln: norm(tier, "pre_feedforward_layernorm")?,
-        post_ffn_ln: norm(tier, "post_feedforward_layernorm")?,
-        q: proj(tier, "self_attn.q_proj")?,
-        k: proj(tier, "self_attn.k_proj")?,
-        v: proj(tier, "self_attn.v_proj")?,
-        o: proj(tier, "self_attn.o_proj")?,
-        attn_gate: proj(tier, "self_attn.gate_proj")?,
-        mlp_gate: proj(tier, "mlp.gate_proj")?,
-        mlp_up: proj(tier, "mlp.up_proj")?,
-        mlp_down: proj(tier, "mlp.down_proj")?,
-    })
 }
 
 impl Slot {
@@ -450,6 +278,11 @@ pub struct GlimmerPinCfg {
     /// The run's context in positions — prompt plus generated, not
     /// `max_position_embeddings`.
     pub n_ctx: usize,
+    /// Whether this run may put `lm_head` and a contiguous layer suffix on a SECONDARY
+    /// discrete GPU — Option 2, [`super::tail`]. `false` is the single-GPU answer and runs the
+    /// pre-Option-2 path byte for byte; a `true` on a one-GPU box is the same path, because
+    /// [`super::tail::plan`] returns the empty plan when no card is found.
+    pub secondary_gpu: bool,
 }
 
 /// The Muse Glimmer weight set: the pinned prefix, plus [`STREAM_SLOTS`] slots for the rest.
@@ -459,6 +292,11 @@ pub struct GlimmerPinCfg {
 /// [`GlimmerLayerPin`] shape either way, and the BYTES behind it are identical at every
 /// budget. That indistinguishability is P4 (the budget trades speed, never text) expressed as
 /// a type rather than as a convention.
+///
+/// **On an Option 2 run this is the PRIMARY's share only.** The contiguous suffix
+/// `primary_layers()..n_layers` and `lm_head` live on the secondary card, in
+/// [`super::tail::GlimmerTail`], which the engine takes with [`Self::take_tail`]; the fields
+/// below then describe layers `0..primary_layers()` and nothing else.
 pub struct GlimmerPin {
     #[allow(dead_code)] // RAII owner of the slab every pointer below points into.
     tier: DeviceTier,
@@ -466,11 +304,18 @@ pub struct GlimmerPin {
     /// visit. An all-resident pin holds it too and never reads it again — one field rather
     /// than an `Option` nothing checks.
     src: Safetensors,
-    /// `[vocab, hidden]` bf16, 2.690 GB.
+    /// `[vocab, hidden]` bf16, 2.690 GB. Always on the PRIMARY: the embedding is read before
+    /// the first layer, so a copy of it on the secondary card would be a hop in the wrong
+    /// direction.
     pub embed: Bf16Weight,
     /// `lm_head.weight`, a SECOND 2.690 GB — `tie_word_embeddings` is false and both ship.
-    pub head: Bf16Weight,
-    pub final_norm: *const f32,
+    ///
+    /// **`None` when Option 2 put it on the secondary card**, and `None` is not a degraded
+    /// state: the bytes are on the other device and `super::tail` owns them. Making the
+    /// absence a type is what stops the primary's head path from reading a placement that was
+    /// deliberately not made — the alternative was a pointer into a tier that never allocated.
+    pub head: Option<Bf16Weight>,
+    pub final_norm: Option<*const f32>,
     /// Layers the budget pinned, indexed by ABSOLUTE layer id — a PREFIX, so the index is the
     /// layer id with no offset to get wrong.
     pinned: Vec<GlimmerLayerPin>,
@@ -483,6 +328,13 @@ pub struct GlimmerPin {
     /// The model's layer count, carried because `pinned.len()` is a partition rather than the
     /// model — without it, "is `l` a real layer?" would be unanswerable here.
     n_layers: usize,
+    /// How many layers the PRIMARY owns: layers `0..n_primary` are the ones `pinned` and
+    /// `slots` can hold. Equal to `n_layers` unless Option 2 offloaded a contiguous suffix, in
+    /// which case the engine allocates KV for this prefix only.
+    n_primary: usize,
+    /// The offloaded suffix plus `lm_head`, on the secondary card — `None` on every
+    /// single-GPU run. The engine takes it at construction ([`Self::take_tail`]).
+    tail: Option<GlimmerTail>,
     /// The partition that placed this run. Kept so the startup log and tests can cite the
     /// decision rather than re-deriving it — the disagreement between a reported split and a
     /// built one is one this repo has already been bitten by.
@@ -508,45 +360,24 @@ impl GlimmerPin {
         let schema = Schema { cfg, fmt };
         let layer = layer_bytes(cfg, fmt)?;
 
-        // THE PLACEMENT DECISION — **one author, asked twice.** `partition()` is still the
-        // only thing that decides what is resident; what the second call changes is the
-        // FLOOR, because a streaming slot is a charge the run pays only if it streams and
-        // `Floor` cannot express that conditionality (see `floor_of`).
-        //
-        // First: does the whole model fit with no slot at all? That is P1's degenerate happy
-        // case — everything resident, the streaming path idles and allocates nothing.
-        let units = layer_units(cfg.n_layers, layer)?;
-        let budget = Bytes(pin.capacity as u64);
-        let resident_only = floor_of(cfg, pin.n_ctx, 0, fmt)?;
-        let placement = partition(&units, budget, resident_only)
-            .map_err(|r| below_floor(r, cfg, resident_only))?;
-        // Only when something streams is the slot real, and only then is the answer that
-        // gets executed the one taken against a floor that reserves it. Charging it
-        // unconditionally costs a whole PINNED layer at the budgets where the model just
-        // fits — 967.942 MB of host memcpy per token, bought for nothing.
-        let (placement, n_slots) = if placement.streamed.is_empty() {
-            (placement, 0)
-        } else {
-            let with_slot = floor_of(cfg, pin.n_ctx, STREAM_SLOTS, fmt)?;
-            let p =
-                partition(&units, budget, with_slot).map_err(|r| below_floor(r, cfg, with_slot))?;
-            (p, STREAM_SLOTS)
-        };
+        // The placement decision and Option 2's plan, in the one order that keeps what the
+        // plan frees spendable — see `plan_placement`.
+        let (off, placement, n_slots) = plan_placement(cfg, &pin, fmt)?;
 
         // **Ask the tier for what the partition USES, never for the whole budget.**
         // `DeviceTier::new` allocates its capacity rather than treating it as a ceiling AND
         // feeds `guard_capacity`, so an over-request both wastes GTT and can turn a workable
         // budget into a refusal.
         let n_pinned = placement.pinned.len();
-        let tier_cap = global_bytes(cfg) + (n_pinned + n_slots) * layer + PIN_SLACK;
+        let tier_cap = tail::global_bytes_for(cfg, &off) + (n_pinned + n_slots) * layer + PIN_SLACK;
         // The FORMAT and the tier bytes in one line: the fp8 tier is ~half the bf16 one, so
         // this figure is the cheap independent witness against the named silent-fallback
         // failure — a run that claims fp8 while reporting a bf16-sized tier is lying to
         // itself, and this is where it shows.
         tracing::info!(
-            "partition: {n_pinned} of {} layers pinned, {} streamed through {n_slots} slot(s) \
-             ({:?} projections, {:.1} GiB tier)",
-            cfg.n_layers,
+            "partition: {n_pinned} of {} primary layers pinned, {} streamed through {n_slots} \
+             slot(s) ({:?} projections, {:.1} GiB tier)",
+            off.split(),
             placement.streamed.len(),
             fmt,
             tier_cap as f64 / (1u64 << 30) as f64,
@@ -566,7 +397,7 @@ impl GlimmerPin {
         // Headers only: this reads the index, not the bytes, so it costs 12 lookups per
         // streamed layer on a bf16 artifact and 20 on an fp8 one, and no device memory. It also keeps the ordering this function argues
         // for above — the cheap refusals before the big allocation.
-        for l in n_pinned..cfg.n_layers {
+        for l in n_pinned..off.split() {
             check_layer_headers(&st, schema, l)?;
         }
 
@@ -577,13 +408,7 @@ impl GlimmerPin {
             cfg,
             "model.language_model.embed_tokens.weight",
         )?;
-        let head = place_global(&mut tier, &st, cfg, "lm_head.weight")?;
-        let final_norm = place_norm(
-            &mut tier,
-            &st,
-            cfg.hidden,
-            "model.language_model.norm.weight",
-        )?;
+        let (head, final_norm) = place_head(&mut tier, &st, cfg, &off)?;
         let mut pinned = Vec::with_capacity(n_pinned);
         for l in 0..n_pinned {
             pinned.push(place_layer(&mut tier, &st, schema, l)?);
@@ -592,6 +417,10 @@ impl GlimmerPin {
         for _ in 0..n_slots {
             slots.push(Slot::new(&mut tier, &st, schema)?);
         }
+        // Last, because it reads the same artifact: the secondary card's slab, its KV caches
+        // and its scratch. `None` on every single-GPU run, which is the same `None` a
+        // one-GPU box gets from a `secondary_gpu: true` request.
+        let tail = tail::build(&st, cfg, fmt, &off)?;
         Ok(Self {
             tier,
             src: st,
@@ -602,6 +431,8 @@ impl GlimmerPin {
             slot_layer: vec![None; slots.len()],
             slots,
             n_layers: cfg.n_layers,
+            n_primary: off.split(),
+            tail,
             placement,
             hits: 0,
             fills: 0,
@@ -632,7 +463,7 @@ impl GlimmerPin {
     /// a caller that captures layer `l`'s pointers, calls `layer(l+1)` (which fences and
     /// refills), and only THEN launches the `l`-th kernel reads `l+1`'s weights as `l`'s.
     /// Nothing here can see that. **Do not launch from pointers captured across a `layer()`
-    /// call.** `super::forward::Handles` is what makes that structural for this tree's loop.
+    /// call.** `super::layer::Handles` is what makes that structural for this tree's loop.
     ///
     /// **There is deliberately no ticket.** A ticket expresses fill-then-read, the dependency
     /// that genuinely does not exist while the fill is synchronous, and an always-satisfied
@@ -641,10 +472,15 @@ impl GlimmerPin {
     /// `device_sync` below. When the fill goes async, fill-then-read becomes real and this
     /// whole-device join becomes the wrong instrument for it.
     pub fn layer(&mut self, l: usize) -> Result<&GlimmerLayerPin> {
+        // **The PRIMARY's set, not the model's.** On an offloaded run the layers above the
+        // split live in the secondary card's slab and are addressed through
+        // [`super::tail`]; a request for one here would refill a primary slot with bytes this
+        // device does not own and run the layer twice, which is fluent and wrong. The
+        // partition's unit set is `0..primary_layers()`, so that is this function's domain.
         ensure!(
-            l < self.n_layers,
-            "layer {l} is past this model's {} layers",
-            self.n_layers
+            l < self.n_primary,
+            "layer {l} is past the {} layers this device owns",
+            self.n_primary
         );
         if l < self.pinned.len() {
             return Ok(&self.pinned[l]);
@@ -675,14 +511,38 @@ impl GlimmerPin {
         Ok(&self.slots[s].pin)
     }
 
-    /// How many layers this budget pinned. `n_layers` means all-resident.
+    /// How many layers are RESIDENT for the run — the primary's pinned prefix plus any
+    /// contiguous suffix Option 2 put on the secondary card. `n_layers` means all-resident.
+    ///
+    /// **The tail counts, and that is the honest answer to the question the report asks.**
+    /// A run that pinned 43 of 52 on the primary and moved 9 to the other card has no layer
+    /// being refetched per token, so reporting "43 pinned, 9 streamed" would describe a
+    /// streaming cost this run does not pay.
     pub fn pinned_layers(&self) -> usize {
-        self.pinned.len()
+        self.pinned.len() + (self.n_layers - self.n_primary)
     }
 
-    /// How many layers stream. Zero when the budget pinned everything.
+    /// How many layers stream through the primary's slots. Zero when the budget pinned
+    /// everything the primary owns.
     pub fn streamed_layers(&self) -> usize {
-        self.n_layers - self.pinned.len()
+        self.n_layers - self.pinned_layers()
+    }
+
+    /// How many layers the PRIMARY owns — layers `0..primary_layers()` are the only ones
+    /// [`Self::layer`] will ever be asked for, and the only ones the engine allocates KV for.
+    pub fn primary_layers(&self) -> usize {
+        self.n_primary
+    }
+
+    /// Hand the secondary-card tail to the engine that will drive it. `None` on a
+    /// single-GPU run.
+    ///
+    /// Taken rather than borrowed because the engine's layer loop holds `&mut self.pin`
+    /// across a token while the tail's own loop holds `&mut` of itself; two fields of one
+    /// struct is the borrow the compiler cannot split, and a `RefCell` for it would be a
+    /// runtime check standing where a move is enough.
+    pub(super) fn take_tail(&mut self) -> Option<GlimmerTail> {
+        self.tail.take()
     }
 
     /// `(hits, fills)` — how many layer visits found their slot already loaded, and how many
@@ -695,6 +555,66 @@ impl GlimmerPin {
     pub fn slot_stats(&self) -> (u64, u64) {
         (self.hits, self.fills)
     }
+}
+
+/// The placement decision — **one author, asked twice** — preceded by Option 2's plan.
+///
+/// `partition()` is still the only thing that decides what is resident; what the second call
+/// changes is the FLOOR, because a streaming slot is a charge the run pays only if it streams
+/// and `Floor` cannot express that conditionality. The second call runs ONLY when something
+/// streams: charging the slot unconditionally costs a whole PINNED layer at the budgets where
+/// the model just fits — 967.942 MB of host memcpy per token, bought for nothing.
+///
+/// **Option 2 runs BEFORE either call, and that ordering is the point.** The secondary card
+/// takes `lm_head`, the final norm and a contiguous layer suffix; the primary's floor then
+/// shrinks by their weight AND KV bytes, so what the plan frees is what `partition` can spend
+/// on more pinned layers — P6 spent at run time rather than merely reported. Planning after
+/// the partition would leave that memory on the table.
+fn plan_placement(
+    cfg: &GlimmerTextConfig,
+    pin: &GlimmerPinCfg,
+    fmt: ProjFmt,
+) -> Result<(Offload, Partition, usize)> {
+    let off = if pin.secondary_gpu {
+        tail::plan(cfg, pin.n_ctx, fmt)?
+    } else {
+        Offload::primary(cfg.n_layers, pin.n_ctx)
+    };
+    let layer = layer_bytes(cfg, fmt)?;
+    // First: does the whole model fit with no slot at all? That is P1's degenerate happy
+    // case — everything resident, the streaming path idles and allocates nothing.
+    let units = layer_units(off.split(), layer)?;
+    let budget = Bytes(pin.capacity as u64);
+    let resident_only = tail::primary_floor(cfg, pin.n_ctx, &off)?;
+    let placement = partition(&units, budget, resident_only)
+        .map_err(|r| below_floor(r, cfg, resident_only, &off))?;
+    if placement.streamed.is_empty() {
+        return Ok((off, placement, 0));
+    }
+    let with_slot = Floor {
+        slot_bytes: Bytes((STREAM_SLOTS * layer) as u64),
+        ..resident_only
+    };
+    let streamed =
+        partition(&units, budget, with_slot).map_err(|r| below_floor(r, cfg, with_slot, &off))?;
+    Ok((off, streamed, STREAM_SLOTS))
+}
+
+/// The head's two tensors, placed only where they are read. On an offloaded run the primary
+/// allocates neither, and that absence is what `head: Option<_>` carries down to
+/// `forward::sample`'s guard.
+fn place_head(
+    tier: &mut DeviceTier,
+    st: &Safetensors,
+    cfg: &GlimmerTextConfig,
+    off: &Offload,
+) -> Result<(Option<Bf16Weight>, Option<*const f32>)> {
+    if off.offloads_head() {
+        return Ok((None, None));
+    }
+    let head = place_global(tier, st, cfg, "lm_head.weight")?;
+    let norm = place_norm(tier, st, cfg.hidden, "model.language_model.norm.weight")?;
+    Ok((Some(head), Some(norm)))
 }
 
 /// The layers as residency units, in layer order — the priority order handed to
@@ -721,17 +641,24 @@ fn layer_units(n_layers: usize, layer: usize) -> Result<Vec<Unit>> {
 /// them they can move. `--max-mem` raises the budget, `--ctx` lowers the KV cache and the
 /// scratch, and the model-level tensors and the slot are not negotiable at all — so the
 /// message splits the floor along exactly that line.
+///
+/// **`off` is why the first figure can be smaller than the model.** A run that put `lm_head`
+/// and the final norm on the secondary card is refused against what the PRIMARY must still
+/// hold, and quoting the full model-level total there would name bytes the partition was
+/// never charged for.
 fn below_floor(
     r: Refusal,
     cfg: &GlimmerTextConfig,
     floor: rivoli_core::residency::Floor,
+    off: &Offload,
 ) -> anyhow::Error {
     anyhow::anyhow!(
-        "{r} (Muse Glimmer pin, --max-mem). The model-level tensors are {:.3} GB (embed + \
-         lm_head + final norm, each read once per TOKEN, so streaming them would cost more \
-         than it frees), the streaming slots are {:.3} GB, and the KV cache plus activation \
-         scratch at this context are {:.3} GB — lower --ctx or raise --max-mem",
-        global_bytes(cfg) as f64 / 1e9,
+        "{r} (Muse Glimmer pin, --max-mem). The primary's model-level tensors are {:.3} GB \
+         (embed, plus lm_head + final norm unless a secondary GPU took them; each is read once \
+         per TOKEN, so streaming them would cost more than it frees), the streaming slots are \
+         {:.3} GB, and the KV cache plus activation scratch at this context are {:.3} GB — \
+         lower --ctx or raise --max-mem",
+        tail::global_bytes_for(cfg, off) as f64 / 1e9,
         floor.slot_bytes.0 as f64 / 1e9,
         (floor.kv_at_max_ctx.0 + floor.scratch.0) as f64 / 1e9,
     )
@@ -767,27 +694,6 @@ fn check_layer_headers(st: &Safetensors, s: Schema<'_>, l: usize) -> Result<()> 
         }
     }
     Ok(())
-}
-
-/// Place a `[vocab, hidden]` bf16 model-level tensor (embed / lm_head), shape checked.
-fn place_global(
-    tier: &mut DeviceTier,
-    st: &Safetensors,
-    cfg: &GlimmerTextConfig,
-    name: &str,
-) -> Result<Bf16Weight> {
-    let (bytes, shape) = st.typed(name, Dtype::Bf16)?;
-    ensure!(
-        shape == [cfg.vocab, cfg.hidden],
-        "{name} is {shape:?}, but this config implies [{}, {}]",
-        cfg.vocab,
-        cfg.hidden
-    );
-    Ok(Bf16Weight {
-        packed: tier.place(bytes)? as *const u16,
-        o_dim: cfg.vocab,
-        i_dim: cfg.hidden,
-    })
 }
 
 /// f32 device scratch of `n` elements. Shared by every activation allocation in

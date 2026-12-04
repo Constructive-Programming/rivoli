@@ -73,6 +73,11 @@ impl InklingPin {
     /// separately: charging both to `PoolPlan`'s `tier_cap` is what leaves the pool a budget
     /// that cannot OOM the buffers the loop needs (P6, P4's memory knob).
     ///
+    /// **`pin.secondary_gpu` can move the head off this device.** When it is set and the
+    /// secondary card has room, the head plan takes `final_norm` + `lm_head` there and the
+    /// resident charge below drops by exactly those bytes — the same budget then pins that many
+    /// more expert slots, which is P6 spending the freed memory rather than banking it.
+    ///
     /// **The set must cover every layer.** Decode runs layers `0..num_hidden_layers` and a
     /// missing expert file would otherwise surface as a read past the pool's table; the
     /// artifact's own range is checked against the config here, at load — and the range is read
@@ -95,11 +100,17 @@ impl InklingPin {
         let st = Safetensors::open_file(&path).with_context(|| format!("open {path}"))?;
         let flags = layer_flags(text);
         let fp8_block = sniff(dir, &st)?;
+        let head = plan_head(&st, text, pin.secondary_gpu)?;
         let (globals, dense) = measure_resident(&st, text, &flags)?;
+        // P6: the head's `final_norm` + `lm_head` bytes left the primary, so the resident floor
+        // the pool is sized against shrinks by exactly what the plan freed — the same budget
+        // then pins that many more expert slots on this side.
+        let resident = (globals + dense)
+            .saturating_sub(head.as_ref().map_or(0, |(_, freed)| *freed))
+            + PIN_SLACK;
         let set = open_routed_set(dir, text, fmt)?;
         let geom = RoutedGeom::new(&set)?;
         let scratch = ScratchSizes::of(text, n_ctx).total();
-        let resident = globals + dense + PIN_SLACK;
         let unit = set.expert_slot();
         let units = stream_units(text.num_hidden_layers * text.n_routed_experts, unit);
         let (pinned_experts, total_experts, pool) =
@@ -110,6 +121,7 @@ impl InklingPin {
             flags: &flags,
             st,
             text,
+            head: head.map(|(head, _)| head),
         };
         Self::assemble(parts, move |_, _| {
             let mut routed = RoutedPool::new(pool, geom)?;
@@ -167,7 +179,8 @@ fn plan_routed_pool<'a>(
     }
     let (pinned, total) = (placement.pinned.len(), units.len());
     tracing::info!(
-        "{label} pin (.{}): {:.1} GiB resident (globals + dense), {:.1} GiB activation \
+        "{label} pin (.{}): {:.1} GiB resident (globals + dense, less any offloaded head), \
+         {:.1} GiB activation \
          scratch, {pinned} of {total} experts pinned ({:.1}% of the {:.0} GiB routed set)",
         fmt.ext(),
         resident as f64 / (1u64 << 30) as f64,

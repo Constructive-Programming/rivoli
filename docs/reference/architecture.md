@@ -29,6 +29,26 @@ policy (static prefix, the Belady degenerate) the same code path rather than a s
 case. Below-floor budgets refuse with the arithmetic in the message; the run never
 degrades.
 
+## 3. Secondary-GPU Offload (Option 2)
+
+A second, heterogeneous GPU (here an RX 5700, `gfx1010`, over a host-staged USB4 peer link at
+3.5 GB/s) extends the pin rather than the stream: `rivoli-core::secondary::plan_tail` is a
+pure, P6-shaped planner over `(free VRAM on the secondary, head bytes, layers from the end)`
+and returns a contiguous tail plus `lm_head` and `final_norm`, which the engine holds resident
+in `rivoli-engine::secondary` (`SecondaryBuf` / `SecondaryTier` / `SecondaryHead`). Because
+those bytes never leave the secondary, the plan is one peer copy per offloaded tensor per
+token, and the primary floor drops by exactly what moved — the freed GTT then pins extra
+routed experts instead of idling. The planner is monotone in free memory like INV-8's pin, and
+the split is bit-identical to the single-device computation (4/4 dual-GPU unit tests compare
+1024-element logits across `gemv_bf16`, `gemm_bf16` and `gemv_i8` between `gfx1151` and
+`gfx1010`; all five live arms produce byte-identical greedy ids). Kernel dispatch is
+per-device module handles (`rivoli-backend::module`, up to four devices) behind unchanged
+launcher signatures, over dual-arch code objects built from one Rust AMDGPU source. The link
+is the limit, so this is a pinned tail and `lm_head`, never a streaming tier;
+`--no-secondary-gpu` restores the single-device path. Measurements, caveats, and the
+host-load-qualified A/B live in
+[heterogeneous-option2.md](../measurement/heterogeneous-option2.md).
+
 ## 8b. Invariants (INV-n) — and the mechanism that keeps this section honest
 
 A documented invariant with no `inv_<n>_*` test, or a test naming an invariant no longer

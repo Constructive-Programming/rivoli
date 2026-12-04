@@ -39,10 +39,12 @@
 use super::geometry::FP8_BLOCK;
 use crate::device::DeviceTier;
 use crate::resident::{
-    Batch, Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, PinCfg, PoolPlan, dims2, place_bf16,
-    place_f32, place_fp8, safetensors_bytes, stream_units,
+    Batch, Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, PinCfg, PoolPlan, dims2, head_spec,
+    no_bf16_weight, place_bf16, place_f32, place_fp8, safetensors_bytes, split_offload,
+    stream_units, tier_after_offload, try_offload_bf16_head,
 };
 use crate::routed::{RoutedGeom, RoutedPool};
+use crate::secondary::SecondaryHead;
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{
     Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, f4_layer_range,
@@ -170,7 +172,10 @@ pub struct V4Pin {
     /// `[vocab, hidden]` bf16. See [`Bf16Weight`] — exposed, not consumed.
     pub embed: Bf16Weight,
     /// `head.weight`, `[vocab, hidden]` bf16. Untied from [`Self::embed`] in this checkpoint.
+    /// Null when the head was offloaded; [`Self::secondary_head`] is then its reader.
     pub head: Bf16Weight,
+    /// Present when the head (and its weight upload) went to a secondary device.
+    pub secondary_head: Option<SecondaryHead>,
     pub final_norm: *const f32,
     pub hc_head: HyperConn,
     /// Artifact order, so `layers[0]` is [`Self::range`]`.start` — which is NOT always 0.
@@ -414,6 +419,17 @@ impl V4Pin {
         )?;
         let geom = RoutedGeom::new(&f4)?;
 
+        // Option 2: the bf16 head (+ the norm bytes it uploads) may live on a secondary
+        // device. The freed PRIMARY bytes must leave the resident set BEFORE the partition,
+        // because that is the GTT the pinned `.f4` experts are sized from (P6).
+        let spec = head_spec(cfg.hidden, cfg.vocab, cfg.rms_norm_eps as f32);
+        let (secondary_head, freed) = split_offload(try_offload_bf16_head(
+            pin.secondary_gpu,
+            &st,
+            ("norm.weight", "head.weight"),
+            spec,
+        )?);
+
         // THE PLACEMENT DECISION — one call, one author, and it runs before any device
         // allocation. Alignment slack: `DeviceTier::place` starts every reservation at
         // `used.next_multiple_of(256)`, so total padding is under 256 B per placement; V4
@@ -422,7 +438,7 @@ impl V4Pin {
         // over-counted byte comes out of the pool.
         const SLACK: usize = 16 << 20;
         let resident = safetensors_bytes(dir, None)?;
-        let tier_cap = resident + SLACK;
+        let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         let unit = f4.expert_slot();
         let units = expert_units(range.len(), cfg.n_experts, unit);
         // `super::ROWS` rows and ZERO shared blocks — both facts about this arm's kernels
@@ -450,12 +466,13 @@ impl V4Pin {
             100.0 * (placement.pinned.len() * unit) as f64 / routed_total.max(1) as f64,
         );
         let mut tier = DeviceTier::new(tier_cap)?;
-        let g = Globals::place(&mut tier, &st)?;
+        let g = Globals::place(&mut tier, &st, secondary_head.is_some())?;
         let layers = place_layers(Fp8Source::new(&mut tier, &st, block), cfg, &range)?;
         Ok(Self {
             tier,
             embed: g.embed,
             head: g.head,
+            secondary_head,
             final_norm: g.final_norm,
             hc_head: g.hc_head,
             layers,
@@ -501,10 +518,18 @@ struct Globals {
 }
 
 impl Globals {
-    fn place(tier: &mut DeviceTier, st: &Safetensors) -> Result<Self> {
+    /// `offload_head` keeps the head's bytes out of the primary tier but keeps `final_norm`
+    /// here: V4's head tail runs the final RMSNorm on the primary so the secondary sees
+    /// exactly the bytes `launch_rmsnorm_batch` would have handed `launch_gemm_bf16` — the
+    /// bit-identity argument in `forward.rs::head_tail`.
+    fn place(tier: &mut DeviceTier, st: &Safetensors, offload_head: bool) -> Result<Self> {
         Ok(Self {
             embed: place_bf16(tier, st, "embed.weight")?,
-            head: place_bf16(tier, st, "head.weight")?,
+            head: if offload_head {
+                no_bf16_weight()
+            } else {
+                place_bf16(tier, st, "head.weight")?
+            },
             final_norm: place_f32(tier, st, "norm.weight")?,
             hc_head: place_hc(tier, st, "hc_head")?,
         })

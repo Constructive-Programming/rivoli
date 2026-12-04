@@ -328,6 +328,18 @@ impl GlmEngine<'_> {
     /// in the pass, so the GEMV is batched.
     fn tail(&mut self, rows: Rows, tail: usize, xp: ResidualBase) -> Result<()> {
         let (hidden, head) = (self.cfg.hidden, self.pin.lm_head);
+        if let Some(secondary) = self.pin.secondary_head.as_mut() {
+            // One row per projection: decode and the prefill's closing pass both ask for
+            // exactly one, and MTP's `MAXROW` tail is not built on this arm.
+            ensure!(
+                tail == 1,
+                "the secondary head projects one row, but the tail asked for {tail}"
+            );
+            // SAFETY: `xp` is this pass's live residual rows and `tail == 1` keeps the last
+            // row inside them; the peer copy joins the primary's null stream.
+            unsafe { secondary.project_from_primary(xp.0.add((rows.nrow - 1) * hidden))? };
+            return Ok(());
+        }
         let xnp = self.xn.ptr_mut() as *mut f32;
         // SAFETY: final_norm/lm_head resident; xn/logits device scratch; `tail <= nrow`
         // (checked at entry) keeps the offset inside the rows this pass owns.

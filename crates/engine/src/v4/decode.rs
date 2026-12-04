@@ -29,6 +29,14 @@ impl V4Engine<'_> {
     fn argmax(&mut self) -> Result<u32> {
         // Head bucket: the sync below drains the head chain (`head_tail`'s launches).
         let t = std::time::Instant::now();
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            // The offloaded head's own blocking D2H is the join; the projection it reduced
+            // was launched by `head_tail` on the secondary device.
+            let (idx, val) = head.argmax()?;
+            self.prof.lap(crate::telemetry::Phase::Head, t);
+            finite_top(val)?;
+            return Ok(idx);
+        }
         // SAFETY: `logits` holds `vocab` f32; `argmax_dev` holds an i32 then an f32, and the
         // second pointer is offset by exactly the first's width.
         unsafe {
@@ -59,10 +67,7 @@ impl V4Engine<'_> {
         // unloaded `.f4` slot decodes to large-but-FINITE garbage (`0x7FC0_7FC0` is e8m0 `0x7f`
         // and `0xc0`, scales of 2^0 and 2^65), so this catches the loud case only and the
         // silent one is a scoring run's job.
-        ensure!(
-            val.is_finite(),
-            "argmax read a non-finite logit ({val}): the forward pass produced NaN or inf"
-        );
+        finite_top(val)?;
         u32::try_from(idx).context("argmax returned a negative index")
     }
 
@@ -130,8 +135,16 @@ impl V4Engine<'_> {
         let f0 = self.fetched();
         let mut own = self.argmax()?;
         let tally = crate::score::walk(ids, |next| {
-            let raw = self.logits.copy_out()?;
-            let row = rivoli_core::num::f32s_le(&raw).context("ragged V4 logit row")?;
+            let row = match self.pin.secondary_head.as_ref() {
+                // The offloaded head's buffer is the one `argmax` just reduced.
+                Some(head) => head.logits()?,
+                None => {
+                    let raw = self.logits.copy_out()?;
+                    rivoli_core::num::f32s_le(&raw)
+                        .context("ragged V4 logit row")?
+                        .to_vec()
+                }
+            };
             let at = own;
             if let Some((t, pos)) = next {
                 self.forward(&[t], pos)?;
@@ -142,4 +155,14 @@ impl V4Engine<'_> {
         })?;
         tally.into_scored(self.fetched().since(f0))
     }
+}
+
+/// The V4 refusal for a NaN/inf top logit — one authority, so the offloaded path and the
+/// primary path cannot drift apart.
+fn finite_top(val: f32) -> Result<()> {
+    ensure!(
+        val.is_finite(),
+        "argmax read a non-finite logit ({val}): the forward pass produced NaN or inf"
+    );
+    Ok(())
 }
