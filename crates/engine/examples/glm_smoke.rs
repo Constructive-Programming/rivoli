@@ -45,6 +45,7 @@ fn main() -> Result<()> {
             prompt: &prompt,
             ngen,
             eos: &[],
+            progress: false,
         },
         &mut |t| {
             println!("{t}");

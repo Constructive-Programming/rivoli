@@ -25,16 +25,17 @@ use crate::hip::{HeadCount, HeadDim, ensure_hip_status, launchers};
 use crate::launch::{
     Rows, rivoli_append_kv, rivoli_gated_delta_recurrent_f32, rivoli_gather_attn_shared_kv,
     rivoli_gather_rope, rivoli_gdn_recurrent_f32, rivoli_gqa_attend, rivoli_gqa_block_attend,
-    rivoli_index_append, rivoli_index_head_route, rivoli_index_pool_norm_f32,
-    rivoli_index_pool_push, rivoli_index_score, rivoli_index_topk, rivoli_kv_compress_decode,
-    rivoli_kv_compress_deposit, rivoli_kv_compress_prefill, rivoli_mha_attend,
-    rivoli_mla_absorb_fp8, rivoli_mla_attend, rivoli_mla_value_fp8, rivoli_rmsnorm_gate_heads_f32,
-    rivoli_short_conv_silu_f32,
+    rivoli_gqa_selected_attend, rivoli_index_append, rivoli_index_head_route,
+    rivoli_index_pool_norm_f32, rivoli_index_pool_push, rivoli_index_score, rivoli_index_topk,
+    rivoli_index_topk_rows, rivoli_kv_compress_decode, rivoli_kv_compress_deposit,
+    rivoli_kv_compress_prefill, rivoli_mha_attend, rivoli_mla_absorb_fp8, rivoli_mla_attend,
+    rivoli_mla_value_fp8, rivoli_rmsnorm_gate_heads_f32, rivoli_short_conv_silu_f32,
 };
 use rivoli_abi::kernarg::{
     AppendKv, CompressDecode, CompressPrefill, DeltaInputs, Deposit, Fp8KvB, GateHeads, GatedDelta,
-    GatherAttn, GatherRope, Gdn, Gqa, GqaBlock, GqaRing, HeadRoute, IndexAppend, IndexScore,
-    MhaAttend, MlaAbsorb, MlaIo, MlaValue, PoolNorm, PoolPush, ShortConv, TopK,
+    GatherAttn, GatherRope, Gdn, Gqa, GqaBlock, GqaRing, GqaSelected, HeadRoute, IndexAppend,
+    IndexScore, MhaAttend, MlaAbsorb, MlaIo, MlaValue, PoolNorm, PoolPush, ShortConv, TopK,
+    TopKRows,
 };
 
 // Doc links only — see the same block in `hip_linalg.rs` for why these are imports and not
@@ -239,6 +240,30 @@ launchers! {
         start_pos: usize as i32,
         win: usize as i32,
         ring_cap: usize as i32,
+        scale: f32,
+        out: *mut f32,
+        stream: *mut c_void,
+    );
+
+    /// Causal GQA over the ascending token list encoded by QSA's selected blocks. One launch
+    /// handles every row; no per-row KV gather is needed. Each row expands its selected complete
+    /// blocks in order and then its unscored causal tail.
+    ///
+    /// # Safety
+    /// `q`/`out` are `tq · hq · d` f32, `k`/`v` are the full cache with `hkv · d` f32 per token,
+    /// and `blocks` is `tq · block_topk` u32, all live until `stream` completes.
+    launch_gqa_selected_attend => rivoli_gqa_selected_attend(Rows(tq as i32), GqaSelected { gqa: Gqa { q, k, v, out, hq: hq as i32, hkv: hkv as i32, d: d as i32, win: 0, scale }, blocks, pos0: pos0 as i32, ratio: ratio as i32, block_topk: block_topk as i32 }, stream), "gqa_selected_attend" (
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        blocks: *const u32,
+        hq: usize as i32,
+        hkv: usize as i32,
+        d: usize as i32,
+        tq: usize as i32,
+        pos0: usize as i32,
+        ratio: usize as i32,
+        block_topk: usize as i32,
         scale: f32,
         out: *mut f32,
         stream: *mut c_void,
@@ -602,6 +627,22 @@ launchers! {
         nt: usize as i32,
         k: usize as i32,
         rows: *mut u32,
+    );
+
+    /// Select top-k blocks for every row of a QSA tile in one launch. Row `r` sees
+    /// `(first_visible + r) / ratio` scores, with `stride` between score rows and `k` output slots.
+    ///
+    /// # Safety
+    /// `scores` is `rows · stride` f32 and `blocks` is `rows · k` writable u32, live until the
+    /// next [`device_sync`]. The score rows are ordered before this null-stream launch.
+    launch_index_topk_rows => rivoli_index_topk_rows(TopKRows { s: scores, out: blocks, first_visible: first_visible as i32, rows: rows as i32, stride: stride as i32, ratio: ratio as i32, k: k as i32 }), "index_topk_rows" (
+        scores: *const f32,
+        blocks: *mut u32,
+        first_visible: usize as i32,
+        rows: usize as i32,
+        stride: usize as i32,
+        ratio: usize as i32,
+        k: usize as i32,
     );
 
     /// Fold token `t`'s indexer key into its MISA block pool running mean.

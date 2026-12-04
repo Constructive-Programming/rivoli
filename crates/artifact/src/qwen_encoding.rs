@@ -448,10 +448,14 @@ impl Render<'_> {
             match Part::of(item) {
                 Part::Media(m) if self.turn == Turn::System => bail!("{}", m.system_refusal()),
                 Part::Media(m) => out.push_str(&vision_part(self.vision, self.counting, m)),
-                // `item.text` on a part whose `text` key holds a non-string renders that
-                // value through Jinja's `{{ }}`; only the string case is pinned, and a
-                // non-string `text` is a client error either way.
-                Part::Text => out.push_str(item.get("text").and_then(Value::as_str).unwrap_or("")),
+                // Jinja's `{{- item.text }}` renders strings verbatim and stringifies non-string
+                // values via Python `str()` (never silently dropping content): Python repr for
+                // containers, `None`/`True`/`False` for the singletons, digits for numbers.
+                Part::Text => match item.get("text") {
+                    Some(Value::String(s)) => out.push_str(s),
+                    Some(other) => out.push_str(&python_repr(other)),
+                    None => bail!("Unexpected item type in content."),
+                },
                 Part::Unexpected => bail!("Unexpected item type in content."),
             }
         }
@@ -493,6 +497,48 @@ fn unexpected_effort(value: &str) -> String {
         "Unexpected reasoning effort {value}. Supported types are xhigh (default), medium, and \
          low."
     )
+}
+
+/// Python's single-quoted `repr` for a string inside a list/dict rendered by Jinja.
+fn python_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Jinja's stringification of a non-string `text` part: Python `str()` on the outer value,
+/// which is `repr` for list/dict elements (single quotes, `True`/`False`/`None`).
+fn python_repr(v: &Value) -> String {
+    match v {
+        Value::String(s) => python_quote(s),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(python_repr).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(entries) => format!(
+            "{{{}}}",
+            entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", python_quote(k), python_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => tokenizer::python_json(v),
+    }
 }
 
 /// Jinja's `~` on a non-string, which is Python `str()`. Approximate for containers by this

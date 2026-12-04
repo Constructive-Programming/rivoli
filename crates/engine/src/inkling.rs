@@ -10,15 +10,4 @@
 pub mod geometry;
 pub mod names;
 
-#[cfg(feature = "rocm")]
-pub mod decode;
-#[cfg(feature = "rocm")]
-pub mod engine;
-#[cfg(feature = "rocm")]
-pub mod forward;
-/// Small's routed `.mxfp8` dispatch — the two-stream MoE block, split out of `decode` by the
-/// 800-line soft cap.
-#[cfg(feature = "rocm")]
-pub mod moe_mxfp8;
-#[cfg(feature = "rocm")]
-pub mod pin;
+rocm_mods!(decode, engine, forward, moe_mxfp8, pin);

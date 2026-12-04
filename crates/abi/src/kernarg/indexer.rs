@@ -82,6 +82,22 @@ pub struct TopK {
 }
 const _: () = assert!(size_of::<TopK>() == 24);
 
+/// `index_topk_rows` — one independent top-k per query row. `first_visible + r` is the
+/// visible-token count for row `r`; `nt = (first_visible + r) / ratio`, `stride` is the score
+/// row stride, and each output row has `k` slots (the kernel clamps to `nt`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TopKRows {
+    pub s: *const f32,
+    pub out: *mut u32,
+    pub first_visible: i32,
+    pub rows: i32,
+    pub stride: i32,
+    pub ratio: i32,
+    pub k: i32,
+}
+const _: () = assert!(size_of::<TopKRows>() == 40);
+
 /// `index_pool_norm_f32` — mean-pool `ratio` keys per block row, then RMSNorm it.
 #[repr(C)]
 #[derive(Clone, Copy)]

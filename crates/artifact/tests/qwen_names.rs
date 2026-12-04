@@ -415,11 +415,9 @@ fn the_ngram_hash_parameters_are_re_derivable_at_index_zero() {
         ],
         "the census's shard shape must be the derived rows-per-shard by the gathered row width"
     );
-    assert_eq!(
-        h0.padded_rows,
-        h0.rows_per_shard * t.split_ngram_parts as u64,
-        "the shards are ordered row RANGES and must tile the padded table exactly"
-    );
+    // Note: `h0.padded_rows == h0.rows_per_shard * split_ngram_parts` is true by construction in
+    // `ngram_hash` and does not verify shard row order. Shard-index == row-order gather
+    // verification against the first-party PLE embedding lives in `crates/cli/tests/qwen_convert.rs`.
 }
 
 /// Index 1 is the discriminant, so it is its own test and its own claim: the byte-exact match
@@ -717,14 +715,16 @@ fn qsa_shapes(t: &QwenTextConfig) -> Vec<(&'static str, Vec<u64>)> {
 /// MoE. gate/up are [inter, hidden] and down is [hidden, inter] -- the pairing
 /// whose transposition is what `confront_scale_grids` catches on the routed side.
 fn moe_shapes(t: &QwenTextConfig) -> Vec<(&'static str, Vec<u64>)> {
-    let h = t.hidden;
+    let (h, shared) = (t.hidden, t.shared_expert_intermediate_size);
     vec![
         // MoE. Note gate/up are [inter, hidden] and down is [hidden, inter] — the pairing whose
-        // transposition is what `confront_scale_grids` catches on the routed side.
+        // transposition is what `confront_scale_grids` catches on the routed side. The shared
+        // expert reads its OWN intermediate width (`shared_expert_intermediate_size`), never
+        // `moe_inter`, even though the shipped checkpoint happens to set both to 640.
         ("mlp.gate.weight", w(&[t.num_experts, h])),
-        ("mlp.shared_expert.gate_proj.weight", w(&[t.moe_inter, h])),
-        ("mlp.shared_expert.up_proj.weight", w(&[t.moe_inter, h])),
-        ("mlp.shared_expert.down_proj.weight", w(&[h, t.moe_inter])),
+        ("mlp.shared_expert.gate_proj.weight", w(&[shared, h])),
+        ("mlp.shared_expert.up_proj.weight", w(&[shared, h])),
+        ("mlp.shared_expert.down_proj.weight", w(&[h, shared])),
         ("mlp.shared_expert_gate.weight", w(&[1, h])),
         ("mlp.experts.{E}.gate_proj.weight", w(&[t.moe_inter, h])),
         ("mlp.experts.{E}.up_proj.weight", w(&[t.moe_inter, h])),
@@ -789,12 +789,10 @@ fn ngram_shapes(t: &QwenTextConfig) -> Vec<(&'static str, Vec<u64>)> {
 /// RED OBSERVED (plant P6a, `qsa_q_width` returning `qsa_out_width` — the factor of 2 dropped):
 /// `left: [12288, 2560] right: [6144, 2560]` on `self_attn.q_proj.weight`, and nothing else moved.
 ///
-/// **A second plant reddened somewhere BETTER, and that is worth recording.** P6b halved
-/// `gdn_qkv_width` (`2 * key + value` → `key + value`), and this test never reached its comparison:
-/// the config refused to LOAD, with `the GDN qkv width does not decompose into q + k + v` from
-/// `validate_linear_attention`. So that mis-derivation is caught one layer earlier, by the config's
-/// own internal consistency check, and this cell is the backstop for the widths that have no such
-/// check — `q_proj`'s doubling among them.
+/// **GDN qkv asymmetry is verified here against the census oracle** (not by a tautological
+/// self-check in `validate_linear_attention`). Halving `gdn_qkv_width` (`2 * key + value` →
+/// `key + value`) moves `in_proj_qkv.weight` from `[10240, 2560]` to `[8192, 2560]` and reddens
+/// against the census's shard-header shape directly.
 #[test]
 fn the_config_derived_widths_are_the_censuses_own_shapes() {
     let (cfg, c) = (shipped(), census());
@@ -841,6 +839,43 @@ fn the_config_derived_widths_are_the_censuses_own_shapes() {
     }
     c.confront_scale_grids()
         .expect("the routed grids must follow from their own weights");
+}
+
+/// **Shared-expert shapes follow `shared_expert_intermediate_size`, not `moe_inter`.**
+///
+/// Because the shipped checkpoint sets both fields to 640, a table that derived the shared expert
+/// from `moe_inter` passed `the_config_derived_widths_are_the_censuses_own_shapes` identically.
+/// Moving `shared_expert_intermediate_size` alone to 1280 while leaving `moe_inter` at 640 makes
+/// the two fields distinguishable: all three `mlp.shared_expert.*` shapes must track 1280 while
+/// all three `mlp.experts.{E}.*` shapes stay at 640.
+///
+/// RED PROOF: deriving `mlp.shared_expert.*` from `t.moe_inter` leaves `[640, 2560]` / `[2560,
+/// 640]` on the shared rows and fails the equality assertions below.
+#[test]
+fn shared_expert_shapes_derive_from_shared_expert_intermediate_size() {
+    let mut t = shipped().text;
+    t.moe_inter = 640;
+    t.shared_expert_intermediate_size = 1280;
+    let rows = moe_shapes(&t);
+    let shape_of = |suffix: &str| {
+        rows.iter()
+            .find(|(s, _)| *s == suffix)
+            .map(|(_, sh)| sh.clone())
+            .unwrap_or_else(|| panic!("missing moe_shapes row {suffix}"))
+    };
+    let h = t.hidden as u64;
+    assert_eq!(
+        shape_of("mlp.shared_expert.gate_proj.weight"),
+        vec![1280, h]
+    );
+    assert_eq!(shape_of("mlp.shared_expert.up_proj.weight"), vec![1280, h]);
+    assert_eq!(
+        shape_of("mlp.shared_expert.down_proj.weight"),
+        vec![h, 1280]
+    );
+    assert_eq!(shape_of("mlp.experts.{E}.gate_proj.weight"), vec![640, h]);
+    assert_eq!(shape_of("mlp.experts.{E}.up_proj.weight"), vec![640, h]);
+    assert_eq!(shape_of("mlp.experts.{E}.down_proj.weight"), vec![h, 640]);
 }
 
 /// Every census family is reachable from a real name — `collapse` is the converter's only lookup,

@@ -8,6 +8,16 @@
 //! structurally unciteable), and eval. Instrument features live here, each
 //! behind a feature AND a flag, never an env var.
 
+/// Declare `rocm`-gated submodules of an engine arm without repeating `#[cfg(feature = "rocm")]`.
+macro_rules! rocm_mods {
+    ($($m:ident),+ $(,)?) => {
+        $(
+            #[cfg(feature = "rocm")]
+            pub mod $m;
+        )+
+    };
+}
+
 #[cfg(feature = "rocm")]
 pub mod device;
 pub mod fetch;
@@ -26,6 +36,7 @@ pub mod probe;
 // weighting and the composed widths are arithmetic over a config that touches no device,
 // and they are the half where a wrong answer is silent. `k3.rs` carries the arm's table.
 pub mod k3;
+pub mod qwen;
 /// The resident-set vocabulary every arm's pin shares — resolved weight types, the placers
 /// that build them, and the weights-only [`rivoli_core::residency::Floor`]. Gated here rather
 /// than inside, because every item takes a `DeviceTier`.
@@ -57,5 +68,6 @@ pub mod v4;
 // consumer programs against, and making it name the module the enum happens to live in is
 // one more detail the second consumer could get wrong.
 pub use seam::{
-    ArchCfg, DecodeStats, Decoded, Engine, GenSpec, OpenSpec, PoolKnobs, Scored, TokenSink,
+    ArchCfg, DecodeStats, Decoded, Engine, GenSpec, OpenSpec, PoolKnobs, Scored, ScoredTop2,
+    TokenSink,
 };

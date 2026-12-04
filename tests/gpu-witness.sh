@@ -91,6 +91,15 @@ run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
     # The arm's streams are redirected HERE, on the flock'd command only, so DISCARD
     # diagnostics reach the terminal instead of being buried in the arm's log.
     local wfile="$SCRATCH/witness-$1" wpid apid gtt rc=0
+    # The witness half gets the same refusal the GTT half has, for the same reason: `witness`
+    # silences `find`'s failure, so a missing/renamed KFD node records nothing and the arm
+    # passes with an empty witness file — an unarmed guard that reads exactly like a clean box
+    # (see `gtt_used`'s note). Checked BEFORE the lock is taken, so an unarmed box costs no
+    # device time.
+    if [ ! -d /sys/class/kfd/kfd/proc ]; then
+        echo "FAIL: /sys/class/kfd/kfd/proc is not a directory — the KFD contention witness is UNARMED, and an unarmed guard reads exactly like a clean box. Find the KFD node before taking any number." >&2
+        exit 2
+    fi
     gtt=$(gtt_used)
     if [ -z "$gtt" ]; then
         echo "FAIL: no readable mem_info_gtt_used under /sys/class/drm/card*/device — the ghost-tenant guard is UNARMED, and an unarmed guard reads exactly like a clean box. Find the node (the card index moves) before taking any number." >&2
@@ -110,7 +119,9 @@ run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
     fi
     : >"$wfile"
     ARM_LOAD_BEFORE=$(host_load)
-    flock "$LOCK" "${@:4}" >"$2" 2>"$3" &
+    # The REAL binary: the agent harness also has an in-process `flock` builtin whose synthetic
+    # job id is not an OS pid, and this witness's /proc ancestry check depends on the real one.
+    /usr/bin/flock "$LOCK" "${@:4}" >"$2" 2>"$3" &
     apid=$!
     witness "$wfile" "$apid" &
     wpid=$!

@@ -1,0 +1,18 @@
+The transformer architecture processes a sentence by first converting each token into a
+dense vector, then repeatedly mixing those vectors with attention and reshaping them with
+feed-forward layers. Attention lets every position look at every other position and decide,
+per head, which ones matter. Because the mixing is a weighted sum rather than a recurrence,
+all positions are processed in parallel, which is the property that made these models
+practical to train at scale.
+
+A mixture-of-experts layer replaces the single feed-forward block with many smaller ones and
+a router that selects a handful per token. The parameter count grows without the per-token
+compute growing with it, since only the selected experts run. The router is a small linear
+layer whose logits are turned into scores; the highest-scoring experts are chosen and their
+outputs are combined using those same scores as weights. Load balancing is usually
+encouraged with a bias term that nudges the ranking away from collapsing onto a few popular
+experts.
+
+Quantization reduces the memory each expert occupies. Vector quantization replaces groups of
+weights with indices into a learned codebook, so a block of values costs a few bits each
+plus one scale. Integer quantization instead stores a small integer per weight together with

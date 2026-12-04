@@ -37,6 +37,7 @@ pub const SPEC: GenSpec<'static> = GenSpec {
     prompt: &PROMPT,
     ngen: NGEN,
     eos: &[],
+    progress: false,
 };
 
 /// One greedy decode plus the two things every gate reads off it: the ids, the sampled logits
