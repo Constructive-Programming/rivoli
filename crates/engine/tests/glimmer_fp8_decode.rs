@@ -195,6 +195,7 @@ impl Request<'_> {
                     prompt: self.prompt,
                     ngen: self.ngen,
                     eos: &[],
+                    progress: false,
                 },
                 &mut |_| true,
             )

@@ -25,11 +25,12 @@ use rivoli_artifact::{
     glm_config::ModelConfig,
     inkling_config::{Inkling2Config, Inkling2LoopConfig},
     k3_config::K3Config,
+    qwen_config::QwenConfig,
     tokenizer::Tokenizer,
     v4_config::V4Config,
 };
 use rivoli_core::cache::TwoQSplit;
-use rivoli_core::legality::{Arch, Flag, Mode, Outcome, QWEN_ARM_NOT_BUILT, decide};
+use rivoli_core::legality::{Arch, Flag, Mode, Outcome, decide};
 use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 
 // Private to the binary rather than `pub` in `lib.rs`: these have exactly one consumer,
@@ -113,6 +114,11 @@ fn main() -> Result<()> {
     let arch = rivoli_artifact::schema::arch_of_artifact(&a.model)?;
     tracing::info!("{}: {} ({})", a.model, arch.name(), arch.summary());
     check_legality(arch, &requested_flags(&a, &explicit))?;
+    #[cfg(not(feature = "trace"))]
+    anyhow::ensure!(
+        !a.progress,
+        "PROGRESS_NOT_BUILT: rebuild with --features trace to enable --progress"
+    );
     // The door check, BEFORE the tokenizer's 19 MB vocab parse and the prompt encode: a
     // backendless build refuses here or the seam doc's "at the door" claim is prose.
     Engine::ensure_backend()?;
@@ -176,12 +182,14 @@ fn main() -> Result<()> {
             let cfg = K3Config::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::K3(&cfg, pool_knobs(&a)))
         }
-        // The fifth architecture, and the hole the comment above predicted: no arm, so the
-        // "no decode path" bail is BACK, deliberately, quoting the table's own const rather
-        // than inventing a second wording. `check_legality` keeps it unreachable — qwen's row
-        // refuses `--mode` and `--attn`, which every invocation asks for — and the ARMS test
-        // below ties those two halves together. S6 replaces this arm with a real one.
-        Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        // The fifth architecture, arm live since S6. The config is held on this stack for the
+        // whole run because the engine borrows it, exactly as the Inkling arms below do; the
+        // legality table falls `--mode`/`--attn` back loudly and refuses `--trace`/`--mtp` on
+        // this row, so no flag a user can type is silently dropped.
+        Arch::QwenFlashNext => {
+            let cfg = QwenConfig::load(&a.model)?;
+            open_and_run(&a, &tok, inv, ArchCfg::Qwen(&cfg, pool_knobs(&a)))
+        }
         // **The Mini arm (S5, 2026-11-24), now carrying `PoolKnobs` (2026-11-25)** — the
         // container is the ARTIFACT's fact: its converted bf16 artifact partitions the experts
         // by a fixed layer prefix and has no pool, its native `.mxfp8` artifact streams them
@@ -359,17 +367,39 @@ mod tests {
 
     /// The rows clap must refuse, each with why beside it. The table is data and the test
     /// below is the loop, so a new illegal combination is one row here, not a new test.
-    const REFUSED: [&[&str]; 10] = [
-        &["rivoli", "DIR"],                                       // no invocation
-        &["rivoli", "DIR", "--bench", "4", "--port", "8080"],     // two invocations
-        &["rivoli", "DIR", "--bench", "4", "--think"],            // --think is server-only
-        &["rivoli", "DIR", "--port", "8080", "--prompt", "x"],    // requests bring prompts
-        &["rivoli", "DIR", "--port", "8080", "--dump-ids", "/x"], // one run, many replies
+    const REFUSED: [&[&str]; 16] = [
+        &["rivoli", "DIR"],                                          // no invocation
+        &["rivoli", "DIR", "--bench", "4", "--port", "8080"],        // two invocations
+        &["rivoli", "DIR", "--bench", "4", "--think"],               // --think is server-only
+        &["rivoli", "DIR", "--port", "8080", "--prompt", "x"],       // requests bring prompts
+        &["rivoli", "DIR", "--port", "8080", "--prompt-file", "/x"], // requests bring prompts
+        &[
+            "rivoli",
+            "DIR",
+            "--bench",
+            "4",
+            "--prompt",
+            "x",
+            "--prompt-file",
+            "/x",
+        ], // two prompt sources
+        &[
+            "rivoli",
+            "DIR",
+            "--ppl",
+            "c.txt",
+            "--ppl-out",
+            "/x.nll",
+            "--prompt-file",
+            "/p",
+        ], // --ppl has its own corpus
+        &["rivoli", "DIR", "--port", "8080", "--dump-ids", "/x"],    // one run, many replies
         // --ppl is its own invocation: exclusive with the other two, inseparable
         // from --ppl-out (the .nll file IS the deliverable), and --ppl-out without
         // --ppl has nothing to write.
         &["rivoli", "DIR", "--ppl", "c.txt"],
         &["rivoli", "DIR", "--ppl-out", "/x.nll"],
+        &["rivoli", "DIR", "--ppl-top2-out", "/x.top2"],
         &[
             "rivoli",
             "DIR",
@@ -402,14 +432,36 @@ mod tests {
             "--trace",
             "/t",
         ],
+        &["rivoli", "DIR", "--port", "8080", "--progress"],
+        &[
+            "rivoli",
+            "DIR",
+            "--ppl",
+            "c",
+            "--ppl-out",
+            "/x",
+            "--progress",
+        ],
     ];
 
     /// The rows that must PARSE, so the refusal table cannot pass by refusing everything.
-    const ACCEPTED: [&[&str]; 5] = [
+    const ACCEPTED: [&[&str]; 8] = [
         &["rivoli", "DIR", "--bench", "4"],
+        &["rivoli", "DIR", "--bench", "4", "--progress"],
+        &["rivoli", "DIR", "--bench", "4", "--prompt-file", "/p.txt"],
         &["rivoli", "DIR", "--port", "8080"],
         &["rivoli", "DIR", "--port", "8080", "--think"],
         &["rivoli", "DIR", "--ppl", "c.txt", "--ppl-out", "/x.nll"],
+        &[
+            "rivoli",
+            "DIR",
+            "--ppl",
+            "c.txt",
+            "--ppl-top2-out",
+            "/x.top2",
+            "--ppl-out",
+            "/x.nll",
+        ],
         // The sweep knobs stay legal under --ppl — mode/policy/budget ARE the cells
         // a paired comparison distinguishes.
         &[
@@ -480,25 +532,28 @@ mod tests {
         }
     }
 
-    /// **Which refusal a `--mtp` invocation on an ARMLESS architecture actually PRINTS.**
+    /// **Which refusal a `--mtp` invocation actually PRINTS.**
     ///
-    /// `rivoli_core::legality`'s qwen and inkling rows each answer `--mtp` with their own
-    /// wording (qwen's is 964 characters), and a reader — including whoever writes
-    /// `tests/smoke-qwen.sh`'s `--mtp` cell at S6 — will assume a user sees it. They do not:
-    /// [`requested_flags`] puts `Flag::Mode` first and [`check_legality`] bails on the FIRST
-    /// `Refuse`, so the `--mode` cell answers and the run stops. The consequence is a smoke
-    /// expectation, which is why it is gated here rather than left as a comment: until an arm
-    /// row flips, that cell must quote the architecture's ARM_NOT_BUILT fragment, and after it
-    /// flips this test's `Refuse` becomes a `Support` and reddens exactly where the expectation
-    /// has to change.
+    /// `rivoli_core::legality`'s rows answer `--mtp` with their own wording (qwen's is 964
+    /// characters), and a reader — including whoever writes `tests/smoke-qwen.sh`'s `--mtp`
+    /// cell — could assume the first flag typed is the first flag judged. It is not:
+    /// [`requested_flags`] puts `Flag::Mode` first, so the `--mode` cell decides whether a
+    /// `--mtp` run ever reaches its own cell. Since S6 every architecture with an arm answers
+    /// `--mode` with a LOUD FALLBACK rather than a refusal, so the `--mtp` cell IS reached and
+    /// the user reads the row's own draft-stack text; while an architecture was armless its
+    /// `--mode` refusal was what a `--mtp` run printed instead.
     ///
-    /// **Both shapes of the answer, since S5 (2026-11-24).** The ARMLESS rows are asserted as
-    /// before. Inkling 2 MINI is the counter-example the first half exists to make visible: it
-    /// HAS an arm now, and its `--mode` cell is a loud fallback rather than a refusal, so the
-    /// `--mtp` cell IS reached and a Mini user reads Inkling's own draft-stack text. That is
-    /// what `tests/smoke-inkling.sh`'s `mtp` cell asserts, and it is gated here so the two
-    /// cannot drift — asserted as "a refusal that is NOT the arm-not-built const", not against
-    /// the wording, which stays the table's.
+    /// **The name is the S1 claim, kept for the two cross-references in
+    /// `docs/investigations/qwen-flash-next-port.md`.** What the test asserts today is the
+    /// structural half of it — `--mode` really is the first cell judged — plus the ordering
+    /// consequence on the three armed rows.
+    ///
+    /// **Both shapes of the answer, since S5 (2026-11-24), and one shape since S6.** Mini was
+    /// the counter-example the first half existed to make visible; Qwen's arm landed last, so
+    /// all three rows asserted below are armed and the armless half is gone. That is what
+    /// `tests/smoke-qwen.sh`'s and `tests/smoke-inkling.sh`'s `mtp` cells assert, gated here so
+    /// the two cannot drift — asserted as "a refusal on the `--mtp` cell while `--mode` falls
+    /// back", not against the wording, which stays the table's.
     ///
     /// Asserted on the ORDER and on the outcome of the first flag, not on a formatted string:
     /// the wording belongs to the table, and re-asserting it here would be the second
@@ -521,24 +576,11 @@ mod tests {
             "--mtp was typed and must be among the requested flags: {flags:?}"
         );
         let first = *flags.first().expect("at least --mode");
-        // One row per architecture with no decode arm, each with the const its table row
-        // answers `--mode` with. The array is the population: an armless architecture added
-        // without a row here leaves its `--mtp` ordering unchecked. Mini left this list at S5
-        // and Small at S6, so exactly one row is left.
-        const ARMLESS: [(Arch, &str); 1] = [(Arch::QwenFlashNext, QWEN_ARM_NOT_BUILT)];
-        for (arch, want) in ARMLESS {
-            assert_eq!(
-                decide(arch, first),
-                Outcome::Refuse(want),
-                "the FIRST cell judged on {arch:?} is what the user reads"
-            );
-        }
-        // BOTH Inkling members: `--mode` must NOT refuse on either, which is what makes the
-        // `--mtp` cell reachable — and that cell must then refuse, or the smoke scripts' `mtp`
-        // expectations quote a text the CLI never prints. The wording itself is the table's
-        // and is pinned there (`inkling2_loop_row_is_the_s5_truth`,
-        // `inkling2_row_is_the_s6_truth`); re-stating it here would be the second authority.
-        for arch in [Arch::Inkling2Loop, Arch::Inkling2] {
+        // The three architectures whose `--mode` cell falls back loudly: that is what makes
+        // `--mtp` the first refusal `check_legality` meets on each, which is the ordering the
+        // smoke scripts quote. A row flipping back to `Refuse` must redden here, because the
+        // cell the CLI prints is `--mode`'s.
+        for arch in [Arch::QwenFlashNext, Arch::Inkling2Loop, Arch::Inkling2] {
             assert!(
                 matches!(decide(arch, first), Outcome::FallbackLoudly(_)),
                 "{}'s --mode cell must fall back loudly: a refusal here would make the \
@@ -553,20 +595,21 @@ mod tests {
         }
     }
 
-    /// **The arms `main` dispatches to and the table's refusals must name the same set.**
+    /// **Every architecture `main` can dispatch to must accept a bare invocation.**
     ///
-    /// `main` sniffs, runs `check_legality`, and only then dispatches on the architecture.
-    /// The contract: an architecture with NO arm must have `--mode` or `--attn` refused (that
-    /// is what keeps its bail unreachable), and an architecture WITH an arm must refuse
-    /// neither, which is `rivoli_core::legality`'s
-    /// `every_architecture_with_an_arm_decodes_with_no_flags_typed`. [`ARMS`] below is what
-    /// ties the two lists together.
+    /// `main` sniffs, runs `check_legality`, and only then dispatches on the architecture; its
+    /// `match` is exhaustive over `Arch`, so the set of arms is `Arch::ALL` by the compiler's
+    /// own check rather than by a hand-written list. The table half is the other side: a
+    /// `Refuse` on either default flag is a model that cannot be started without knowing which
+    /// flag to work around, which is `rivoli_core::legality`'s
+    /// `every_architecture_with_an_arm_decodes_with_no_flags_typed` from the other direction.
     ///
-    /// > **CORRECTED 2026-08-31 (S1).** This said the "no decode path" bail "is gone" since
-    /// > M9, every variant having a real arm — which left the `has_arm == false` branch of the
-    /// > assertion below dead for four architectures running. `Arch::QwenFlashNext` restores
-    /// > it: the bail is back in `main`, and this test's no-arm branch is EXERCISED for the
-    /// > first time — the difference between a checked biconditional and half of one.
+    /// > **CORRECTED 2026-12-01 (qwen S6).** This compared the table against a hand-written
+    /// > `ARMS` list until the fifth arm landed. Every architecture now has a live arm, so the
+    /// > list became `&Arch::ALL` and the `has_arm` half of the assertion became a constant
+    /// > `true` — the biconditional had lost its second list. The list is deleted rather than
+    /// > re-hand-written (it was a 35-token jscpd clone of `Arch::ALL`); what binds `main`'s
+    /// > dispatch is the compiler's exhaustive `match`, which a new variant breaks.
     ///
     /// The defaults come from PARSING a bare invocation through the same two functions
     /// `main` uses, not from restating clap's `default_value` attributes — a restatement is
@@ -574,20 +617,8 @@ mod tests {
     /// file's other parse tests exist for.
     #[test]
     fn the_arms_and_the_legality_table_agree_about_who_can_start() {
-        // Hand-written, on the same argument as `legality::ARCH_COUNT`: no test can observe
-        // a `match`'s arms, so the list is stated and the assertion is what binds it. Adding
-        // an arm to `main` without a row here leaves that architecture unchecked.
-        const ARMS: [Arch; 6] = [
-            Arch::GlmMoeDsa,
-            Arch::MuseGlimmer,
-            Arch::DeepseekV4,
-            Arch::KimiK3,
-            // Added at S5 with the Mini arm: this list is what binds `main`'s dispatch to the
-            // table, so an arm landing without a row here leaves it unchecked.
-            Arch::Inkling2Loop,
-            // S6's Small-MXFP8 arm, same contract.
-            Arch::Inkling2,
-        ];
+        // No arm list: `main`'s `match` is exhaustive over `Arch`, so `Arch::ALL` IS the set of
+        // arms the compiler sees. What is left to assert is the table half.
         let Ok(a) = <Args as clap::Parser>::try_parse_from(["rivoli", "DIR", "--bench", "1"])
         else {
             panic!("`rivoli DIR --bench 1` must parse — the invocation contract has moved");
@@ -602,20 +633,11 @@ mod tests {
             let refused = defaults
                 .iter()
                 .any(|&f| matches!(decide(arch, f), Outcome::Refuse(_)));
-            let has_arm = ARMS.contains(&arch);
-            assert_eq!(
+            assert!(
                 !refused,
-                has_arm,
-                "{}: main {} decode arm, but the table {} the flags a bare invocation \
-                 asks for — one of the two is wrong, and the visible symptom is either a \
-                 model that cannot be started or `main`'s \"should have refused at the \
-                 door\" bail becoming reachable",
-                arch.name(),
-                // "has a" / "has no", because this reads as a sentence for the first time at
-                // S1: the false branch had never fired (every architecture had an arm), and it
-                // said "main has no a decode arm" when the qwen red proof finally fired it.
-                if has_arm { "has a" } else { "has no" },
-                if refused { "refuses" } else { "accepts" },
+                "{}: the table refuses a flag a bare invocation asks for — the model cannot \
+                 be started without knowing which flag to work around",
+                arch.name()
             );
         }
     }

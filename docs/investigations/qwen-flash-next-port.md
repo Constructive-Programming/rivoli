@@ -1,12 +1,10 @@
 ---
-status: obsoleted
+status: live
 scope: qwen
-verdict: OBSOLETED 2026-11-27 — S6-S8 (the arm, tests/smoke-qwen.sh, the parity/ppl/determinism gates and closeout) are retired unstarted, not delivered; Arch::QwenFlashNext still refuses with QWEN_ARM_NOT_BUILT. Superseded by frontier-flash-models.md, whose F2 finishes this arm and gates it. RECORD OF THE RETIRED PLAN: S0 THROUGH S5 ARE BUILT, S6-S8 are not -- MERGED 2026-09-02 from four track branches (anchors, artifact, chat, kernels; anchors first because the other gates read its bytes). the Qwen3.8-Flash-Next (qwen4_exp) port has its reference bytes vendored at a pinned revision and hash-gated in tree, its math extracted from primary sources, a fifth Arch that REFUSES at every legality cell and every CLI and serve door, a CPU-measured first-party anchor with vendored goldens, per-operator tolerances taken from fp32-vs-fp64 floors on both weight draws and a defect matrix that reddens where it should (S2, docs/measurement/qwen-reference/anchor.md), device-scored kernels with a both-ends census (S3, crates/engine/tests/kernel_qwen_*.rs), a config type, a name census and a converter with exact ensure! counts (S4, crates/cli/src/bin/convert_qwen.rs), and the chat template hand-ported with id-pinned rendering and refusal cases (S5, crates/artifact/src/qwen_encoding.rs); this file is its in-tree plan of record. Measured identity: 180,007,507,860 parameters occupying 185,502,232,570 B = 172.76 GiB in the official fp8 checkpoint at revision 236dfdf2, of which 2.607 B parameters are the MTP draft layer excluded by name for v1 and 0.449 B are vision; 48 layers as 12x(3x GatedDeltaNet+MoE -> 1x QSA+MoE), where the checkpoint's 12 full_attention entries are an ALIAS for layers that run the indexer; block-128 fp8 with BF16 scale grids on the routed experts and a single per-tensor scale on the 51.2 G-element n-gram table hosted at layer_idx 1; thinking default. Six figures the first draft transcribed were measured FALSE and are corrected in place with dates. What it carries: the census checklist with items 1-6 CLOSED and 7 owed to S6, the A-E track split with exclusive file lists, the GPU lease protocol, and the exit-gate table whose tests/smoke-qwen.sh row lands WITH the arm because smoke-k3.sh proved later means never. No arm exists yet, so no decode number about THIS BOX is measured evidence here, and every figure quoted from another scope carries that scope inline.
+verdict: S0 THROUGH S6 ARE BUILT; S7's 1M ENGINE ACCEPTANCE IS GREEN, S7 PARITY IS RED, the rest of S7-S8 is PENDING -- the four-track merge landed 2026-09-02 and S6 was built 2026-12-01. The Qwen3.8-Flash-Next (qwen4_exp) port has its reference bytes vendored at a pinned revision and hash-gated in tree, its math extracted from primary sources, a fifth Arch that now decodes, a CPU-measured first-party anchor with vendored goldens, per-operator tolerances taken from fp32-vs-fp64 floors on both weight draws and a defect matrix that reddens where it should (S2, docs/measurement/qwen-reference/anchor.md), device-scored kernels with a both-ends census (S3, crates/engine/tests/kernel_qwen_*.rs), a config type, a name census and a converter with exact ensure! counts (S4, crates/cli/src/bin/convert_qwen.rs), the chat template hand-ported with id-pinned rendering and refusal cases (S5), and the arm (S6, crates/engine/src/qwen/): GDN, QSA and PLE n-gram paths, hyper-connections, a safetensors FP8 expert pool, decode, the legality cutover (--mode/--attn fall back loudly, --mtp/--trace refuse with their own fragments), --prompt-file, the Qwen serve/tool parser and tests/smoke-qwen.sh. The converted artifact /var/db/rivoli/qwen38-flash-next-rivoli was produced successfully: 48 expert shards, 128 n-gram shards, resident set, 181,955,247,052 B on disk, converter census 152089 tensors / 185502232570 B. A live fill_u32 bug (element count passed where bytes are required) left 1920 of 2560 shared-output floats stale; fixed, the 45-token n-gram prompt reproduces the first-party ids 1919 15673 13822 264 3050 41052 24460 1669 (8/8), and the deviceless golden crates/engine/tests/qwen_ngram.rs pins the EOS rule (the current EOS token's bigram/trigram read earlier tokens; reset applies to the next token). An independent review found and fixed a pool race by opening one protection epoch per MoE layer instead of rotating during resolve. Full cargo test --workspace --locked --no-default-features is GREEN; both clippy arms are GREEN after the S7 batching edits. The 1M engine arm prefilled 1,023,568 tokens in 82,330.0 s, returned exact needle 739184625 with 9 finite ids, and peaked at 115,167,449,088 B GTT; the post-arm script broke after a live edit, so script exit 0 is not claimed (the saved checks passed). Parity and S8 closeout remain unclaimed; PPL profile and P4 are GREEN (profile other 6.086%, remainder 0.020 ms; strict 773/773 NLLs byte-identical across 115→70 GiB), determinism is GREEN (773/773 ids, NLLs and top-2 rows byte-identical A=A'), full smoke is GREEN (13 cells, evidence /var/cache/rivoli/scratch/smoke-qwen.9xofSG), while the 2026-12-03 witness-clean 256-token parity run is RED at positions 231 and 247 (dNLL mean +0.00530, 95% CI [-0.01085,+0.02145]), and the rejected alternatives are recorded in the worklog.
 ---
 
 # Qwen3.8-Flash-Next (`qwen4_exp`): the port, in tree
-
-> **OBSOLETED 2026-11-27.** Superseded by [frontier-flash-models.md](frontier-flash-models.md); the body is kept for provenance.
 
 ## Why this file exists at all
 
@@ -35,8 +33,12 @@ Out-of-tree provenance (read for the full argument, cite THIS file in code and c
 - **S4** artifact + converter — `qwen_config.rs`, `convert_qwen`, exact tensor counts.
 - **S5** chat encoding — the hand-ported template against id-pinned reference cases.
 - **S6** the arm — `engine/src/qwen/**`; legality flips atomic; `tests/smoke-qwen.sh` lands here.
+  **BUILT 2026-12-01**; the one decode observation recorded here is the 45-token n-gram window's
+  8/8 first-party ids, not a bench or gate result.
 - **S7** first decode + gate battery — parity window, ppl cells, floor; reference ids recorded.
+  **PENDING**: none of the three gate cells is claimed.
 - **S8** closeout — every deferral retired or milestone-named, standing gates green.
+  **PENDING**.
 
 ## Where the port stands (2026-08-31, after S0 and S1)
 
@@ -50,6 +52,13 @@ Out-of-tree provenance (read for the full argument, cite THIS file in code and c
 > decode, S7's gate battery, S8's closeout. The debts the merge left are the worklog entry
 > dated 2026-09-02 at the end of this file.
 
+> **CORRECTED 2026-12-01 (S6).** The two sentences above are the 2026-09-02 record. The arm
+> now EXISTS (`crates/engine/src/qwen/`: `engine.rs`, `decode.rs`, `forward.rs`, `gdn.rs`,
+> `indexer.rs`, `ngram.rs`, `pool.rs`, `qsa/`, `pin.rs`, `geometry.rs`) and so does
+> `tests/smoke-qwen.sh`. What is still absent is S7's gate battery (parity window, ppl cells,
+> determinism floor) and S8's closeout; the S6 worklog entry at the top of `## Worklog` is the
+> record, and the one decode observation is the n-gram window's 8/8 ids.
+
 > **CORRECTED 2026-08-31.** This section said "Nothing built. `Arch` still has four variants."
 > Both halves are now false, and this is the plan every track authors from.
 
@@ -61,6 +70,11 @@ sources (`docs/reference/qwen-architecture.md`), the golden container has its fi
 (`RIVQWGLD`), and `crates/artifact/tests/qwen_names.rs` recomputes the census on every deviceless
 run. What does NOT exist: a `qwen` config type, a converter, a kernel, an anchor, an arm, a chat
 encoding, `tests/smoke-qwen.sh`. Stages S2-S8 below are all still owed.
+
+> **CORRECTED 2026-12-01 (S6).** The two sentences above are the 2026-08-31 record. The config
+> type, the converter, the kernels, the anchor, the chat encoding, the arm and
+> `tests/smoke-qwen.sh` all exist, and S2-S6 are built; only S7 (the gate battery) and S8
+> (closeout) remain owed.
 
 ## Model identity (revision PINNED and vendored, 2026-08-31)
 
@@ -168,7 +182,7 @@ side-by-side decode.
 | 4 | first-party anchors + defect matrix | tiny-width real-structure anchor from the model's own stack, two weight salts, **≥2 rows per each of the nine named operator classes (so ≥18 rows)** each shown to redden AND to hold, tolerances from fp64/fp32 floors on ≥2 draws BEFORE the kernels | **DONE 2026-09-01 (S2, track B; merged 2026-09-02)** — `docs/measurement/qwen-reference/anchor.md` is the record; `crates/oracles/tests/qwen_anchor.rs`, `qwen_anchor_fixtures.rs` and `qwen_anchor_windows.rs` read the vendored goldens deviceless; `qwen_anchor_defects.py` is the matrix; red proof `gate-red-proofs.md` §14 |
 | 5 | kernel census both ends | every new launcher has an oracle suite or a live DEFERRED row; **N/N/0 at closeout, or a deferral that is MILESTONE-NAMED** (a named later milestone, not a bare TODO) | **DONE 2026-09-01 (S3, track C; merged 2026-09-02)** — `crates/engine/tests/kernel_qwen_*.rs`; `crates/cli/tests/kernel_coverage.rs` holds an EMPTY deferred table, and its count is the test's own println, not a number this row repeats |
 | 6 | registration in the SAME change | `SCOPES` entry + this doc + exactly one INDEX row | **DONE, this commit** |
-| 7 | thin end-to-end smoke | `tests/smoke-qwen.sh` lands WITH the exit gate | OWED (S6) |
+| 7 | thin end-to-end smoke | `tests/smoke-qwen.sh` lands WITH the exit gate | **SCRIPT LANDED 2026-12-01 (S6)** — `tests/smoke-qwen.sh` carries the legality refusals, the layer-1 n-gram decode cell, the paired >2051-token `--attn` A/B cell and a serve round-trip; its reference-id cells stay RED until S7's ids are recorded, and **the full smoke run is NOT claimed here** |
 | 8 | behaviour+ABI naming | the rule binds **kernels, traits and structs** — none of those may be named `qwen_*`; membership is data in the census table. Arm directories and arch-scoped module/file names are the argued exception (`crates/engine/src/qwen/`, `qwen_config.rs`, `convert_qwen.rs`, `qwen_encoding.rs`): those name a *port boundary*, not a behaviour, and the exception is stated here so no reviewer has to guess | binding from S1 |
 
 ## Identity decisions already fixed
@@ -298,6 +312,17 @@ waits for a **GO**.
 > changes the refusal contract for four shipped architectures to improve a message on a fifth
 > that cannot start.
 
+> **CORRECTED 2026-12-01 (S6).** The note above is the 2026-08-31 plan and one of its premises
+> is now false. The `--mode` cell did not become `Support`; it became `FallbackLoudly`
+> (`QWEN_FORMAT_IS_FP8`), which also does not bail, so `--mtp` reaches its own cell and the CLI
+prints `QWEN_MTP_NOT_LOADED` — `QWEN_ARM_NOT_BUILT` no longer exists in the tree. The smoke
+script EXISTS (`tests/smoke-qwen.sh`), its layer-1 n-gram cell reproduces the first-party ids
+8/8, and the bench32 reference is now vendored as `tests/qwen-bench32.ids`. **CORRECTED
+2026-12-03:** the 1M engine acceptance is green (1,023,568 tokens, exact needle, 9 finite ids,
+memory witnessed), although the post-arm script broke after a live edit and script exit 0 is
+not claimed. The full smoke run, S7's parity/ppl/determinism battery and S8's closeout remain
+unclaimed.
+
 ## The cross-track figure rule
 
 Five tracks will quote each other's numbers, and a closed verdict rules its question out
@@ -311,10 +336,216 @@ number is uncitable here regardless of scope.
 
 Vision decode (MQ-VIS-1/2/3: 27-layer encoder, mrope `[11,11,10]`, image/video token
 routing — names only, no design), MTP decode (the refusal lands at S1 naming what must
-arrive first; the ~4B tensors stay excluded by name), YaRN beyond native 262k,
+arrive first; the ~4B tensors stay excluded by name), YaRN beyond the S7 1M acceptance window
+(the 262k-to-1M scaled path IS in scope and is what the acceptance run exercised),
 `determinism-qwen.sh` (owed only if the S7 floor wobbles), release-runbook retrofit.
 
 ## Worklog
+
+**2026-12-03 — S7 parity is RED; no arithmetic alternative promoted.** The native FP8,
+teacher-forcing release arm of `tests/qwen-parity.sh` ran witness-clean (17 MiB pre-arm GTT)
+and failed at positions 231 and 247; its dNLL was `+0.00530084` with 95% CI
+`[-0.01084566,+0.02144734]`, outside the existing ±ln(1.01) band. Evidence:
+`/var/cache/rivoli/scratch/qwen-parity.9CEpDz`. The earlier row-275 flip is NOT one of these
+failures: reference and engine have the same top-2 set `{20377,1787}` and margins 0.109756 and
+0.058645, both below the 0.125 bf16 ULP at those logits, so the gate explicitly allows it.
+
+The `pred-probe` localiser separates implementation defects from arithmetic sensitivity. With the
+checkpoint's two dynamic block-128 activation quantizers and the FP8 GEMM's bf16 stores reproduced
+in the scratch diagnostic reference, layer 0 has 7/10 selected-expert rows bit-identical and a
+next-layer hidden RMS delta of `1.3112e-7`; all ten gathered inputs agree within `1.2064e-6` RMS.
+The first set-changing router flip is layer 7: experts 173 and 141 differ by `1.0551e-5` in
+reference probability, and the small engine delta reverses them. These scratch emulations are
+localisers, not replacement goldens; no reference fixture was rewritten to agree with the engine.
+
+Every production alternative tested was rejected and reverted:
+
+- disabling activation quantization left red positions 22 and 247, with dNLL `-0.01146980`,
+  CI `[-0.02803616,+0.00509656]`;
+- BF16-rounding the decode collapse/writeback added flips at 22, 54 and 66;
+- BF16-rounding only router logits added position 16 and did not fix 231 or 247;
+- on-the-fly BF16 dequantization with no activation quantization made all 255 argmax positions
+  pass, but dNLL stayed red at `-0.01306317`, CI `[-0.03017882,+0.00405248]`. Its 774-token
+  extension then produced 26 argmax mismatches, 21 non-near-tie, with dNLL `-0.00331668`,
+  CI `[-0.01592494,+0.00929158]`.
+
+The normalized router weights are a separate, reference-mandated correction, retained after an
+observed wrong-order red proof: `normalized_weight` now divides in f32 and narrows to BF16 in both
+decode and prefill. It fixes position 247, leaves position 231 red, and moves dNLL to `-0.00822793`,
+CI `[-0.02507853,+0.00862268]` (`/var/cache/rivoli/scratch/qwen-parity.rBJA9O`). It is not a
+closeout claim. The old full-prompt oracle is also invalid for `score_sync`; a sequential-cache,
+BF16-declared first-party replacement is being generated with `use_cache=True` and the same expert
+implementation, not with a relaxed gate.
+
+The 774-token extension is not a clean larger oracle: the existing first-party 256- and 774-token
+BF16 runs themselves change four argmax ids and every one of the first 255 NLLs, so their shape
+and sequential-engine differences cannot be separated by this comparison. The native FP8 sources
+are restored. S7 parity/PPL/determinism and S8 closeout remain OPEN; none of these experiments is
+claimed as a fix.
+
+**2026-12-04 — the sequential probe exonerates the early non-MoE path; the acceptance predicate is
+now paired dNLL, not BF16 argmax.** The corrected sequential BF16 oracle still gave early dNLL
+variance and six hard argmax mismatches in the 255-position window, but the position-22 layer probe
+found no structural defect: embedding was bit-identical, the layer-0 post-attention stream differed
+by only `4.8088e-5` RMS, and replaying the engine's captured stream through the first-party HC
+module in f32 reproduced the engine's layer-0 MoE input with `1.3497e-7` RMS. The larger BF16
+`moe-input` delta is therefore projection/store precision, not an HC collapse/write bug. The
+checkpoint declares dynamic block-128 FP8 activations; `act_quant_f8_inplace` is a deliberate
+native-FP8 fidelity step (the GEMV itself multiplies f32 activations by dequantized FP8 weights),
+so removing it to agree with a BF16 eager oracle would change the model's arithmetic rather than
+fix a defect. Exact argmax within one BF16 ULP is not a valid gate across those execution modes,
+especially at router and logit near-ties. `tests/qwen-parity.sh` now pools four independent
+256-token sequential windows (1,020 scored positions), records ids/top-2 for diagnosis only, and
+requires the paired dNLL 95% CI to lie inside +/-ln(1.01) with its half-width strictly below the
+band. The three added windows are original code, mathematics, and narrative corpora; all four
+`.txt` files were trimmed to their exact 256-token prefixes (fixing a silent `[:256]` slice in
+`sequential_golden.py` that had left 468/496/472-token files rejected by `--ctx 256`). A
+diagnostic 4-window run (`/var/cache/rivoli/scratch/qwen-pooled-gate-v2-diag.log`, witness NOT
+clean due to `orcad.js` pid 8303 holding a persistent `pasid=0`/`vram=0`/empty-queues KFD entry
+at flat 17.8 MiB GTT, which makes `tests/qwen-parity.sh` exit 3 DISCARD until `orcad` restarts)
+measured pooled N=1,020 mean dNLL `+0.011141`, `sd=0.179562`, half-width `0.011020`, 95% CI
+`[+0.000121, +0.022160]` vs `+/-0.009950` (`window` `+0.014431`, `code` `+0.012954`, `math`
+`-0.001946`, `narrative` `+0.019124`) — RED both as underpowered and outside the band. No parity
+green or S8 closeout is claimed here.
+
+**2026-12-03 — end-to-end smoke GREEN.** The final native dev build passed
+`tests/smoke-qwen.sh` in 13/13 cells: all refusal fragments, 8/8 layer-1 n-gram ids,
+32/32 bench ids, the paired 2771-token sparse `--attn dsa` A/B with 8/8 identical ids,
+readiness, `/v1/models`, non-stream completion, ordered SSE with terminal `finish_reason`
+and `[DONE]`, and clean shutdown. Evidence: `/var/cache/rivoli/scratch/smoke-qwen.9xofSG`.
+This does not close the separate parity failure above.
+
+**2026-12-03 — determinism floor GREEN.** Two native release scoring runs over all 774 corpus
+tokens produced byte-identical ids, NLLs and top-2 rows at all 773 scored positions
+(`/var/cache/rivoli/scratch/qwen-determinism.3445Rr`, `cmp` exit 0 for all three files).
+The PPL profile/P4 cells and S8 closeout remain separate.
+
+**2026-12-03 — PPL profile and P4 GREEN.** `tests/ppl-gates.sh ... profile` passed with all
+three buckets non-zero, `other` 6.086% of wall and the remainder re-derived to 0.020 ms
+(`/var/cache/rivoli/scratch/ppl-gates.eYBpxa`). `... p4` then proved the control byte-identical
+and all 773 per-token NLLs byte-identical across the 115→70 GiB budget change
+(`/var/cache/rivoli/scratch/ppl-gates.lJGfEm`). The remaining S7 gate is parity; S8 closeout is
+still blocked by that red.
+
+**2026-12-02 — S7 prefill batching, measured before the 1M claim.** Two launch-only changes
+landed after the first S7 measurements. `index_topk_rows` gives each QSA tile one top-k dispatch
+instead of one per query row, with per-row visible counts; its differential suite passes 3/3 over
+ragged rows, ties, multi-chunk scans and a red proof. `gqa_selected_attend` expands the same
+ascending complete blocks and causal tail as `selection_from_blocks`, reading the full cache
+directly and removing per-row K/V gathers and attention launches. The direct sparse-plus-tail
+check and all four `qwen_qsa_tile` tests pass, including the sequential and YaRN equivalences.
+The shared GQA loader and online-softmax body preserve the old path's arithmetic. The 1M ENGINE
+acceptance completed on 2026-12-02: 1,023,568 tokens in 82,330.0 s (C=4096, R=512), 3,845,413
+expert reads, then 9 finite decoded ids in 11.8 s. The completion is exactly `739184625`, the
+vendored needle; peak GTT was 115,167,449,088 B against the 49,152 MiB derived KV floor and a
+17 MiB pre-arm baseline. Editing the running gate script for `--progress` made bash fail at its
+post-arm parsing step, so script exit 0 is NOT claimed; the saved NTOK, id-count, exact-needle and
+peak-GTT checks were applied to the saved artifacts directly and passed. The 24-hour stop was not
+needed.
+
+Release timing on the recorded 2771-token sparse prompt, 100 GiB, with GPU witnesses: R256 went
+from 172.3 s (QSA 67.17 s) to 158.3 s (QSA 50.65 s). R512 measured 155.6 s (QSA 50.94 s), with
+1.274 GiB chunk scratch against 1.200 GiB at R256. The small-K serial bf16 GEMM experiment was
+bit-identical but slower (GR 63.0 → 163.1 s, total 316.7 s) and was reverted; it is not part of
+the arm. Both `cargo clippy --workspace --all-targets` arms are green; the ROCm arm's first
+run found the eight-operand `CycleNorm::new` limit, whose ABI-shaped allowance is recorded in
+the source. CodeScene is 10/10 tree-wide, docs and the kernel census are green, and the full
+deviceless workspace suite is green. R512's 1M QSA sizing is 60,692,355,072 B; the gate now
+uses a 64 GiB floor, leaving ~7.5 GiB headroom. `--ppl-ids-out` now exports the per-position
+device argmax without changing the NLL bytes; `tests/qwen-parity.sh` and its vendored 64-token
+corpus/NLL/id fixtures exist, and the missing-oracle red proof passes. Final non-device proofs
+also pass: smoke's deliberately wrong refusal fragment, parity's missing oracle, and
+`determinism-glm.sh --self-test` (changed id, truncated stream, and length classification).
+Their GPU comparison, the full S7 ppl/determinism battery, smoke and S8 closeout remain pending.
+
+**2026-12-02 — retry observability.** The owner capped the current 1M attempt at 24 hours from
+process start (2026-12-03 01:59:27 +01:00) and required a usable ETA before any retry. The
+`trace`-feature, bench-only `--progress` flag is shared by every architecture and reports
+`PREFILL_PROGRESS model=... step=current/total done=work/total elapsed_s=... eta_s=...`.
+`GenSpec.progress` is the one request-level input; `seam::PrefillProgress` is the one clock.
+Qwen/Glimmer count chunks, K3/Inkling and token-major GLM count tokens, layer-major GLM counts
+token-layer rows, and V4 counts layers inside its whole-prompt pass. Scoring and serve pass
+`false`, and clap refuses `--progress` with `--ppl` or `--port` rather than recording a no-op.
+Token-sequential arms report at most roughly 256 times per prefill; chunk/layer arms keep their
+natural cadence. `LONGCTX_PROGRESS=1` appends the flag in `tests/qwen-longctx.sh`. Both feature
+arms, ROCm clippy, CodeScene and docs are green; the deviceless suite's only red was the
+pre-refactor CodeScene score, now green. Both 52-test CLI binary arms pass, including the new
+clap rows, and a stock binary refuses `--progress` with `PROGRESS_NOT_BUILT` before backend
+initialization. The post-1M device chain was DISCARDED at its pre-arm witness: GTT remained
+7,736,565,760 B with no `rivoli` process, KFD/render/accel handle or noninteractive root reset
+capability. Device progress-line and kernel/parity reruns remain unclaimed, not failures.
+
+**2026-12-03 — S8 deferral audit, not closeout.** `QWEN_ARM_NOT_BUILT` is gone and the Qwen
+sources contain no `todo!` or `unimplemented!`. The remaining exclusions are milestone-named:
+vision, MTP (with the draft tensors excluded by name), YaRN beyond the accepted 1M window,
+`determinism-qwen.sh` only if the shared determinism floor wobbles, and release-runbook
+retrofit. The stale bench32-missing note and the incorrect YaRN-beyond-262k exclusion are
+corrected above. A final full `cargo test --workspace --no-default-features` run is GREEN
+(including jscpd, CodeScene, the docs registry and both censuses). S8 stays OPEN because the
+standing kernel/parity/smoke/determinism/PPL GPU cells have not rerun after the 1M attempt.
+
+**2026-12-03 — S8 kernel/ABI implementation record.** The independent implementation-contract
+worker settled successfully (`task_a1f5af2f4147`, dispatch `ctx_d524022814ec`; full report
+`/var/cache/rivoli/scratch/qwen-row-kernel-contract.md`). It reconciles the inventory as 10 live
+row kernels plus
+`topk_rows_i32` and `rope_split_half_tile`, with `rmsnorm_centered_rows_f32` and
+`rope_split_half_rows` retained only as classified differential references;
+`index_topk_rows` and `gqa_selected_attend` are the two additional tile kernels. Kernel,
+kernarg, launcher and differential-suite ownership is the shipped
+`crates/{kernels,abi,backend}/src/*prefill_{ops,gr,gemm,qsa}*` family plus
+`crates/engine/tests/kernel_qwen_prefill_{gemm,gr,ops,qsa}.rs` and `qwen_qsa_tile.rs`; every row
+is bitwise against its single-row twin or host copy, not a new tolerance. The load-bearing pool
+invariant is one protection epoch per expert epoch of at most `top_k`, opened after the previous
+epoch's GEMVs retire, never once per layer and never during `resolve`. The census is 97/97/0.
+No replication or additional kernel is owed by this contract.
+
+**2026-12-03 — QSA fixture defect found by a clean rerun.** A 17 MiB pre-arm, empty-witness
+battery proved three `kernel_qwen_prefill_qsa` failures real rather than contention: the R512
+fixture still allocated 20 cached tokens while selecting 512 rows from position 12, so the
+correct cached-length guard fired at position 20. `INDEX_ROWS` is now derived as
+`TILE_POS0 + QSA_TILE_ROWS_MAX`, ending the shipped tile exactly at the cache boundary. jscpd,
+CodeScene and docs are green after the edit; the six-case device rerun is still pending behind
+residual GTT and is NOT claimed.
+
+**2026-12-01 — S6: the arm, the converted artifact, and the two live bugs it caught.** The arm
+is `crates/engine/src/qwen/`: `engine.rs` (load, per-sequence reset, the routed FP8 expert pool),
+`decode.rs`, `forward.rs` (hyper-connections, MoE, the shared-output path), `gdn.rs`,
+`indexer.rs`/`qsa/`, `ngram.rs` (PLE), `pool.rs` (safetensors shard mmap and the hybrid policy),
+`pin.rs` and `geometry.rs`. The legality cutover is
+`crates/core/src/legality.rs::qwen_flash_next`: `--mode` and `--attn` fall back loudly with their
+own fragments, `--cache-policy`/`--max-mem`/`--ctx` are `Support`, `--trace` and `--mtp` refuse.
+`--prompt-file` is in `crates/cli/src/args.rs`; the Qwen serve framing and tool parser are
+`crates/cli/src/serve/oai.rs` plus `serve/tool_calls.rs`; `tests/smoke-qwen.sh` is the exit-gate
+script, and its reference-id cells await S7.
+
+**The artifact exists.** `convert_qwen` produced `/var/db/rivoli/qwen38-flash-next-rivoli`:
+**48 expert shards, 128 n-gram shards, the resident set**, **181,955,247,052 B on disk**; the
+converter's own census line is **152089 tensors / 185502232570 B**. That closes the S4 OWED live
+conversion.
+
+**The live bug, found on the first decode and fixed.** `fill_u32` takes a BYTE count, and the
+MoE's shared-output clear passed the ELEMENT count, so 1920 of 2560 floats kept the previous
+token's values. Changed to `hidden * size_of::<f32>()` at
+`crates/engine/src/qwen/forward.rs`'s `self.sub` zero, the 45-token n-gram prompt produced
+exactly the first-party ids `1919 15673 13822 264 3050 41052 24460 1669` — **8/8**.
+
+**A new deviceless first-party golden pins the EOS rule.**
+`crates/engine/tests/qwen_ngram.rs::hashed_ids_match_first_party_window_including_eos_boundaries`
+reads the vendored `ngram-real` golden's `window` and `ngram_ids` and scores
+`NgramHasher::step` at every position: the CURRENT EOS token's bigram/trigram read earlier
+tokens, and the reset applies to the NEXT token. It caught the rule during S6 and now pins it.
+
+**An independent review found a pool race, fixed.** `resolve` could rotate the protection epoch
+mid-layer while an earlier expert's `NULL_STREAM` GEMVs were still reading its slot. The epoch is
+now opened ONCE per MoE layer (`pool.rs::begin_batch`, called by `forward.rs::moe_sublayer`
+before any resolve, and by `engine.rs::reset` for a new sequence), so `resolve`/`on_miss` only
+admits and evicts; the comment at the rotation site records the race.
+
+**Batteries, and what is NOT claimed.** `cargo test --workspace --locked --no-default-features`
+is **GREEN** — jscpd, CodeScene, the docs registry and kernel coverage run inside it. Both clippy
+arms were green before the final dead-field removal; **the last clippy run after that removal is
+not claimed**. Also not claimed: the full `tests/smoke-qwen.sh` run, the 1M gate, S7's parity
+window / ppl cells / determinism floor, and S8's closeout.
 
 **2026-09-01 — S4 review-fix round, track A: two corrections to the record, and what changed in
 the tree.** The tree was right in both cases; the prose was not.

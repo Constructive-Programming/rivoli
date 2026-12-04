@@ -14,7 +14,7 @@ use crate::args::Args;
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::Tokenizer;
 use rivoli_core::legality::{ATTNS, MODES, name_in};
-use rivoli_engine::{Engine, Scored};
+use rivoli_engine::{Engine, Scored, ScoredTop2};
 use std::io::Write as _;
 
 /// FNV-1a 64 of `bytes`, hex — the corpus identity tag, logged and written into the
@@ -94,7 +94,14 @@ pub(crate) fn run_ppl(eng: &mut Engine<'_>, a: &Args, p: &Ppl) -> Result<()> {
         t0.elapsed().as_secs_f64(),
         a.ppl_out.as_deref(),
         &p.label,
-    )
+    )?;
+    if let Some(path) = a.ppl_ids_out.as_deref() {
+        write_ids_file(path, &s.ids)?;
+    }
+    if let Some(path) = a.ppl_top2_out.as_deref() {
+        write_top2_file(path, &s.top2)?;
+    }
+    Ok(())
 }
 
 /// The `PPL:` log line and the hit-rate arithmetic it and the `.nll` header both need —
@@ -130,6 +137,41 @@ fn write_nll_file(path: &str, label: &str, nlls: &[f32], hit_pct: f64) -> Result
     Ok(())
 }
 
+/// Write the optional teacher-forced argmax stream. This is deliberately a separate file:
+/// `bin/ppl` and every historical paired-dNLL claim keep reading the untouched `.nll` v1 bytes.
+fn write_ids_file(path: &str, ids: &[u32]) -> Result<()> {
+    let f = std::fs::File::create(path).with_context(|| format!("create {path}"))?;
+    let mut w = std::io::BufWriter::new(f);
+    writeln!(w, "# rivoli-tf-ids v1 tokens={}", ids.len())?;
+    for id in ids {
+        writeln!(w, "{id}")?;
+    }
+    w.flush().context("flush --ppl-ids-out")?;
+    tracing::info!("wrote {} teacher-forced argmax ids to {path}", ids.len());
+    Ok(())
+}
+
+/// Write the optional teacher-forced top-2 stream: position, both ids and logits, and margin.
+fn write_top2_file(path: &str, rows: &[ScoredTop2]) -> Result<()> {
+    let f = std::fs::File::create(path).with_context(|| format!("create {path}"))?;
+    let mut w = std::io::BufWriter::new(f);
+    writeln!(w, "# rivoli-tf-top2 v1 tokens={}", rows.len())?;
+    for (pos, row) in rows.iter().enumerate() {
+        writeln!(
+            w,
+            "{pos} {} {} {} {} {}",
+            row.first,
+            row.first_logit,
+            row.second,
+            row.second_logit,
+            row.first_logit - row.second_logit,
+        )?;
+    }
+    w.flush().context("flush --ppl-top2-out")?;
+    tracing::info!("wrote {} teacher-forced top-2 rows to {path}", rows.len());
+    Ok(())
+}
+
 /// The tail of every scoring run: the `PPL:` line, then the per-token record when a
 /// caller asked for one. The per-token NLLs are the actual deliverable — two runs over
 /// the same text are PAIRED at every position, and differencing them detects a
@@ -159,6 +201,8 @@ mod format_pin_tests {
     fn scored(nlls: Vec<f32>, hits: u64, misses: u64) -> Scored {
         Scored {
             nlls,
+            ids: Vec::new(),
+            top2: Vec::new(),
             agree: 0,
             hits,
             misses,
@@ -184,6 +228,34 @@ mod format_pin_tests {
         assert_eq!(
             got, want,
             "the .nll v1 format changed — this is a regression, not a refactor"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn tf_ids_file_byte_for_byte() {
+        let path = tmp_path("cell.ids");
+        let path_str = path.to_str().unwrap().to_string();
+        write_ids_file(&path_str, &[20438, 17120, 11]).unwrap();
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(got, "# rivoli-tf-ids v1 tokens=3\n20438\n17120\n11\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tf_top2_file_byte_for_byte() {
+        let path = tmp_path("cell.top2");
+        let path_str = path.to_str().unwrap().to_string();
+        let rows = [ScoredTop2 {
+            first: 7,
+            first_logit: 4.0,
+            second: 9,
+            second_logit: 3.5,
+        }];
+        write_top2_file(&path_str, &rows).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# rivoli-tf-top2 v1 tokens=1\n0 7 4 9 3.5 0.5\n"
         );
         std::fs::remove_file(&path).ok();
     }

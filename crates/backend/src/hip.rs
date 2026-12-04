@@ -52,6 +52,10 @@ pub use crate::hip_activation::*;
 pub use crate::hip_attn::*;
 pub use crate::hip_blocks::*;
 pub use crate::hip_linalg::*;
+pub use crate::hip_prefill_gemm::*;
+pub use crate::hip_prefill_gr::*;
+pub use crate::hip_prefill_ops::*;
+pub use crate::hip_prefill_qsa::*;
 
 // The two expert descriptors live in `rivoli-abi` since the L2 port (the kernels read the same
 // definition the engine writes); re-exported here so `rivoli_backend::hip::ExpertDesc` resolves

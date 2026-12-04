@@ -1,0 +1,20 @@
+A reliable systems program begins with explicit ownership. Every buffer has one owner,
+every borrowed view has a bounded lifetime, and every protocol transition is visible in
+the type of the value being passed. These rules are not decoration. They let a reviewer
+reason about a failed transfer without reconstructing the whole process in their head.
+
+Consider a decoder that reads weights from disk while another stage computes on a GPU.
+The reader must not publish a slot until its bytes are complete, and the consumer must
+not reclaim that slot until the device has finished reading it. A useful implementation
+represents those states separately: a free slot, a slot being filled, a filled slot, and
+a slot retired by the consumer. The transitions are operations with preconditions, not
+comments beside a mutable integer.
+
+Error handling deserves the same discipline. An unexpected operating system error should
+retain its operation, path, and numeric code so that an operator can distinguish a missing
+file from an exhausted descriptor table. By contrast, a malformed configuration should
+be rejected before any device allocation occurs. Combining those cases into one vague
+failure makes simple incidents expensive and hides capacity mistakes behind bad syntax.
+
+Testing should exercise boundaries that ordinary traffic avoids. A zero length request,
+a

@@ -96,7 +96,48 @@ No `v4_*`, no `k3_*` in kernel, trait or struct names. Name what the code **does
 ABI it does it over; **model membership is data in a checked census table**. Format names
 (`fp8`, `int4`, `vq`) describe the ABI and are fine.
 
+## 9. Worker contract — interfaces before code
+
+- Assign exclusive files. Shared seams and dispatch files have exactly one integration owner;
+  no worker edits another track's files.
+- Before writing code, each worker states the types/signatures it will implement and the
+  consumer-visible gate that proves them. State non-goals explicitly; no unrelated refactors.
+- Workers never run builds, tests, formatters, linters, GPU commands, or git mutations.
+  Integration runs those once after merging. No worker approves its own output.
+- Deliver a file list, the rationale, the evidence hooks, and any blockers. Never ship stubs,
+  placeholders, mocks, hidden fallbacks, or `TODO: implement`.
+
+## 10. Evidence and anti-vacuity review
+
+Every new or changed gate must answer all five:
+
+1. **What does it score?** Name the consumer-visible defect, boundary, or invariant, and the
+   first-party reference or separately derived expected value.
+2. **Can it go red?** Record the plant that changed the tree and reddened the exact assertion.
+   A plant that never applied, hit an earlier assert, or changed nothing is not evidence.
+3. **Did it examine anything?** Derive the population from the walk/census; never assert a
+   remembered count or accept a zero-examined result.
+4. **Is it testing behavior?** Cover errors, parity ids/NLL, state transitions, aliasing,
+   in-place operation, and memory floors. Reject tests of wiring/copies/forwarding/mock echoes,
+   source text, incidental defaults, tautologies, bare-not-throw, non-empty/length-grew, or
+   duplicate same-path rows.
+5. **Does it hold both ways?** Wrong behavior reddens; right behavior holds. Tolerances come
+   from measured floors on at least two weight draws before the scored code exists.
+
+## 11. Independent review and delivery
+
+- **Correctness review** asks whether the wrong implementation could pass, checks aliasing and
+  consumer-visible edges, and rejects any test changed only to make green.
+- **Ponytail review** deletes dead code, duplicate logic, speculative abstractions, and
+  dependencies the platform already supplies. jscpd must be zero; exemptions never hide clones.
+- **Gates:** rustfmt, clippy on both feature arms, docs registry, line caps, CodeScene, kernel
+  census and liveness, the deviceless full battery, and a flocked GPU battery with an empty
+  witness. Smoke/parity/ppl/determinism are separate evidence, never replaced by unit tests.
+- **Receipt:** exact commands, exit codes, and log paths. A pipeline's last stage or a suite
+  that was never run is not green.
+- **Self-improvement:** each scar becomes one gate or a named red-proof fixture, not prose.
+
 ## Before calling it done
 
-Answer all eight out loud, each with the file or run that closes it. An item closed by
+Answer all eleven out loud, each with the file or run that closes it. An item closed by
 memory rather than by an artifact is open.
