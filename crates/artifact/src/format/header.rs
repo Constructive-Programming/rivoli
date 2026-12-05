@@ -12,7 +12,8 @@ use anyhow::{Result, ensure};
 use super::meta::FormatMeta;
 use crate::quant::{
     f4_expert_bytes, f4_expert_stride, i4_expert_bytes, i4_expert_stride, mxfp8_expert_bytes,
-    mxfp8_expert_stride, vq_expert_bytes, vq_expert_stride,
+    mxfp8_expert_stride, nvfp4_expert_bytes, nvfp4_expert_stride, vq_expert_bytes,
+    vq_expert_stride,
 };
 
 // ── .vq3 / .i4 / .f4 / .mxfp8 expert files (streamed routed experts + resident shared) ──
@@ -50,6 +51,10 @@ pub const F4_MAGIC: [u8; 4] = *b"FP4\0";
 /// scale byte per 32 weights: the packed span is twice as long, so the two files differ in
 /// LENGTH too and the magic is the check that says which one this is.
 pub const MXFP8_MAGIC: [u8; 4] = *b"MX8\0";
+/// Inkling 2 Mini's vendor NVFP4 blocks, stored verbatim ([`crate::quant::nvfp4`]): e2m1 codes
+/// under e4m3 scales per 16 plus a factor tail. Its own magic because an `.f4` block of the same
+/// dims differs only in its scale grid (one byte per 32, not per 16) and its missing tail.
+pub const NVFP4_MAGIC: [u8; 4] = *b"NV4\0";
 pub const EXPERT_HEADER_BYTES: usize = 40;
 
 impl ExpertHeader {
@@ -147,6 +152,9 @@ pub enum RoutedFmt {
     /// the input dim. Like [`Self::F4`] it carries `n_experts` blocks and NO shared one —
     /// Small ships `n_shared_experts 0`, so there is no block to place.
     MxFp8,
+    /// Inkling 2 Mini's vendor NVFP4 blocks for layers 0–19, verbatim ([`crate::quant::nvfp4`]):
+    /// `n_experts` blocks, no shared one, a 16-byte factor tail after each block's down scales.
+    Nvfp4,
 }
 
 impl RoutedFmt {
@@ -158,6 +166,7 @@ impl RoutedFmt {
             RoutedFmt::I4 => "i4",
             RoutedFmt::F4 => "f4",
             RoutedFmt::MxFp8 => "mxfp8",
+            RoutedFmt::Nvfp4 => "nvfp4",
         }
     }
 
@@ -172,6 +181,7 @@ impl RoutedFmt {
             RoutedFmt::I4 => crate::quant::I4_GROUP,
             RoutedFmt::F4 => crate::quant::F4_GROUP,
             RoutedFmt::MxFp8 => crate::quant::MXFP8_GROUP,
+            RoutedFmt::Nvfp4 => crate::quant::NVFP4_GROUP,
         }
     }
 
@@ -182,18 +192,20 @@ impl RoutedFmt {
             RoutedFmt::I4 => stringify!(I4_GROUP),
             RoutedFmt::F4 => stringify!(F4_GROUP),
             RoutedFmt::MxFp8 => stringify!(MXFP8_GROUP),
+            RoutedFmt::Nvfp4 => stringify!(NVFP4_GROUP),
         }
     }
 
     /// The magic the file's header must carry, or `None` for the headerless `.i4`.
     /// `.i4` gets away without one only because it is a twin of a `.vq3` that was already
     /// validated against the same dims; `.vq3` and `.f4` are standalone and carry one.
-    pub(super) fn magic(self) -> Option<[u8; 4]> {
+    pub fn magic(self) -> Option<[u8; 4]> {
         match self {
             RoutedFmt::Vq3 => Some(VQ3_MAGIC),
             RoutedFmt::I4 => None,
             RoutedFmt::F4 => Some(F4_MAGIC),
             RoutedFmt::MxFp8 => Some(MXFP8_MAGIC),
+            RoutedFmt::Nvfp4 => Some(NVFP4_MAGIC),
         }
     }
 
@@ -218,7 +230,7 @@ impl RoutedFmt {
             RoutedFmt::Vq3 | RoutedFmt::I4 => true,
             // `.f4` and `.mxfp8` both hold `n_experts` blocks and stop: V4's shared expert is
             // fp8 e4m3 at full width, and Small ships `n_shared_experts 0` outright.
-            RoutedFmt::F4 | RoutedFmt::MxFp8 => false,
+            RoutedFmt::F4 | RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 => false,
         }
     }
 
@@ -230,17 +242,21 @@ impl RoutedFmt {
     /// models' dimensions included; `quant::f4_slot_offsets` has the arithmetic. Derived here,
     /// so the pairing is unrepresentable rather than merely warned about.
     pub(super) fn slot_offsets(self, expert_in: usize, moe_inter: usize) -> [usize; 6] {
-        use crate::quant::{f4_slot_offsets, i4_slot_offsets, mxfp8_slot_offsets, vq_slot_offsets};
+        use crate::quant::{
+            f4_slot_offsets, i4_slot_offsets, mxfp8_slot_offsets, nvfp4_slot_offsets,
+            vq_slot_offsets,
+        };
         match self {
             RoutedFmt::Vq3 => vq_slot_offsets(expert_in, moe_inter),
             RoutedFmt::I4 => i4_slot_offsets(expert_in, moe_inter),
             RoutedFmt::F4 => f4_slot_offsets(expert_in, moe_inter),
             RoutedFmt::MxFp8 => mxfp8_slot_offsets(expert_in, moe_inter),
+            RoutedFmt::Nvfp4 => nvfp4_slot_offsets(expert_in, moe_inter),
         }
     }
 
     /// `(per-expert O_DIRECT-aligned stride, useful bytes in one block)`.
-    pub(super) fn geometry(self, expert_in: usize, moe_inter: usize) -> (usize, usize) {
+    pub fn geometry(self, expert_in: usize, moe_inter: usize) -> (usize, usize) {
         match self {
             RoutedFmt::Vq3 => (
                 vq_expert_stride(expert_in, moe_inter),
@@ -257,6 +273,10 @@ impl RoutedFmt {
             RoutedFmt::MxFp8 => (
                 mxfp8_expert_stride(expert_in, moe_inter),
                 mxfp8_expert_bytes(expert_in, moe_inter),
+            ),
+            RoutedFmt::Nvfp4 => (
+                nvfp4_expert_stride(expert_in, moe_inter),
+                nvfp4_expert_bytes(expert_in, moe_inter),
             ),
         }
     }
@@ -337,6 +357,31 @@ mod tests {
         let mut bad = h.to_bytes();
         bad[0] = b'X';
         assert!(ExpertHeader::from_bytes(&bad, RoutedFmt::MxFp8).is_err());
+    }
+
+    /// **g2's magic half: an `.nvfp4` file is refused by every other reader and accepts none of
+    /// theirs.** An `.f4` block of the same dims differs from an NVFP4 one only in its scale grid
+    /// and tail, so a length can coincide and the magic is the check. Each pairing is a
+    /// well-formed header of the other format; the correct pairing still parses.
+    #[test]
+    fn nvfp4_header_is_refused_by_and_refuses_every_other_format() {
+        let nv = ExpertHeader::new(NVFP4_MAGIC, dims_6144x2048(nvfp4_expert_stride(6144, 2048)));
+        assert_eq!(
+            ExpertHeader::from_bytes(&nv.to_bytes(), RoutedFmt::Nvfp4)
+                .unwrap()
+                .magic,
+            NVFP4_MAGIC
+        );
+        for other in [RoutedFmt::Vq3, RoutedFmt::F4, RoutedFmt::MxFp8] {
+            assert!(
+                ExpertHeader::from_bytes(&nv.to_bytes(), other).is_err(),
+                "a {other:?} reader accepted .nvfp4 magic"
+            );
+        }
+        for magic in [F4_MAGIC, MXFP8_MAGIC, VQ3_MAGIC] {
+            let h = ExpertHeader::new(magic, dims_6144x2048(nvfp4_expert_stride(6144, 2048)));
+            assert!(ExpertHeader::from_bytes(&h.to_bytes(), RoutedFmt::Nvfp4).is_err());
+        }
     }
 
     #[test]

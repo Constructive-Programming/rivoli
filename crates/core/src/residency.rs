@@ -112,11 +112,59 @@ pub fn partition(ordered: &[Unit], free: Bytes, floor: Floor) -> Result<Partitio
     Ok(Partition { pinned, streamed })
 }
 
+/// What one pool in a CHAIN of single-format pools charges the pools after it
+/// (`docs/investigations/inkling-nvfp4.md`, O1): its own `budget` when every unit it holds is
+/// pinned, else ALL of `room` — the bytes it could have used — so a later pool pins nothing
+/// ahead of an earlier pool's unpinned unit. Charging only `budget` would let a later pool of
+/// SMALLER units pin into the earlier pool's leftover (Mini: an `.f4` tail slot of 4,231,168 B
+/// fits beside a partly pinned `.nvfp4` pool of 4,481,024 B slots), breaking the one layer-major
+/// prefix a single pool pins.
+pub fn chain_charge((pinned, total): (usize, usize), budget: usize, room: usize) -> usize {
+    if pinned == total { budget } else { room }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 
     use super::*;
+
+    /// **A chain of pools pins ONE prefix, whatever the unit sizes.** A partly pinned pool of
+    /// large units leaves 4.3 MB over; charging only its budget lets the next pool's smaller unit
+    /// pin there (the defect, shown first); [`chain_charge`] charges the room and the next pool
+    /// pins nothing. A FULLY pinned first pool still charges only its budget.
+    #[test]
+    fn a_chain_of_pools_pins_one_prefix_whatever_the_unit_sizes() {
+        let (a, b) = (4_481_024u64, 4_231_168u64);
+        let pinned = |unit: u64, n: u32, free: u64, charged: u64| {
+            let us: Vec<Unit> = (0..n)
+                .map(|i| Unit {
+                    id: UnitId(i),
+                    bytes: std::num::NonZeroU64::new(unit).unwrap(),
+                })
+                .collect();
+            let floor = Floor {
+                always_resident: Bytes(charged),
+                kv_at_max_ctx: Bytes(0),
+                scratch: Bytes(0),
+                slot_bytes: Bytes(0),
+            };
+            partition(&us, Bytes(free), floor).unwrap().pinned.len()
+        };
+        let cap = 2 * a + 4_300_000;
+        let p0 = pinned(a, 10, cap, 0);
+        assert_eq!(p0, 2);
+        assert_eq!(
+            pinned(b, 4, cap, p0 as u64 * a),
+            1,
+            "budget-only charging pins out of order"
+        );
+        let charge = chain_charge((p0, 10), p0 * a as usize, cap as usize) as u64;
+        assert_eq!(pinned(b, 4, cap, charge), 0);
+        let cap = 3 * a + b;
+        let charge = chain_charge((3, 3), 3 * a as usize, cap as usize) as u64;
+        assert_eq!((pinned(a, 3, cap, 0), pinned(b, 4, cap, charge)), (3, 1));
+    }
 
     fn units(sizes: &[u64]) -> Vec<Unit> {
         sizes

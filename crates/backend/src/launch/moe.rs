@@ -288,3 +288,18 @@ pub(crate) unsafe fn rivoli_moe_expert_range_mxfp8_situ(
     // SAFETY: the launcher contract covers both passes' buffers.
     unsafe { situ_range(&a, c, mx8_pair, |k, g| k.launch(g, s, &a)) }
 }
+
+static MOE_GATEUP_NVFP4_SITU: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_nvfp4_situ");
+static MOE_DOWN_NVFP4_WEIGHTED: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_nvfp4_weighted");
+
+/// # Safety
+/// The `launch_moe_expert_range_nvfp4_situ` contract.
+pub(crate) unsafe fn rivoli_moe_expert_range_nvfp4_situ(
+    a: MoeF4Situ,
+    rows: DescRows,
+    stream: *mut c_void,
+) -> i32 {
+    let nv4_pair = (&MOE_GATEUP_NVFP4_SITU, &MOE_DOWN_NVFP4_WEIGHTED);
+    // SAFETY: the launcher contract covers both passes' buffers and the blocks' factor tails.
+    unsafe { situ_range(&a, rows, nv4_pair, |k, g| k.launch(g, stream, &a)) }
+}

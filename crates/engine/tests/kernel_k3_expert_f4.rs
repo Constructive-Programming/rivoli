@@ -45,6 +45,7 @@
 
 use rivoli_backend::hip::{ExpertDescF4, launch_moe_expert_range_f4_situ};
 use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
+use rivoli_oracles::inkling::fixed44;
 use rivoli_oracles::v4oracle::layer::ExpertW;
 use rivoli_oracles::v4oracle::weights::WMat;
 
@@ -105,16 +106,6 @@ fn bf16(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
 }
 
-/// `common.hpp::moe_fixed` on the host — saturate, then round at scale `2^44`.
-///
-/// The multiply is f64 where the kernel's is f32; that difference is the systematic low-bit
-/// disagreement the f32 projection at the device-vs-host scoring sites absorbs
-/// (`k3:tests/k3_kernels.rs:2014`).
-fn fixed44(v: f32) -> i64 {
-    const MAX: f32 = (1u64 << 14) as f32; // 2^(58-44), the clamp that keeps 16 terms in an i64
-    (f64::from(v.clamp(-MAX, MAX)) * ((1u64 << 44) as f64)).round() as i64
-}
-
 /// One synthetic expert set, its input, and its routing weights — quantities that always
 /// travel together are one type (`k3:tests/k3_kernels.rs:2141`), and the type is also what
 /// keeps [`F4Case::host_expert`]'s signature at four arguments instead of the six bare ones
@@ -168,7 +159,7 @@ impl F4Case {
             // `bf16(dv)` THEN the weight, for K3 — `w2`'s output is bf16 and the multiply
             // comes after.
             let y = bf16(dv as f32);
-            *slot += fixed44(if folded { y } else { y * weight });
+            *slot += fixed44(f64::from(if folded { y } else { y * weight }));
         }
     }
 }
@@ -275,7 +266,7 @@ fn device_expert_f4(c: &F4Case, r: std::ops::Range<usize>, wiring: Wiring) -> Ve
 ///
 /// **The f32 projection is load-bearing at the device-vs-host sites and inert at the
 /// host-vs-host one**, which is why the count is taken HERE, after it: the kernel multiplies
-/// and rounds in f32 where [`fixed44`] does it in f64, so a systematic low-bit disagreement
+/// and rounds in f32 where `rivoli_oracles::inkling::fixed44` does it in f64, so a systematic low-bit disagreement
 /// would otherwise put every slot in the count. Near 2^44 the projection merges ~2^20
 /// distinct i64 values, so it can only ever LOWER a count — the host-vs-host test compares
 /// the i64s directly for that reason (`k3:tests/k3_kernels.rs:2122`).

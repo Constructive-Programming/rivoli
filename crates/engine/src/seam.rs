@@ -712,18 +712,19 @@ impl<'a> Engine<'a> {
 
 /// Open the Inkling 2 member `dir` holds, on the pin its CONTAINER implies.
 ///
-/// **Sniffed from the artifact, never from a flag.** `manifest.json`'s `f4_source` and
-/// `mxfp8_source` are the converters' own statements that the experts are routed slots, so the
-/// containers are told apart exactly as Glimmer's bf16 and fp8 ones are (`ProjFmt::sniff`'s
-/// argument): a flag could disagree with the weights it describes, and disagreeing here is not a
-/// crash but a wrong pin — the bf16 one reads expert slabs an `.mxfp8`/`.f4` artifact does not
-/// carry, and fails at load.
+/// **Sniffed from the artifact, never from a flag.** `manifest.json`'s `f4_source`,
+/// `mxfp8_source` and `nvfp4_source` are the converters' own statements that the experts are
+/// routed slots, so the containers are told apart exactly as Glimmer's bf16 and fp8 ones are
+/// (`ProjFmt::sniff`'s argument): a flag could disagree with the weights it describes, and
+/// disagreeing here is not a crash but a wrong pin — the bf16 one reads expert slabs an
+/// `.mxfp8`/`.f4` artifact does not carry, and fails at load.
 ///
 /// The branches differ in ONE thing, residency: both members run the same text stack and the
 /// same decode loop, so Mini's `.mxfp8` artifact is its own loop schedule over Small's pin
-/// (`InklingPin::build_pooled`), and its `.f4` artifact is the same pin over the smaller
-/// container. A bf16 artifact keeps the fixed layer-prefix partition and spends no knob — there
-/// is no pool for one to describe. **Both members take this path** (Mini through
+/// (`InklingPin::build_pooled`), its `.f4` artifact is the same pin over the smaller container,
+/// and its native `.nvfp4` artifact is that pin over one pool per format block. A bf16 artifact
+/// keeps the fixed layer-prefix partition and spends no knob — there is no pool for one to
+/// describe. **Both members take this path** (Mini through
 /// [`ArchCfg::InklingLoop`], Small through [`ArchCfg::Inkling`]), which is what makes an `.f4`
 /// Small artifact open: before the `.f4` container existed, Small's arm named its pin directly
 /// and a container it did not expect was a load error rather than a branch.
@@ -735,14 +736,15 @@ fn open_inkling<'a>(
     n_ctx: usize,
 ) -> Result<crate::inkling::engine::InklingEngine<'a>> {
     use crate::inkling::engine::InklingEngine;
-    use rivoli_artifact::format::{has_f4_source, has_mxfp8_source};
+    use rivoli_artifact::format::{has_f4_source, has_mxfp8_source, has_nvfp4_source};
 
     let (capacity, knobs, secondary_gpu) = budget;
-    // `.f4` is asked FIRST and the two are mutually exclusive by construction: no converter
-    // writes both provenance keys, and a directory carrying both would be an artifact two runs
-    // half-built — refused by `ExpertSet::open_routed`'s own dims check rather than guessed at
-    // here, because `.f4` is the smaller container and the one a re-quantization produces.
-    if has_f4_source(dir) {
+    // `.nvfp4` FIRST: Mini's native artifact also carries the `.mxfp8` or `.f4` block for its
+    // last layers. Every routed open reads the manifest's blocks through `routed_layer_plan`,
+    // which refuses a gap or an overlap — so a directory two runs half-built is refused there.
+    if has_nvfp4_source(dir) {
+        InklingEngine::open_nvfp4(dir, text, pin_cfg(capacity, knobs, secondary_gpu), n_ctx)
+    } else if has_f4_source(dir) {
         InklingEngine::open_f4(dir, text, pin_cfg(capacity, knobs, secondary_gpu), n_ctx)
     } else if has_mxfp8_source(dir) {
         InklingEngine::open_mxfp8(dir, text, pin_cfg(capacity, knobs, secondary_gpu), n_ctx)

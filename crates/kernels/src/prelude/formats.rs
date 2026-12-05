@@ -57,6 +57,23 @@ pub fn e4m3f(b: u8) -> f32 {
     sign * fmuladd(mant, 0.125, 1.0) * ldexp(1.0, exp - 7)
 }
 
+/// `2^120`: re-biases an e4m3 byte placed at f32 bits `26..20` (exponent bias 7 → 127) and
+/// lifts e4m3 subnormals (`±m·2^-129`) to the exact `±m·2^-9`.
+pub const E4M3_REBIAS: f32 = f32::from_bits(0x7B80_0000);
+
+/// One e4m3 byte decoded in registers: sign to bit 31, magnitude to bits `26..20`, then
+/// [`E4M3_REBIAS`]. `b` is masked here, so a caller may hand over a byte read as a `u32` or
+/// a dword still holding its neighbours above bit 7.
+///
+/// Exact for every finite code and `±0.0` — subnormals included, because gfx1151 runs IEEE
+/// denormals (`dot_mxfp8`'s note; `kernel_inkling_moe_mxfp8`'s `0x01..=0x07` codes redden if that
+/// stops) — while `0x7F`/`0xFF` read as `±480`, not NaN, so a caller must keep NaN codes out.
+/// Shared by `dot_mxfp8`'s e4m3 weights and `dot_nib::Nv4`'s e4m3 block scales.
+#[inline(always)]
+pub fn e4m3_byte(b: u32) -> f32 {
+    f32::from_bits(((b & 0x80) << 24) | ((b & 0x7F) << 20)) * E4M3_REBIAS
+}
+
 /// e2m1 nibble (low 4 bits of `nib`; the rest is ignored) → f32. The eight magnitudes doubled
 /// are {0,1,2,3,4,6,8,12}, one nibble each of the immediate `0xC8643210`; the sign is OR'd
 /// in, so code 8 is −0.0.

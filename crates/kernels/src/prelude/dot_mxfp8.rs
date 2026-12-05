@@ -52,6 +52,7 @@
 use core::intrinsics::fmuladd;
 
 use super::dot_nib::e8m0f;
+use super::formats::e4m3_byte;
 use super::reduce::{WAVE, wave_sum};
 use super::rowview::{F32x4, RowsView, U32x4, aligned_base, for_strided, quad};
 
@@ -91,21 +92,6 @@ fn base16(x: RowsView, w: MxFp8Row, step: usize) -> usize {
         return 0;
     }
     aligned_base(w.w, w.dim, step)
-}
-
-/// `2^120`: re-biases an e4m3 byte placed at f32 bits `26..20` (exponent bias 7 → 127) and
-/// lifts e4m3 subnormals (`±m·2^-129`) to the exact `±m·2^-9`.
-const E4M3_REBIAS: f32 = f32::from_bits(0x7B80_0000);
-
-/// One e4m3 byte decoded in registers: sign to bit 31, magnitude to bits `26..20`, then
-/// [`E4M3_REBIAS`]. `b` is masked here, so a caller may hand over a byte read as a `u32` or
-/// a dword still holding its neighbours above bit 7.
-///
-/// Exact for every finite code and `±0.0`; `0x7F`/`0xFF` read as `±480`, not NaN (the module
-/// note's finite-only argument).
-#[inline(always)]
-fn e4m3_byte(b: u32) -> f32 {
-    f32::from_bits(((b & 0x80) << 24) | ((b & 0x7F) << 20)) * E4M3_REBIAS
 }
 
 /// The four e4m3 weights of dword `p` (little-endian byte order, matching the row), decoded
