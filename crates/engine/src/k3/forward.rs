@@ -37,10 +37,10 @@ use crate::routed::Selection;
 use anyhow::{Result, bail, ensure};
 use rivoli_backend::{
     HeadCount, HeadDim, NULL_STREAM, device_sync, launch_attn_res, launch_embed_bf16_row_bcast,
-    launch_gated_delta_recurrent_f32, launch_gemm_bf16, launch_mha_attend, launch_moe_acc_drain_to,
-    launch_moe_expert_range_f4_situ, launch_rmsnorm_gate_heads_f32, launch_rmsnorm_single,
-    launch_short_conv_silu_f32, launch_sigmoid_gate, launch_situ_glu_f32, launch_vadd,
-    memcpy_dtod_async,
+    launch_gated_delta_recurrent_f32, launch_gemm_bf16, launch_gemv_bf16, launch_mha_attend,
+    launch_moe_acc_drain_to, launch_moe_expert_range_f4_situ, launch_rmsnorm_gate_heads_f32,
+    launch_rmsnorm_single, launch_short_conv_silu_f32, launch_sigmoid_gate, launch_situ_glu_f32,
+    launch_vadd, memcpy_dtod_async,
 };
 // One nested use, not two lines: split, this preamble ends `v4/moe.rs`'s token for token
 // and the jscpd gate reports the pair — `golden_read.rs`'s fewer-imports rule again.
@@ -49,10 +49,12 @@ use rivoli_core::{
     routing::{RoutePolicy, RouteScratch, route_into},
 };
 
-/// One bf16 projection over one row: `out = w · x`, dims from the placed weight. A GEMM at
-/// `m = 1` because there is no bf16 GEMV in the tree and adding one is arithmetic to price,
-/// not to assume (`crate::v4::forward`'s head-tail note carries the wave-shape objection and
-/// its answer).
+/// One bf16 projection over one row: `out = w · x`, dims from the placed weight.
+///
+/// A GEMM at `m = 1`, which is the reference's kernel for every LAYER projection and stays
+/// theirs; only the `lm_head` moved to [`launch_gemv_bf16`] (`head_tail` carries the
+/// measurement). A blanket swap here would move every layer's rounding against the K3 anchor
+/// for a bandwidth gain the projections were never measured to need.
 ///
 /// # Safety
 /// `x` holds `w.i_dim` live f32 on the device, `out` holds `w.o_dim` writable f32, and
@@ -714,16 +716,31 @@ impl K3Engine<'_> {
         self.fold_into_h(self.pin.output_fold, want)?;
         if let Some(head) = self.pin.secondary_head.as_mut() {
             // Same two kernels the primary would run — `launch_rmsnorm_single` then
-            // `launch_gemm_bf16` at `m = 1` — over the same `hbuf` bytes, so the logits are
+            // `launch_gemv_bf16` — over the same `hbuf` bytes, so the logits are
             // bit-identical; only the device changed.
             //
             // SAFETY: `hbuf` holds the fold's `hidden` f32, written on the null stream;
-            // the peer copy joins that stream before reading.
+            // the stage's blocking D2H drains that stream before reading.
             unsafe { head.project_from_primary(self.hbuf.ptr().cast())? };
         } else {
             self.norm_h_into_xn(self.pin.final_norm)?;
-            // SAFETY: `xn` holds the normed `hidden` row; `logits` is `vocab` writable.
-            unsafe { bproj(self.xn.ptr(), self.pin.head, self.logits.ptr_mut())? };
+            // The head is the ONE projection off `bproj`'s `m = 1` GEMM: the GEMM launches a
+            // wave per output element (175 GB/s on gfx1151, 251 on gfx1010) where the GEMV's
+            // wave per row measured 235 and 400+ GB/s. The secondary head selects the same
+            // kernel through `HeadSpec::use_gemv_bf16`, so Option 2 stays bit-identical.
+            //
+            // SAFETY: `xn` holds the normed `hidden` row; `logits` is `vocab` writable; the
+            // weight is resident and none of the three aliases another.
+            unsafe {
+                launch_gemv_bf16(
+                    self.xn.ptr().cast(),
+                    self.pin.head.packed,
+                    self.pin.head.o_dim,
+                    self.pin.head.i_dim,
+                    self.logits.ptr_mut().cast(),
+                    NULL_STREAM,
+                )?;
+            }
         }
         self.stepped = true;
         self.prof.lap(crate::telemetry::Phase::Head, t);

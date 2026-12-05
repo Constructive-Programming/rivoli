@@ -39,47 +39,30 @@ use std::path::Path;
 /// milestone and the old-tree oracle file that covers it there, so the port task is
 /// written down where the gap is enforced.
 const DEFERRED: &[(&str, &str)] = &[
-    // (EMPTY again — the cycle's second full turn. First empty 2026-08-16: Muse Glimmer's six
-    // rows retired with M7's oracles (`kernel_glimmer_{norm,attend,pointwise}.rs`);
-    // DeepSeek-V4-Flash's fifteen retired the same day with M8's
-    // (`kernel_v4_{moe,quant,shared_expert,hc,compress,compress_defects,indexer,attend}.rs`).
-    // Kimi-K3's seven rows — attn_res, gated_delta_recurrent_f32, mha_attend,
-    // moe_expert_range_f4_situ, rmsnorm_gate_heads_f32, short_conv_silu_f32, situ_glu_f32 —
-    // were added that day and retired with M9's `kernel_k3_{attn_res,attend,latent,situ,
-    // expert_f4,recurrent,conv_norm}.rs`, ported from `k3:tests/k3_kernels.rs`. K3's MLA
-    // output gate never had a row: it maps onto the EXISTING `sigmoid_gate` launcher (in
-    // place, covered since M7; `kernels/fwd.hip` (tag `archive/hip-kernels`) records the decision), and the k3 tests'
-    // out-of-place gate fixture took the one-buffer adaptation in `kernel_k3_attend.rs`. The
-    // table can only shrink — within one architecture's port; the next port adds rows and
-    // then removes them, and that cycle is the design.)
+    // (EMPTY — the table can only shrink, and every turn has been the same cycle: a row is
+    // added with its launcher and retired the moment its oracle lands. Muse Glimmer's six
+    // retired with M7, V4's fifteen with M8, K3's seven with M9; M17c's `gqa_block_attend` row
+    // was refused as stale by this census within one commit, which is the both-ends check
+    // doing what an exemption list cannot. The next port adds rows and then removes them.)
     //
     // **FOURTH TURN: not opened at all, 2026-09-01 by the qwen S3 track — and the three-edge
     // proof was run anyway.** Three launchers landed (`gdn_recurrent_f32`,
     // `index_pool_norm_f32`, `gated_residual_collapse_f32`), each with its oracle suite in the
-    // same commit, so the table stays EMPTY and the count went 62/62/0 -> 65/65/0. Because no row
-    // was owed, this file's own three arms were proven by plant instead, each observed to change
-    // the tree (`cmp` rc 1 against a saved copy) and to redden with ITS OWN message, then reverted
-    // and observed green on a run that recompiled:
+    // same commit, so the table stays EMPTY and the count went 62/62/0 -> 65/65/0. Because no
+    // row was owed, this file's own three arms were proven by plant instead, each observed to
+    // change the tree (`cmp` rc 1 against a saved copy) and to redden with ITS OWN message,
+    // then reverted and observed green on a run that recompiled:
     //
     //  * a row naming `launch_gdn_recurrent_prefill_chunked_f32`, which is not a launcher ->
-    //    `:148` *"DEFERRED names `launch_gdn_recurrent_prefill_chunked_f32`, which is not a
-    //    launcher under crates/backend/src"*;
-    //  * a row naming `gdn_recurrent_f32`, which IS covered -> `:154` *"DEFERRED row for
+    //    *"DEFERRED names … which is not a launcher under crates/backend/src"*;
+    //  * a row naming `gdn_recurrent_f32`, which IS covered -> *"DEFERRED row for
     //    `launch_gdn_recurrent_f32` … but a test now covers it"*;
-    //  * renaming the `launch_gated_residual_collapse_f32(` call in its suite so the launcher reads
-    //    as uncovered -> `:168` *"1 kernel(s) have a launcher under crates/backend/src and NO
+    //  * renaming the `launch_gated_residual_collapse_f32(` call in its suite so the launcher
+    //    reads as uncovered -> *"1 kernel(s) have a launcher under crates/backend/src and NO
     //    oracle under crates/engine/tests"*, naming `gated_residual_collapse_f32`.
     //
-    // The third is the arm that matters most and the one an empty table never exercises: it is the
-    // only one that fires when a launcher lands with no oracle AND no row, which is the miss this
-    // file exists for.
-    //
-    // **THIRD TURN, opened AND CLOSED 2026-08-17 by M17c.** The cycle above predicted it — "the
-    // next port adds rows and then removes them" — and this turn lasted one commit: the row was
-    // added with `gqa_block_attend`'s launcher, and retired the moment
-    // `kernel_glimmer_block_attend.rs` landed. **The census refused the stale row rather than
-    // letting it stand**, which is the both-ends check doing the one thing an exemption list
-    // cannot. EMPTY again, for the third time.)
+    // The third is the arm that matters most and the one an empty table never exercises: it is
+    // the only one that fires when a launcher lands with no oracle AND no row.
 ];
 
 /// The arrow a `launchers!` row carries: `=>` (a Rust launcher, `src/launch/`, since
@@ -576,6 +559,17 @@ const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
     // `gemm_bf16` could not simply be widened instead).
     ("gemv_bf16", "kernel_gemv_bf16.rs"),
+    // The verify-block pairs at four and eight rows: no C twin, so `kernel_gemv_r4.rs` scores
+    // every row bit for bit against the single-row launch.
+    ("gemv_fp8_r4", "kernel_gemv_r4.rs"),
+    ("gemv_bf16_r4", "kernel_gemv_r4.rs"),
+    ("gemv_fp8_r8", "kernel_gemv_r4.rs"),
+    ("gemv_bf16_r8", "kernel_gemv_r4.rs"),
+    // DFlash2's two, likewise new in the rewrite: the reference is `z-lab/dflash/model.py`, so
+    // there is no C twin to score bit-for-bit. `kernel_dflash2.rs` ports the conv and the top-16
+    // to the CPU and is the oracle the waiver cites.
+    ("grouped_dyn_conv_f32", "kernel_dflash2.rs"),
+    ("row_topk16_f32", "kernel_dflash2.rs"),
 ];
 
 /// The bit-identity gate's `ROWS` table: each entry's kernel name, and whether its row

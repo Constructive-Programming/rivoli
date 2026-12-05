@@ -10,17 +10,23 @@
 //! is synchronous with respect to the HOST, which says nothing about the primary's null stream.
 //! Doing the join in the primitive keeps that stale read out of every call site.
 //!
+//! The per-token transfers ride [`PeerStage`] instead — a pinned host bounce buffer — because a
+//! cold `hipMemcpyPeer` pays a 1.5–10 ms wake-up before its first byte moves, where a blocking
+//! D2H followed by a blocking H2D costs tens of microseconds. `copy_from_primary` stays for a
+//! caller that wants the direct peer copy.
+//!
 //! [`HeadSpec::use_gemv_bf16`] is not a tuning knob: the two bf16 kernels reduce in different
-//! orders, so an arm that swaps them loses the bit-exact greedy parity this module keeps.
+//! orders, so the primary and the secondary head must select the SAME one or every logit moves.
 
 use std::mem::ManuallyDrop;
 
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_backend::{
-    DeviceGuard, DeviceId, DeviceInfo, NULL_STREAM, PeerDst, PeerSrc, device_sync_on,
-    discover_devices, launch_argmax, launch_gemm_bf16, launch_gemv_bf16, launch_gemv_i8,
-    launch_logit_softcap, launch_rmsnorm_single, memcpy_peer,
+    DeviceGuard, DeviceId, DeviceInfo, NULL_STREAM, PeerDst, PeerSrc, PinnedHostBuf,
+    device_sync_on, discover_devices, launch_argmax, launch_gemm_bf16, launch_gemv_bf16,
+    launch_gemv_i8, launch_logit_softcap, launch_rmsnorm_single, memcpy_d2h, memcpy_h2d,
+    memcpy_peer,
 };
 use rivoli_core::residency::Bytes;
 use rivoli_core::secondary::{SECONDARY_HEADROOM, SecondaryBudget};
@@ -177,6 +183,25 @@ impl SecondaryBuf {
             )
         }
     }
+
+    /// Peer-copy `bytes` from the PRIMARY into this buffer's start through `stage` — the
+    /// pinned bounce route, and the one every per-token transfer uses.
+    ///
+    /// Kept beside [`Self::copy_from_primary`] rather than replacing it: that one is the
+    /// direct peer copy a caller may still want, and it is what the ordering test scores.
+    ///
+    /// # Safety
+    /// `src_primary` is `bytes` live readable bytes on [`DeviceId::PRIMARY`], and
+    /// `bytes <= self.len()`.
+    pub unsafe fn stage_copy_from_primary(
+        &mut self,
+        stage: &mut PeerStage,
+        src_primary: *const u8,
+        bytes: usize,
+    ) -> Result<()> {
+        // SAFETY: the caller's contract.
+        unsafe { stage.primary_to_secondary(self, src_primary, bytes) }
+    }
 }
 
 impl Drop for SecondaryBuf {
@@ -185,6 +210,103 @@ impl Drop for SecondaryBuf {
         let _guard = DeviceGuard::enter(self.dev);
         // SAFETY: this `ManuallyDrop` is dropped here and nowhere else.
         unsafe { ManuallyDrop::drop(&mut self.buf) };
+    }
+}
+
+/// A pinned host bounce buffer for primary↔secondary traffic.
+///
+/// **Why not `hipMemcpyPeer`.** A peer copy is the obvious primitive and it is not the fast
+/// one: on a cold pair the driver's peer path pays a 1.5–10 ms wake-up before the first bytes
+/// move, and Option 2 pays a transfer per token. The same bytes through host-pinned memory
+/// are two copies of tens of microseconds — a blocking D2H on the source device, then a
+/// blocking H2D on the destination — and the D2H is itself the join, because `hipMemcpy` on
+/// the null stream drains it. That is why there is no `device_sync_on` in either direction
+/// here: the copy's blocking form is the barrier.
+///
+/// **One per owner, never per transfer.** `hipHostMalloc` is a driver call; a fresh arena per
+/// token would trade one cliff for another. [`SecondaryHead`] and Glimmer's tail each hold
+/// one, sized to their own transfer, and free it with the rest of their state.
+pub struct PeerStage {
+    pinned: PinnedHostBuf,
+}
+
+impl PeerStage {
+    /// A stage holding `bytes` pinned host bytes — the largest transfer it will carry.
+    pub fn new(bytes: usize) -> Result<Self> {
+        Ok(Self {
+            pinned: PinnedHostBuf::new(bytes)?,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.pinned.len()
+    }
+
+    /// Never true — [`Self::new`] refuses a zero extent — but `len` without it is a lint.
+    pub fn is_empty(&self) -> bool {
+        self.pinned.is_empty()
+    }
+
+    /// Copy `bytes` from the PRIMARY into `dst`'s start on its own device, through this
+    /// stage.
+    ///
+    /// # Safety
+    /// `src_primary` is `bytes` live readable bytes on [`DeviceId::PRIMARY`], and
+    /// `bytes <= self.len()` and `bytes <= dst.len()`.
+    pub unsafe fn primary_to_secondary(
+        &mut self,
+        dst: &mut SecondaryBuf,
+        src_primary: *const u8,
+        bytes: usize,
+    ) -> Result<()> {
+        self.check_extents(bytes, dst.len(), "into")?;
+        {
+            let _guard = DeviceGuard::enter(DeviceId::PRIMARY)?;
+            // SAFETY: the caller's contract; the stage is `bytes` long by the check above.
+            unsafe { memcpy_d2h(self.pinned.ptr_mut(), src_primary, bytes)? };
+        }
+        let _guard = DeviceGuard::enter(dst.dev())?;
+        // SAFETY: as above, and `dst` owns `bytes` bytes by the bound above.
+        unsafe { memcpy_h2d(dst.ptr_mut(), self.pinned.ptr(), bytes) }
+    }
+
+    /// Copy `bytes` from `src`'s start on its own device into `dst_primary` on the PRIMARY,
+    /// through this stage — the return leg (a sampled token, a logits row).
+    ///
+    /// # Safety
+    /// `dst_primary` owns `bytes` writable bytes on [`DeviceId::PRIMARY`], and
+    /// `bytes <= self.len()` and `bytes <= src.len()`.
+    pub unsafe fn secondary_to_primary(
+        &mut self,
+        dst_primary: *mut u8,
+        src: &SecondaryBuf,
+        bytes: usize,
+    ) -> Result<()> {
+        self.check_extents(bytes, src.len(), "out of")?;
+        {
+            let _guard = DeviceGuard::enter(src.dev())?;
+            // SAFETY: the caller's contract; `src` owns `bytes` bytes by the bound above.
+            unsafe { memcpy_d2h(self.pinned.ptr_mut(), src.ptr(), bytes)? };
+        }
+        let _guard = DeviceGuard::enter(DeviceId::PRIMARY)?;
+        // SAFETY: the caller's contract; the stage is `bytes` long by the check above.
+        unsafe { memcpy_h2d(dst_primary, self.pinned.ptr(), bytes) }
+    }
+
+    /// Both directions' bounds: the stage is long enough, and so is the far end. One body
+    /// because the two directions ask the same two questions, only `direction` reads
+    /// differently in the message.
+    fn check_extents(&self, bytes: usize, far_len: usize, direction: &str) -> Result<()> {
+        ensure!(
+            bytes <= self.pinned.len(),
+            "staging {bytes} bytes through a {} byte stage",
+            self.pinned.len()
+        );
+        ensure!(
+            bytes <= far_len,
+            "peer copy of {bytes} {direction} a {far_len} byte buffer"
+        );
+        Ok(())
     }
 }
 
@@ -318,8 +440,11 @@ pub struct HeadSpec {
     /// `(output_multiplier, cap)`: Glimmer `Some((mult, cap))`, Inkling `Some((1.0, cap))`,
     /// GLM/V4/K3 `None`.
     pub softcap: Option<(f32, f32)>,
-    /// The arm's OWN head kernel — `true` for [`launch_gemv_bf16`] (Inkling), `false` for
-    /// [`launch_gemm_bf16`] at `m = 1` (Glimmer/V4/K3). Not a knob: a swap moves every logit.
+    /// The head kernel a bf16 head runs: [`launch_gemv_bf16`] when true — every arm since
+    /// 2026-12-05, measured at 175 → 235 GB/s on gfx1151 and 251 → 400+ GB/s on gfx1010 — and
+    /// the `m = 1` [`launch_gemm_bf16`] otherwise. Not a knob: the two kernels reduce in
+    /// different orders, so the PRIMARY head and this one must select the SAME kernel or every
+    /// logit moves.
     pub use_gemv_bf16: bool,
 }
 
@@ -372,6 +497,10 @@ pub struct SecondaryHead {
     logits_buf: SecondaryBuf,
     pick_buf: SecondaryBuf,
     pick_host: Vec<u8>,
+    /// The pinned bounce buffer the hidden row travels through, sized to `hidden · 4`. Held
+    /// here rather than allocated per call: `hipHostMalloc` is a driver call, and this is the
+    /// per-token path.
+    stage: PeerStage,
 }
 
 impl SecondaryHead {
@@ -462,6 +591,7 @@ impl SecondaryHead {
             logits_buf: SecondaryBuf::new(dev, spec.vocab * 4)?,
             pick_buf: SecondaryBuf::new(dev, PICK_BYTES)?,
             pick_host: Vec::with_capacity(PICK_BYTES),
+            stage: PeerStage::new(spec.hidden * 4)?,
         })
     }
 
@@ -470,11 +600,15 @@ impl SecondaryHead {
     ///
     /// # Safety
     /// `x_primary` is `hidden` live f32 on [`DeviceId::PRIMARY`], written by work the primary
-    /// has already enqueued. The peer copy joins the primary first, so "enqueued" is enough.
+    /// has already enqueued. The stage's blocking D2H drains the primary's null stream, so
+    /// "enqueued" is enough.
     pub unsafe fn project_from_primary(&mut self, x_primary: *const f32) -> Result<()> {
         let bytes = self.spec.hidden * 4;
         // SAFETY: the caller's contract; `bytes` is the buffer's own extent by construction.
-        unsafe { self.x_buf.copy_from_primary(x_primary.cast(), bytes)? };
+        unsafe {
+            self.stage
+                .primary_to_secondary(&mut self.x_buf, x_primary.cast(), bytes)?
+        };
         let _guard = DeviceGuard::enter(self.dev)?;
         let x = self.x_buf.ptr().cast::<f32>();
         let xn = self.xn_buf.ptr_mut().cast::<f32>();
@@ -494,7 +628,10 @@ impl SecondaryHead {
     pub unsafe fn project_pre_normed_from_primary(&mut self, xn_primary: *const f32) -> Result<()> {
         let bytes = self.spec.hidden * 4;
         // SAFETY: the caller's contract.
-        unsafe { self.xn_buf.copy_from_primary(xn_primary.cast(), bytes)? };
+        unsafe {
+            self.stage
+                .primary_to_secondary(&mut self.xn_buf, xn_primary.cast(), bytes)?
+        };
         let _guard = DeviceGuard::enter(self.dev)?;
         self.project_normed()
     }

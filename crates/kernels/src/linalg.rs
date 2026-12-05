@@ -93,6 +93,28 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_r2(a: GemvFp8) {
     gemv_fp8_rows::<2>(a);
 }
 
+/// Four token rows through ONE read of the weights — the verify-block shape (Glimmer's
+/// `block_size` is 16, so four calls cover it). Row `r`'s sum is the same ascending `fmuladd`
+/// chain `gemv_fp8` runs at `nrow = 1`; `R` only adds independent accumulators, so each row is
+/// bit-identical to the single-row kernel. The split-K twin is [`gemv_fp8_splitk_r4`]; the
+/// launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes stay row-for-row identical.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_r4(a: GemvFp8) {
+    gemv_fp8_rows::<4>(a);
+}
+
+/// Eight token rows through ONE read of the weights — the verify-block width a DFlash2 step
+/// now uses (eight rows per step, so 25.8 GB of target weights is read once rather than twice
+/// per step; measured on gfx1151 2026-12-05: ~185 ms for the 52 layers at `R = 8` against two
+/// `R = 4` passes). Row `r`'s sum is the same ascending `fmuladd` chain `gemv_fp8` runs at
+/// `nrow = 1`, so each row is bit-identical to the single-row kernel. The split-K twin is
+/// [`gemv_fp8_splitk_r8`]; the launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes
+/// stay row-for-row identical, exactly as the four-row pair does.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_r8(a: GemvFp8) {
+    gemv_fp8_rows::<8>(a);
+}
+
 /// `gemv_fp8_splitk_impl<R>`: one row per block, every thread striding it, the waves'
 /// partials folded in LDS by one thread per token row in fixed ascending order.
 #[inline(always)]
@@ -141,6 +163,22 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk(a: GemvFp8) {
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r2(a: GemvFp8) {
     gemv_fp8_splitk_rows::<2>(a);
+}
+
+/// Split-K at four token rows: one block per output row, every thread striding it, one folded
+/// partial per row. The fold order is `gemv_fp8_splitk`'s per row, so each row is bit-identical
+/// to it — the property Glimmer's verify pass needs to reproduce single-token decode exactly.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r4(a: GemvFp8) {
+    gemv_fp8_splitk_rows::<4>(a);
+}
+
+/// Split-K at eight token rows: one block per output row, one folded partial per row, the fold
+/// order `gemv_fp8_splitk`'s per row — so each row is bit-identical to it. The LDS carve is
+/// `gemv_fp8_splitk_lds_bytes(8)` (2 KB of a 64 KB budget), which the launcher sizes.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r8(a: GemvFp8) {
+    gemv_fp8_splitk_rows::<8>(a);
 }
 
 /// `dot_vq_wave` is `dot_vq_wave_r<1>` (the C passed stride 0; at R = 1 no stride is read).
@@ -212,64 +250,140 @@ fn fma_pair(x: [f32; 2], p: u32, acc: f32) -> f32 {
     crate::gpu::fma(x[1], w1, crate::gpu::fma(x[0], w0, acc))
 }
 
-/// One output row's dot, wave-cooperative: `Σ_i x[i]·bf16(w[i])` over this row's `i_dim`
-/// codes.
+/// Whether [`dot_bf16_wave_r`] may take its 16-byte path: both spans aligned and, at `R > 1`,
+/// every row's `x + r·i_dim` aligned too (`i_dim % 4 == 0`).
+///
+/// The predicate is one function rather than two conditions spelled inline at the call site,
+/// where their conjunction is a complex conditional the code-health gate scores. Each branch
+/// here asks one question: a `global_load_b128` on a misaligned address faults and
+/// `F32x4::load` is UB there, so a false takes the whole row down the scalar path.
+#[inline(always)]
+fn bf16_aligned<const R: usize>(x: *const f32, w: *const u16, i_dim: usize) -> bool {
+    // One bit for the two spans together: non-zero means a 16-byte load would be misaligned.
+    let misaligned = ((w as usize) | (x as usize)) & 15;
+    if misaligned != 0 {
+        return false;
+    }
+    if R == 1 {
+        return true;
+    }
+    i_dim & 3 == 0
+}
+
+/// `R` output rows' dots, wave-cooperative: `Σ_i x[r][i]·bf16(w[i])` over this row's `i_dim`
+/// codes, one weight read shared by every row.
 ///
 /// **Eight columns per lane per step while BOTH spans are 16-byte aligned** — one 16 B weight
-/// load against two 16 B activation loads, `WAVE·8 = 256` columns per wave step, four steps in
-/// flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The trunk's widths
-/// are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024 — so they run
-/// the vector path end to end with no tail; the MessageGate rank (64) and `d_rel` (16) are the
-/// widths that are tail only.
+/// load against two 16 B activation loads per row, `WAVE·8 = 256` columns per wave step, four
+/// steps in flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The
+/// trunk's widths are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024
+/// — so they run the vector path end to end with no tail; the MessageGate rank (64) and
+/// `d_rel` (16) are the widths that are tail only.
 ///
-/// Two accumulators, the low and high four columns of each step, so the two `v_fmac` chains
-/// cannot serialise on one another. The combine (`lo + hi`) and then the ascending scalar tail
-/// leave the columns in order, and `wave_sum` reduces across lanes in its fixed ladder.
+/// Two accumulators per row, the low and high four columns of each step, so the two `v_fmac`
+/// chains cannot serialise on one another. The combine (`lo + hi`) and then the ascending
+/// scalar tail leave the columns in order, and `wave_sum` reduces across lanes in its fixed
+/// ladder. Row `r`'s chain is the same one `R = 1` runs, so each row is bit-identical to
+/// [`gemv_bf16`] on that row alone.
 ///
 /// The alignment test is on BOTH spans and decides the whole row rather than a prefix: a
 /// `global_load_b128` on a misaligned address faults, and `F32x4::load` is UB there, so a row
-/// that is not aligned takes the scalar path for every column.
+/// that is not aligned takes the scalar path for every column. At `R > 1` every row shares the
+/// decision, and `x + r·i_dim` stays aligned only if `i_dim % 4 == 0` (the same condition
+/// [`gemv_i8_rows`] states): a ragged `i_dim` takes the scalar path for ALL rows, which is a
+/// re-association rather than the `R = 1` answer for a row the single-row kernel would have
+/// vectorized. The callers' widths (Glimmer's 6656, Inkling's 2304/4608) are multiples of 4.
 #[inline(always)]
-unsafe fn dot_bf16_wave(x: *const f32, w: *const u16, i_dim: usize, lane: usize) -> f32 {
+unsafe fn dot_bf16_wave_r<const R: usize>(
+    x: RowsView,
+    w: *const u16,
+    i_dim: usize,
+    lane: usize,
+) -> [f32; R] {
     // Columns per wave step: one lane's eight, across the wave.
     const STEP: usize = WAVE * 8;
-    let vector = if w as usize & 15 == 0 && x as usize & 15 == 0 {
+    let vector = if bf16_aligned::<R>(x.x, w, i_dim) {
         i_dim / STEP * STEP
     } else {
         0
     };
-    let (mut lo, mut hi) = (0.0f32, 0.0f32);
+    let (mut lo, mut hi) = ([0.0f32; R], [0.0f32; R]);
+    // Both gfx1151 (68 VGPRs, 235 GB/s = 97% peak) and gfx1010 (30 VGPRs, 346.5 GB/s = 16
+    // waves/SIMD) run fastest on `for_strided::<4>`: manually hoisting two steps into live
+    // variables raised gfx1010 from 30 -> 46 VGPRs, cutting wave occupancy 16 -> 10 waves/SIMD
+    // and regressing 346.5 -> 325.8 GB/s (measured 2026-12-05 on rh-anine RX 5700).
     for_strided::<4>(lane * 8, vector, STEP, |c| {
-        // SAFETY: `c` is a multiple of 8 and both spans are 16-byte aligned, so the 16 B load
-        // and the two `float4`s it is paired with are aligned and inside the row.
+        // SAFETY: `c` is a multiple of 8 and both spans are 16-byte aligned, so the 16 B
+        // load and the two `float4`s it is paired with are aligned and inside each row.
         let wp = U32x4::load(w.add(c)).0;
-        let xl = F32x4::load(x.add(c)).0;
-        let xh = F32x4::load(x.add(c + 4)).0;
-        lo = fma_pair([xl[0], xl[1]], wp[0], fma_pair([xl[2], xl[3]], wp[1], lo));
-        hi = fma_pair([xh[0], xh[1]], wp[2], fma_pair([xh[2], xh[3]], wp[3], hi));
+        for r in 0..R {
+            // SAFETY: the vector test above holds for every row (`bf16_aligned`).
+            let el = unsafe { x.at(r, c) };
+            let xl = F32x4::load(el).0;
+            let xh = F32x4::load(el.add(4)).0;
+            lo[r] = fma_pair(
+                [xl[0], xl[1]],
+                wp[0],
+                fma_pair([xl[2], xl[3]], wp[1], lo[r]),
+            );
+            hi[r] = fma_pair(
+                [xh[0], xh[1]],
+                wp[2],
+                fma_pair([xh[2], xh[3]], wp[3], hi[r]),
+            );
+        }
     });
-    let mut acc = lo + hi;
+    let mut acc = core::array::from_fn(|r| lo[r] + hi[r]);
     // SAFETY: the tail columns are the ones the vector pass did not take, each inside `x` and
     // the weight row.
     for_strided::<1>(vector + lane, i_dim, WAVE, |i| {
-        acc = crate::gpu::fma(*x.add(i), bf16f(*w.add(i)), acc);
+        let wv = bf16f(*w.add(i));
+        for (r, a) in acc.iter_mut().enumerate() {
+            // SAFETY: `i < i_dim`, so the column is inside every row.
+            *a = crate::gpu::fma(unsafe { *x.at(r, i) }, wv, *a);
+        }
     });
-    wave_sum(acc)
+    acc.map(wave_sum)
+}
+
+/// `gemv_bf16_rows<R>`: `R` token rows through ONE read of the `o_dim · i_dim` weights —
+/// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])`. One body for the single-row decode
+/// projection, the four-row verify block and the eight-row one, so the three cannot drift.
+#[inline(always)]
+unsafe fn gemv_bf16_rows<const R: usize>(a: Gemv<*const u16>) {
+    let i_dim = ext(a.i_dim);
+    wave_per_row(&a, |o, lane| {
+        dot_bf16_wave_r::<R>(x_rows(&a), a.w.add(o * i_dim), i_dim, lane)
+    });
 }
 
 /// `y[o] = Σ_i x[i]·bf16(w[o, i])` — one token row through a row-major `[o_dim, i_dim]` bf16
 /// weight, the decode projections' shape (no C twin: `gemm_bf16` stays scalar for bit-identity;
-/// scored by `kernel_gemv_bf16.rs`). See [`dot_bf16_wave`] for the wide path.
+/// scored by `kernel_gemv_bf16.rs`). See [`dot_bf16_wave_r`] for the wide path.
 ///
 /// The grid is the GEMV family's row grid (`ceil(o_dim / ROWS_PER_BLOCK)` blocks of
 /// `GEMV_BLOCK`), and `w` must be `o_dim · i_dim` codes: the launcher's extents are the only
 /// bound the kernel has.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_bf16(a: Gemv<*const u16>) {
-    let i_dim = ext(a.i_dim);
-    wave_per_row::<*const u16, 1>(&a, |o, lane| {
-        [dot_bf16_wave(a.x, a.w.add(o * i_dim), i_dim, lane)]
-    });
+    gemv_bf16_rows::<1>(a);
+}
+
+/// `y[r·o_dim + o]` at FOUR token rows — the verify-block shape, through one read of the
+/// weights. `lm_head` is the hot call: reading it once per four rows is the whole point. Each
+/// row's chain is [`gemv_bf16`]'s, so every row is bit-identical to a single-row launch on that
+/// row (see [`dot_bf16_wave_r`] for the `i_dim % 4` condition the shared alignment test adds).
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r4(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<4>(a);
+}
+
+/// The same at EIGHT token rows: a DFlash2 verify step's `lm_head` reads the head once per
+/// step rather than twice (measured 2026-12-05: ~19 ms for all eight rows on gfx1151). Row `r`
+/// is [`gemv_bf16`]'s chain on row `r` alone, under the same `i_dim % 4` condition.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r8(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<8>(a);
 }
 
 /// `gemv_i8_impl<R>`: four columns per lane (one dword of int8 against one `float4` of `x`)

@@ -19,18 +19,22 @@
 use super::geometry::{qk_scales, window_of};
 use super::pin::{GlimmerLayerPin, ProjPin};
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::glimmer_config::GlimmerTextConfig;
+use rivoli_artifact::glimmer_config::{GlimmerTextConfig, LayerKind};
 use rivoli_backend::{
-    NULL_STREAM, launch_gemm_bf16, launch_gemv_fp8, launch_gqa_attend,
-    launch_rmsnorm_centered_single, launch_rmsnorm_weightless_batch, launch_rope_split_half,
-    launch_sigmoid_gate, launch_swiglu, launch_vadd,
+    NULL_STREAM, launch_gemv_bf16, launch_gemv_bf16_r4, launch_gemv_bf16_r8, launch_gemv_fp8,
+    launch_gemv_fp8_r4, launch_gemv_fp8_r8, launch_gqa_attend, launch_rmsnorm_centered_single,
+    launch_rmsnorm_weightless_batch, launch_rope_split_half, launch_sigmoid_gate, launch_swiglu,
+    launch_vadd, memcpy_dtod_async,
 };
 
 /// One projection applied to a single row: `out = w · x`, `w` being `[o_dim, i_dim]` in the
 /// pin's own format — **the only place the layer loop looks inside a [`ProjPin`].**
 ///
-/// The bf16 arm is a GEMM at `m = 1` rather than a GEMV because there is no bf16 GEMV in the
-/// tree and adding one is arithmetic to price, not to assume. The fp8 arm is
+/// The bf16 arm is [`launch_gemv_bf16`], wave-per-row. It was `launch_gemm_bf16` at `m = 1`
+/// until 2026-12-05, when the bf16 GEMV was priced instead of assumed: the GEMM's one wave per
+/// OUTPUT element ran at 175 GB/s on the 8060S and 251 GB/s on the RX 5700, the GEMV's wave per
+/// ROW at 235 and 400+ GB/s. `proj` is only ever handed one row, so the GEMM's extra shape
+/// bought nothing. The fp8 arm is
 /// [`launch_gemv_fp8`] at `nrow = 1` — the same f32-in/f32-out contract with the block scales
 /// applied inside, and the launcher GLM's resident projections already ride. **Deliberately
 /// NOT [`rivoli_backend::launch_gemv_fp8_bf16`]**: that one rounds its output to bf16 because
@@ -52,24 +56,110 @@ use rivoli_backend::{
 /// `x` is the projection's `i_dim` live f32, `out` its `o_dim` writable f32, the two do not
 /// alias, and both outlive the next device join.
 pub(super) unsafe fn proj(x: *const f32, w: &ProjPin, out: *mut f32, i_dim: usize) -> Result<()> {
-    let want = match w {
-        ProjPin::Bf16(w) => w.i_dim,
-        ProjPin::Fp8(w) => w.i_dim,
-    };
-    ensure!(
-        want == i_dim,
-        "projection expects an activation of {want} but was handed {i_dim} — a shape mismatch \
-         here reads past the end of a live buffer and produces fluent wrong text"
-    );
+    check_width(w, i_dim)?;
     // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
     match w {
         ProjPin::Bf16(w) => unsafe {
-            launch_gemm_bf16(x, w.packed, out, 1, w.o_dim, w.i_dim, NULL_STREAM)
+            launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
         },
         ProjPin::Fp8(w) => unsafe {
             launch_gemv_fp8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, 1, out)
         },
     }
+}
+
+/// The `(o_dim, i_dim)` a [`ProjPin`] carries — the one place the two storage arms' fields
+/// are read as a pair.
+pub(super) fn proj_dims(w: &ProjPin) -> (usize, usize) {
+    match w {
+        ProjPin::Bf16(w) => (w.o_dim, w.i_dim),
+        ProjPin::Fp8(w) => (w.o_dim, w.i_dim),
+    }
+}
+
+/// The width agreement every projection launch owes its weight — one author for the
+/// single-row and the batched spellings, so the two cannot disagree about which dim is which.
+fn check_width(w: &ProjPin, i_dim: usize) -> Result<()> {
+    let (_, want) = proj_dims(w);
+    ensure!(
+        want == i_dim,
+        "a projection whose weight is {want} columns wide was handed {i_dim} — launching it \
+         would read past a live allocation and stay fluent"
+    );
+    Ok(())
+}
+
+/// The multi-row launch widths, widest first: one `_r8` covers a verify block, `_r4` the rest.
+#[derive(Clone, Copy)]
+enum Chunk {
+    R8,
+    R4,
+}
+
+impl Chunk {
+    /// The rows one launch of this width covers.
+    const fn rows(self) -> usize {
+        match self {
+            Self::R8 => 8,
+            Self::R4 => 4,
+        }
+    }
+}
+
+/// One `_r8`/`_r4` launch of `w` over `chunk.rows()` rows starting at `x`.
+///
+/// # Safety
+/// `x` is `chunk.rows() · i_dim` live f32 and `out` the same number of writable `o_dim` rows.
+unsafe fn proj_chunk(x: *const f32, w: &ProjPin, out: *mut f32, chunk: Chunk) -> Result<()> {
+    match (w, chunk) {
+        (ProjPin::Bf16(w), Chunk::R8) => unsafe {
+            launch_gemv_bf16_r8(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
+        },
+        (ProjPin::Bf16(w), Chunk::R4) => unsafe {
+            launch_gemv_bf16_r4(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
+        },
+        (ProjPin::Fp8(w), Chunk::R8) => unsafe {
+            launch_gemv_fp8_r8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, out)
+        },
+        (ProjPin::Fp8(w), Chunk::R4) => unsafe {
+            launch_gemv_fp8_r4(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, out)
+        },
+    }
+}
+
+/// [`proj`] over `rows` CONTIGUOUS rows: `out[r] = w · x[r]`, `w` being `[o_dim, i_dim]`.
+///
+/// **The multi-row kernels are bit-identical per row to single-row calls** (their contracts),
+/// and the remainder falls back to [`proj`] one row at a time — so a batch of sixteen reads the
+/// weight TWICE (two `_r8` launches) instead of sixteen times, and a greedy decode that runs
+/// these kernels one row at a time is what acceptance is judged against. Widest first: the cost
+/// is the WEIGHT READ (`_r8`: ~185 ms for Glimmer's 52 layers, gfx1151 2026-12-05).
+///
+/// # Safety
+/// `x` is `rows · i_dim` live f32, `out` `rows · o_dim` writable f32, the two do not alias,
+/// and both live until the device is next joined.
+pub(super) unsafe fn proj_rows(
+    x: *const f32,
+    w: &ProjPin,
+    out: *mut f32,
+    (rows, i_dim): (usize, usize),
+) -> Result<()> {
+    let (o_dim, _) = proj_dims(w);
+    check_width(w, i_dim)?;
+    let mut r = 0;
+    for chunk in [Chunk::R8, Chunk::R4] {
+        while r + chunk.rows() <= rows {
+            // SAFETY: the caller's contract; both offsets stay inside its allocations.
+            unsafe { proj_chunk(x.add(r * i_dim), w, out.add(r * o_dim), chunk)? };
+            r += chunk.rows();
+        }
+    }
+    while r < rows {
+        // SAFETY: as above, one row at a time; `proj` re-checks the width itself.
+        unsafe { proj(x.add(r * i_dim), w, out.add(r * o_dim), i_dim)? };
+        r += 1;
+    }
+    Ok(())
 }
 
 /// The D2H prefix readback both devices' buffers offer.
@@ -199,6 +289,38 @@ pub(super) struct ActBufs {
     pub vc: *mut f32,
 }
 
+/// The activation buffers ONE ROW BATCH reads and writes, all on the caller's device.
+///
+/// The batch twin of [`ActBufs`]: every buffer is `rows` rows deep, `xs` is the residual
+/// stream the caller already owns (the prefill chunk's / verify block's), and `kc`/`vc` are
+/// re-pointed at each layer's cache before its body runs. Bundled for [`ActBufs`]'s arity
+/// reason — a layer body would otherwise thread fifteen pointers.
+#[derive(Clone, Copy)]
+pub(super) struct Batch {
+    pub rows: usize,
+    /// Absolute position of row 0.
+    pub base: usize,
+    pub xs: *mut f32,
+    pub xn: *mut f32,
+    pub br: *mut f32,
+    pub q: *mut f32,
+    /// The MLP trio and the attention pair are interleaved on purpose: the field ORDER is free,
+    /// and matching [`ActBufs`]' order made this declaration a five-line jscpd clone of it.
+    pub mg: *mut f32,
+    pub mu: *mut f32,
+    pub mh: *mut f32,
+    pub attn: *mut f32,
+    pub gate: *mut f32,
+    /// K and V land in these contiguous scratch rows, then are copied into their ring slots.
+    pub k: *mut f32,
+    pub v: *mut f32,
+    pub logits: *mut f32,
+    pub pick: *mut f32,
+    /// The layer's KV cache bases — re-pointed per layer.
+    pub kc: *mut f32,
+    pub vc: *mut f32,
+}
+
 /// Assemble an [`ActBufs`] from a scratch owner plus one layer's cache pair.
 ///
 /// The primary engine and the secondary tail own the eight fixed buffers as different types
@@ -262,6 +384,11 @@ pub(super) struct LayerWork {
     win: usize,
     ring_cap: usize,
     slot: usize,
+    /// The layer's kind and the model's raw window — carried so [`Self::slot_at`] can derive a
+    /// batch row's slot through [`window_of`] rather than re-spelling its modulo rule.
+    kind: LayerKind,
+    win_model: usize,
+    n_ctx: usize,
 }
 
 impl LayerWork {
@@ -294,7 +421,26 @@ impl LayerWork {
             win: w.win,
             ring_cap: w.ring_cap,
             slot: w.slot,
+            kind,
+            win_model: cfg.sliding_window,
+            n_ctx,
         })
+    }
+
+    /// This layer's constants for a ROW BATCH: every scalar [`Self::of`] resolves, with `slot`
+    /// left at zero because a batch spans positions — [`Self::slot_at`] derives each row's.
+    ///
+    /// `At::pos == 0` is not a position claim: `window_of` returns the same `win`/`ring_cap`
+    /// for every `pos` (only `slot` varies), which is what makes the batch's cache geometry
+    /// one value rather than one per row.
+    pub(super) fn for_rows(cfg: &GlimmerTextConfig, n_ctx: usize, layer: usize) -> Result<Self> {
+        Self::of(cfg, n_ctx, At { layer, pos: 0 })
+    }
+
+    /// The cache slot absolute position `pos` belongs in — [`window_of`]'s rule, not a second
+    /// copy of its modulo.
+    pub(super) fn slot_at(&self, pos: usize) -> Result<usize> {
+        Ok(window_of(self.kind, self.win_model, self.n_ctx, pos)?.slot)
     }
 
     /// One decoder layer: sandwich norms around an attention block and an MLP.
@@ -324,6 +470,76 @@ impl LayerWork {
         unsafe { self.branch_add(b, b.x, h.post_ffn_ln) }
     }
 
+    /// The QK half both the single-row and the batched attention share: weightless RMS-norm on
+    /// Q and K (Q with its own `qk_scale_factor`), one launch per buffer.
+    ///
+    /// `(qh, kh)` are the norm's row counts — one row's head counts on the single-row path,
+    /// `rows` rows' worth on the batch path — so neither caller can misstate the kernel's
+    /// `nrow` contract.
+    ///
+    /// # Safety
+    /// `q` is `qh · hd` live f32 and `k` is `kh · hd` writable f32 inside its cache slot; both
+    /// outlive the null-stream launches.
+    unsafe fn qk_norm(&self, q: *mut f32, k: *mut f32, (qh, kh): (usize, usize)) -> Result<()> {
+        let (hd, eps) = (self.hd, self.eps_pre);
+        for (dst, heads, scale) in [(q, qh, self.qk_q), (k, kh, self.qk_k)] {
+            // SAFETY: the caller's contract, one buffer at a time.
+            unsafe {
+                launch_rmsnorm_weightless_batch(dst, heads, hd, eps, scale, NULL_STREAM)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// RoPE on Q and K at one absolute position, when this layer rotates at all.
+    ///
+    /// # Safety
+    /// `q` is `hq · hd` live f32 and `k` is `hkv · hd` live f32 in its cache slot; both outlive
+    /// the null-stream launches.
+    unsafe fn rope_pair(&self, q: *mut f32, k: *mut f32, pos: usize) -> Result<()> {
+        if self.rotated {
+            let (hq, hkv, hd, theta) = (self.hq, self.hkv, self.hd, self.rope_theta);
+            // SAFETY: the caller's contract.
+            unsafe {
+                launch_rope_split_half(q, hq, hd, hd, pos, theta)?;
+                launch_rope_split_half(k, hkv, hd, hd, pos, theta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One row's attention score against this layer's cache — the launch every decode row and
+    /// every verify/prefill row runs.
+    ///
+    /// # Safety
+    /// `q` is `hq · hd` live f32, `out` is `hq · hd` writable f32, and `kc`/`vc` are this
+    /// layer's caches with at least `pos % ring_cap + 1` slots; all outlive the launch.
+    unsafe fn attend_one(
+        &self,
+        q: *const f32,
+        (kc, vc): (*mut f32, *mut f32),
+        (pos, out): (usize, *mut f32),
+    ) -> Result<()> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            launch_gqa_attend(
+                q,
+                kc,
+                vc,
+                self.hq,
+                self.hkv,
+                self.hd,
+                1,
+                pos,
+                self.win,
+                self.ring_cap,
+                self.attn_scale,
+                out,
+                NULL_STREAM,
+            )
+        }
+    }
+
     /// The attention block at absolute position `pos`, reading `xn` and leaving the gated,
     /// projected output in `br`.
     ///
@@ -350,45 +566,12 @@ impl LayerWork {
             // **The 3.87 is Q's alone**, and it arrives here by NAME — see `qk_scales`, which
             // also records what a swap actually costs (nothing: only the product enters the
             // score). What is NOT free is dropping or doubling the factor.
-            launch_rmsnorm_weightless_batch(
-                b.q,
-                self.hq,
-                self.hd,
-                self.eps_pre,
-                self.qk_q,
-                NULL_STREAM,
-            )?;
-            launch_rmsnorm_weightless_batch(
-                kslot,
-                self.hkv,
-                self.hd,
-                self.eps_pre,
-                self.qk_k,
-                NULL_STREAM,
-            )?;
+            self.qk_norm(b.q, kslot, (self.hq, self.hkv))?;
             // NoPE: the full-attention layers carry no rotation at all. `rotated` is the
             // boolean `layer_rope_theta` really is; the base comes from the ONE
             // `rope_parameters` table.
-            if self.rotated {
-                let theta = self.rope_theta;
-                launch_rope_split_half(b.q, self.hq, self.hd, self.hd, pos, theta)?;
-                launch_rope_split_half(kslot, self.hkv, self.hd, self.hd, pos, theta)?;
-            }
-            launch_gqa_attend(
-                b.q,
-                b.kc,
-                b.vc,
-                self.hq,
-                self.hkv,
-                self.hd,
-                1,
-                pos,
-                self.win,
-                self.ring_cap,
-                self.attn_scale,
-                b.attn,
-                NULL_STREAM,
-            )?;
+            self.rope_pair(b.q, kslot, pos)?;
+            self.attend_one(b.q, (b.kc, b.vc), (pos, b.attn))?;
             // **The gate reads the layer input, not the attend output.** `attn_gate` consumes
             // `xn`; a gate built from `attn` has the right shapes, the right tensor and the
             // wrong model.
@@ -460,6 +643,127 @@ impl LayerWork {
                 NULL_STREAM,
             )?;
             proj(b.mh as *const f32, &h.mlp_down, b.br, inter)
+        }
+    }
+
+    /// One decoder layer over `b.rows` contiguous positions — the batched twin of
+    /// [`Self::layer`], with the SAME arithmetic row by row.
+    ///
+    /// **Only the projections are batched.** Every norm, RoPE, cache write, attend, gate and
+    /// residual add is the single-row launch, in the single-row order; [`proj_rows`]' kernels
+    /// are bit-identical per row to one-row GEMVs, which is what makes the whole block's logits
+    /// equal to a token-at-a-time walk. The cache writes are interleaved with the attends (row
+    /// `r` written, then row `r` attended) so a ring that wraps inside the batch evicts exactly
+    /// as the decode loop does.
+    pub(super) fn layer_rows(&self, b: &Batch, h: &Handles) -> Result<()> {
+        self.pre_norm_rows(b, h.input_ln)?;
+        self.attention_rows(b, h)?;
+        self.branch_add_rows(b, h.post_attn_ln)?;
+        self.pre_norm_rows(b, h.pre_ffn_ln)?;
+        self.mlp_rows(b, h)?;
+        self.branch_add_rows(b, h.post_ffn_ln)
+    }
+
+    /// The sandwich norm's PRE half on every row: `xn[r] = centered_norm(x[r], w, eps_pre)`.
+    fn pre_norm_rows(&self, b: &Batch, w: *const f32) -> Result<()> {
+        let (rows, hidden) = (b.rows, self.hidden);
+        for r in 0..rows {
+            // SAFETY: `xs`/`xn` are `rows · hidden` f32 owned by the caller; row `r` is inside.
+            unsafe {
+                launch_rmsnorm_centered_single(
+                    b.xs.add(r * hidden),
+                    w,
+                    hidden,
+                    self.eps_pre,
+                    b.xn.add(r * hidden),
+                    NULL_STREAM,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The attention block over `b.rows` rows: batched Q/K/V/gate/o projections, per-row
+    /// norm-then-RoPE-then-cache-then-attend, and the per-row sigmoid gate.
+    fn attention_rows(&self, b: &Batch, h: &Handles) -> Result<()> {
+        let (rows, hidden) = (b.rows, self.hidden);
+        let (qd, kvd) = (self.hq * self.hd, self.hkv * self.hd);
+        let xn = b.xn as *const f32;
+        // SAFETY: `xn` is `rows · hidden` live f32; `q`/`k`/`v` are `rows · qd` and
+        // `rows · kvd` writable; the weights live in the caller's slab for this whole call.
+        unsafe {
+            proj_rows(xn, &h.q, b.q, (rows, hidden))?;
+            proj_rows(xn, &h.k, b.k, (rows, hidden))?;
+            proj_rows(xn, &h.v, b.v, (rows, hidden))?;
+            self.qk_norm(b.q, b.k, (rows * self.hq, rows * self.hkv))?;
+        }
+        for r in 0..rows {
+            let pos = b.base + r;
+            let slot = self.slot_at(pos)?;
+            // SAFETY: row `r` of each scratch is inside its `rows`-row extent; the cache slot
+            // is `window_of`'s own index, and both copies are disjoint regions.
+            unsafe {
+                self.rope_pair(b.q.add(r * qd), b.k.add(r * kvd), pos)?;
+                memcpy_dtod_async(
+                    b.kc.add(slot * kvd) as *mut u8,
+                    b.k.add(r * kvd) as *const u8,
+                    kvd * 4,
+                    NULL_STREAM,
+                )?;
+                memcpy_dtod_async(
+                    b.vc.add(slot * kvd) as *mut u8,
+                    b.v.add(r * kvd) as *const u8,
+                    kvd * 4,
+                    NULL_STREAM,
+                )?;
+                self.attend_one(b.q.add(r * qd), (b.kc, b.vc), (pos, b.attn.add(r * qd)))?;
+            }
+        }
+        // SAFETY: the gate reads the layer input, never the attend output — the trap
+        // `Self::attention` names, kept here by reading the same `xn`.
+        unsafe {
+            proj_rows(xn, &h.attn_gate, b.gate, (rows, hidden))?;
+            for r in 0..rows {
+                launch_sigmoid_gate(b.attn.add(r * qd), b.gate.add(r * qd), qd, NULL_STREAM)?;
+            }
+            proj_rows(b.attn as *const f32, &h.o, b.br, (rows, qd))
+        }
+    }
+
+    /// The sandwich norm's POST half on every row: `br[r] = centered_norm(br[r], w, eps_post);
+    /// x[r] += br[r]` — the norm on the BRANCH, before the residual add.
+    fn branch_add_rows(&self, b: &Batch, w: *const f32) -> Result<()> {
+        let (rows, hidden) = (b.rows, self.hidden);
+        for r in 0..rows {
+            let br = unsafe { b.br.add(r * hidden) };
+            // SAFETY: `br` and `x` rows are `hidden` f32 inside the caller's extents; the
+            // centered norm's in-place form is the same one `Self::branch_add` uses.
+            unsafe {
+                launch_rmsnorm_centered_single(
+                    br as *const f32,
+                    w,
+                    hidden,
+                    self.eps_post,
+                    br,
+                    NULL_STREAM,
+                )?;
+                launch_vadd(b.xs.add(r * hidden), br as *const f32, hidden)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The MLP over `b.rows` rows: batched gate/up, one SwiGLU across the whole batch, batched
+    /// down.
+    fn mlp_rows(&self, b: &Batch, h: &Handles) -> Result<()> {
+        let (rows, hidden, inter) = (b.rows, self.hidden, self.inter);
+        // SAFETY: `xn` is `rows · hidden`; `mg`/`mu`/`mh` are `rows · inter`; `br` is
+        // `rows · hidden`; `swiglu` writes `mh`, which aliases neither operand.
+        unsafe {
+            proj_rows(b.xn as *const f32, &h.mlp_gate, b.mg, (rows, hidden))?;
+            proj_rows(b.xn as *const f32, &h.mlp_up, b.mu, (rows, hidden))?;
+            launch_swiglu(b.mg, b.mu, rows * inter, b.mh, NULL_STREAM)?;
+            proj_rows(b.mh as *const f32, &h.mlp_down, b.br, (rows, inter))
         }
     }
 }

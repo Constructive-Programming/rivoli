@@ -15,6 +15,7 @@
 use super::*;
 use crate::resident::{Batch, PinCfg, PoolPlan, stream_units};
 use crate::routed::RoutedGeom;
+use crate::secondary_moe::{TierCfg, TierRequest, plan_tier};
 use rivoli_artifact::format::{RoutedFmt, SetDims, f4_layer_range, mxfp8_layer_range};
 
 /// The two containers' pins, emitted from one body.
@@ -123,16 +124,32 @@ impl InklingPin {
             text,
             head: head.map(|(head, _)| head),
         };
+        let tier_cfg = TierCfg {
+            hidden: text.hidden_size,
+            inter: text.intermediate_size,
+            max_k: text.num_experts_per_tok,
+        };
         Self::assemble(parts, move |_, _| {
             let mut routed = RoutedPool::new(pool, geom)?;
             if pinned_experts == total_experts {
                 routed.preload_all()?;
             }
+            // Option 2's expert half, planned AFTER the pool so it takes only experts the
+            // partition STREAMED: a duplicate would spend the second device's memory to compute
+            // an expert this one already holds, and the pool's pinned prefix would then cover
+            // the same experts twice instead of that many more of the ones that really stream.
+            let secondary_moe = plan_tier(TierRequest {
+                set: &set,
+                cfg: tier_cfg,
+                pinned: pinned_experts,
+                enabled: pin.secondary_gpu && pin.trace_path.is_none(),
+            })?;
             Ok(ExpertBackend::MxFp8 {
                 set,
                 routed: Box::new(routed),
                 pinned_experts,
                 total_experts,
+                secondary_moe: secondary_moe.map(Box::new),
             })
         })
     }

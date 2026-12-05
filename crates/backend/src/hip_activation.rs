@@ -10,20 +10,21 @@
 use crate::hip::{ensure_hip_status, launchers};
 use crate::launch::{
     Rows, rivoli_act_quant_f4_rotated, rivoli_act_quant_f8, rivoli_act_quant_f8_prefix,
-    rivoli_kv_scatter, rivoli_l2_clip, rivoli_layernorm, rivoli_log_scaled_l2_clip,
-    rivoli_logit_softcap, rivoli_message_gate, rivoli_mxfp8_dequant, rivoli_nvfp4_dequant,
-    rivoli_qk_norm, rivoli_rel_bias_gather, rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single,
-    rivoli_rmsnorm_single, rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent,
-    rivoli_rope_interleave, rivoli_rope_split_half, rivoli_scaled_l2_clip, rivoli_sconv,
-    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_sink_attend, rivoli_situ_glu_f32,
-    rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
+    rivoli_grouped_dyn_conv_f32, rivoli_kv_scatter, rivoli_l2_clip, rivoli_layernorm,
+    rivoli_log_scaled_l2_clip, rivoli_logit_softcap, rivoli_message_gate, rivoli_mxfp8_dequant,
+    rivoli_nvfp4_dequant, rivoli_qk_norm, rivoli_rel_bias_gather, rivoli_rmsnorm_batch,
+    rivoli_rmsnorm_centered_single, rivoli_rmsnorm_single, rivoli_rmsnorm_weightless_batch,
+    rivoli_rope_adjacent, rivoli_rope_interleave, rivoli_rope_split_half, rivoli_row_topk16_f32,
+    rivoli_scaled_l2_clip, rivoli_sconv, rivoli_sconv_dynamic, rivoli_sigmoid_gate,
+    rivoli_sink_attend, rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16,
+    rivoli_vaxpy,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
-    ActQuantPrefix, Axpy, F4Rotate, Gate, GateClamped, GateSitu, InPlaceBinary, KvScatter, L2Clip,
-    LayerNorm, LogScaledL2Clip, MessageGate, Mxfp8Dequant, Nvfp4Dequant, QkNorm, RelBiasGather,
-    RmsNormRows, Rope, RopeAdjacent, RowNorm, ScaledL2Clip, Sconv, SconvDynamic, SinkAttend,
-    Softcap, WeightlessNorm,
+    ActQuantPrefix, Axpy, F4Rotate, Gate, GateClamped, GateSitu, GroupedDynConv, InPlaceBinary,
+    KvScatter, L2Clip, LayerNorm, LogScaledL2Clip, MessageGate, Mxfp8Dequant, Nvfp4Dequant, QkNorm,
+    RelBiasGather, RmsNormRows, Rope, RopeAdjacent, RowNorm, RowTopK16, ScaledL2Clip, Sconv,
+    SconvDynamic, SinkAttend, Softcap, WeightlessNorm,
 };
 use std::ffi::c_void;
 
@@ -685,6 +686,69 @@ launchers! {
         pos0: usize as i32,
         rows_per_pos: usize as i32,
         inverse: bool as i32,
+        stream: *mut c_void,
+    );
+
+    /// DFlash2's grouped dynamic causal convolution — one stage, the whole `L ≤ 16` block.
+    /// No C twin; oracle-validated against `rivoli_oracles`-style CPU ports in
+    /// `crates/engine/tests/kernel_dflash2.rs`.
+    ///
+    /// `hidden`/`out` are `[length, hidden_size]` f32 and may alias; `dyn_kernel` is
+    /// `[length, 2·taps·groups]` with `dyn_row_stride` floats between rows; `base` is this
+    /// stage's `[taps, hidden_size]`. `groups · group_size == hidden_size`, `taps <= 2`,
+    /// `stage < 2`, every extent positive (1001).
+    ///
+    /// # Safety
+    /// Device pointers live until the next [`device_sync`]; `stream` is null or a live stream
+    /// ordering every producer.
+    launch_grouped_dyn_conv_f32 => rivoli_grouped_dyn_conv_f32(GroupedDynConv {
+        hidden,
+        dyn_kernel,
+        base,
+        out,
+        length: length as i32,
+        hidden_size: hidden_size as i32,
+        groups: groups as i32,
+        group_size: group_size as i32,
+        taps: taps as i32,
+        stage: stage as i32,
+        dyn_row_stride: dyn_row_stride as i32,
+    }, stream), "grouped_dyn_conv_f32" (
+        hidden: *const f32,
+        dyn_kernel: *const f32,
+        base: *const f32,
+        out: *mut f32,
+        length: usize as i32,
+        hidden_size: usize as i32,
+        groups: usize as i32,
+        group_size: usize as i32,
+        taps: usize as i32,
+        stage: usize as i32,
+        dyn_row_stride: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// DFlash2's greedy candidate set: the 16 largest `(value, index)` pairs per logits row,
+    /// descending (ties: lower index first). No C twin; oracle-validated.
+    ///
+    /// `logits` is `[rows, vocab]` f32, `values` `[rows, 16]` f32 and `indices` `[rows, 16]`
+    /// i32. `rows`, `vocab` positive and `vocab >= 16` (1001).
+    ///
+    /// # Safety
+    /// Device pointers live until the next [`device_sync`]; `stream` is null or a live stream
+    /// ordering the logits producer.
+    launch_row_topk16_f32 => rivoli_row_topk16_f32(RowTopK16 {
+        logits,
+        values,
+        indices,
+        rows: rows as i32,
+        vocab: vocab as i32,
+    }, stream), "row_topk16_f32" (
+        logits: *const f32,
+        values: *mut f32,
+        indices: *mut i32,
+        rows: usize as i32,
+        vocab: usize as i32,
         stream: *mut c_void,
     );
 }

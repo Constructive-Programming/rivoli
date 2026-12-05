@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 81 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 81/81/0 (81 launchers, 81 with oracles, 0 deferred; its liveness census reads 66 with production callers, 15 classified uncalled, 15 oracle-validated) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 15 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, implemented ahead of the arm that will call it (qwen S3 vs S6), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: V4 is the most-shared kernel consumer (22 launchers) and `gemv_fp8`, `argmax`, `vadd` and `sigmoid_gate` each serve three or four architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — 87 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 87/87/0 (87 launchers, 87 with oracles, 0 deferred; its liveness census reads 73 with production callers, 14 classified uncalled, 21 oracle-validated) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 14 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, implemented ahead of the arm that will call it (qwen S3 vs S6), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: V4 is the most-shared kernel consumer (22 launchers) and `gemv_fp8`, `argmax`, `vadd` and `sigmoid_gate` each serve three or four architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
 ---
 
 # The kernel inventory
@@ -19,25 +19,28 @@ column is a query, and a query can be wrong.
   four were, until `hash_rows` (L1), the two block scorers (L3) and `gdn_recurrent_f32` (L2)
   became `launchers!` rows when their kernels moved to Rust — the scorers' rows live in
   `hip.rs`. The TU column names the Rust file for every launcher, every kernel being Rust after
-  the Phase 1 integration.) **81** in total, which is the same population
-  `kernel_coverage.rs` prints (`81 launchers: 81 with oracles, 0 deferred`, measured by
+  the Phase 1 integration.) **87** in total, which is the same population
+  `kernel_coverage.rs` prints (`87 launchers: 87 with oracles, 0 deferred`, measured by
   `--nocapture` on a deviceless run) — two independent derivations agreeing is the only reason
   the count is stated rather than counted. (CORRECTED 2026-11-25: the sentence read 66, the
   population before the inkling rows and S6's MXFP8 expert range landed — the census figure is
-  the one to trust when the two disagree, which is what it is for.)
+  the one to trust when the two disagree, which is what it is for. CORRECTED 2026-12-05: it
+  read 83 from 2026-11-25 until the DFlash2 `_r8` pair landed with its two rows.)
 * **Model columns.** A cell is lit only by a **production** reference: an import from or a call
   through the ABI wall inside `crates/engine/src/**` or `crates/cli/src/**`. Test files never
   light a cell. That distinction is the table's whole point: `kernel_coverage.rs` asks *"does an
-  oracle exercise this launcher?"* and answers yes for all 81, while 15 of them have no caller in
+  oracle exercise this launcher?"* and answers yes for all 87, while 14 of them have no caller in
   any binary anyone ships. Coverage and liveness are different questions, and only this table
   asks the second one. (CORRECTED 2026-11-25: 66/13, from the same stale pair the Rows bullet
-  records; the uncalled heading below is derived from its own table, so 15 there is checked.)
+  records; the uncalled heading below is derived from its own table, so its count is checked.
+  CORRECTED 2026-12-05: this sentence read 15 beside a 14-row table — a prose count is exactly
+  what the derived heading exists to replace.)
 * **`Activated at`.** The module and the enclosing function of the production reference, so a row
   can be re-checked by opening one file. Where the mode is decided by a dispatch rather than a
   location, the dispatch is named (e.g. `RoutedFmt::{I4,Vq3}` in `glm/mlp.rs`).
 * **The `Qwen` column is empty, and that is a result.** `Arch::QwenFlashNext` refuses at every
   door and `crates/engine/src/qwen/` does not exist (S6), so no qwen kernel can have a production
-  caller yet. Four of the 15 uncalled launchers are exactly the qwen S3 set named in
+  caller yet. Four of the 14 uncalled launchers are exactly the qwen S3 set named in
   `kernel_coverage.rs`'s FOURTH TURN.
 * **What would make it lie.** A launcher reached only through a `dyn`/fn-pointer table or a macro
   that synthesises the name would read as uncalled; a `#[cfg]`-compiled-out call site would read
@@ -95,6 +98,8 @@ column is a query, and a query can be wrong.
 | `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/decode :: moe |
 | `kv_scatter` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `rel_bias_gather` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: rel_bias_path |
+| `grouped_dyn_conv_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: conv_prepare, conv_finish |
+| `row_topk16_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: select |
 | `rope_interleave` | `rope_interleave` | activation.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | · | glimmer/forward :: attention |
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
@@ -103,7 +108,7 @@ column is a query, and a query can be wrong.
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v4/attn :: attend_rows |
 | `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | · | glimmer/forward :: attention |
-| `gqa_block_attend` | `gqa_block_attend` | attn/gqa.rs | · | · | · | · | · | *(no production reference)* |
+| `gqa_block_attend` | `gqa_block_attend` | attn/gqa.rs | · | · | · | **✓** | · | glimmer/drafter/step :: attend |
 | `mha_attend` | `mha_attend` | attn/dense.rs | · | · | **✓** | · | · | k3/forward :: mla_attention |
 | `act_quant_f4_rotated` | `act_quant_f4_rotated` | blockindex.rs | · | **✓** | · | · | · | v4/blocksel; v4/kvcompress :: emit, raw_scores |
 | `append_kv` | `append_kv` | fwd.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
@@ -128,8 +133,12 @@ column is a query, and a query can be wrong.
 | `kv_compress_deposit` | `kv_compress_deposit` | kvcompress.rs | · | **✓** | · | · | · | v4/kvcompress :: deposit |
 | `kv_compress_prefill` | `kv_compress_prefill` | kvcompress.rs | · | **✓** | · | · | · | v4/kvcompress :: emit |
 | `gemv_bf16` | *(no C twin)* | linalg.rs | · | · | · | · | · | inkling/forward :: proj |
+| `gemv_bf16_r4` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
+| `gemv_bf16_r8` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
 | `gemv_f32` | `gemv_f32` | linalg.rs | **✓** | **✓** | · | · | · | glm/mlp; v4/moe :: gate, route_layer |
 | `gemv_fp8` | `gemv_fp8` | linalg.rs | **✓** | · | · | **✓** | · | glimmer/forward; glm/attn; glm/mlp :: desc_of, output_project, proj, qkv_project |
+| `gemv_fp8_r4` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
+| `gemv_fp8_r8` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
 | `gemv_i4` | `gemv_i4` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `gemv_i8` | `gemv_i8` | linalg.rs | **✓** | · | · | · | · | glm/forward :: tail |
 | `gemv_vq` | `gemv_vq` | linalg.rs | · | · | · | · | · | *(no production reference)* |
@@ -162,7 +171,7 @@ column is a query, and a query can be wrong.
 | `index_score_blocks` | `index_score_blocks` | blockindex.rs | · | **✓** | · | · | · | v4/blocksel :: raw_scores |
 | `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | · | *(no production reference)* |
 
-## The 15 that no production code calls
+## The 14 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -188,7 +197,6 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `index_head_route` | indexer.rs | **pending M13** | as above |
 | `index_pool_push` | indexer.rs | **pending M13** | as above |
 | `layernorm` | indexer.rs | **pending M13** | used only by that pipeline ("`k_norm` … feeds `layernorm` below"); no other module imports it |
-| `gqa_block_attend` | attn/gqa.rs | **not wired — by decision** | M17c's drafter attend: oracle-covered and executed (7/7, witnessed 2026-09-04), but §4 states it is a scored kernel rather than a shipped one. Its `gqa_attend` duplication was OWED because jscpd could not see `.hip`; CLOSED 2026-11-19 by the Rust port (Phase 1 L4), where both kernels are one body, `attn/gqa.rs::attend`, over a row window |
 | `gdn_recurrent_f32` | recurrent.rs | **qwen S3 ahead of S6** | named in `kernel_coverage.rs`'s FOURTH TURN as one of three launchers that landed with their oracles; the arm that would call them is S6 |
 | `index_pool_norm_f32` | indexer.rs | **qwen S3 ahead of S6** | same |
 | `gated_residual_collapse_f32` | residual.rs | **qwen S3 ahead of S6** | same |
@@ -211,7 +219,7 @@ error that gets kernels deleted. Both are live.
 | V4 | **22** |
 | GLM | 19 |
 | K3 | 14 |
-| Glimmer | 13 |
+| Glimmer | 15 |
 | Qwen | 0 (S6 not built) |
 
 The most-shared implementations — one kernel body, several architectures, which is the reuse the

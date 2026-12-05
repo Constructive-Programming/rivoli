@@ -52,6 +52,12 @@ pub mod seam;
 /// backend; the plan itself is ungated in `rivoli_core::secondary`.
 #[cfg(feature = "rocm")]
 pub mod secondary;
+/// Option 2's EXPERT half: a static slice of the routed experts preloaded on the second,
+/// discrete GPU and computed concurrently with the primary's remaining experts. Gated for
+/// [`secondary`]'s reason — every item names a `DeviceId` or a `SecondaryBuf` — while the
+/// decision itself is ungated in `rivoli_core::secondary::plan_expert_tier`.
+#[cfg(feature = "rocm")]
+pub mod secondary_moe;
 pub mod telemetry;
 // Ungated at the module and gated inside it, unlike `glm`: this arm's layer classes, rotary
 // tables and row selection are arithmetic over a config that touches no device, and they are

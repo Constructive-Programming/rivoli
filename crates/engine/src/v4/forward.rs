@@ -27,7 +27,7 @@ use super::engine::V4Engine;
 use super::select::Extent;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_gemm_bf16,
+    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_gemv_bf16,
     launch_hc_head_collapse, launch_hc_post, launch_hc_pre, launch_rmsnorm_batch,
 };
 
@@ -246,31 +246,30 @@ impl V4Engine<'_> {
         if let Some(head) = self.pin.secondary_head.as_mut() {
             // The norm STAYED on the primary, deliberately: `launch_rmsnorm_batch` rounds to
             // bf16, and handing the secondary the pre-rounding f32 would move every logit.
-            // The peer copy joins the primary's null stream, so the normed row is settled.
+            // The staging copy's blocking D2H drains the primary's null stream, so the normed
+            // row is settled.
             //
             // SAFETY: `head_x` is `dim` live f32 written by the launch above; the head reads
             // it as `hidden` f32 and writes only its own secondary buffers.
             unsafe { head.project_pre_normed_from_primary(self.head_x.ptr().cast())? };
         } else {
             // `head.weight` is bf16 in the artifact and there is no int8 head to reach for.
-            // `launch_gemm_bf16` computes exactly this at `m = 1`: a runtime `(m, n, k)` over a
-            // bf16 `[n, k]` weight IS a head GEMV at `m = 1, n = vocab, k = hidden`.
             //
-            // The objection to reusing it is SHAPE, not capability: one wave per output element
-            // over a one-row activation is a `vocab`-wide wave launch. That is a performance
-            // argument with no measurement attached in this tree, so the honest instruction is
-            // the reference's — call it first, then price it.
-            //
-            // SAFETY: `head_x`/`logits` are distinct `dim`/`vocab` f32 buffers and the weight
-            // is resident; no parameter aliases another.
+            // `launch_gemv_bf16` rather than the `m = 1` `launch_gemm_bf16` the reference
+            // calls: the GEMM launches one wave per OUTPUT element, which measured 175 GB/s on
+            // the 8060S and 251 GB/s on the RX 5700, where this GEMV's wave per ROW measured
+            // 235 and 400+ GB/s. The secondary head runs the same kernel
+            // (`HeadSpec::use_gemv_bf16`), so Option 2 stays bit-identical.
+            let out = self.logits.ptr_mut().cast();
+            // SAFETY: `head_x`/`out` are distinct `dim`/`vocab` f32 buffers and the weight is
+            // resident; no parameter aliases another.
             unsafe {
-                launch_gemm_bf16(
+                launch_gemv_bf16(
                     self.head_x.ptr().cast(),
                     self.pin.head.packed,
-                    self.logits.ptr_mut().cast(),
-                    1,
                     self.cfg.vocab,
                     dim,
+                    out,
                     NULL_STREAM,
                 )?;
             }

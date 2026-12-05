@@ -54,6 +54,8 @@ const ONE_GIB: OpenSpec = OpenSpec {
     // The seam gate is about which PIN the manifest chooses, not about a second device: this
     // fixture runs on one card and a spec without the field could not be written.
     secondary_gpu: true,
+    // Inkling's row refuses `--mtp`; this gate types no such flag.
+    mtp: false,
 };
 
 /// One greedy run through the SEAM — the same request the direct arms make, so the only variable

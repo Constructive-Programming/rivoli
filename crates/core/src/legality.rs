@@ -619,22 +619,18 @@ fn glm(flag: Flag) -> Outcome {
     }
 }
 
-/// Muse Glimmer-30B's row — the first DENSE architecture here, and most of this row is that
-/// one fact worked out flag by flag.
+/// Muse Glimmer-30B's row — the first DENSE architecture here, and most of this row is that one
+/// fact worked out flag by flag.
 ///
-/// `--mode` falls back loudly rather than refusing, and the choice is forced twice. `Support` is
-/// out: it would accept `--mode int4` on a run that stores nothing in int4 — the "recorded
-/// command line carrying a knob nothing spent" this table exists to prevent. `Refuse` is out for
-/// a reason in the CALLER: `--mode` carries a clap default and `main::requested_flags` submits
-/// value-carrying flags on their RESOLVED value, so a refusal would kill `rivoli GLIMMER_DIR
-/// --bench 4` on a flag the user never typed; presence-judging instead is the two-authority shape
-/// this module ends. [`Outcome::FallbackLoudly`] is "the run proceeds, but not as asked, and the
-/// caller must SAY it" — one warn line beats a silent drop.
+/// `--mode` falls back loudly rather than refusing: `Support` would record a knob nothing spent,
+/// and `Refuse` would kill `rivoli GLIMMER_DIR --bench 4` on the clap default's resolved value,
+/// which the user never typed. `--cache-policy` and `--trace` are presence-judged, so refusing
+/// them costs an untyped run nothing. `--attn dense` is genuinely this model's attention.
 ///
-/// `--cache-policy` and `--trace` are presence-judged (`main::PRESENCE`), so refusing them costs
-/// an untyped run nothing and tells a typed one why. `--attn dense` is genuinely what this model
-/// does — GQA 32Q/2KV over the whole causal prefix on its full layers — so it is `Support` on
-/// its own merits rather than by default.
+/// `--mtp` is `Support` as of Track 3C: the artifact's `drafter/` may carry a DFlash block
+/// drafter, and the engine refuses a run whose `drafter/manifest.json` is absent. The table
+/// cannot see the artifact, so a legality `Refuse` would deny the flag on artifacts that do
+/// carry one.
 fn muse_glimmer(flag: Flag) -> Outcome {
     match flag {
         // Every value, together: on a dense model they do not differ, which is the same
@@ -651,7 +647,9 @@ fn muse_glimmer(flag: Flag) -> Outcome {
         }
         Flag::CachePolicy => Outcome::Refuse(DENSE_CACHE_POLICY_IS_ONE_ANSWER),
         Flag::Trace => Outcome::Refuse(DENSE_HAS_NO_EXPERT_TRACE),
-        Flag::Mtp => Outcome::Refuse(MTP_DEFERRED),
+        // Support, not a refusal: the artifact decides whether a drafter is present, and the
+        // engine refuses a `--mtp` run whose `drafter/manifest.json` is absent.
+        Flag::Mtp => Outcome::Support,
         // `--max-mem` is the knob that decides how many of the 52 layers are pinned, and
         // `--ctx` sizes a KV cache this arm's floor CHARGES for (unlike GLM's, which
         // budgets weights only) — so both are not merely accepted here, they are the two

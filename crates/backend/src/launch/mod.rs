@@ -25,6 +25,8 @@ mod attn;
 pub(crate) use attn::*;
 mod blockindex;
 pub(crate) use blockindex::*;
+mod dflash2;
+pub(crate) use dflash2::*;
 mod fwd;
 pub(crate) use fwd::*;
 mod headtail;

@@ -45,6 +45,7 @@ use crate::resident::{
 };
 use crate::routed::{RoutedGeom, RoutedPool};
 use crate::secondary::SecondaryHead;
+use crate::secondary_moe::{SecondaryMoETier, TierCfg, TierRequest, plan_tier};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{
     Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, f4_layer_range,
@@ -196,6 +197,11 @@ pub struct V4Pin {
     /// (~41% residency) V4's routed experts cannot all be resident on any configuration this
     /// machine has. A `V4Pin` without a pool cannot run the model at all.
     pub routed: RoutedPool,
+    /// Option 2's expert half: a static slice of the routed experts on the second device,
+    /// computed concurrently with this device's remaining experts. `None` on every single-GPU
+    /// run, under `--trace` (the capture records the demand path, which a preloaded tier would
+    /// leave empty), and on an artifact the primary already holds in full.
+    pub secondary_moe: Option<SecondaryMoETier>,
 }
 
 /// Place one hyper-connection triple. `base` is the tensor-name PREFIX (`hc_head`,
@@ -468,6 +474,20 @@ impl V4Pin {
         let mut tier = DeviceTier::new(tier_cap)?;
         let g = Globals::place(&mut tier, &st, secondary_head.is_some())?;
         let layers = place_layers(Fp8Source::new(&mut tier, &st, block), cfg, &range)?;
+        // Option 2's expert half, planned AFTER the partition so it can see which experts are
+        // already resident here: the tier takes STREAMED ones and never a duplicate, which is
+        // what turns "the second device computes some experts" into "the pool's pinned prefix
+        // covers that many more of the ones that really stream".
+        let secondary_moe = plan_tier(TierRequest {
+            set: &f4,
+            cfg: TierCfg {
+                hidden: cfg.hidden,
+                inter: cfg.moe_inter,
+                max_k: cfg.top_k,
+            },
+            pinned: placement.pinned.len(),
+            enabled: pin.secondary_gpu && pin.trace_path.is_none(),
+        })?;
         Ok(Self {
             tier,
             embed: g.embed,
@@ -481,6 +501,7 @@ impl V4Pin {
             // Opened LAST, after every resident byte is placed: the tier's allocation is the
             // one that must not fail, and the pool's reservation is ~100x its size.
             routed: RoutedPool::new(pool, geom)?,
+            secondary_moe,
         })
     }
 

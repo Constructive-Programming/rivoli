@@ -168,7 +168,13 @@ fn muse_glimmer_row_is_the_m7_truth() {
         refused(Flag::Trace),
         "there is no routed-expert stream to trace"
     );
-    assert!(refused(Flag::Mtp), "speculative decode must refuse");
+    // Track 3C: the artifact's `drafter/` decides, so the flag is accepted and the ENGINE
+    // refuses an artifact without one (`GlimmerPin::build`'s absent-manifest message).
+    assert_eq!(
+        g(Flag::Mtp),
+        Outcome::Support,
+        "a Glimmer artifact with a drafter must decode speculatively"
+    );
     // The two numbers the partition is a function of.
     for f in [Flag::MaxMem, Flag::Ctx] {
         assert_eq!(g(f), Outcome::Support, "{} must decode", f.spelling());

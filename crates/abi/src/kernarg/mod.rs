@@ -45,13 +45,14 @@ pub struct Strided<A> {
 // the two lists grow in lockstep, one line per family, and as plain `pub use x::*;` / `mod x;`
 // runs they cross jscpd's 5-line floor at the fourth family (measured 2026-11-19, 26 tokens).
 pub use self::{
-    activation::*, attn::*, blockindex::*, fwd::*, headtail::*, indexer::*, kvcompress::*,
-    linalg::*, mla::*, moe::*, recurrent::*, residual::*, touch::*,
+    activation::*, attn::*, blockindex::*, dflash2::*, fwd::*, headtail::*, indexer::*,
+    kvcompress::*, linalg::*, mla::*, moe::*, recurrent::*, residual::*, touch::*,
 };
 
 pub(crate) mod activation;
 pub(crate) mod attn;
 pub(crate) mod blockindex;
+pub(crate) mod dflash2;
 pub(crate) mod fwd;
 pub(crate) mod headtail;
 pub(crate) mod indexer;

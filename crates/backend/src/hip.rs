@@ -38,11 +38,13 @@
 use crate::abi::ScoreDims;
 use crate::hiprt::{
     rivoli_device_arch, rivoli_device_count, rivoli_device_mem_info, rivoli_device_name,
-    rivoli_device_sync, rivoli_fill_u32, rivoli_get_device, rivoli_memcpy_dtod,
-    rivoli_memcpy_dtod_async, rivoli_memcpy_peer, rivoli_set_device,
+    rivoli_device_sync, rivoli_fill_u32, rivoli_get_device, rivoli_memcpy_d2h,
+    rivoli_memcpy_d2h_async, rivoli_memcpy_dtod, rivoli_memcpy_dtod_async, rivoli_memcpy_h2d,
+    rivoli_memcpy_h2d_async, rivoli_memcpy_peer, rivoli_pinned_alloc, rivoli_pinned_free,
+    rivoli_set_device,
 };
 use crate::launch::{rivoli_index_score_blocks, rivoli_index_score_blocks_f32};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use rivoli_abi::kernarg::ScoreBlocks;
 use std::ffi::c_void;
 
@@ -528,21 +530,16 @@ pub struct HashSpan {
 
 // ── multi-device: ids, discovery, guards, peer copies ───────────────────────────────────
 //
-// Phase 1 (2026-12-04). Everything above this line is single-device: it acts on whatever
-// device the calling thread has current, which is what the launchers and the decode loop want.
-// What follows is the handful of entry points that NAME a device, and they exist so the engine
-// never carries a bare `i32` around a device choice — a device id beside a pointer, a size and
-// a stream is the fourth `i32` in a row, and no type check would catch a swap.
+// Phase 1 (2026-12-04). Everything above acts on whatever device the thread has current; what
+// follows NAMES a device, so the engine never carries a bare `i32` beside a pointer, a size and
+// a stream — the fourth `i32` in a row, which no type check would catch.
 
-/// Whether this build embedded a code object for `arch` — re-exported so a caller above the
-/// waist asks the backend one question instead of reaching below it. A `false` is a refusal:
-/// a device of that arch can be enumerated and reported, but not launched on. [`MAX_DEVICES`]
-/// rides along because it is the other half of the same refusal.
+/// Whether this build embedded a code object for `arch` — a `false` is a refusal: that device
+/// can be enumerated and reported, but not launched on. [`MAX_DEVICES`] is the other half.
 pub use crate::module::{MAX_DEVICES, has_embedded_arch};
 
-/// A HIP device index. Newtyped for the reason [`HeadDim`]/[`HeadCount`] are: a bare `i32` in
-/// a positional argument list is transposable with every other `i32` beside it, and a
-/// transposed device id addresses real memory on the wrong GPU.
+/// A HIP device index. Newtyped like [`HeadDim`]/[`HeadCount`]: a bare `i32` is transposable
+/// with every other `i32` beside it, and a transposed id addresses memory on the wrong GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(pub i32);
 
@@ -552,8 +549,7 @@ impl DeviceId {
 }
 
 /// What [`discover_devices`] learned about one device. `supported` answers "can this BUILD
-/// launch a kernel there" — an embedded code object for the arch AND a cache slot for the
-/// index — which is the question that decides whether a secondary GPU is usable at all.
+/// launch a kernel there" — an embedded code object AND a cache slot for the index.
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
     pub id: DeviceId,
@@ -578,11 +574,9 @@ fn launchable(index: i32, arch: &str) -> bool {
     has_embedded_arch(arch) && usize::try_from(index).is_ok_and(|i| i < MAX_DEVICES)
 }
 
-/// Enumerate every device this process can see, in HIP's index order — device 0 first.
-///
-/// A device of an arch this build embedded no code object for is LISTED with
-/// `supported: false` rather than hidden: the engine decides where work goes, and its decision
-/// is then visible in the report instead of in a device count that quietly shrank.
+/// Enumerate every device this process can see, in HIP's index order — device 0 first. A device
+/// of an unsupported arch is LISTED with `supported: false` rather than hidden, so the engine's
+/// placement decision is visible instead of a device count that quietly shrank.
 pub fn discover_devices() -> Result<Vec<DeviceInfo>> {
     let count = device_result(rivoli_device_count(), "device_count")?;
     let mut devices = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
@@ -615,10 +609,9 @@ pub fn current_device() -> Result<DeviceId> {
 }
 
 /// A device that is current only for this scope: the previous device is restored on drop.
-///
-/// [`enter`](Self::enter) issues NO `hipSetDevice` when the thread is already on `dev` — the
-/// single-GPU decode re-enters the primary guard around every device-scoped call — so the
-/// sentinel below is the common path rather than an optimisation for a rare one.
+/// [`enter`](Self::enter) issues NO `hipSetDevice` when already on `dev` — the single-GPU
+/// decode re-enters the primary guard around every device-scoped call — so `NO_RESTORE` is
+/// the common path, not a rare optimisation.
 pub struct DeviceGuard {
     /// The device to restore, or `NO_RESTORE` when `enter` found `dev` already current and
     /// there is nothing to undo.
@@ -658,8 +651,7 @@ pub fn device_sync_on(dev: DeviceId) -> Result<()> {
     device_sync()
 }
 
-/// A peer copy's destination: the device and the pointer, welded so a call cannot take the
-/// pointer from one buffer and the id from another, nor transpose the two ends.
+/// A peer copy's destination: device and pointer welded, so no call can transpose the ends.
 #[derive(Clone, Copy, Debug)]
 pub struct PeerDst {
     pub dev: DeviceId,
@@ -682,4 +674,126 @@ pub unsafe fn memcpy_peer(dst: PeerDst, src: PeerSrc, bytes: usize) -> Result<()
     // SAFETY: the caller's contract, restated by the typed pairs.
     let r = unsafe { rivoli_memcpy_peer((dst.ptr, dst.dev.0), (src.ptr, src.dev.0), bytes) };
     ensure_hip_status(r, "memcpy_peer")
+}
+
+// ── host staging: pinned memory and the copy directions ────────────────────────────────
+//
+// Option 2's primary↔secondary leg moves one hidden row in and one token out per token.
+// `hipMemcpyPeer` on a cold pair costs 1.5–10 ms (the driver's peer path wakes a copy engine);
+// host-pinned bouncing costs tens of microseconds, and `hipMemcpy` on the null stream drains
+// it, so the BLOCKING forms need no separate `device_sync_on` (`secondary.rs`'s `PeerStage`).
+
+/// A copy's two ends, welded so a call cannot transpose them (as [`PeerDst`]/[`PeerSrc`]).
+#[derive(Clone, Copy)]
+pub struct CopyEnds {
+    pub dst: *mut u8,
+    pub src: *const u8,
+}
+
+/// A HIP-pinned host buffer (`hipHostMallocDefault`): host RAM the driver locked, so the
+/// copies below are DMA; it is not device memory, nor device scratch accounting.
+pub struct PinnedHostBuf {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl PinnedHostBuf {
+    /// Allocate `bytes` of page-locked host memory, zeroed (`hipHostMalloc` hands back
+    /// uninitialised bytes, and [`Self::as_slice`] must not read them).
+    pub fn new(bytes: usize) -> Result<Self> {
+        ensure!(bytes > 0, "pinned host buffer must have a non-zero extent");
+        let ptr = rivoli_pinned_alloc(bytes as u64).cast::<u8>();
+        ensure!(!ptr.is_null(), "hipHostMalloc({bytes}) failed");
+        // SAFETY: `ptr` owns `bytes` writable bytes until `Drop` frees it.
+        unsafe { std::ptr::write_bytes(ptr, 0, bytes) };
+        Ok(Self { ptr, len: bytes })
+    }
+
+    /// The buffer's start, for a copy that writes it.
+    pub fn ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// The buffer's start, for a copy that fills it.
+    pub fn ptr_mut(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// The buffer's extent in bytes — the most one copy can carry.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always false: [`Self::new`] refuses a zero extent, and `len` without this is a lint.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The buffer's bytes. Initialised by [`Self::new`]'s zero fill and by any copy since.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` owns `len` initialised bytes for this borrow's lifetime.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// The buffer's bytes, writable.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` owns `len` initialised bytes; `&mut self` makes the borrow unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedHostBuf {
+    fn drop(&mut self) {
+        // SAFETY: this pointer came from `rivoli_pinned_alloc` and is freed once here.
+        unsafe { rivoli_pinned_free(self.ptr.cast()) };
+    }
+}
+
+/// Blocking device-to-host copy of `bytes` from `src` into `dst`: drains the current device's
+/// null stream, so it joins ENQUEUED work.
+///
+/// # Safety
+/// `dst` is `bytes` writable host bytes, `src` `bytes` readable device bytes; no overlap.
+pub unsafe fn memcpy_d2h(dst: *mut u8, src: *const u8, bytes: usize) -> Result<()> {
+    // SAFETY: the caller's contract.
+    unsafe { ensure_hip_status(rivoli_memcpy_d2h(dst, src, bytes), "memcpy_d2h") }
+}
+
+/// Blocking host-to-device copy of `bytes` from `src` into `dst`: completed before it returns,
+/// so a later launch on the same stream reads the bytes.
+///
+/// # Safety
+/// `dst` is `bytes` writable device bytes, `src` `bytes` readable host bytes; no overlap.
+pub unsafe fn memcpy_h2d(dst: *mut u8, src: *const u8, bytes: usize) -> Result<()> {
+    // SAFETY: the caller's contract.
+    unsafe { ensure_hip_status(rivoli_memcpy_h2d(dst, src, bytes), "memcpy_h2d") }
+}
+
+/// STREAM-ORDERED device-to-host copy — returns once enqueued, so `dst` must outlive
+/// `stream`'s completion.
+/// # Safety
+/// As [`memcpy_d2h`], plus both regions outlive `stream`'s completion.
+pub unsafe fn memcpy_d2h_async(ends: CopyEnds, n: usize, stream: *mut c_void) -> Result<()> {
+    // SAFETY: the caller's contract.
+    let r = unsafe { rivoli_memcpy_d2h_async(ends.dst, ends.src, n, stream) };
+    ensure_hip_status(r, "memcpy_d2h_async")
+}
+
+/// STREAM-ORDERED host-to-device copy — returns once enqueued. The count is async.hip's
+/// `u64`, forwarded verbatim; [`staging_status`] translates its error fold.
+/// # Safety
+/// As [`memcpy_h2d`], plus both regions outlive `stream`'s completion.
+pub unsafe fn memcpy_h2d_async(ends: CopyEnds, n: u64, stream: *mut c_void) -> Result<()> {
+    // SAFETY: the caller's contract.
+    let r = unsafe { rivoli_memcpy_h2d_async(ends.dst.cast(), ends.src.cast(), n, stream) };
+    staging_status(r, "memcpy_h2d_async")
+}
+
+/// async.hip's `HIP_ERR_BASE - hipError_t` fold as a [`Result`], in [`hip_error`]'s spelling.
+fn staging_status(r: i32, name: &str) -> Result<()> {
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(hip_error(name, r - crate::hiprt::HIP_ERR_BASE))
+    }
 }

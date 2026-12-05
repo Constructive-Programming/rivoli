@@ -40,6 +40,7 @@ const HIP_HOST_MALLOC_DEFAULT: u32 = 0x0; // :899
 const HIP_MALLOC_SIGNAL_MEMORY: u32 = 0x2; // :967
 const HIP_STREAM_WAIT_VALUE_GTE: u32 = 0x0; // :1033
 const HIP_MEMCPY_HOST_TO_DEVICE: i32 = 1; // driver_types.h:359
+const HIP_MEMCPY_DEVICE_TO_HOST: i32 = 2; // driver_types.h:360
 const HIP_MEMCPY_DEVICE_TO_DEVICE: i32 = 3; // driver_types.h:361
 
 /// async.hip's distinct-nonzero fold: `HIP_ERR_BASE - e`, never colliding with 0.
@@ -314,6 +315,23 @@ pub(crate) unsafe fn rivoli_memcpy_dtod(dst: *mut u8, src: *const u8, bytes: usi
     neg(unsafe { hipMemcpy(dst.cast(), src.cast(), bytes, HIP_MEMCPY_DEVICE_TO_DEVICE) })
 }
 
+/// `hipMemcpyAsync` in the direction `kind` names.
+///
+/// One body for the three directions: they differ only in that constant, so a second
+/// spelling of the call is the clone the duplication gate exists to catch. The four
+/// arguments ride as one tuple because they are one call's argument list, not four facts.
+///
+/// # Safety
+/// `dst`/`src` are `bytes`-sized regions of the direction `kind` names, and both outlive
+/// `stream`'s completion.
+unsafe fn memcpy_async(
+    (dst, src, bytes, stream): (*mut u8, *const u8, usize, *mut c_void),
+    kind: i32,
+) -> i32 {
+    // SAFETY: the caller's contract.
+    neg(unsafe { hipMemcpyAsync(dst.cast(), src.cast(), bytes, kind, stream) })
+}
+
 /// # Safety
 /// As [`rivoli_memcpy_dtod`], and both outlive `stream`'s completion.
 pub(crate) unsafe fn rivoli_memcpy_dtod_async(
@@ -322,15 +340,46 @@ pub(crate) unsafe fn rivoli_memcpy_dtod_async(
     bytes: usize,
     stream: *mut c_void,
 ) -> i32 {
-    neg(unsafe {
-        hipMemcpyAsync(
-            dst.cast(),
-            src.cast(),
-            bytes,
-            HIP_MEMCPY_DEVICE_TO_DEVICE,
-            stream,
-        )
-    })
+    // SAFETY: the caller's contract.
+    unsafe { memcpy_async((dst, src, bytes, stream), HIP_MEMCPY_DEVICE_TO_DEVICE) }
+}
+
+// ── host staging: the two blocking directions ───────────────────────────────────────────
+//
+// Option 2's primary↔secondary traffic is one hidden row per token — 26 KB at Glimmer's
+// 6656 — and, on the return leg, a token. `hipMemcpyPeer` pays a 1.5–10 ms wake-up on a
+// COLD pair (the driver's peer path brings a copy engine up on first use), where the same
+// bytes bounced through host-pinned memory cost tens of microseconds; `hip.rs`'s
+// `PinnedHostBuf` and `secondary.rs`'s `PeerStage` are that route.
+//
+// The BLOCKING form is load-bearing, not a shortcut: `hipMemcpy` on the null stream drains
+// that stream, so a caller staging a buffer the device just wrote needs no separate
+// `hipDeviceSynchronize` — which is exactly the join the peer copy used to demand.
+
+/// # Safety
+/// `dst` is `bytes` writable HOST bytes, `src` is `bytes` readable DEVICE bytes on the
+/// calling thread's current device, and the two do not overlap.
+pub unsafe fn rivoli_memcpy_d2h(dst: *mut u8, src: *const u8, bytes: usize) -> i32 {
+    neg(unsafe { hipMemcpy(dst.cast(), src.cast(), bytes, HIP_MEMCPY_DEVICE_TO_HOST) })
+}
+
+/// # Safety
+/// As [`rivoli_memcpy_d2h`], with the regions' roles swapped.
+pub unsafe fn rivoli_memcpy_h2d(dst: *mut u8, src: *const u8, bytes: usize) -> i32 {
+    neg(unsafe { hipMemcpy(dst.cast(), src.cast(), bytes, HIP_MEMCPY_HOST_TO_DEVICE) })
+}
+
+/// # Safety
+/// `dst` is `len` writable HOST bytes, `src` is `len` readable device bytes on the calling
+/// thread's current device, and both outlive `stream`'s completion.
+pub unsafe fn rivoli_memcpy_d2h_async(
+    dst: *mut u8,
+    src: *const u8,
+    len: usize,
+    stream: *mut c_void,
+) -> i32 {
+    // SAFETY: the caller's contract.
+    unsafe { memcpy_async((dst, src, len, stream), HIP_MEMCPY_DEVICE_TO_HOST) }
 }
 
 /// vmm.hip's `fill_u32`: `bytes % 4` refused (1001), zero bytes a no-op, else the pattern

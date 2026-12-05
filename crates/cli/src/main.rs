@@ -317,6 +317,7 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
             max_mem_gib: a.max_mem,
             max_ctx: a.ctx,
             secondary_gpu: !a.no_secondary_gpu,
+            mtp: a.mtp,
         },
     )?;
     match inv {

@@ -30,6 +30,7 @@ use super::pin::InklingPin;
 use crate::device::as_le_bytes;
 use crate::fetch::asyncfetch::FetchFolds;
 use crate::routed::{RoutedPool, Selection};
+use crate::secondary_moe::{TierDispatch, TierKernel, TierWeights};
 use anyhow::{Context, Result, bail};
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::inkling_config::InklingTextConfig;
@@ -101,15 +102,21 @@ impl InklingEngine<'_> {
     /// fetch to land, serialising hits behind stragglers; launching without the waits would run
     /// a kernel over an expert's bytes before its O_DIRECT fill arrived.
     ///
-    /// **Two accumulator rows, one per stream** ([`MOE_ACC_ROWS`]): sharing a row across streams
-    /// measured +825 µs on a 6-miss layer. The drain sums and RESETS exactly the rows it reads,
-    /// so a zero-miss layer drains row 0 alone and leaves row 1 at the zero the previous miss
-    /// layer's drain left there — which is why the two shapes can share one accumulator.
+    /// **One accumulator row per producer** ([`MOE_ACC_ROWS`]): sharing a row across streams
+    /// measured +825 µs on a 6-miss layer, and the second device's expert tier is a third
+    /// producer whose row is folded in before the drain. The drain sums and RESETS exactly the
+    /// rows it reads, so a zero-miss layer drains row 0 alone and leaves row 1 at the zero the
+    /// previous miss layer's drain left there — which is why the shapes can share one
+    /// accumulator.
     pub(super) fn moe_mxfp8(&mut self, layer: usize, scale: f32) -> Result<()> {
         let t = std::time::Instant::now();
+        // FIRST: the second device's experts are enqueued there and never submitted to the
+        // pool, so they cost this device no slot and no NVMe read — and the launch is
+        // asynchronous, so everything below runs beside it.
+        self.split_secondary(layer, scale)?;
         let n_res = self.stage_moe8(layer, scale)?;
         self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        let k = self.route_sel.len();
+        let k = self.route_pri.len();
         // Read once per dispatch off the pool's own set: the launcher choice is the ARTIFACT's
         // fact, and a second source of it here could name a container the pool does not hold.
         let fmt = self
@@ -133,6 +140,41 @@ impl InklingEngine<'_> {
             return self.moe_resident_only(x_in, d);
         }
         self.moe_split(x_in, d)
+    }
+
+    /// Split this token's selection into the experts the primary's pool serves and the ones the
+    /// second device owns, and ENQUEUE the latter there.
+    ///
+    /// `route()`'s blocking `router_logits` readback drained the null stream that produced `xn`,
+    /// and nothing is enqueued on this device between that readback and this call — so the
+    /// activation copy moves settled bytes rather than merely enqueued ones.
+    ///
+    /// `route_pri` is a copy of `route_sel` on every run without a tier, which keeps the pool's
+    /// batch exactly what it has always been (P4: the memory knob moves bytes, never text).
+    fn split_secondary(&mut self, layer: usize, scale: f32) -> Result<()> {
+        self.route_pri.clear();
+        let Some(sec) = self.pin.secondary_moe_mut() else {
+            self.route_pri.extend_from_slice(&self.route_sel);
+            return Ok(());
+        };
+        for &expert in &self.route_sel {
+            if !sec.contains(layer, expert) {
+                self.route_pri.push(expert);
+            }
+        }
+        let weights = TierWeights::Scored {
+            scores: &self.route_scores,
+            scale,
+        };
+        let kernel = TierKernel::Situ {
+            b1: self.cfg.mlp_gate_softcap as f32,
+            b2: self.cfg.mlp_up_softcap as f32,
+        };
+        sec.enqueue(
+            TierDispatch::new(layer, &self.route_sel, weights, self.sc.xn.ptr().cast()),
+            kernel,
+        )?;
+        Ok(())
     }
 
     /// The `.mxfp8` scratch and the routed pool, or the message naming which one is missing.
@@ -184,7 +226,7 @@ impl InklingEngine<'_> {
         routed.submit(
             Selection {
                 layer,
-                experts: &self.route_sel,
+                experts: &self.route_pri,
                 // `--divergence-log` folds GLM's own routed quantities; this arm has no fold
                 // targets to point at.
                 fold: FetchFolds::OFF,
@@ -192,7 +234,7 @@ impl InklingEngine<'_> {
             &self.route_choice,
             &mut m.resolved,
         )?;
-        let n_res = stage_launch_order(m, (&self.route_scores, &self.route_sel), scale);
+        let n_res = stage_launch_order(m, (&self.route_scores, &self.route_pri), scale);
         m.descs.copy_in_at(0, as_le_bytes(&m.descs_host))?;
         m.wexpert.copy_in_at(0, as_le_bytes(&m.wexpert_launch))?;
         Ok(n_res)
@@ -214,7 +256,8 @@ impl InklingEngine<'_> {
         for &i in &m.launch_idx[..d.k] {
             routed.wait_on(m.resolved.tickets[i], NULL_STREAM)?;
         }
-        // `k` is `top_k`, and a zero-`top_k` config is legal — the router then selects nothing
+        // `k` is this device's share of `top_k` — all of it unless the second device's tier owns
+        // some of the picks — and a zero-`top_k` config is legal: the router then selects nothing
         // and the range launcher refuses `e_count == 0` (1001), exactly as the old resident
         // guard refused it. The drain below still runs, so row 0 stays the zero the next layer
         // needs.
@@ -235,10 +278,21 @@ impl InklingEngine<'_> {
         }
         let out = p(&self.sc.moe_acc);
         let hidden = x_in.cfg.hidden_size;
-        // SAFETY: `out` is `hidden` f32 writable and `acc` is `MOE_ACC_ROWS · hidden` u64; ONE
-        // row was accumulated into, and the drain resets exactly the rows it sums, so row 1
-        // keeps the zero every earlier miss layer left there.
-        let r = unsafe { launch_moe_acc_drain_to(out, d.acc, hidden, 1, NULL_STREAM) };
+        // JOIN: fold the second device's row in before the drain reads the accumulator. The
+        // peer copy is host-synchronous and writes a row this device's launches never touch, so
+        // it contends with nothing above; the drain below is enqueued after it and therefore
+        // reads the merged row.
+        let merged = match self.pin.secondary_moe_mut() {
+            // SAFETY: `d.acc` is `MOE_ACC_ROWS * hidden` u64 on the primary.
+            Some(sec) => unsafe { sec.merge_into(d.acc)? },
+            None => false,
+        };
+        // ONE row on the single-device path, unchanged: row 1 keeps the zero every earlier miss
+        // layer's drain left there. A tier makes it the producer count, because its row is live.
+        let rows = if merged { MOE_ACC_ROWS } else { 1 };
+        // SAFETY: `out` is `hidden` f32 writable and `acc` is `MOE_ACC_ROWS · hidden` u64; the
+        // drain resets exactly the rows it sums.
+        let r = unsafe { launch_moe_acc_drain_to(out, d.acc, hidden, rows, NULL_STREAM) };
         self.lap_ffn(t, r)
     }
 
@@ -294,8 +348,15 @@ impl InklingEngine<'_> {
         let t = std::time::Instant::now();
         let out = p(&self.sc.moe_acc);
         let hidden = x_in.cfg.hidden_size;
+        // JOIN: both streams retired above, so this device's rows are settled; the tier joins
+        // ITS device and copies its row in. A drain over the third row with nothing merged adds
+        // integer zero, which is why the row count needs no branch here.
+        if let Some(sec) = self.pin.secondary_moe_mut() {
+            // SAFETY: `d.acc` is `MOE_ACC_ROWS * hidden` u64 on the primary.
+            unsafe { sec.merge_into(d.acc)? };
+        }
         // SAFETY: BOTH streams that accumulated into `acc` retired above, `out` is `hidden` f32,
-        // and the drain sums and resets both rows.
+        // and the drain sums and resets every producer's row.
         unsafe { launch_moe_acc_drain_to(out, d.acc, hidden, MOE_ACC_ROWS, NULL_STREAM) }?;
         // The drain is a launch, not a wait, and it is stamped so the split path's `Ffn` holds
         // the same thing the resident path's does — otherwise its enqueue time would fall into

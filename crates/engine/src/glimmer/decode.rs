@@ -9,6 +9,7 @@
 //! `pin::Slot::fill`'s upgrade path) this grows the same shape GLM already has.
 
 use super::engine::GlimmerEngine;
+use super::spec::Anchor;
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use anyhow::{Result, ensure};
 use rivoli_backend::device_sync;
@@ -93,10 +94,29 @@ impl GlimmerEngine<'_> {
         // not yet fed through the model.
         let mut emit = Emit::new(spec);
         let mut pos = spec.prompt.len();
+        // **`--mtp` replaces the single-token step, it does not wrap it.** One speculative
+        // step does what one autoregressive iteration does — offer `cur`, advance one
+        // position — plus whatever drafts the target verified beyond it. `spec_step` returns
+        // `None` when an accepted draft token ended the run (EOS, budget or a closed sink),
+        // which is the same stop `offer`'s false would have been one iteration later.
+        let speculative = self.spec.is_some();
         while emit.offer(cur, sink) {
-            self.hidden_state(cur, pos)?;
-            pos += 1;
-            cur = self.sample_x()?;
+            if speculative {
+                let Some((next_pos, next_cur)) =
+                    self.spec_step(Anchor { tok: cur, pos }, &mut emit, sink)?
+                else {
+                    break;
+                };
+                pos = next_pos;
+                cur = next_cur;
+            } else {
+                self.hidden_state(cur, pos)?;
+                pos += 1;
+                cur = self.sample_x()?;
+            }
+        }
+        if let Some(state) = &self.spec {
+            state.report();
         }
         // Layer-slot hits and fills, rebased past the prefill. They ride the seam's
         // `hits`/`misses` because they answer that field's question at this arm's own

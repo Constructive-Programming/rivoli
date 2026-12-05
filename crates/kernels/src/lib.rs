@@ -46,6 +46,7 @@
 mod activation;
 mod attn;
 mod blockindex;
+mod dflash2;
 mod fwd;
 mod gpu;
 mod headtail;
