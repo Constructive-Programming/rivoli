@@ -70,6 +70,12 @@ pub fn from_manifest_str(s: &str) -> Option<Arch> {
     match s {
         "GlmMoeDsaForCausalLM" | "glm_moe_dsa" => Some(Arch::GlmMoeDsa),
         "DeepseekV4ForCausalLM" | "deepseek_v4" => Some(Arch::DeepseekV4),
+        // V4.1 is a NEW architecture, not a V4 revision, and only the ROOT pair names the
+        // whole model: `text_config` declares `deepseek_v41_text` and `vision_config`
+        // declares `deepseek_v41_vision`, neither of which is accepted here — admitting a
+        // text half would let a trimmed config choose a decode path, the trap
+        // [`crate::schema::arch_of_named`] closes and the qwen test below pins.
+        "DeepseekV41ForCausalLM" | "deepseek_v41" => Some(Arch::V41),
         "KimiK3ForConditionalGeneration" | "kimi_k3" => Some(Arch::KimiK3),
         "MuseGlimmerForConditionalGeneration" | "muse_glimmer" => Some(Arch::MuseGlimmer),
         "Qwen4ExpForConditionalGeneration" | "qwen4_exp" => Some(Arch::QwenFlashNext),
@@ -115,6 +121,25 @@ mod tests {
         }
     }
 
+    /// V4.1's two accepted ROOT spellings and the two nested ones that must NOT resolve —
+    /// the same claim as the qwen test above, and the sharper case: `deepseek_v41_text` is a
+    /// real `model_type` in the shipped document's `text_config`, so a descending recogniser
+    /// would resolve a promoted text block as the whole model.
+    #[test]
+    fn v41_accepts_its_two_root_spellings_and_refuses_the_nested_ones() {
+        for s in ["DeepseekV41ForCausalLM", "deepseek_v41"] {
+            assert_eq!(from_manifest_str(s), Some(Arch::V41), "{s:?}");
+        }
+        for s in ["deepseek_v41_text", "deepseek_v41_vision"] {
+            assert_eq!(
+                from_manifest_str(s),
+                None,
+                "{s:?} must not resolve: it names the text half or the vision tower, and \
+                 admitting it would let a trimmed config choose a decode path"
+            );
+        }
+    }
+
     /// Inkling 2's four accepted spellings (two per member) and the three nested spellings that
     /// must not resolve — the same claim as the qwen test above, for both members of one port.
     /// `inkling2_text` is the reference class's spelling for Small's text half even though the
@@ -130,12 +155,10 @@ mod tests {
         ] {
             assert_eq!(from_manifest_str(s), Some(want), "{s:?}");
         }
-        for s in ["inkling2_loop_text", "inkling2_text", "inkling2_vision"] {
-            assert_eq!(
-                from_manifest_str(s),
-                None,
-                "{s:?} must not resolve: it names the text half or the vision tower, and \
-                 admitting it would let a trimmed config choose a decode path"
+        for nested in ["inkling2_loop_text", "inkling2_text", "inkling2_vision"] {
+            assert!(
+                from_manifest_str(nested).is_none(),
+                "{nested:?} must not resolve"
             );
         }
     }
