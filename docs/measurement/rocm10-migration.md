@@ -118,7 +118,7 @@ restored `libamdhip64.so.7.14.60850` carries its original Aug 14 mtime (the binp
 bytes, not a rebuild); keyword file removed and `emerge -uDNp @world` re-verified showing
 zero ROCm lines; overlay auto-sync restored. Post-rollback verification on the rivoli
 side: the pinned decode cell (arm-3 form, run once via the flocked+witnessed `run_arm`)
-reproduced `431606e9…` — byte-identical to baseline `03-r1.ids` — witness 0 bytes.
+reproduced `431606e9…` — byte-identical to baseline `03-r1.ids` — witness 0 bytes. (NOTE 2026-12-03: from the commit after f422796, `--dump-ids` writes a second `# prompt-ids` header line, so a re-run's RAW-file sha no longer equals `431606e9…`; compare the id lines, whose sha `67233d64…` is unaffected.)
 
 Also recorded from the window: the nightly `emerge --sync` had DELETED the ten
 uncommitted overlay ebuilds (`reset --hard` on untracked-adjacent state) — everything

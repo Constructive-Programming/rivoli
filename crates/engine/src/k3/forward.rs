@@ -737,6 +737,7 @@ impl K3Engine<'_> {
                     self.pin.head.packed,
                     self.pin.head.o_dim,
                     self.pin.head.i_dim,
+                    1,
                     self.logits.ptr_mut().cast(),
                     NULL_STREAM,
                 )?;

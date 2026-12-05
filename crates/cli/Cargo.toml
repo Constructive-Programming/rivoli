@@ -16,6 +16,7 @@ pred-probe = ["rivoli-engine/pred-probe"]
 corruption-probe = ["rivoli-engine/corruption-probe"]
 trace = ["rivoli-engine/trace"]
 stale-sel = ["rivoli-engine/stale-sel"]
+verify-probe = ["rivoli-engine/verify-probe"]
 
 [lints]
 workspace = true

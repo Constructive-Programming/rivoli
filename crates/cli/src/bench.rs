@@ -159,6 +159,10 @@ pub(crate) fn run_bench(
     a: &Args,
     b: &Bench<'_>,
 ) -> Result<()> {
+    #[cfg(all(feature = "rocm", feature = "verify-probe"))]
+    if let Some(k) = a.verify_probe {
+        return verify_probe(eng, b, k);
+    }
     // Armed BEFORE the decode and written after it — the log is held in memory precisely so
     // the measurement is not perturbed by its own instrument.
     #[cfg(all(feature = "rocm", feature = "corruption-probe"))]
@@ -217,12 +221,31 @@ pub(crate) fn run_bench(
         eng.write_divergence_log(path)?;
     }
     match &a.dump_ids {
-        Some(path) => write_ids(path, a, &out.ids),
+        Some(path) => write_ids(path, a, &b.ids, &out.ids),
         None => Ok(()),
     }
 }
 
-/// Write the generated ids, one per line, under a header naming the configuration.
+/// `--verify-probe`: the k-row verify scored against serial greedy on this bench's input. The
+/// report goes to stderr beside the BENCH line's convention; the verdict is the exit code.
+#[cfg(all(feature = "rocm", feature = "verify-probe"))]
+fn verify_probe(
+    eng: &mut Engine<'_>,
+    b: &Bench<'_>,
+    k: rivoli_engine::inkling::verify_tally::VerifyRows,
+) -> Result<()> {
+    let tally = eng.verify_probe(&b.ids, b.ngen, k)?;
+    for line in tally.report() {
+        eprintln!("{line}");
+    }
+    tally.verdict(k, b.ngen)
+}
+
+/// Write the generated ids, one per line, under a header naming the configuration and a second
+/// `#` line carrying the prompt's ids (2026-12-03), so prompt lookup — which also proposes from
+/// the prompt — can be replayed offline from a dump. In-tree readers drop `^#` lines (smoke-*,
+/// parity-glm) or keep `^[0-9]+$` (determinism-glm), so no id comparison changes; a hash of the
+/// RAW file does (the V4 baseline sha in `docs/measurement/rocm10-migration.md` hashes the file).
 ///
 /// The header is why this exists at all: two dump files from different modes, policies or
 /// attention settings must not be silently comparable. `backend=rocm` is spelled into the
@@ -230,7 +253,7 @@ pub(crate) fn run_bench(
 /// `Engine::open`, long before a token exists to dump. It is still EMITTED, because a
 /// field that vanishes once it becomes constant makes old dumps unreadable against new
 /// ones; a second backend puts the `{}` back.
-fn write_ids(path: &str, a: &Args, ids: &[u32]) -> Result<()> {
+fn write_ids(path: &str, a: &Args, prompt: &[u32], ids: &[u32]) -> Result<()> {
     let mut w = std::io::BufWriter::new(
         std::fs::File::create(path).with_context(|| format!("create {path}"))?,
     );
@@ -242,6 +265,8 @@ fn write_ids(path: &str, a: &Args, ids: &[u32]) -> Result<()> {
         name_in(&ATTNS, a.attn),
         ids.len(),
     )?;
+    let prompt: Vec<String> = prompt.iter().map(u32::to_string).collect();
+    writeln!(w, "# prompt-ids {}", prompt.join(" "))?;
     for id in ids {
         writeln!(w, "{id}")?;
     }

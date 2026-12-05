@@ -93,6 +93,14 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_r2(a: GemvFp8) {
     gemv_fp8_rows::<2>(a);
 }
 
+// R = 3: the k-row speculative verify (no C twin; `kernel_rows_gemv.rs` holds each row
+// bit-identical to an R = 1 launch on that row alone). `fp8_dot_strided_r` gives every row
+// its own accumulator over the same columns in the same order, so R moves no value.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_r3(a: GemvFp8) {
+    gemv_fp8_rows::<3>(a);
+}
+
 /// Four token rows through ONE read of the weights — the verify-block shape (Glimmer's
 /// `block_size` is 16, so four calls cover it). Row `r`'s sum is the same ascending `fmuladd`
 /// chain `gemv_fp8` runs at `nrow = 1`; `R` only adds independent accumulators, so each row is
@@ -270,21 +278,27 @@ fn bf16_aligned<const R: usize>(x: *const f32, w: *const u16, i_dim: usize) -> b
     i_dim & 3 == 0
 }
 
-/// `R` output rows' dots, wave-cooperative: `Σ_i x[r][i]·bf16(w[i])` over this row's `i_dim`
-/// codes, one weight read shared by every row.
+/// `R` token rows' dots, wave-cooperative: `Σ_i x[r][i]·bf16(w[i])` over this row's `i_dim`
+/// codes, ONE read of the weights shared by every token row.
 ///
 /// **Eight columns per lane per step while BOTH spans are 16-byte aligned** — one 16 B weight
-/// load against two 16 B activation loads per row, `WAVE·8 = 256` columns per wave step, four
-/// steps in flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The
-/// trunk's widths are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024
-/// — so they run the vector path end to end with no tail; the MessageGate rank (64) and
-/// `d_rel` (16) are the widths that are tail only.
+/// load against two 16 B activation loads per token row, `WAVE·8 = 256` columns per wave step,
+/// four steps in flight (`for_strided::<4>`: 2 KB of weights in flight per wave, no LDS). The
+/// trunk's widths are all multiples of 256 — Mini's 2304/3072/1024 and Small's 4608/6144/1024 —
+/// so they run the vector path end to end with no tail; the MessageGate rank (64) and `d_rel`
+/// (16) are the widths that are tail only.
 ///
-/// Two accumulators per row, the low and high four columns of each step, so the two `v_fmac`
-/// chains cannot serialise on one another. The combine (`lo + hi`) and then the ascending
-/// scalar tail leave the columns in order, and `wave_sum` reduces across lanes in its fixed
-/// ladder. Row `r`'s chain is the same one `R = 1` runs, so each row is bit-identical to
-/// [`gemv_bf16`] on that row alone.
+/// Two accumulators per token row, the low and high four columns of each step, so the two
+/// `v_fmac` chains cannot serialise on one another. The combine (`lo + hi`) and then the
+/// ascending scalar tail leave the columns in order, and `wave_sum` reduces across lanes in its
+/// fixed ladder.
+///
+/// **Per-row bit-identity across `R`** (the speculative verify's constraint): row `r`'s chain
+/// reads only `x[r]`, the shared weight values, and its own `lo[r]`/`hi[r]`/`acc[r]`, in the
+/// order `R = 1` uses — `R` adds rows, never reorders a row. The one shared DECISION is the
+/// vector bound, taken on row 0's address; the selectable launcher refuses `R > 1` unless
+/// `i_dim % 4 == 0`, which makes every row's address agree with row 0's modulo 16, so each row
+/// takes the path an `R = 1` launch on it alone would take.
 ///
 /// The alignment test is on BOTH spans and decides the whole row rather than a prefix: a
 /// `global_load_b128` on a misaligned address faults, and `F32x4::load` is UB there, so a row
@@ -357,16 +371,40 @@ unsafe fn gemv_bf16_rows<const R: usize>(a: Gemv<*const u16>) {
     });
 }
 
-/// `y[o] = Σ_i x[i]·bf16(w[o, i])` — one token row through a row-major `[o_dim, i_dim]` bf16
-/// weight, the decode projections' shape (no C twin: `gemm_bf16` stays scalar for bit-identity;
-/// scored by `kernel_gemv_bf16.rs`). See [`dot_bf16_wave_r`] for the wide path.
+/// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])` — `R` token rows through one read of a
+/// row-major `[o_dim, i_dim]` bf16 weight, the decode projections' shape (no C twin:
+/// `gemm_bf16` stays scalar for bit-identity; scored by `kernel_gemv_bf16.rs`, and each `R > 1`
+/// row against `R = 1` by `kernel_rows_gemv.rs`). See [`dot_bf16_wave_r`] for the wide path.
 ///
 /// The grid is the GEMV family's row grid (`ceil(o_dim / ROWS_PER_BLOCK)` blocks of
 /// `GEMV_BLOCK`), and `w` must be `o_dim · i_dim` codes: the launcher's extents are the only
 /// bound the kernel has.
+///
+/// **What the R-generic rewrite did to `gemv_bf16` (R = 1), measured 2026-12-03** (`llvm-objdump
+/// -d` of this crate at HEAD `c030200` against this version, same toolchain and flags,
+/// immediates kept): NOT byte-identical — 327 → 341 instructions: 13 added `s_nop` (padding),
+/// the `i_dim` kernarg `s_load_b64` hoisted into the prologue (`s_clause`), SGPRs renamed in the
+/// integer/branch/exec-mask code, and one `global_load_u16`/`global_load_b32` pair issued with
+/// its address registers swapped. All 45 floating-point instructions (`v_*_f32`, `v_fma*`,
+/// `v_cvt*`, the `wave_sum` ladder's DPP adds) are identical in order, operands and registers,
+/// and the global loads are the same loads in the same order — so the arithmetic is R = 1's;
+/// what moved is the schedule and the integer/SGPR bookkeeping. Every other R = 1 kernel this
+/// change touched (`gemv_fp8`, `_r2`, `_splitk`, `_splitk_r2`, and the six fp4 range kernels
+/// `moe_{gateup,down}_f4`, `moe_gateup_f4_situ{,_f32}`, `moe_down_f4_weighted{,_f32}`) is
+/// byte-identical.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_bf16(a: Gemv<*const u16>) {
     gemv_bf16_rows::<1>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r2(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<2>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_bf16_r3(a: Gemv<*const u16>) {
+    gemv_bf16_rows::<3>(a);
 }
 
 /// `y[r·o_dim + o]` at FOUR token rows — the verify-block shape, through one read of the

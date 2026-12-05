@@ -160,8 +160,12 @@ pub fn gemv_fp8(r: &Ref, t: &mut Tally) {
             fp8_on(c, side, io, [o, i, b, n])
         });
     }
-    // Zero extents and tile, a non-power-of-two tile (1003), nrow 3 (1004) on both routes,
-    // then several at once (order), and a NEGATIVE tile through the usize wrapper.
+    // Zero extents and tile, a non-power-of-two tile (1003), nrow 5 (1004) on both routes and
+    // nrow 3 on split-K, then several at once (order), and a NEGATIVE tile through the usize
+    // wrapper. nrow 3 (and 4) on the ROW-GRID route moved to 5 on 2026-12-01: the Rust launcher
+    // accepts it there (the k-row speculative verify's R = 3/4, which have no C twin and are
+    // scored against R = 1 by `kernel_rows_gemv.rs`), while the tag's C refuses it. Split-K has
+    // no R = 3/4 on either side, so its nrow-3 row still holds both to 1004.
     guards(
         t,
         "gemv_fp8",
@@ -170,10 +174,11 @@ pub fn gemv_fp8(r: &Ref, t: &mut Tally) {
             [8, 0, 128, 1],
             [8, 8, 0, 1],
             [8, 8, 3, 1],
-            [8, 8, 128, 3],
+            [8, 8, 128, 5],
             [8, 4096, 128, 3],
-            [8, 8, 3, 3],
-            [0, 8, 3, 3],
+            [8, 4096, 128, 5],
+            [8, 8, 3, 5],
+            [0, 8, 3, 5],
             [8, 8, usize::MAX, 1],
         ],
         |side, dims, (gi, go)| fp8_on(c, side, (gi, gi.cast(), gi, go), dims),

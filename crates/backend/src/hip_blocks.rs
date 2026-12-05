@@ -268,7 +268,9 @@ launchers! {
     ///
     /// `nrow` must be 1 (guard 1003) — K3 has no speculative decode (`num_nextn_predict_layers` is
     /// 0), and pass 1 is the one kernel of the pair that is NOT row-templated, so `nrow > 1` is a
-    /// two-kernel change rather than a parameter.
+    /// two-kernel change rather than a parameter. (2026-12-01: the shared fp4 bodies are
+    /// row-generic now — [`launch_moe_expert_range_f4_situ_f32`] instantiates R = 2..=4 — but
+    /// this pair stays R = 1, held there by its C twin's 1003 in the bit-identity gate.)
     launch_moe_expert_range_f4_situ => rivoli_moe_expert_range_f4_situ(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_f4_situ" (
         x: *const f32,
         expert_in: usize as i32,
@@ -288,11 +290,29 @@ launchers! {
 
     /// **Inkling-2's fp32-latent MXFP4 routed-expert range** — [`launch_moe_expert_range_f4_situ`]
     /// without Kimi-K3's between-pass `rbf16` rounding on `h` and `dv`. Same ABI, same guards
-    /// (1001–1006), same `.f4` storage, zero extra bandwidth.
+    /// (1001–1006), same `.f4` storage, zero extra bandwidth — except that `nrow` is `1..=4`
+    /// (1003 outside it), for the k-row speculative verify.
+    ///
+    /// **`nrow = k` token rows through ONE read of each expert's weights.** Token `t`'s
+    /// activation is `x[t·expert_in ..]`; descriptor `e`'s routing weight for token `t` is
+    /// `wexpert[e·k + t]` (expert-major, token-minor; exactly `0` where token `t` did not route
+    /// to `e`, which skips it — run the UNION of the `k` tokens' experts as one range); `h` row
+    /// `e·k + t` holds that pair's `inter` activations; token `t` accumulates into
+    /// `acc[t·expert_in + o]`. Row `t`'s accumulator words are BIT-IDENTICAL to an `nrow = 1`
+    /// launch on token `t` alone over the same range (the per-row dots keep `R = 1`'s order and
+    /// the fixed-point add is an integer, so arrival order is moot; `kernel_rows_moe_f4.rs`).
+    ///
+    /// **Draining `k` tokens:** each accumulator lane is `k·expert_in` words, so drain with
+    /// `launch_moe_acc_drain_to(out, acc, n = k·expert_in, rows = lanes)`, `out` being
+    /// `k·expert_in` f32 (token `t` at `t·expert_in`), and place lane `l` at `acc + l·k·expert_in`
+    /// — the drain sums `rows` words at stride `n`, and its per-element f64 conversion does not
+    /// depend on `n`, so token `t`'s drained value is the `k = 1` drain's.
     ///
     /// # Safety
-    /// Same buffer sizing, alignment, and stream-lifetime contract as
-    /// [`launch_moe_expert_range_f4_situ`].
+    /// [`launch_moe_expert_range_f4_situ`]'s alignment and stream-lifetime contract, with its
+    /// buffers widened by `nrow`: `x` is `nrow·expert_in` f32, `wexpert` `>= (e_start +
+    /// e_count)·nrow` f32, `h` `>= (e_start + e_count)·nrow·inter` f32, `acc` `nrow·expert_in`
+    /// u64.
     launch_moe_expert_range_f4_situ_f32 => rivoli_moe_expert_range_f4_situ_f32(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_f4_situ_f32" (
         x: *const f32,
         expert_in: usize as i32,

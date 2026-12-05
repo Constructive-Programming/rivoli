@@ -53,6 +53,36 @@ struct MoeX<'a> {
     /// `.mxfp8`, `.f4` or `.nvfp4`, read once per dispatch from the set of the pool that serves
     /// this layer ([`InklingPin::pool_for`]).
     fmt: RoutedFmt,
+    /// Token rows sharing the dispatch: `x` holds `rows · hidden` f32.
+    rows: usize,
+}
+
+impl MoeX<'_> {
+    /// One accumulator lane's (and the drained output's) width: `rows · hidden`.
+    fn width(&self) -> usize {
+        self.cfg.hidden_size * self.rows
+    }
+}
+
+/// The rows one routed dispatch carries: their normed activations (`rows · hidden` f32, token
+/// `t` at `t · hidden`), where the drained sums land (the same layout), and how many there are.
+#[derive(Clone, Copy)]
+pub(super) struct MoeRows {
+    pub x: *const f32,
+    pub out: *mut f32,
+    pub rows: usize,
+}
+
+/// One dispatch's staging inputs: the pool's demand (the UNION of the rows' picks, each expert
+/// once), the router's candidate window for `--trace`, the row count, and each (pick, row)
+/// pair's routing weight — exactly `0` where the row did not route to the pick, which the
+/// kernel skips.
+pub(super) struct Stage<'a, W: Fn(usize, usize) -> f32> {
+    pub layer: usize,
+    pub experts: &'a [usize],
+    pub choice: &'a [f32],
+    pub rows: usize,
+    pub weight: W,
 }
 
 /// One dispatch's per-stream operands: the accumulator ROW this stream owns and the stream.
@@ -62,9 +92,10 @@ struct MoeLane {
     stream: *mut c_void,
 }
 
-/// One dispatch's launch-order split — the accumulator's row 0, the resident count
-/// `stage_launch_order` reports, and `top_k` — bundled for [`MoeX`]'s reason: unbundled they
-/// would push both launch shapes past the argument budget.
+/// One dispatch's launch-order split — the accumulator's lane 0, the resident count
+/// `stage_launch_order` reports, the descriptor count, the stored layer that names the pool, and
+/// where the drain lands — bundled for [`MoeX`]'s reason: unbundled they would push both launch
+/// shapes past the argument budget.
 #[derive(Clone, Copy)]
 struct MoeLaunch {
     acc: *mut u64,
@@ -72,6 +103,8 @@ struct MoeLaunch {
     k: usize,
     /// The stored layer, which names the pool its experts live in.
     layer: usize,
+    /// Where the drained sums land: `rows · hidden` f32, row `t` at `t · hidden`.
+    out: *mut f32,
 }
 
 impl InklingEngine<'_> {
@@ -98,31 +131,54 @@ impl InklingEngine<'_> {
         self.split_secondary(layer, scale)?;
         let n_res = self.stage_moe8(layer, scale)?;
         self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        let k = self.route_pri.len();
-        // Read once per dispatch off the serving pool's own set: the launcher choice is the
-        // ARTIFACT's fact, and a second source of it here could name a container the pool does
-        // not hold.
+        let rows = MoeRows {
+            x: pc(&self.sc.xn),
+            out: p(&self.sc.moe_acc),
+            rows: 1,
+        };
+        self.dispatch_moe8(layer, n_res, rows)
+    }
+
+    /// Launch a staged dispatch over `rows` and drain it into `rows.out`: one range on the null
+    /// stream when every pick is resident, the two-stream split otherwise. The stored `layer`
+    /// names the pool whose container picks the launcher.
+    pub(super) fn dispatch_moe8(
+        &mut self,
+        layer: usize,
+        n_res: usize,
+        rows: MoeRows,
+    ) -> Result<()> {
+        // Read once per dispatch off the pool's own set: the launcher choice is the ARTIFACT's
+        // fact, and a second source of it here could name a container the pool does not hold.
         let (_, fmt) = self
             .pin
             .pool_for(layer)
             .with_context(|| format!("no routed pool serves layer {layer}"))?;
         let x_in = MoeX {
-            x: pc(&self.sc.xn),
+            x: rows.x,
             cfg: self.cfg,
             fmt,
+            rows: rows.rows,
         };
-        let acc = self
+        let m = self
             .moe8
             .as_mut()
-            .context("the .mxfp8 backend has no routed scratch")?
-            .acc
-            .ptr_mut()
-            .cast::<u64>();
+            .context("the .mxfp8 backend has no routed scratch")?;
+        // The tables, `moe_h` and the accumulator lanes are sized for `m.rows`; a wider dispatch
+        // would index past all three.
+        anyhow::ensure!(
+            rows.rows <= m.rows,
+            "a {}-row dispatch against routed scratch sized for {}",
+            rows.rows,
+            m.rows
+        );
+        let (k, acc) = (m.launch_idx.len(), m.acc.ptr_mut().cast::<u64>());
         let d = MoeLaunch {
             acc,
             n_res,
             k,
             layer,
+            out: rows.out,
         };
         if n_res == k {
             return self.moe_resident_only(x_in, d);
@@ -174,7 +230,7 @@ impl InklingEngine<'_> {
     /// **It takes the two FIELDS, not `&mut self`**, and that is what keeps the borrows
     /// field-precise: `stage_moe8` reads `self.route_choice`/`self.route_scores` beside the pair,
     /// and every caller stamps `self.prof`, which a whole-`self` borrow would refuse.
-    fn moe8_parts<'s>(
+    pub(super) fn moe8_parts<'s>(
         moe8: &'s mut Option<MxFp8MoeScratch>,
         pin: &'s mut InklingPin,
         layer: usize,
@@ -213,27 +269,18 @@ impl InklingEngine<'_> {
     /// slot. The same drain retires those kernels, so the reuse is ordered by the router's
     /// readback rather than by a `device_sync` of its own.
     fn stage_moe8(&mut self, layer: usize, scale: f32) -> Result<usize> {
-        let (m, routed) = Self::moe8_parts(&mut self.moe8, &mut self.pin, layer)?;
-        // The descriptor table names POOL SLOTS, so a stale entry would read a since-evicted
-        // expert's bytes at plausible addresses — a wrong answer, not a fault.
-        // `stage_launch_order` rewrites every one of the `k` entries below, before publishing.
-        // The candidate window first: `--trace` v2 records the demand keys a layer looked up
-        // AND the top-ranked candidates that produced them, and `submit` consumes the window.
-        routed.record_candidates(&self.route_choice);
-        routed.submit(
-            Selection {
-                layer,
-                experts: &self.route_pri,
-                // `--divergence-log` folds GLM's own routed quantities; this arm has no fold
-                // targets to point at.
-                fold: FetchFolds::OFF,
-            },
-            &self.route_choice,
-            &mut m.resolved,
-        )?;
-        let n_res = stage_launch_order(m, (&self.route_scores, &self.route_pri), scale);
-        m.publish_tables()?;
-        Ok(n_res)
+        // The pool's demand is this device's share of the picks: `split_secondary` already
+        // removed the experts the second device's tier owns, so the descriptors and the weights
+        // below name exactly what this pool serves (P4: the tier moves bytes, never text).
+        let (scores, sel) = (&self.route_scores, &self.route_pri);
+        let st = Stage {
+            layer,
+            experts: sel,
+            choice: &self.route_choice,
+            rows: 1,
+            weight: |i: usize, _| scores[sel[i]] * scale,
+        };
+        stage_pool((&mut self.moe8, &mut self.pin), st)
     }
 
     /// Zero misses: every ticket is resident, so the whole dispatch is ONE range on the null
@@ -258,9 +305,9 @@ impl InklingEngine<'_> {
         // guard refused it. The drain below still runs, so row 0 stays the zero the next layer
         // needs.
         if d.k > 0 {
-            // SAFETY: every expert in the range has its wait enqueued above, `tables` holds the `k`
-            // descriptors `publish_tables` stored at 0, `moe_h` is `k · inter`, and row 0 is the
-            // only row this layer touches.
+            // SAFETY: every expert in the range has its wait enqueued above, `tables` holds the
+            // `k` descriptors `publish_tables` stored at 0, `moe_h` is `k · rows · inter`, and
+            // lane 0 is the only lane this layer touches.
             unsafe {
                 m.range(
                     x_in,
@@ -272,23 +319,27 @@ impl InklingEngine<'_> {
                 )?
             };
         }
-        let out = p(&self.sc.moe_acc);
-        let hidden = x_in.cfg.hidden_size;
-        // JOIN: fold the second device's row in before the drain reads the accumulator. The
-        // peer copy is host-synchronous and writes a row this device's launches never touch, so
+        // JOIN: fold the second device's lane in before the drain reads the accumulator. The
+        // peer copy is host-synchronous and writes a lane this device's launches never touch, so
         // it contends with nothing above; the drain below is enqueued after it and therefore
-        // reads the merged row.
+        // reads the merged lane.
+        //
+        // **Serial rows only.** The tier's kernels and its lane stride are single-token
+        // (`cfg.hidden`), and a k-row verify never calls `split_secondary`, so a pending tier
+        // from the serial step before it would copy a DIFFERENT token's row into a lane the
+        // batched dispatch never wrote. `x_in.rows == 1` is exactly the shape the tier speaks.
         let merged = match self.pin.secondary_moe_mut() {
-            // SAFETY: `d.acc` is `MOE_ACC_ROWS * hidden` u64 on the primary.
-            Some(sec) => unsafe { sec.merge_into(d.acc)? },
-            None => false,
+            // SAFETY: `d.acc` is `MOE_ACC_ROWS · width` u64 on the primary.
+            Some(sec) if x_in.rows == 1 => unsafe { sec.merge_into(d.acc)? },
+            _ => false,
         };
-        // ONE row on the single-device path, unchanged: row 1 keeps the zero every earlier miss
-        // layer's drain left there. A tier makes it the producer count, because its row is live.
-        let rows = if merged { MOE_ACC_ROWS } else { 1 };
-        // SAFETY: `out` is `hidden` f32 writable and `acc` is `MOE_ACC_ROWS · hidden` u64; the
-        // drain resets exactly the rows it sums.
-        let r = unsafe { launch_moe_acc_drain_to(out, d.acc, hidden, rows, NULL_STREAM) };
+        // ONE lane on the single-device path, unchanged: lane 1 keeps the zero every earlier
+        // miss layer's drain left there. A tier makes it the producer count, because its lane is
+        // live.
+        let lanes = if merged { MOE_ACC_ROWS } else { 1 };
+        // SAFETY: `d.out` is `rows · hidden` f32 writable and `acc` holds `MOE_ACC_ROWS` lanes of
+        // exactly that width; the drain resets exactly the lanes it sums.
+        let r = unsafe { launch_moe_acc_drain_to(d.out, d.acc, x_in.width(), lanes, NULL_STREAM) };
         self.lap_ffn(t, r)
     }
 
@@ -309,7 +360,7 @@ impl InklingEngine<'_> {
         }
         if d.n_res > 0 {
             // SAFETY: every expert in the range has its wait enqueued above, `tables` holds the `k`
-            // descriptors `publish_tables` stored at 0, and `moe_h` is `k · inter`.
+            // descriptors `publish_tables` stored at 0, and `moe_h` is `k · rows · inter`.
             unsafe {
                 m.range(
                     x_in,
@@ -321,9 +372,10 @@ impl InklingEngine<'_> {
                 )?
             };
         }
-        // SAFETY: `acc` is `MOE_ACC_ROWS * hidden` u64; row 1 is in bounds.
+        let n = x_in.width();
+        // SAFETY: `acc` is `MOE_ACC_ROWS` lanes of `n` u64; lane 1 is in bounds.
         let miss = MoeLane {
-            acc: unsafe { d.acc.add(x_in.cfg.hidden_size) },
+            acc: unsafe { d.acc.add(n) },
             stream: ms,
         };
         // The compact index ascends in the order `stage_launch_order` wrote, so straggler `j`
@@ -342,18 +394,19 @@ impl InklingEngine<'_> {
         block_on(stream_signal(ms)?);
         self.prof.lap(crate::telemetry::Phase::FetchWait, t);
         let t = std::time::Instant::now();
-        let out = p(&self.sc.moe_acc);
-        let hidden = x_in.cfg.hidden_size;
-        // JOIN: both streams retired above, so this device's rows are settled; the tier joins
-        // ITS device and copies its row in. A drain over the third row with nothing merged adds
-        // integer zero, which is why the row count needs no branch here.
-        if let Some(sec) = self.pin.secondary_moe_mut() {
-            // SAFETY: `d.acc` is `MOE_ACC_ROWS * hidden` u64 on the primary.
+        // JOIN: both streams retired above, so this device's lanes are settled; the tier joins
+        // ITS device and copies its lane in. A drain over the third lane with nothing merged adds
+        // integer zero, which is why the lane count needs no branch here. **Serial rows only**,
+        // for [`Self::moe_resident_only`]'s reason: the tier's stride is one token's `hidden` and
+        // a k-row verify never enqueued it, so its lane stays at the zero prior drains left.
+        if let Some(sec) = self.pin.secondary_moe_mut().filter(|_| x_in.rows == 1) {
+            // SAFETY: `d.acc` is `MOE_ACC_ROWS · n` u64 on the primary.
             unsafe { sec.merge_into(d.acc)? };
         }
-        // SAFETY: BOTH streams that accumulated into `acc` retired above, `out` is `hidden` f32,
-        // and the drain sums and resets every producer's row.
-        unsafe { launch_moe_acc_drain_to(out, d.acc, hidden, MOE_ACC_ROWS, NULL_STREAM) }?;
+        // SAFETY: BOTH streams that accumulated into `acc` retired above, `d.out` is `n` f32,
+        // and the drain sums and resets every producer's lane — an integer sum, so which lane
+        // carried an expert does not reach the drained value.
+        unsafe { launch_moe_acc_drain_to(d.out, d.acc, n, MOE_ACC_ROWS, NULL_STREAM) }?;
         // The drain is a launch, not a wait, and it is stamped so the split path's `Ffn` holds
         // the same thing the resident path's does — otherwise its enqueue time would fall into
         // `PROFILE/tok`'s `other` on exactly the arm this change exists to explain.
@@ -378,8 +431,9 @@ impl MxFp8MoeScratch {
     ///
     /// # Safety
     /// Every expert in `range` must already have its ticket wait enqueued on `lane.stream`;
-    /// `tables` (descriptors at 0, weights at `wexpert_off`) and `moe_h` must be sized for `top_k`
-    /// and outlive the stream's completion.
+    /// `tables` (descriptors at 0, weights at `wexpert_off`) and `moe_h` must hold the dispatch's
+    /// `n_desc ≤ top_k · rows` descriptors at its `rows` token rows, and outlive the stream's
+    /// completion.
     unsafe fn range(
         &self,
         x_in: MoeX<'_>,
@@ -430,22 +484,52 @@ impl MxFp8MoeScratch {
                 e_count,
                 self.descs_host.len(),
                 self.tables.ptr().cast::<ExpertDescF4>(),
-                // In bounds: `tables` holds `wexpert_off + top_k · 4` bytes (sized so in `new`).
+                // In bounds: `tables` holds `wexpert_off + top_k · rows² · 4` bytes (`new`).
                 self.tables.ptr().add(self.wexpert_off).cast::<f32>(),
                 cfg.mlp_gate_softcap as f32,
                 cfg.mlp_up_softcap as f32,
                 self.moe_h.ptr() as *mut f32,
                 lane.acc,
-                1,
+                x_in.rows,
                 lane.stream,
             )
         }
     }
 }
 
+/// Resolve one dispatch's demand against the pool (issuing whatever fills it needs), rewrite the
+/// descriptor table into launch order, and publish it. Returns the resident count.
+///
+/// The descriptor table names POOL SLOTS, so a stale entry would read a since-evicted expert's
+/// bytes at plausible addresses — a wrong answer, not a fault. `stage_launch_order` rewrites
+/// every entry it publishes. The candidate window goes first: `--trace` v2 records the demand
+/// keys a layer looked up AND the top-ranked candidates that produced them, and `submit`
+/// consumes the window.
+pub(super) fn stage_pool<W: Fn(usize, usize) -> f32>(
+    (moe8, pin): (&mut Option<MxFp8MoeScratch>, &mut InklingPin),
+    st: Stage<'_, W>,
+) -> Result<usize> {
+    let (m, routed) = InklingEngine::moe8_parts(moe8, pin, st.layer)?;
+    routed.record_candidates(st.choice);
+    routed.submit(
+        Selection {
+            layer: st.layer,
+            experts: st.experts,
+            // `--divergence-log` folds GLM's own routed quantities; this arm has no fold
+            // targets to point at.
+            fold: FetchFolds::OFF,
+        },
+        st.choice,
+        &mut m.resolved,
+    )?;
+    let n_res = stage_launch_order(m, st.rows, &st.weight);
+    m.publish_tables()?;
+    Ok(n_res)
+}
+
 /// Rewrite the descriptor table into LAUNCH order — residents at `[0, n_res)`, misses after —
-/// and report `n_res`. `scores`/`sel` are the router's own arrays and `scale` its combine
-/// normaliser, so the weight written is exactly the one the bf16 path applies.
+/// and report `n_res`. `weight(i, t)` is selection `i`'s routing weight for row `t`; the serial
+/// step's is `scores[sel[i]] · scale`, exactly the product the bf16 path applies.
 ///
 /// **Launch order, not absolute ids.** The residents then form the ONE contiguous range the
 /// launcher's `[e_start, e_count)` form exists for, and the fixed-point accumulator makes the
@@ -453,8 +537,8 @@ impl MxFp8MoeScratch {
 /// and weight whichever launch carries it, and integer addition is associative.
 fn stage_launch_order(
     m: &mut MxFp8MoeScratch,
-    (scores, sel): (&[f32], &[usize]),
-    scale: f32,
+    rows: usize,
+    weight: &impl Fn(usize, usize) -> f32,
 ) -> usize {
     m.launch_idx.clear();
     let mut n_res = 0;
@@ -468,11 +552,19 @@ fn stage_launch_order(
             n_res = m.launch_idx.len();
         }
     }
-    for c in 0..m.launch_idx.len() {
-        let i = m.launch_idx[c];
-        fill_desc(&mut m.descs_host[c], &m.resolved.slots[i]);
-        m.wexpert_launch[c] = scores[sel[i]] * scale;
-    }
+    let (order, slots) = (&m.launch_idx, &m.resolved.slots);
+    m.descs_host.clear();
+    m.descs_host.extend(order.iter().map(|&i| {
+        let mut d = ExpertDescF4::null();
+        fill_desc(&mut d, &slots[i]);
+        d
+    }));
+    m.wexpert_launch.clear();
+    m.wexpert_launch.extend(
+        order
+            .iter()
+            .flat_map(|&i| (0..rows).map(move |t| weight(i, t))),
+    );
     n_res
 }
 

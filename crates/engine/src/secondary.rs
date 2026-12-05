@@ -645,7 +645,7 @@ impl SecondaryHead {
             HeadWeight::Bf16(w) if spec.use_gemv_bf16 => {
                 // SAFETY: `xn` is `hidden` f32, `w` is `[vocab, hidden]` bf16 in the tier and
                 // `out` is `vocab` f32; none aliases another.
-                unsafe { launch_gemv_bf16(xn, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)? };
+                unsafe { launch_gemv_bf16(xn, w.packed, w.o_dim, w.i_dim, 1, out, NULL_STREAM)? };
             }
             HeadWeight::Bf16(w) => {
                 // SAFETY: as above; the GEMM computes the same row at `m = 1`.

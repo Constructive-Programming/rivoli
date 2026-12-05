@@ -270,6 +270,9 @@ pub struct PinCfg<'a> {
     /// May a discovered secondary device hold the logit head? The arm's option-2 gate: a pin
     /// that never opted in runs its primary-only path exactly as before.
     pub secondary_gpu: bool,
+    /// Token rows one routed submit may carry: 1, unless `--verify-probe K` asks Inkling's k-row
+    /// verify for `K` — so a build carrying the probe places experts as stock until the flag.
+    pub batch_rows: usize,
 }
 
 impl PinCfg<'static> {
@@ -291,6 +294,7 @@ impl PinCfg<'static> {
             // Single-GPU by default: every anchor and smoke fixture keeps the deterministic
             // primary-only path unless it explicitly opts in.
             secondary_gpu: false,
+            batch_rows: 1,
         }
     }
 }

@@ -98,17 +98,66 @@ pub unsafe extern "gpu-kernel" fn moe_down_mxfp8_weighted(a: MoeF4Situ) {
     down_mxfp8(&a.range);
 }
 
-/// Inkling-2's fp32-latent MXFP4 pass 1: `situ_glu(g, u)` kept in f32 (no K3 `rbf16` store).
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32(a: MoeF4Situ) {
-    crate::moe_f4::gateup_f4(&a.range, |_, g, u| situ_glu(g, u, a.b1, a.b2));
+/// Inkling-2's fp32-latent MXFP4 pass 1 at `R` token rows: `situ_glu(g, u)` kept in f32 (no
+/// K3 `rbf16` store), row `t`'s value at `h[(e·R + t)·inter + j]`.
+#[inline(always)]
+unsafe fn gateup_f4_f32<const R: usize>(a: &MoeF4Situ) {
+    crate::moe_f4::gateup_f4::<R>(&a.range, |_, g, u| situ_glu(g, u, a.b1, a.b2));
 }
 
-/// Inkling-2's fp32-latent MXFP4 pass 2: `fixed(dv · w)` in f32, skipped where `w == 0`.
+/// Inkling-2's fp32-latent MXFP4 pass 2 at `R` token rows: `fixed(dv · wexpert[e·R + t])` in
+/// f32 into `acc[t·hidden + o]`, skipped where the weight is `0`.
+///
+/// **Per-token bit-identity across `R`** (the speculative verify's constraint, scored by
+/// `kernel_rows_moe_f4.rs`): each row's two dots are `dot_nib_wave_r`'s per-row chains, which
+/// read only that row and the shared weights in `R = 1`'s order; `situ_glu` and the routed
+/// product are per row; and the accumulator is an INTEGER `fetch_add` of `moe_fixed(c)`, so the
+/// word for token `t` receives the same multiset of addends as an `R = 1` launch over token `t`
+/// alone — every expert it routed with its weight, every other expert skipped by `w == 0` —
+/// and an integer sum does not depend on the order the waves land in.
+#[inline(always)]
+unsafe fn down_f4_f32<const R: usize>(a: &MoeF4Situ) {
+    crate::moe_f4::down_f4::<R>(&a.range, routed(a.range.wexpert));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32(a: MoeF4Situ) {
+    gateup_f4_f32::<1>(&a);
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32(a: MoeF4Situ) {
-    let routed = routed(a.range.wexpert);
-    crate::moe_f4::down_f4(&a.range, |k, dv| routed(k, dv));
+    down_f4_f32::<1>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r2(a: MoeF4Situ) {
+    gateup_f4_f32::<2>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r2(a: MoeF4Situ) {
+    down_f4_f32::<2>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r3(a: MoeF4Situ) {
+    gateup_f4_f32::<3>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r3(a: MoeF4Situ) {
+    down_f4_f32::<3>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r4(a: MoeF4Situ) {
+    gateup_f4_f32::<4>(&a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r4(a: MoeF4Situ) {
+    down_f4_f32::<4>(&a);
 }
 
 /// One NVFP4 expert's factors `(w13_amax / w13_denom, w2_amax / w2_denom)`, read from the 16-byte

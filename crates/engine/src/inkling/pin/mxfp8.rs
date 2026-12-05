@@ -132,6 +132,9 @@ impl InklingPin {
             .map(|(_, set)| RoutedGeom::new(set))
             .collect::<Result<Vec<_>>>()?;
         let scratch = ScratchSizes::of(text, n_ctx).total();
+        // The batch the pools are sized for travels into the backend: `--verify-probe K` asks
+        // for K rows and the k-row verify's union batch must be resident in the pool it runs.
+        let batch_rows = pin.batch_rows;
         let units: Vec<Vec<Unit>> = sets
             .iter()
             .map(|(r, set)| stream_units(r.len() * text.n_routed_experts, set.expert_slot()))
@@ -156,6 +159,7 @@ impl InklingPin {
             Ok(ExpertBackend::MxFp8 {
                 pools,
                 secondary_moe: secondary_moe.map(Box::new),
+                batch_rows,
             })
         })
     }
@@ -288,7 +292,11 @@ fn plan_routed_pool<'a>(
     pin: PinCfg<'a>,
 ) -> Result<(usize, usize, crate::routed::PoolCfg<'a>)> {
     let unit = units.first().map_or(0, |u| u.bytes.get() as usize);
-    let batch = Batch::union(text.num_experts_per_tok, 1, 0, unit)?;
+    // `batch_rows` rows: the k-row verify submits the UNION of its rows' picks, so the pool must
+    // hold that batch when `--verify-probe K` asks for it; one row otherwise, the stock placement.
+    let batch = Batch::union(text.num_experts_per_tok, pin.batch_rows, 0, unit)?;
+    // The floor also charges the artifact's OTHER routed pools (`chained`), so a later pool pins
+    // nothing until every earlier unit is pinned (P6, [`plan_pools`]).
     let floor = resident + chained + scratch;
     let (placement, pool) = PoolPlan::new(label, units, floor, batch).decide(pin)?;
     for (i, id) in placement.pinned.iter().enumerate() {

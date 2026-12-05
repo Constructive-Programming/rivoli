@@ -206,7 +206,7 @@ fn check_bf16(e: Extents, rows: usize, salt: u64) {
     let (xb, wb) = (dev(&f32b(&x)), dev(&u16b(&codes)));
     let (xp, wp) = (xb.ptr() as *const f32, wb.ptr() as *const u16);
     let want = single_row_output(xp, e, rows, |xr, yr| unsafe {
-        launch_gemv_bf16(xr, wp, o_dim, i_dim, yr, std::ptr::null_mut())
+        launch_gemv_bf16(xr, wp, o_dim, i_dim, 1, yr, std::ptr::null_mut())
     });
     // SAFETY: `x` is `rows·i_dim` f32, `y` `rows·o_dim` writable f32, `w` `o_dim·i_dim` u16;
     // none alias, and all outlive the null-stream launch.
