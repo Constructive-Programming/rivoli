@@ -68,15 +68,17 @@ mod fixtures;
 /// API change, and this block is what keeps the two separate.
 pub use expert::{F4_NAMING_K3, F4_NAMING_V4, F4Expert, F4Naming};
 pub use header::{
-    EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims, MXFP8_MAGIC, RoutedFmt, VQ3_MAGIC,
+    EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims, MXFP8_MAGIC, NVFP4_MAGIC, RoutedFmt,
+    VQ3_MAGIC,
 };
 pub use layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
 pub use meta::{ArtifactDirs, FormatMeta, I4Source, finish_artifact, require_aux};
 pub use mxfp8_repack::{LayerInputs, LayerShape, Mxfp8Expert, Mxfp8Layer, mxfp8_expert_prefix};
 pub use repack::RoutedRepack;
 pub use set::{
-    ExpertSet, SetDims, f4_layer_range, f4_source, has_f4_source, has_mxfp8_source, load_codebooks,
-    mxfp8_layer_range, mxfp8_source,
+    ExpertSet, SetDims, f4_layer_range, f4_source, has_f4_source, has_mxfp8_source,
+    has_nvfp4_source, load_codebooks, mxfp8_layer_range, mxfp8_source, nvfp4_source,
+    routed_layer_plan,
 };
 pub use tensors::{SafeWriter, Safetensors, TensorData};
 

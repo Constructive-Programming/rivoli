@@ -18,14 +18,14 @@
 //! repacks a source that already ships e2m1 (see [`quantize_f4_row`]); Inkling 2's experts ship
 //! NVFP4 or MXFP8, so this quantizes and the converters' paired-dNLL gate is what scores it.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{
-    Dtype, ExpertFile, ExpertHeader, F4_MAGIC, LAYER_WINDOW, LayerDims, Safetensors,
+    Dtype, ExpertFile, ExpertHeader, LAYER_WINDOW, LayerDims, RoutedFmt, Safetensors,
     write_expert_layer,
 };
 use rivoli_artifact::quant::{
-    ExpertBlocks, MXFP8_GROUP, e8m0, f4_expert_bytes, f4_expert_stride, f4_groups, f4_row_bytes,
-    f4_slot_offsets, mxfp8_groups, quantize_f4_row,
+    ExpertBlocks, MXFP8_GROUP, e8m0, f4_expert_bytes, f4_groups, f4_row_bytes, f4_slot_offsets,
+    mxfp8_groups, quantize_f4_row,
 };
 use rivoli_core::num::e4m3_to_f32;
 use std::sync::LazyLock;
@@ -202,14 +202,29 @@ pub fn write_f4_layer(
     spec: F4LayerSpec<'_>,
     fill: impl Fn(usize, &mut [u8]) -> Result<()> + Sync,
 ) -> Result<bool> {
+    write_layer(spec, RoutedFmt::F4, fill)
+}
+
+/// [`write_f4_layer`]'s body for any headed routed container: `L{ll}.{ext}` in windows, its magic
+/// and geometry `RoutedFmt`'s own (so the writer cannot hold a second copy of either), or the file
+/// already there kept — resume by skipping, the policy every routed writer here shares.
+/// `convert_inkling --nvfp4` passes `.nvfp4`.
+pub fn write_layer(
+    spec: F4LayerSpec<'_>,
+    fmt: RoutedFmt,
+    fill: impl Fn(usize, &mut [u8]) -> Result<()> + Sync,
+) -> Result<bool> {
     let (h, i) = spec.dims;
-    let path = format!("{}/L{:02}.f4", spec.out_dir, spec.layer);
+    let path = format!("{}/L{:02}.{}", spec.out_dir, spec.layer, fmt.ext());
     if std::fs::metadata(&path).is_ok() {
         return Ok(false);
     }
-    let stride = f4_expert_stride(h, i);
+    let (stride, bytes) = fmt.geometry(h, i);
+    let magic = fmt
+        .magic()
+        .with_context(|| format!(".{} has no header to write", fmt.ext()))?;
     let header = ExpertHeader::new(
-        F4_MAGIC,
+        magic,
         LayerDims {
             layer: spec.layer,
             n_experts: spec.n_experts,
@@ -225,7 +240,7 @@ pub fn write_f4_layer(
     };
     let blocks = ExpertBlocks {
         stride,
-        bytes: f4_expert_bytes(h, i),
+        bytes,
         count: spec.n_experts,
     };
     write_expert_layer(file, blocks, LAYER_WINDOW, fill)?;

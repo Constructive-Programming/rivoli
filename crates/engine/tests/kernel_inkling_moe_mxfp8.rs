@@ -18,7 +18,8 @@
 //!   `crates/oracles/src/inkling.rs` pins equal to the device's `situ_glu` (the sigmoid
 //!   sees the RAW gate; the softcaps bound only the linear factor and `up`);
 //! * the **accumulator** — `moe_fixed`'s saturate-then-round at `2^-44`, restated on the
-//!   host as `fixed44` (the K3 fp4 suite's spelling).
+//!   host as `rivoli_oracles::inkling::fixed44` (one home since 2026-12-01; the K3, f4 and
+//!   MXFP8 suites each carried a copy).
 //!
 //! What is left for THIS fixture to check is what the MXFP8 pair adds over those parts:
 //! that the two passes compose in the reference's order, that `h` stays f32 between them
@@ -54,25 +55,15 @@
 
 use rivoli_artifact::inkling_dequant::Mxfp8;
 use rivoli_backend::hip::{ExpertDescF4, launch_moe_expert_range_mxfp8_situ};
-use rivoli_oracles::inkling::softcap_swiglu;
+use rivoli_oracles::inkling::{fixed44, softcap_swiglu};
 use std::ffi::c_void;
 
 mod common;
 mod k3;
 
-use common::moe::desc_buf;
+use common::moe::{desc_buf, words};
 use common::{DeviceBuf, assert_rel, assert_separates};
 use k3::*;
-
-/// `moe_fixed` on the host — saturate at `2^(58-44)`, then round at `2^-44`.
-///
-/// The multiply is f64 where the kernel's is f32; that low-bit difference is what the
-/// relative tolerance below absorbs, and it is why the comparison projects to f32 rather
-/// than demanding equality of the i64s.
-fn fixed44(v: f32) -> i64 {
-    const MAX: f32 = (1u64 << 14) as f32; // 2^(58-44): keeps 16 clamped terms in an i64
-    (f64::from(v.clamp(-MAX, MAX)) * ((1u64 << 44) as f64)).round() as i64
-}
 
 /// `2^-44` — the fixed point's quantum, in the units the oracle is scored in.
 const FIXED_SCALE: f32 = 1.0 / (1u64 << 44) as f32;
@@ -200,7 +191,7 @@ impl Mx8Case {
                 .sum();
             // The routing weight lands on THIS side of the pass: f32, on `w2`'s output.
             if let Some(c) = (weight != 0.0).then_some(weight * (dv as f32)) {
-                *slot += fixed44(c);
+                *slot += fixed44(f64::from(c));
             }
         }
     }
@@ -358,17 +349,6 @@ unsafe fn launch_mxfp8(io: RangeIo, betas: (f32, f32), stream: *mut c_void) -> a
             stream,
         )
     }
-}
-
-/// A device accumulator's bytes as `i64` words — the units the fixed point is compared in. A
-/// `for` rather than the `chunks_exact(8).map(..).collect()` chain so the readback is not a
-/// copy of the K3 suite's inline tail (`jscpd`, 2026-11-25).
-fn words(raw: &[u8]) -> Vec<i64> {
-    let mut out = Vec::with_capacity(raw.len() / 8);
-    for word in raw.chunks_exact(8) {
-        out.push(i64::from_le_bytes(word.try_into().unwrap()));
-    }
-    out
 }
 
 /// One launch, returning the launcher's own `Result` and the raw fixed-point accumulator.

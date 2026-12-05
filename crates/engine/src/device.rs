@@ -466,6 +466,9 @@ mod tier {
     /// 12.4 GB/s into the pinned arena.
     pub struct VmmBuf {
         m: rivoli_backend::hiprt::VmmMapping,
+        /// The length asked for, which [`VmmBuf::write_at`] bounds against — `m.mapped` is
+        /// rounded up to the allocation granularity and is not a contract with the caller.
+        len: usize,
     }
 
     impl VmmBuf {
@@ -473,7 +476,28 @@ mod tier {
             let m = rivoli_vmm_alloc(len, 0)
                 .map_err(|e| anyhow::anyhow!("rivoli_vmm_alloc({len}) failed ({e})"))?;
             ensure!(!m.ptr.is_null(), "rivoli_vmm_alloc({len}) returned null");
-            Ok(Self { m })
+            Ok(Self { m, len })
+        }
+
+        /// Store `bytes` at `off` with plain host stores — the checked fill for a small table
+        /// rewritten in place between launches (Inkling's MoE launch tables, once per layer).
+        /// Visible to the next launch on this thread under [`VmmBuf::ptr_mut`]'s ordering, and
+        /// that includes overwriting bytes a previous kernel read: `tests/vmm_overwrite.rs` is
+        /// the device tripwire for exactly that pattern.
+        pub fn write_at(&mut self, off: usize, bytes: &[u8]) -> Result<()> {
+            ensure!(
+                off.checked_add(bytes.len())
+                    .is_some_and(|end| end <= self.len),
+                "VmmBuf::write_at: {} bytes at {off} overrun the {}-byte buffer",
+                bytes.len(),
+                self.len
+            );
+            // SAFETY: `[off, off + len)` lies inside the mapping (checked above), and `bytes` is a
+            // host slice, which cannot overlap device-local memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.host_mut().add(off), bytes.len())
+            };
+            Ok(())
         }
 
         /// Host-writable pointer — the caller fills in place (`pread`/memcpy, or an
@@ -500,7 +524,14 @@ mod tier {
         /// or a fill from a background HIP thread, must re-verify or insert an
         /// explicit fence.
         pub fn ptr_mut(&mut self) -> *mut u8 {
-            self.m.ptr.cast::<u8>()
+            self.ptr().cast_mut()
+        }
+
+        /// The DEVICE base, for a launch argument built under `&self`. Filling goes through
+        /// [`VmmBuf::host_mut`] or [`VmmBuf::write_at`] and their ordering rules; this is the one
+        /// read of the mapping's base, so [`VmmBuf::ptr_mut`] and `host_mut` are calls to it.
+        pub fn ptr(&self) -> *const u8 {
+            self.m.ptr.cast::<u8>().cast_const()
         }
 
         /// The HOST base. Under HIP unified addressing it is the SAME NUMBER as
@@ -636,7 +667,7 @@ mod tier_tests {
 
     #[test]
     fn vmmbuf_allocates_distinct_device_bases() {
-        // `ptr_mut` on both backends (HIP has no `ptr`), hence the `mut` bindings — the
+        // `ptr_mut`, not `ptr`, hence the `mut` bindings — the
         // mutability is about what the kernels do to these bytes, not the CPU.
         let mut a = VmmBuf::new(4096).expect("alloc a");
         let mut b = VmmBuf::new(4096).expect("alloc b");

@@ -31,9 +31,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use rivoli_artifact::census::inkling::Census;
 use rivoli_artifact::format::{
-    Dtype, ExpertFile, ExpertHeader, FormatMeta, LAYER_WINDOW, LayerDims, LayerInputs, LayerShape,
-    MXFP8_MAGIC, Mxfp8Layer, SafeWriter, Safetensors, TensorData, f4_source, finish_artifact,
-    mxfp8_source, write_expert_layer,
+    Dtype, ExpertFile, ExpertHeader, LAYER_WINDOW, LayerDims, LayerInputs, LayerShape, MXFP8_MAGIC,
+    Mxfp8Layer, SafeWriter, Safetensors, TensorData, finish_artifact, write_expert_layer,
 };
 use rivoli_artifact::inkling_config::{Inkling2LoopConfig, InklingTextConfig};
 use rivoli_artifact::inkling_convert::{
@@ -42,7 +41,7 @@ use rivoli_artifact::inkling_convert::{
 };
 use rivoli_artifact::inkling_dequant::{Mxfp8, Nvfp4, merge_message_queries};
 use rivoli_artifact::quant::{
-    ExpertBlocks, FP8_BLOCK, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups,
+    ExpertBlocks, FP8_BLOCK, NVFP4_TENSORS, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups,
     mxfp8_slot_offsets, quantize_mxfp8_row, read_f32,
 };
 use std::collections::HashSet;
@@ -57,6 +56,15 @@ mod f4;
 // the NVFP4 branch), split out for the 800-line soft cap.
 #[path = "convert_inkling/f4_pass.rs"]
 mod f4_pass;
+
+// `--nvfp4`'s expert pass: the vendor's NVFP4 bytes verbatim, plus the tail layers' container.
+#[path = "convert_inkling/nvfp4_pass.rs"]
+mod nvfp4_pass;
+
+// `manifest.json`'s assembly, split out for the 800-line soft cap when `--nvfp4` added its blocks.
+#[path = "convert_inkling/manifest.rs"]
+mod manifest;
+use manifest::{Layers, build_manifest};
 
 /// The single text shard. `mtp.safetensors` is NEVER named here — it is a separate file the text
 /// converter does not open. `open_file` (not `open_dir`) so the directory's `mtp.safetensors` is
@@ -98,6 +106,17 @@ struct Args {
     #[arg(long)]
     f4: bool,
 
+    /// Emit Mini's NVFP4 layers VERBATIM as `L{ll}.nvfp4` (the vendor's codes, e4m3 scales per
+    /// 16 and amax/denominator, w13 rows de-interleaved, nothing decoded) and its MXFP8 layers as
+    /// `--nvfp4-tail` says. Exclusive with `--mxfp8` and `--f4`.
+    #[arg(long)]
+    nvfp4: bool,
+
+    /// Under `--nvfp4`, the container for the layers the vendor ships at MXFP8: `mxfp8` repacks
+    /// them bit-exactly (verified), `f4` quantizes them to MXFP4 (fewer bytes, one lossy step).
+    #[arg(long, value_enum, default_value = "mxfp8", requires = "nvfp4")]
+    nvfp4_tail: nvfp4_pass::Tail,
+
     /// Quantize the five large dense attention projections per layer (q/k/v/attn-gate/o) to
     /// block-scaled FP8-E4M3 at `FP8_BLOCK` in `resident.safetensors`, with the matching
     /// `weight_scale_inv` grids. Absent, the trunk stays bf16.
@@ -112,6 +131,8 @@ struct Mode {
     mxfp8: bool,
     f4: bool,
     fp8: bool,
+    /// `--nvfp4`'s tail container, `None` without `--nvfp4`.
+    nvfp4: Option<nvfp4_pass::Tail>,
 }
 
 /// One expert projection: the source suffix, the target suffix, and whether `w13`'s gate/up rows
@@ -538,18 +559,6 @@ struct Nvfp4Layer<'a> {
     inter: usize,
 }
 
-/// The eight tensors one NVFP4 layer spends, in the order its projections consume them.
-const NVFP4_TENSORS: [&str; 8] = [
-    "w13_weight",
-    "w13_weight_scale",
-    "w13_weight_amax",
-    "w13_weight_outer_scale_denominator",
-    "w2_weight",
-    "w2_weight_scale",
-    "w2_weight_amax",
-    "w2_weight_outer_scale_denominator",
-];
-
 impl<'a> Nvfp4Layer<'a> {
     /// Read and check both projections of one layer.
     ///
@@ -631,59 +640,18 @@ fn put_mxfp8_row(slot: &mut [u8], at: (usize, usize), row: &[f32]) -> Result<()>
     )
 }
 
-/// `manifest.json` = the source config VERBATIM (wrapper and all) + the `format` section +
-/// `inkling_source` provenance, plus exactly one `<fmt>_source` block when the experts are
-/// streamed (the loader's sole source for which layers exist).
-///
-/// **The two source blocks are exclusive and that is load-bearing**: the loader sniffs
-/// `mxfp8_source` before it sniffs anything else, so an artifact carrying both would commit to
-/// `.mxfp8` layer files an `--f4` run never wrote.
-///
-/// `fp8_block` in `format` is inert (Glimmer's precedent); `--fp8`'s presence is recorded in
-/// `inkling_source.dense`, which nothing reads — it is there for a human six months later.
-fn build_manifest(src_dir: &str, mode: Mode, n_layers: usize) -> Result<serde_json::Value> {
-    let mut manifest = FormatMeta::manifest_from_config(src_dir, FP8_BLOCK)?;
-    let experts = match (mode.f4, mode.mxfp8) {
-        (true, _) => "f4-streamed",
-        (false, true) => "mxfp8-streamed",
-        (false, false) => "dequantized-to-bf16",
-    };
-    manifest["inkling_source"] = serde_json::json!({
-        "tool": "convert_inkling",
-        "src": src_dir,
-        "member": "inkling2_loop",
-        "experts": experts,
-    });
-    if mode.fp8 {
-        manifest["inkling_source"]["dense"] = serde_json::json!("fp8-block128");
-    }
-    if mode.mxfp8 {
-        manifest["mxfp8_source"] = mxfp8_source("convert_inkling", src_dir, 0..n_layers);
-        // The shared producer's chain names ONE source encoding; Mini is mixed (0..20 NVFP4
-        // re-quantized, 20..24 repacked), so the truthful string is stamped here.
-        manifest["mxfp8_source"]["chain"] = serde_json::json!("nvfp4+fp8 -> fp8 (quantize/repack)");
-    }
-    if mode.f4 {
-        manifest["f4_source"] = f4_source("convert_inkling", src_dir, 0..n_layers);
-        // Same mixed-source argument as the `.mxfp8` chain above: `f4_source`'s literal says
-        // `fp4->fp4 (repack)`, which is true of V4 and K3 and false of this checkpoint.
-        manifest["f4_source"]["chain"] = serde_json::json!("nvfp4+fp8 -> fp4 (quantize)");
-    }
-    Ok(manifest)
-}
-
 fn main() -> Result<()> {
     let a = Args::parse();
     ensure!(
-        !(a.mxfp8 && a.f4),
-        "--mxfp8 and --f4 both claim the routed experts, and they are two different containers: \
-         the artifact would hold one set of layer files and a manifest promising the other. Pick \
-         one."
+        [a.mxfp8, a.f4, a.nvfp4].iter().filter(|b| **b).count() <= 1,
+        "--mxfp8, --f4 and --nvfp4 each claim the routed experts in a different container: the \
+         artifact would hold one set of layer files and a manifest promising another. Pick one."
     );
     let mode = Mode {
         mxfp8: a.mxfp8,
         f4: a.f4,
         fp8: a.fp8,
+        nvfp4: a.nvfp4.then_some(a.nvfp4_tail),
     };
     let dirs = preflight(rivoli_artifact::format::ArtifactDirs {
         src: &a.src_dir,
@@ -701,20 +669,30 @@ fn main() -> Result<()> {
         (mode, sum.text_tensors),
     )?;
     copy_tiktoken(dirs)?;
+    let all = 0..cfg.text.num_hidden_layers;
+    let split = match mode.nvfp4 {
+        Some(tail) => Some(
+            nvfp4_pass::Pass {
+                src: &src,
+                t: &cfg.text,
+                out_dir: &a.out_dir,
+                tail,
+            }
+            .split()?,
+        ),
+        None => None,
+    };
     finish_artifact(
         "convert_inkling",
         dirs,
-        &build_manifest(&a.src_dir, mode, cfg.text.num_hidden_layers)?,
+        &build_manifest(&a.src_dir, mode, Layers { all, split })?,
         INKLING_AUX,
     )?;
-    let label = match (mode.f4, mode.mxfp8) {
-        (true, _) => "f4",
-        (false, true) => "mxfp8-streamed",
-        (false, false) => "bf16",
-    };
     eprintln!(
-        "convert_inkling: done — {} → {} ({n} TEXT tensors, experts {label})",
-        a.src_dir, a.out_dir
+        "convert_inkling: done — {} → {} ({n} TEXT tensors, experts {})",
+        a.src_dir,
+        a.out_dir,
+        mode.label()
     );
     Ok(())
 }
@@ -747,10 +725,17 @@ fn run_convert(
         w: SafeWriter::new(),
         fp8_block: mode.fp8.then_some(FP8_BLOCK),
     };
-    match (mode.f4, mode.mxfp8) {
-        (true, _) => f4_pass::Pass { src, t, out_dir }.layers(&mut consumed)?,
-        (false, true) => Mxfp8Layers { src, t, out_dir }.layers(&mut consumed)?,
-        (false, false) => conv.experts(&mut consumed)?,
+    match (mode.nvfp4, mode.f4, mode.mxfp8) {
+        (Some(tail), _, _) => nvfp4_pass::Pass {
+            src,
+            t,
+            out_dir,
+            tail,
+        }
+        .layers(&mut consumed)?,
+        (None, true, _) => f4_pass::Pass { src, t, out_dir }.layers(&mut consumed)?,
+        (None, false, true) => Mxfp8Layers { src, t, out_dir }.layers(&mut consumed)?,
+        (None, false, false) => conv.experts(&mut consumed)?,
     }
     conv.queries(&mut consumed)?;
     conv.unembed(&mut consumed)?;

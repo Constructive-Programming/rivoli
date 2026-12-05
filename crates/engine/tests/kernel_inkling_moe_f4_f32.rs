@@ -16,7 +16,7 @@ use common::{DeviceBuf, assert_rel, moe::desc_buf};
 use k3::{Lcg, back, dev, f32b, ok, zeros};
 use rivoli_artifact::quant::{F4_LUT, e8m0};
 use rivoli_backend::hip::{ExpertDescF4, launch_moe_expert_range_f4_situ_f32};
-use rivoli_oracles::inkling::softcap_swiglu;
+use rivoli_oracles::inkling::{fixed44, softcap_swiglu};
 
 const FIXED_SCALE: f32 = 1.0 / (1u64 << 44) as f32;
 const BETAS: (f32, f32) = (4.0, 25.0);
@@ -59,11 +59,6 @@ fn dot_f4_row(m: &F4Mat, row: usize, x: &[f32]) -> f32 {
     sum as f32
 }
 
-fn fixed44_f32(v: f32) -> i64 {
-    const CAP: f32 = (1u64 << 14) as f32;
-    (f64::from(v.clamp(-CAP, CAP)) * ((1u64 << 44) as f64)).round() as i64
-}
-
 fn host_f4_f32(case: &F4Case) -> Vec<f32> {
     let mut acc = vec![0i64; case.hidden];
     for ([gate, up, down], &w) in case.experts.iter().zip(&case.weights) {
@@ -79,7 +74,7 @@ fn host_f4_f32(case: &F4Case) -> Vec<f32> {
             .collect();
         for (o, slot) in acc.iter_mut().enumerate() {
             let dv = dot_f4_row(down, o, &mid);
-            *slot = slot.wrapping_add(fixed44_f32(dv * w));
+            *slot = slot.wrapping_add(fixed44(f64::from(dv * w)));
         }
     }
     acc.into_iter().map(|v| v as f32 * FIXED_SCALE).collect()

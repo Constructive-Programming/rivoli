@@ -27,7 +27,7 @@
 
 use core::intrinsics::fmuladd;
 
-use super::formats::e2m1f;
+use super::formats::{e2m1f, e4m3_byte};
 use super::reduce::{WAVE, wave_sum};
 use super::rowview::{F32x4, RowsView, aligned_base, for_strided, quad};
 
@@ -49,11 +49,19 @@ pub struct I4;
 /// OCP MX fp4 (quant.rs `F4_GROUP`, v4oracle's e2m1/e8m0): the NON-uniform e2m1 codebook,
 /// one e8m0 power-of-two scale per 32 columns.
 pub struct F4;
+/// NVFP4 (Inkling 2 Mini's vendor encoding, `inkling_dequant::Nvfp4`): the same e2m1 codebook and
+/// low-nibble-first order as [`F4`], one **e4m3** scale per **16** columns. A third instantiation
+/// of the same loop, so `F4`'s monomorphised code is untouched by it; the per-expert factor is
+/// the caller's (`moe_mxfp8.rs`), applied to the dot.
+pub struct Nv4;
 
 pub const I4_GROUP_SHIFT: u32 = 7;
 pub const I4_GROUP: usize = 1 << I4_GROUP_SHIFT;
 pub const F4_GROUP_SHIFT: u32 = 5;
 pub const F4_GROUP: usize = 1 << F4_GROUP_SHIFT;
+/// 16 columns a scale: still a multiple of the dword pass's 8, so a lane's dword never straddles
+/// two scales — the `GROUP_SHIFT >= 3` the trait requires.
+pub const NV4_GROUP_SHIFT: u32 = 4;
 
 impl NibFormat for I4 {
     type Scale = f32;
@@ -74,6 +82,26 @@ impl NibFormat for F4 {
     }
     fn scale(raw: u8) -> f32 {
         e8m0f(raw)
+    }
+}
+
+impl NibFormat for Nv4 {
+    type Scale = u8;
+    const GROUP_SHIFT: u32 = NV4_GROUP_SHIFT;
+    fn decode(p: u32) -> f32 {
+        e2m1f(p)
+    }
+    /// The block scale is an e4m3 VALUE (`0x38` is 1.0), not an exponent: reading it as `F4`'s
+    /// e8m0 is the defect N0's matrix plants, wrong on every non-zero code.
+    ///
+    /// **Decoded branch-free** by the shared [`e4m3_byte`]: exact for every finite code, NaN
+    /// codes read as ±480 (the converter refuses them, `quant::nvfp4::check_e4m3_scales`; Mini
+    /// ships 0 of either NaN or subnormal codes in 1,274,019,840 scale bytes). MEASURED, window 15
+    /// (`docs/investigations/inkling-nvfp4.md`): the `e4m3f` it replaced cost the down kernel 27
+    /// VGPRs (128 → 101) and the range's median launch 279.8 → 202.9 µs (f4 in the same build:
+    /// 198.9), with the suite's max errors identical to four digits.
+    fn scale(raw: u8) -> f32 {
+        e4m3_byte(u32::from(raw))
     }
 }
 
