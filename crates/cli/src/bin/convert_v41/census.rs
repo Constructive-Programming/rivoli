@@ -464,11 +464,19 @@ fn indexer_producer_into(
 }
 
 fn expected_names(resident: &[ResidentTensor], engram_small: bool) -> BTreeSet<String> {
-    resident
+    let mut names = BTreeSet::new();
+    for t in resident
         .iter()
         .filter(|t| is_engram_name(&t.name) == engram_small)
-        .map(|t| t.name.clone())
-        .collect()
+    {
+        if matches!(t.emit, Emit::Fp8E8m0) {
+            names.insert(format!("{}.weight", t.name));
+            names.insert(format!("{}.scale", t.name));
+        } else {
+            names.insert(t.name.clone());
+        }
+    }
+    names
 }
 
 fn confront_family(what: &str, seen: &BTreeSet<String>, want: &BTreeSet<String>) -> Result<()> {
@@ -532,7 +540,7 @@ fn confront_totals(obs: &Observed) -> Result<()> {
 }
 
 fn confront_layers(obs: &Observed, cfg: &V41TextConfig) -> Result<()> {
-    let want = cfg.n_routed_experts * V4_PROJ.len();
+    let want = cfg.n_routed_experts * V4_PROJ.len() * 2;
     for (layer, &got) in obs.routed_per_layer.iter().enumerate() {
         ensure!(
             got == want,

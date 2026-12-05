@@ -18,8 +18,7 @@ use crate::prelude::dot_vq::{VQ_DIM, VQ_GROUP, VQ_INDEX_BITS, VQ_K, VqRow, dot_v
 use crate::prelude::formats::bf16f;
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, sync_threads, wave_sum};
 use crate::prelude::rowview::{F32x4, LaneSpan, RowsView, U32x4, blk_shift, for_strided, quad};
-use core::intrinsics::unchecked_div;
-use rivoli_abi::geom::{FP8_LUT_ENTRIES, GEMV_BLOCK, splitk_rows_per_block};
+use rivoli_abi::geom::{FP8_LUT_ENTRIES, GEMV_BLOCK, fp8_tiles, splitk_rows_per_block};
 use rivoli_abi::kernarg::{Gemv, GemvFp8, Scaled, Vq, VqEncode};
 
 /// The C's `int` extent as the `size_t` it widened to (sign-extending; every launcher refuses
@@ -62,11 +61,12 @@ unsafe fn wave_per_row<W, const R: usize>(a: &Gemv<W>, dot: impl FnOnce(usize, u
 #[inline(always)]
 unsafe fn fp8_row(a: &GemvFp8, o: usize, lut: *const f32) -> Fp8Row {
     let g = &a.gemv;
-    // SAFETY: `block > 0` — the launcher refuses `block <= 0` (1001).
-    let sc_cols = unchecked_div(g.i_dim + a.block - 1, a.block);
+    // SAFETY: `block > 0` — the launcher refuses `block <= 0` (1001). The grid is
+    // `geom::fp8_tiles`, the same spelling the other fp8 kernels and the block-32 gate read.
+    let sc_cols = fp8_tiles(g.i_dim as u32, a.block as u32) as usize;
     Fp8Row {
         w: g.w.packed.add(o * ext(g.i_dim)),
-        scale: g.w.scale.add((o >> blk_shift(a.block)) * ext(sc_cols)),
+        scale: g.w.scale.add((o >> blk_shift(a.block)) * sc_cols),
         lut,
         i_dim: ext(g.i_dim),
         block: a.block,

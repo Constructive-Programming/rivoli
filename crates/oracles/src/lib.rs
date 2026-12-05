@@ -7,6 +7,7 @@
 //! on a decode path. Host-only and featureless.
 
 pub mod dflash;
+pub mod engram;
 pub mod golden;
 pub mod inkling;
 pub mod torchdraw;
