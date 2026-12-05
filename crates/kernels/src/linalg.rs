@@ -12,14 +12,14 @@
 //! is its own instantiation exactly as each C template instance was.
 
 use crate::gpu::{bid, elementwise, fma, for_i32, fp8_lut, tid};
-use crate::prelude::dot_fp8::{Fp8Row, dot_fp8_wave_r, fp8_dot_strided_r};
+use crate::prelude::dot_fp8::{Fp8Row, dot_fp8_wave_r, fp8_dot_strided_rows};
 use crate::prelude::dot_nib::{I4_GROUP, I4Row, NibRow, dot_nib_wave_r};
 use crate::prelude::dot_vq::{VQ_DIM, VQ_GROUP, VQ_INDEX_BITS, VQ_K, VqRow, dot_vq_wave_r};
 use crate::prelude::formats::bf16f;
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, sync_threads, wave_sum};
 use crate::prelude::rowview::{F32x4, LaneSpan, RowsView, U32x4, blk_shift, for_strided, quad};
 use core::intrinsics::unchecked_div;
-use rivoli_abi::geom::{FP8_LUT_ENTRIES, GEMV_BLOCK};
+use rivoli_abi::geom::{FP8_LUT_ENTRIES, GEMV_BLOCK, splitk_rows_per_block};
 use rivoli_abi::kernarg::{Gemv, GemvFp8, Scaled, Vq, VqEncode};
 
 /// The C's `int` extent as the `size_t` it widened to (sign-extending; every launcher refuses
@@ -123,14 +123,20 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_r8(a: GemvFp8) {
     gemv_fp8_rows::<8>(a);
 }
 
-/// `gemv_fp8_splitk_impl<R>`: one row per block, every thread striding it, the waves'
-/// partials folded in LDS by one thread per token row in fixed ascending order.
+/// `gemv_fp8_splitk_impl<R, O>`: `O` output rows per block, every thread striding all of them
+/// through one read of `x`, the waves' partials folded in LDS by one thread per (output row,
+/// token row) in fixed ascending order.
+///
+/// `O = 1` is the C's kernel. `O > 1` folds `O` weight rows into the same activation loads
+/// (`fp8_dot_strided_rows` carries the ratio argument and the measurement); each row's fold
+/// order is unchanged, so every row is bit-identical to the `O = 1` kernel.
 #[inline(always)]
-unsafe fn gemv_fp8_splitk_rows<const R: usize>(a: GemvFp8) {
+unsafe fn gemv_fp8_splitk_rows<const R: usize, const O: usize>(a: GemvFp8) {
     let lut = fp8_lut();
     let part = lut.add(FP8_LUT_ENTRIES as usize);
-    let (o, g) = (bid() as usize, &a.gemv);
-    if o >= ext(g.o_dim) {
+    let (o0, g) = (bid() as usize * O, &a.gemv);
+    let o_dim = ext(g.o_dim);
+    if o0 >= o_dim {
         return;
     }
     let t = tid() as usize;
@@ -138,17 +144,39 @@ unsafe fn gemv_fp8_splitk_rows<const R: usize>(a: GemvFp8) {
         start: t,
         stride: GEMV_BLOCK as usize,
     };
-    let acc = fp8_dot_strided_r::<R, 1>(x_rows(g), fp8_row(&a, o, lut), span);
-    // Each wave's partial for each row → its lane 0 → `part[r][wave]`.
-    let sums = acc.map(wave_sum);
-    if t & (WAVE - 1) == 0 {
-        for (r, s) in sums.into_iter().enumerate() {
-            *part.add(r * ROWS_PER_BLOCK + t / WAVE) = s;
+    // A block past `o_dim - O` runs all `O` dots anyway (the kernel is one instantiation) but
+    // folds only the live rows: the out-of-range ones repeat the last live row's pointers and
+    // their partials are never read.
+    let last = o_dim - o0 - 1;
+    let rows = core::array::from_fn(|k| fp8_row(&a, o0 + k.min(last), lut));
+    let acc = fp8_dot_strided_rows::<R, O, 1>(x_rows(g), &rows, span);
+    // Each wave's partial for each (row, token row) → its lane 0 → `part[row][r][wave]`.
+    let sums = acc.map(|row| row.map(wave_sum));
+    write_wave_partials(part, t, sums);
+    sync_threads();
+    if t < R * O {
+        let (k, r) = (t / R, t % R);
+        if o0 + k < o_dim {
+            *g.y.add(r * o_dim + o0 + k) = fold_partials(part.add(t * ROWS_PER_BLOCK));
         }
     }
-    sync_threads();
-    if t < R {
-        *g.y.add(t * ext(g.o_dim) + o) = fold_partials(part.add(t * ROWS_PER_BLOCK));
+}
+
+/// Lane 0 of every wave publishes its `(row, token row)` partials to LDS.
+#[inline(always)]
+unsafe fn write_wave_partials<const R: usize, const O: usize>(
+    part: *mut f32,
+    t: usize,
+    sums: [[f32; R]; O],
+) {
+    if t & (WAVE - 1) != 0 {
+        return;
+    }
+    let wave = t / WAVE;
+    for (k, s) in sums.into_iter().enumerate() {
+        for (r, v) in s.into_iter().enumerate() {
+            *part.add((k * R + r) * ROWS_PER_BLOCK + wave) = v;
+        }
     }
 }
 
@@ -163,14 +191,19 @@ unsafe fn fold_partials(part: *const f32) -> f32 {
     s
 }
 
+/// Output rows one `_r8` split-K block folds. The verify width is the route that re-reads `x`
+/// often enough for the refill traffic to bind (`fp8_dot_strided_rows`'s note), and `O`
+/// multiplies the accumulator count by `R`, so the narrower widths keep the C's `O = 1`.
+const SPLITK_R8_ROWS: usize = splitk_rows_per_block(8) as usize;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<1>(a);
+    gemv_fp8_splitk_rows::<1, 1>(a);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r2(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<2>(a);
+    gemv_fp8_splitk_rows::<2, 1>(a);
 }
 
 /// Split-K at four token rows: one block per output row, every thread striding it, one folded
@@ -178,15 +211,17 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r2(a: GemvFp8) {
 /// to it — the property Glimmer's verify pass needs to reproduce single-token decode exactly.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r4(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<4>(a);
+    gemv_fp8_splitk_rows::<4, 1>(a);
 }
 
-/// Split-K at eight token rows: one block per output row, one folded partial per row, the fold
-/// order `gemv_fp8_splitk`'s per row — so each row is bit-identical to it. The LDS carve is
-/// `gemv_fp8_splitk_lds_bytes(8)` (2 KB of a 64 KB budget), which the launcher sizes.
+/// Split-K at eight token rows: [`SPLITK_R8_ROWS`] output rows per block folded through ONE
+/// read of the activations, one folded partial per (output row, token row), the fold order
+/// `gemv_fp8_splitk`'s per row — so each row is bit-identical to it. The LDS carve is
+/// `gemv_fp8_splitk_lds_bytes(8)` (2 KB of a 64 KB budget: the LUT plus `4·8·8` partials),
+/// which the launcher sizes and whose block count divides by the same `O`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r8(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<8>(a);
+    gemv_fp8_splitk_rows::<8, SPLITK_R8_ROWS>(a);
 }
 
 /// `dot_vq_wave` is `dot_vq_wave_r<1>` (the C passed stride 0; at R = 1 no stride is read).
