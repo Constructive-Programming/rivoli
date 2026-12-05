@@ -36,6 +36,19 @@ pub enum Arch {
     GlmMoeDsa,
     /// DeepSeek-V4-Flash-0731: shared-K=V MQA, sliding window + per-layer KV compression.
     DeepseekV4,
+    /// DeepSeek-V4.1-Flash-1017: a NEW architecture, not a V4-0731 revision. Shared-K=V
+    /// MQA whose compressed KV and index keys come from 4 and 8 source layers, 384 routed
+    /// FP4 experts top-6, two streamed Engram n-gram tables, and — unlike V4 — no
+    /// `tid2eid` hash-routed layers. Recognised at the ROOT spelling only
+    /// (`DeepseekV41ForCausalLM` / `deepseek_v41`); the nested `deepseek_v41_text` and
+    /// `deepseek_v41_vision` are refused so a trimmed sub-config cannot choose a decode
+    /// path, the shape [`Arch::Inkling2`] and Qwen already establish.
+    ///
+    /// **No engine arm yet, and the legality row is deliberately V4's.** The table answers
+    /// every flag the way V4's row does — the attention, router and quantization are V4's
+    /// shapes with new constants — while `main` bails at the door with
+    /// [`V41_ARM_NOT_BUILT`]. The port plan is `docs/investigations/v41-port.md`.
+    V41,
     /// Kimi-K3: 69 KDA (linear-attention) layers interleaved with 24 gated MLA layers, and
     /// routed experts that run in a 3584-wide LATENT rather than at `hidden_size` 7168.
     KimiK3,
@@ -67,7 +80,7 @@ pub enum Arch {
 /// How many architectures [`Arch::ALL`] must carry. Hand-written on purpose: it is what
 /// turns "someone added a variant and forgot the list" from a silent hole into a length
 /// mismatch on `ALL`'s array type. See [`Arch::ordinal`].
-const ARCH_COUNT: usize = 7;
+const ARCH_COUNT: usize = 8;
 
 impl Arch {
     /// Every architecture, exactly once — the legality product test's first axis.
@@ -79,6 +92,7 @@ impl Arch {
         Arch::QwenFlashNext,
         Arch::Inkling2Loop,
         Arch::Inkling2,
+        Arch::V41,
     ];
 
     /// Dense index, written out arm by arm rather than as `self as usize`, because the
@@ -100,6 +114,7 @@ impl Arch {
             Arch::QwenFlashNext => 4,
             Arch::Inkling2Loop => 5,
             Arch::Inkling2 => 6,
+            Arch::V41 => 7,
         }
     }
 
@@ -120,6 +135,10 @@ impl Arch {
             // parses it back and no gate asks for injectivity — so two variants may share it;
             // `summary()` is what tells the members apart in a log line (2026-11-23).
             Arch::Inkling2Loop | Arch::Inkling2 => "inkling",
+            // Its own kebab name rather than `deepseek-v4`: the two checkpoints do NOT share
+            // a config schema ([32,32] blocks, Engram, layered KV sources), so a refusal that
+            // sent a V4.1 user to V4's docs would name the wrong schema.
+            Arch::V41 => "deepseek-v41",
         }
     }
 
@@ -139,6 +158,10 @@ impl Arch {
             }
             Arch::Inkling2 => {
                 "48 layers, block-residual queries, sconv + sinks, MoE 384 top-8, MXFP8 experts"
+            }
+            Arch::V41 => {
+                "40 layers, shared-K=V MQA with 4/8 KV-index producers, 384 FP4 experts top-6, \
+                 two Engram n-gram tables"
             }
         }
     }
@@ -445,6 +468,15 @@ const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this architecture 
      fixtures. There is no draft head loaded either, but the kernels are what would have to \
      arrive first";
 
+/// The V4.1 door's wording, shared by `main`'s dispatch and the CLI's two prompt-framing
+/// matches so the three cannot drift. **It is not a legality cell**: V4.1's row is V4's, so
+/// a bare `--bench` invocation is accepted by the table and this is the first refusal the
+/// user meets. The engine arm is the whole deferral — the config type, Engram tables and
+/// architecture identity all exist (`crates/artifact/src/v41_config.rs`,
+/// `crates/artifact/src/engram.rs`); the port plan is `docs/investigations/v41-port.md`.
+pub const V41_ARM_NOT_BUILT: &str = "DeepSeek-V4.1 engine arm not yet wired — the artifact is recognised and its config \
+     schema exists, but no kernel, converter or decode loop targets it yet";
+
 /// **Pub, and the exception is argued rather than convenient**: most wording here is consumed
 /// only by [`decide`], so publishing it would invent API nobody imports. This one has three
 /// consumers OUTSIDE the table — `main`'s dispatch bail, `bench::frame_prompt` and `serve`'s two
@@ -559,7 +591,12 @@ pub fn decide(arch: Arch, flag: Flag) -> Outcome {
     match arch {
         Arch::GlmMoeDsa => glm(flag),
         Arch::MuseGlimmer => muse_glimmer(flag),
-        Arch::DeepseekV4 => deepseek_v4(flag),
+        // V4.1 shares V4's row on purpose: every flag answered here is an architectural
+        // question (expert format, attention selection, budget, KV ceiling, trace) whose
+        // answer the new checkpoint does not change — it changes constants, not the shape.
+        // The engine arm's absence is `main`'s bail, not a cell, because a `Refuse` on
+        // `--mode` would kill `rivoli DIR --bench N` before the deferral could say why.
+        Arch::DeepseekV4 | Arch::V41 => deepseek_v4(flag),
         Arch::KimiK3 => kimi_k3(flag),
         Arch::QwenFlashNext => qwen_flash_next(flag),
         Arch::Inkling2Loop => inkling2_loop(flag),

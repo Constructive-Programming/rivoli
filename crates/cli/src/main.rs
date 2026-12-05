@@ -29,7 +29,9 @@ use rivoli_artifact::{
     v4_config::V4Config,
 };
 use rivoli_core::cache::TwoQSplit;
-use rivoli_core::legality::{Arch, Flag, Mode, Outcome, QWEN_ARM_NOT_BUILT, decide};
+use rivoli_core::legality::{
+    Arch, Flag, Mode, Outcome, QWEN_ARM_NOT_BUILT, V41_ARM_NOT_BUILT, decide,
+};
 use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 
 // Private to the binary rather than `pub` in `lib.rs`: these have exactly one consumer,
@@ -182,6 +184,11 @@ fn main() -> Result<()> {
         // refuses `--mode` and `--attn`, which every invocation asks for — and the ARMS test
         // below ties those two halves together. S6 replaces this arm with a real one.
         Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        // The eighth architecture, and a DIFFERENT armless shape from Qwen's: V4.1's legality
+        // row is V4's, so `check_legality` accepts a bare invocation and THIS bail is
+        // reachable — which is why it quotes its own const rather than borrowing Qwen's. The
+        // config schema and Engram tables exist; the engine arm is the whole deferral.
+        Arch::V41 => bail!("{V41_ARM_NOT_BUILT}"),
         // **The Mini arm (S5, 2026-11-24), now carrying `PoolKnobs` (2026-11-25)** — the
         // container is the ARTIFACT's fact: its converted bf16 artifact partitions the experts
         // by a fixed layer prefix and has no pool, its native `.mxfp8` artifact streams them
@@ -601,14 +608,27 @@ mod tests {
             2,
             "a no-flag run asks for --mode and --attn and nothing else; got {defaults:?}"
         );
+        // Architectures whose table row is LIVE but whose engine arm is deferred behind a
+        // named bail. V4.1 is the first: it shares V4's row (so a bare invocation is
+        // accepted) while `main` refuses at the door — the biconditional below would call
+        // that a bug, and the whole point of the state is that it is reachable and worded.
+        // A row here without an arm in `main` leaves the deferral unasserted; an arm in
+        // `main` without a row here is caught by the disjointness check.
+        const DEFERRED: [Arch; 1] = [Arch::V41];
         for arch in Arch::ALL {
             let refused = defaults
                 .iter()
                 .any(|&f| matches!(decide(arch, f), Outcome::Refuse(_)));
             let has_arm = ARMS.contains(&arch);
+            let deferred = DEFERRED.contains(&arch);
+            assert!(
+                !(has_arm && deferred),
+                "{}: an architecture cannot both decode and be deferred",
+                arch.name()
+            );
             assert_eq!(
                 !refused,
-                has_arm,
+                has_arm || deferred,
                 "{}: main {} decode arm, but the table {} the flags a bare invocation \
                  asks for — one of the two is wrong, and the visible symptom is either a \
                  model that cannot be started or `main`'s \"should have refused at the \

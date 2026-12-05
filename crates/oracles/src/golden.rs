@@ -59,6 +59,13 @@ const MAGIC_QWEN: &[u8; 8] = b"RIVQWGLD";
 const MAGIC_INKLING_LOOP: &[u8; 8] = b"RIVILGLD";
 const MAGIC_INKLING: &[u8; 8] = b"RIVISGLD";
 
+// V4.1's own bytes, distinct from V4's: the two checkpoints do not share a config schema
+// ([32,32] blocks, Engram, layered KV sources), so a gate reading one model's fixture with
+// the other's reader is exactly the mistake this map exists to catch. No driver writes this
+// magic yet — the arm is deferred — but `magic_of` is total so the identity lands with the
+// recogniser rather than in the commit that first emits an anchor.
+const MAGIC_V41: &[u8; 8] = b"RIV4VGLD";
+
 /// The metadata key `v4-oracle emit` records its `--defect` under -- one constant, because
 /// the writer (the bin) and the readers below must agree on the spelling or the check
 /// silently degrades to "every file is legacy".
@@ -120,6 +127,7 @@ impl GoldenSet {
             Arch::QwenFlashNext => MAGIC_QWEN,
             Arch::Inkling2Loop => MAGIC_INKLING_LOOP,
             Arch::Inkling2 => MAGIC_INKLING,
+            Arch::V41 => MAGIC_V41,
         }
     }
 
