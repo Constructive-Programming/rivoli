@@ -39,7 +39,7 @@
 use super::geometry::FP8_BLOCK;
 use crate::device::DeviceTier;
 use crate::resident::{
-    Batch, Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, PinCfg, PoolPlan, dims2, head_spec,
+    Batch, Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, PoolPlan, dims2, head_spec,
     no_bf16_weight, place_bf16, place_f32, place_fp8, safetensors_bytes, split_offload,
     stream_units, tier_after_offload, try_offload_bf16_head,
 };
@@ -54,20 +54,6 @@ use rivoli_artifact::quant::V4_PROJ;
 use rivoli_artifact::quant::f4::f4_expert_stride;
 use rivoli_artifact::v4_config::V4Config;
 use rivoli_core::residency::Unit;
-
-/// One hyper-connection block's three f32 tables: `<base>_base`, `<base>_fn`, `<base>_scale`.
-///
-/// The same triple serves `layers.{l}.hc_attn`, `layers.{l}.hc_ffn` and the model-level
-/// `hc_head`, which is why it is one type and one placer rather than three — and why the
-/// three fields are NAMED: `launch_hc_pre` takes `(scale, base)` and `launch_hc_head_collapse`
-/// takes `(base, scale)`, both `*const f32`, so a swap compiles, runs, and is finite.
-#[derive(Clone, Copy)]
-pub struct HyperConn {
-    pub base: *const f32,
-    /// `_fn` — spelled out because `fn` is a keyword.
-    pub func: *const f32,
-    pub scale: *const f32,
-}
 
 /// One `Compressor`'s four tensors, all f32 in the artifact.
 ///

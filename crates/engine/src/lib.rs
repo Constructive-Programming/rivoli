@@ -63,6 +63,12 @@ pub mod telemetry;
 // tables and row selection are arithmetic over a config that touches no device, and they are
 // the half where a wrong answer is silent. `v4.rs` carries the argument.
 pub mod v4;
+/// DeepSeek-V4.1-Flash-1017's storage half — the resident set with its `.f4` routed pool and
+/// the two row-addressed Engram tables. Gated like `v4`'s device modules, because every item
+/// names a `DeviceTier` or an open side file; the schedule it reads is ungated in
+/// `rivoli_core::v41_schedule`.
+#[cfg(feature = "rocm")]
+pub mod v41;
 
 // The seam's vocabulary, hoisted to the crate root: `rivoli_engine::Engine` is what a
 // consumer programs against, and making it name the module the enum happens to live in is

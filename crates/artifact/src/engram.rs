@@ -49,6 +49,18 @@ pub const COMPRESSED_VOCAB_SIZE: usize = 99_092;
 /// `engram_head_dim`: width of one embedding row (fp8) before the projection.
 pub const HEAD_DIM: usize = 256;
 
+/// e8m0 scales per row: one per [`QUANT_BLOCK`](crate::v41_config::QUANT_BLOCK) values, i.e.
+/// `head_dim / block` — 8 at the
+/// shipped `(256, 32)`. Derived rather than written as `8`, because the row stride below is
+/// the address arithmetic every Engram read is built on and a second, hand-kept copy of the
+/// block size is exactly how a 32-block table gets read as 128.
+pub const SCALE_BYTES: usize = HEAD_DIM / crate::v41_config::QUANT_BLOCK;
+
+/// Bytes one embedding row occupies at its fixed stride: the [`HEAD_DIM`] e4m3 values then
+/// the [`SCALE_BYTES`] e8m0 scales. 264 at the shipped `(256, 32)` — the figure the
+/// converter's row-addressed side file and the engine's `pread` are both built on.
+pub const ROW_BYTES: usize = HEAD_DIM + SCALE_BYTES;
+
 /// `engram_pad_token_id`: the id blocked slots hash as (a DEAD/image span uses `pad`).
 pub const PAD_TOKEN_ID: u32 = 2;
 

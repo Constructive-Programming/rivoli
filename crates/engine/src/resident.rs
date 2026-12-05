@@ -17,8 +17,9 @@
 //! one. What is here is the intersection: "reserve this tensor's bytes in the tier and
 //! resolve the dims off its own shape".
 //!
-//! Not gated on the backend at the module level, because `lib.rs` gates it: every item takes
-//! a [`DeviceTier`], which does not exist without one.
+//! Not gated on the backend at the module level, because `lib.rs` gates it: every placer takes
+//! a [`DeviceTier`] and every type here is one a placer builds, so nothing in this file exists
+//! without one.
 
 use crate::device::DeviceTier;
 use crate::routed::{PoolCfg, pool_budget};
@@ -58,6 +59,21 @@ pub struct Fp8Mlp {
     pub gate: Fp8Weight,
     pub up: Fp8Weight,
     pub down: Fp8Weight,
+}
+
+/// One hyper-connection block's three f32 tables: `<base>_base`, `<base>_fn`, `<base>_scale`.
+///
+/// One type for both routed arms: V4's `layers.{l}.hc_attn`/`hc_ffn` plus its model-level
+/// `hc_head`, and V4.1's per-layer pair (which has no model-level table). The three fields are
+/// NAMED rather than positional because both consumers take `*const f32` pairs in different
+/// orders — `launch_hc_pre` reads `(scale, base)` and the head collapse `(base, scale)` — so a
+/// transposed pair compiles, runs, and is finite.
+#[derive(Clone, Copy)]
+pub struct HyperConn {
+    pub base: *const f32,
+    /// `_fn` — spelled out because `fn` is a keyword.
+    pub func: *const f32,
+    pub scale: *const f32,
 }
 
 /// A bf16 weight matrix resolved to a device address, with the dims the launch site needs.

@@ -160,7 +160,7 @@ fn write_manifest(
         },
         "engram_rows": text.engram_num_embeddings,
         "engram_compressed_vocab_size": text.engram_compressed_vocab_size,
-        "engram_row_bytes": engram::ROW_BYTES,
+        "engram_row_bytes": rivoli_artifact::engram::ROW_BYTES,
     });
     finish_artifact("convert_v41", dirs(src_dir, out_dir), &manifest, &AUX)
 }
