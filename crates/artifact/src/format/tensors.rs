@@ -147,9 +147,26 @@ impl<'a> SafeWriter<'a> {
     /// and it is what `dequant_fp8` and `pin.rs` read. A tensor of a different dtype under
     /// the source's name would be the more confusing of the two.
     pub fn copy_fp8_e8m0(&mut self, src: &'a Safetensors, name: &str) -> Result<()> {
+        self.copy_fp8_e8m0_block(src, name, crate::quant::FP8_BLOCK)
+    }
+
+    /// [`Self::copy_fp8_e8m0`] with the block size stated by the caller.
+    ///
+    /// **The block is a property of the CHECKPOINT, not of this engine.** V4-0731 quantizes
+    /// at `[128, 128]` ([`crate::quant::FP8_BLOCK`]), but DeepSeek-V4.1-Flash declares
+    /// `weight_block_size: [32, 32]` — `wq_a` is `[1280, 5120]` with a `[40, 160]` scale
+    /// grid, which the 128-wide form would read as `[10, 40]` and refuse. Hard-coding one
+    /// block here is exactly the "finite, fluent, wrong" class `v41-port.md` §3.4 names, so
+    /// the size travels with the call; the scale-grid check below is what makes a wrong one
+    /// a refusal instead of a mis-strided decode.
+    pub fn copy_fp8_e8m0_block(
+        &mut self,
+        src: &'a Safetensors,
+        name: &str,
+        block: usize,
+    ) -> Result<()> {
         let (w, shape) = src.typed(&format!("{name}.weight"), Dtype::F8E4M3)?;
         let (sc, ssh) = src.typed(&format!("{name}.scale"), Dtype::F8E8M0)?;
-        let block = crate::quant::FP8_BLOCK;
         ensure!(
             shape.len() == 2,
             "{name}.weight: shape {shape:?} is not 2-D"
@@ -192,10 +209,10 @@ impl<'a> SafeWriter<'a> {
     pub fn add_quantized_fp8(
         &mut self,
         src: &'a Safetensors,
-        name: &str,
+        base: &str,
         block: usize,
     ) -> Result<()> {
-        let wname = format!("{name}.weight");
+        let wname = format!("{base}.weight");
         let (raw, shape) = src.typed(&wname, Dtype::Bf16)?;
         ensure!(shape.len() == 2, "{wname}: shape {shape:?} is not 2-D");
         let w: Vec<f32> = raw
@@ -207,7 +224,7 @@ impl<'a> SafeWriter<'a> {
         let sshape: Vec<usize> = shape.iter().map(|d| d.div_ceil(block)).collect();
         let sbytes: Vec<u8> = scale.iter().flat_map(|s| s.to_le_bytes()).collect();
         self.add_fp8_pair(
-            name,
+            base,
             TensorData::new(shape.to_vec(), packed),
             TensorData::new(sshape, sbytes),
         )
