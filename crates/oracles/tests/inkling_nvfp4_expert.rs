@@ -30,17 +30,16 @@
 
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_artifact::inkling_dequant::{Nvfp4, deinterleave_rows};
-use rivoli_artifact::inkling_draws::{Loaded, load_mini_draws};
+use rivoli_artifact::inkling_draws::{Loaded, SMALL_NVFP4, load_mini_draws, load_small_draws};
 use rivoli_artifact::quant::read_f32;
 use rivoli_core::num::e4m3_to_f32;
 use rivoli_oracles::inkling::{
-    Arith, EXACT, Expert, NVFP4_EXPERT_REL_TOL, expert_range_fixed44, fixed44, softcap_swiglu,
-    unfix44,
+    Arith, EXACT, Expert, NVFP4_EXPERT_REL_TOL, NVFP4_SMALL_EXPERT_REL_TOL, expert_range_fixed44,
+    fixed44, softcap_swiglu, unfix44,
 };
 
-/// Mini's `hidden_size` and `moe_intermediate_size` (`mini/config.json`).
+/// Mini's `hidden_size` (`mini/config.json`); Small's is [`SMALL_NVFP4`]'s.
 const H: usize = 2304;
-const I: usize = 1152;
 /// Mini's `(mlp_gate_softcap, mlp_up_softcap)` (`mini/config.json`).
 const CAPS: (f32, f32) = (4.0, 25.0);
 
@@ -155,7 +154,9 @@ type Plant = fn(&Proj) -> Vec<f32>;
 
 fn planes(raw: &Raw, decode: Plant) -> Planes {
     Planes {
-        gate_up: deinterleave_rows(&decode(&raw.w13), 1, 2 * I, H).unwrap(),
+        // The projection's own shape, never the file's Mini constants: Small's rows and columns
+        // are twice Mini's, so `2 * inter`/`hidden` here would silently transpose the gate/up plane.
+        gate_up: deinterleave_rows(&decode(&raw.w13), 1, raw.w13.rows, raw.w13.cols).unwrap(),
         down: decode(&raw.w2),
         factors: (1.0, 1.0),
     }
@@ -175,6 +176,29 @@ type Draw = Loaded<Raw>;
 
 fn draws() -> Vec<Draw> {
     load_mini_draws(H, Raw::read).unwrap()
+}
+
+fn small_draws() -> Vec<Draw> {
+    load_small_draws(SMALL_NVFP4.hidden, Raw::read).unwrap()
+}
+
+/// One member's real draws and the tolerance measured for that member's shape. Both tests below
+/// iterate this table rather than carrying a second copy of themselves per width — the defect
+/// matrix is the same four plants at either shape, and jscpd's budget is zero.
+struct Family {
+    label: &'static str,
+    tol: f64,
+    draws: Vec<Draw>,
+}
+
+fn families() -> Vec<Family> {
+    [
+        ("Mini", NVFP4_EXPERT_REL_TOL, draws()),
+        ("Small", NVFP4_SMALL_EXPERT_REL_TOL, small_draws()),
+    ]
+    .into_iter()
+    .map(|(label, tol, draws)| Family { label, tol, draws })
+    .collect()
 }
 
 /// The expert range over `pls`, projected out of the fixed point.
@@ -238,28 +262,41 @@ const FP32_ARMS: [(&str, Arith); 3] = [
     ),
 ];
 
-/// The fp32 floor of the expert range on both real draws, every fp32 arm a kernel might take.
+/// The fp32 floor of the expert range on both real draws of each member, every fp32 arm a kernel
+/// might take. Small's cell is the provenance of [`NVFP4_SMALL_EXPERT_REL_TOL`], and the same
+/// assert refuses a constant that is below its floor or more than 1% above it — so the placeholder
+/// cannot survive a green run.
 #[test]
 fn the_fp32_floor_of_a_real_nvfp4_expert_range() {
-    let ds = draws();
-    if ds.is_empty() {
-        return;
+    for f in families() {
+        if f.draws.is_empty() {
+            continue;
+        }
+        let worst = f
+            .draws
+            .iter()
+            .map(|d| draw_floor(d, f.tol))
+            .fold(0f64, f64::max);
+        eprintln!(
+            "{}: worst fp32 floor over both draws: {worst:.6e} (tolerance {:e})",
+            f.label, f.tol
+        );
+        assert!(
+            worst <= f.tol && f.tol <= worst * 1.01,
+            "{}: tolerance {:e} is not the measured floor {worst:e}",
+            f.label,
+            f.tol
+        );
     }
-    let worst = ds.iter().map(draw_floor).fold(0f64, f64::max);
-    eprintln!("worst fp32 floor over both draws: {worst:.6e} (tolerance {NVFP4_EXPERT_REL_TOL:e})");
-    assert!(
-        worst <= NVFP4_EXPERT_REL_TOL && NVFP4_EXPERT_REL_TOL <= worst * 1.01,
-        "NVFP4_EXPERT_REL_TOL {NVFP4_EXPERT_REL_TOL:e} is not the measured floor {worst:e}"
-    );
 }
 
 /// One draw's worst fp32 arm against its f64 reference, with every cell printed.
-fn draw_floor(d: &Draw) -> f64 {
+fn draw_floor(d: &Draw, tol: f64) -> f64 {
     let folded: Vec<Planes> = d.experts.iter().map(|r| planes(r, Proj::decode)).collect();
     let hoist: Vec<Planes> = d.experts.iter().map(hoisted).collect();
     let want = run(d, &folded, EXACT);
     assert!(
-        want.iter().filter(|v| **v != 0.0).count() > H / 2,
+        want.iter().filter(|v| **v != 0.0).count() > d.x.len() / 2,
         "{}: the reference is mostly zero, so any arm would match it",
         d.label
     );
@@ -271,11 +308,7 @@ fn draw_floor(d: &Draw) -> f64 {
     // tells them apart only by f32's rounding of the decoded weight, far inside any fp32 arm.
     let hoist_exact = rel(&want, &run(d, &hoist, EXACT));
     eprintln!("{}: hoisted-vs-folded at f64 {hoist_exact:.3e}", d.label);
-    assert!(
-        hoist_exact < NVFP4_EXPERT_REL_TOL / 10.0,
-        "{}: {hoist_exact:e}",
-        d.label
-    );
+    assert!(hoist_exact < tol / 10.0, "{}: {hoist_exact:e}", d.label);
     let cells = [("folded", &folded), ("hoisted", &hoist)]
         .into_iter()
         .flat_map(|cell| FP32_ARMS.map(|arm| (cell, arm)));
@@ -401,7 +434,7 @@ fn acting(p: &Proj, plant: Plant, acts: Acts, label: &str) -> usize {
 /// non-empty, so the bytes are adversarial for the plant and the plant is not a blanket change.
 #[test]
 fn each_plant_moves_exactly_the_values_its_defect_acts_on() {
-    for d in draws() {
+    for d in families().into_iter().flat_map(|f| f.draws) {
         for (name, plant, acts) in PLANTS {
             let label = format!("{} {name}", d.label);
             let projs = d.experts.iter().flat_map(|r| [&r.w13, &r.w2]);
@@ -429,18 +462,21 @@ fn each_plant_moves_exactly_the_values_its_defect_acts_on() {
 /// **Every plant separates at the expert range's output** by more than [`NVFP4_EXPERT_REL_TOL`].
 #[test]
 fn each_plant_separates_the_expert_range_beyond_the_floor() {
-    for d in draws() {
-        let ship: Vec<Planes> = d.experts.iter().map(|r| planes(r, Proj::decode)).collect();
-        let want = run(&d, &ship, EXACT);
-        for (name, plant, _) in PLANTS {
-            let bad: Vec<Planes> = d.experts.iter().map(|r| planes(r, plant)).collect();
-            let err = rel(&want, &run(&d, &bad, EXACT));
-            eprintln!("{} {name}: output rel err {err:.3e}", d.label);
-            assert!(
-                err > NVFP4_EXPERT_REL_TOL,
-                "{} {name}: {err:e} is inside the tolerance, so a kernel carrying it passes",
-                d.label
-            );
+    for f in families() {
+        for d in &f.draws {
+            let ship: Vec<Planes> = d.experts.iter().map(|r| planes(r, Proj::decode)).collect();
+            let want = run(d, &ship, EXACT);
+            for (name, plant, _) in PLANTS {
+                let bad: Vec<Planes> = d.experts.iter().map(|r| planes(r, plant)).collect();
+                let err = rel(&want, &run(d, &bad, EXACT));
+                eprintln!("{} {name}: output rel err {err:.3e}", d.label);
+                assert!(
+                    err > f.tol,
+                    "{} {name}: {err:e} is inside {:e}, so a kernel carrying it passes",
+                    d.label,
+                    f.tol
+                );
+            }
         }
     }
 }

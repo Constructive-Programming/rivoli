@@ -75,17 +75,19 @@ pub struct InklingLoopConfig {
 }
 
 /// The root `quantization_config`, per member. Mini ships `{quant_method: "modelopt",
-/// quant_algo: "NVFP4"}`; Small ships `{quant_method: "fp8", activation_scheme: "dynamic",
-/// weight_block_size: [1, 32], scale_fmt: "ue8m0", modules_to_not_convert: [...]}`.
+/// quant_algo: "NVFP4"}`; Small ships that same native-NVFP4 header in its MAIN repo and
+/// `{quant_method: "fp8", activation_scheme: "dynamic", weight_block_size: [1, 32],
+/// scale_fmt: "ue8m0", modules_to_not_convert: [...]}` in the secondary `-MXFP8` repo (both
+/// accepted since 2026-12-05, when the native converter reached the main repo).
 ///
 /// The per-LAYER split (Mini layers 0–19 NVFP4, 20–23 MXFP8) lives in `hf_quant_config.json`,
 /// hash-pinned beside this file but parsed by the S2 converter, not here — the root header is
 /// what a config gate can assert without a 67 KB census.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InklingQuantConfig {
-    /// `"modelopt"` (Mini) or `"fp8"` (Small).
+    /// `"modelopt"` (Mini, and Small's main repo) or `"fp8"` (Small's `-MXFP8` repo).
     pub quant_method: String,
-    /// `"NVFP4"` — Mini only; absent on Small.
+    /// `"NVFP4"` — Mini and Small's main repo; absent on the `-MXFP8` repo.
     pub quant_algo: Option<String>,
     /// `"dynamic"` — Small only.
     pub activation_scheme: Option<String>,
@@ -324,34 +326,43 @@ fn validate_root(model_type: &str, architectures: &[String], want: (&str, &str))
 
 /// The root quant header, per member. The per-layer NVFP4/MXFP8 census is the S2 converter's;
 /// this asserts the header the shipped file actually carries.
+///
+/// Small has TWO shipped headers because it has two first-party repos, and both must load:
+/// `-MXFP8` (`fp8/dynamic/[1,32]/ue8m0` + exclusion globs) and the main repo
+/// (`modelopt/NVFP4`, whose per-layer split is the manifest's `nvfp4_source` block). The
+/// expert container is a manifest fact, not this header, so neither spelling may refuse the
+/// other's artifact.
+fn is_nvfp4_quant(q: &InklingQuantConfig) -> bool {
+    q.quant_method == "modelopt" && q.quant_algo.as_deref() == Some("NVFP4")
+}
+
+fn is_mxfp8_quant(q: &InklingQuantConfig) -> bool {
+    q.quant_method == "fp8"
+        && q.activation_scheme.as_deref() == Some("dynamic")
+        && q.weight_block_size.as_deref() == Some([1, MXFP8_BLOCK].as_slice())
+        && q.scale_fmt.as_deref() == Some("ue8m0")
+        && q.modules_to_not_convert.is_some()
+}
+
 fn validate_quant(q: &InklingQuantConfig, arch: Arch) -> Result<()> {
     match arch {
-        Arch::Inkling2Loop => {
-            ensure!(
-                q.quant_method == "modelopt" && q.quant_algo.as_deref() == Some("NVFP4"),
-                "Mini's quantization_config is {:?}/{:?} — the shipped header is \
-                 modelopt/NVFP4 (layers 0–19 NVFP4, 20–23 MXFP8 per hf_quant_config.json)",
-                q.quant_method,
-                q.quant_algo
-            );
-        }
-        Arch::Inkling2 => {
-            ensure!(
-                q.quant_method == "fp8"
-                    && q.activation_scheme.as_deref() == Some("dynamic")
-                    && q.weight_block_size.as_deref() == Some([1, MXFP8_BLOCK].as_slice())
-                    && q.scale_fmt.as_deref() == Some("ue8m0"),
-                "Small's quantization_config is {:?} — the shipped header is fp8/dynamic with \
-                 weight_block_size [1,32] and scale_fmt ue8m0. The [32,32] in hf_quant_config.json \
-                 is refuted by the scale shapes (trap T1); [1,32] row-wise is the truth",
-                q.quant_method
-            );
-            ensure!(
-                q.modules_to_not_convert.is_some(),
-                "Small's quantization_config omits modules_to_not_convert — the exclusion globs \
-                 (unembed, visual, attention) are what keep those weights out of the fp8 repack"
-            );
-        }
+        Arch::Inkling2Loop => ensure!(
+            is_nvfp4_quant(q),
+            "Mini's quantization_config is {:?}/{:?} — the shipped header is \
+             modelopt/NVFP4 (layers 0–19 NVFP4, 20–23 MXFP8 per hf_quant_config.json)",
+            q.quant_method,
+            q.quant_algo
+        ),
+        Arch::Inkling2 => ensure!(
+            is_mxfp8_quant(q) || is_nvfp4_quant(q),
+            "Small's quantization_config is {:?}/{:?} — the two shipped headers are \
+             fp8/dynamic with weight_block_size [1,32], scale_fmt ue8m0 and \
+             modules_to_not_convert (the -MXFP8 repo), or modelopt/NVFP4 (the main repo). \
+             The [32,32] in hf_quant_config.json is refuted by the scale shapes (trap T1); \
+             [1,32] row-wise is the truth",
+            q.quant_method,
+            q.quant_algo
+        ),
         // The two wrappers above are the only callers; a third member is a new port, not a
         // silently-accepted quant header.
         other => bail!("validate_quant called for {other:?}, which has no inkling wrapper"),

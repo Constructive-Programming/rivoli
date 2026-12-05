@@ -322,8 +322,9 @@ production-caller row.
   - In `format/set.rs`: `nvfp4_source`, `has_nvfp4_source`, and `routed_layer_plan` (g2).
   - `inkling_draws.rs`: N0's two draws, their activation and the shard skip policy, now one
     definition shared by the oracle gate and the device suite.
-- **Converter.** `convert_inkling --nvfp4` (`convert_inkling/nvfp4_pass.rs`) writes through the
-  shared windowed writer. `inkling/f4.rs::write_layer` is generalised from `write_f4_layer`.
+- **Converter.** `convert_inkling --nvfp4` (`inkling/nvfp4_pass.rs`, shared with
+  `convert_inkling_small` since 2026-12-05; was `convert_inkling/nvfp4_pass.rs`) writes through
+  the shared windowed writer. `inkling/f4.rs::write_layer` is generalised from `write_f4_layer`.
 - **The artifact** is `/var/db/rivoli/inkling-2-mini-nvfp4-art`, built with
   `--nvfp4 --fp8`. The FP8 trunk matches the served `inkling-2-mini-fp8-f4-art`, so the comparison
   isolates the expert container.

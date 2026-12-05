@@ -31,8 +31,8 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use rivoli_artifact::census::inkling::Census;
 use rivoli_artifact::format::{
-    Dtype, ExpertFile, ExpertHeader, LAYER_WINDOW, LayerDims, LayerInputs, LayerShape, MXFP8_MAGIC,
-    Mxfp8Layer, SafeWriter, Safetensors, TensorData, finish_artifact, write_expert_layer,
+    Dtype, ExpertFile, ExpertHeader, LAYER_WINDOW, LayerDims, LayerInputs, MXFP8_MAGIC, SafeWriter,
+    Safetensors, TensorData, finish_artifact, write_expert_layer,
 };
 use rivoli_artifact::inkling_config::{Inkling2LoopConfig, InklingTextConfig};
 use rivoli_artifact::inkling_convert::{
@@ -58,7 +58,8 @@ mod f4;
 mod f4_pass;
 
 // `--nvfp4`'s expert pass: the vendor's NVFP4 bytes verbatim, plus the tail layers' container.
-#[path = "convert_inkling/nvfp4_pass.rs"]
+// Shared with `convert_inkling_small`, which reads its per-layer shards through the same pass.
+#[path = "inkling/nvfp4_pass.rs"]
 mod nvfp4_pass;
 
 // `manifest.json`'s assembly, split out for the 800-line soft cap when `--nvfp4` added its blocks.
@@ -392,18 +393,13 @@ impl<'a> Mxfp8Layers<'a> {
     /// [`Mxfp8Layer`] write AND verify it. Byte identity is the claim `--verify` there demands,
     /// which is exactly right for a repack that fits nothing and re-rounds nothing.
     fn repack_native(&self, consumed: &mut HashSet<String>, l: usize) -> Result<()> {
-        mark_mxfp8_consumed(consumed, &expert_prefix(l));
+        nvfp4_pass::mark_mxfp8_consumed(consumed, &expert_prefix(l));
         let inputs = LayerInputs {
             tool: "convert_inkling",
             out_dir: self.out_dir,
             src: self.src,
         };
-        let shape = LayerShape {
-            n_experts: self.t.n_routed_experts,
-            expert_in: self.t.hidden_size,
-            moe_inter: self.t.intermediate_size,
-        };
-        Mxfp8Layer::new(inputs, l, shape).mode(true, true).run()
+        nvfp4_pass::repack_mxfp8_layer(inputs, self.t, l)
     }
 
     /// A layer the checkpoint holds at NVFP4: decode one row at a time and re-quantize it into
@@ -444,18 +440,6 @@ impl<'a> Mxfp8Layers<'a> {
         .with_context(|| format!("write layer {l} (NVFP4 → MXFP8 re-quantization)"))?;
         eprintln!("convert_inkling: wrote {path} ({n} experts re-quantized from NVFP4)");
         Ok(())
-    }
-}
-
-/// Mark one native-MXFP8 layer's four source tensors consumed (shared by `--mxfp8` and `--f4`).
-fn mark_mxfp8_consumed(consumed: &mut HashSet<String>, prefix: &str) {
-    for suffix in [
-        "w13_weight",
-        "w13_weight_scale",
-        "w2_weight",
-        "w2_weight_scale",
-    ] {
-        consumed.insert(format!("{prefix}{suffix}"));
     }
 }
 
@@ -673,12 +657,12 @@ fn main() -> Result<()> {
     let split = match mode.nvfp4 {
         Some(tail) => Some(
             nvfp4_pass::Pass {
-                src: &src,
                 t: &cfg.text,
                 out_dir: &a.out_dir,
                 tail,
+                tool: "convert_inkling",
             }
-            .split()?,
+            .split(&src)?,
         ),
         None => None,
     };
@@ -727,12 +711,12 @@ fn run_convert(
     };
     match (mode.nvfp4, mode.f4, mode.mxfp8) {
         (Some(tail), _, _) => nvfp4_pass::Pass {
-            src,
             t,
             out_dir,
             tail,
+            tool: "convert_inkling",
         }
-        .layers(&mut consumed)?,
+        .layers(src, &mut consumed)?,
         (None, true, _) => f4_pass::Pass { src, t, out_dir }.layers(&mut consumed)?,
         (None, false, true) => Mxfp8Layers { src, t, out_dir }.layers(&mut consumed)?,
         (None, false, false) => conv.experts(&mut consumed)?,

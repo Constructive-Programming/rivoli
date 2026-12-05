@@ -345,6 +345,20 @@ pub const EXACT: Arith = Arith {
 /// f4 suites use, `(inter + hidden)·ε`, is 4.1e-4 at Mini's shape — 258× this floor.
 pub const NVFP4_EXPERT_REL_TOL: f64 = 1.60e-6;
 
+/// The relative tolerance a native NVFP4 expert-range kernel is scored at against
+/// [`expert_range_fixed44`] at [`EXACT`] at **Inkling 2 Small's** shape (hidden 4608, inter 2304).
+///
+/// **PLACEHOLDER PENDING MEASUREMENT — not a tolerance yet.** An fp32 dot's floor depends on its
+/// length, so Mini's [`NVFP4_EXPERT_REL_TOL`] (measured at 2304/1152 columns) is not inherited
+/// (`docs/investigations/native-fp4-census.md`, S1). The value below is only the scale that length
+/// predicts — Mini's worst sequential cell, `1.598068e-6` at 2304 columns, grown by the random
+/// walk's `sqrt(2)` to 4608 — and
+/// `crates/oracles/tests/inkling_nvfp4_expert.rs::the_fp32_floor_of_a_real_nvfp4_expert_range`
+/// measures the real floor on Small's two draws and REFUSES this constant unless it sits inside
+/// `[floor, floor·1.01]`, printing the measured cells. The first orchestrator run replaces this
+/// number with the measured worst cell (rounded up in its third digit, as Mini's was).
+pub const NVFP4_SMALL_EXPERT_REL_TOL: f64 = 1.90e-6;
+
 /// The engine's fixed-point accumulator (`moe_fixed`): saturate at `2^14`, round at `2^-44`.
 /// The cap is `2^(58−44)`, the clamp that keeps 16 saturated terms inside an i64.
 pub fn fixed44(v: f64) -> i64 {

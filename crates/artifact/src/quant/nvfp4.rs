@@ -12,9 +12,12 @@
 //!
 //! — the six-span order every routed format shares ([`super::slot_offsets`]), so the descriptor
 //! (`ExpertDescF4`, six pointers) is unchanged — followed by a 16-byte TAIL holding the vendor's
-//! `w13_amax[e]`, `w13_denom`, `w2_amax[e]`, `w2_denom` as their own f32 bytes. The tail sits in
-//! padding the 4096-byte stride already had (Mini: a 4,478,992-byte block, tail included, in a 4,481,024 stride),
-//! and the kernel finds it right after `down_scale`, so the factor costs no descriptor field.
+//! `w13_amax[e]`, `w13_denom`, `w2_amax[e]`, `w2_denom` as their own f32 bytes. Where the tail
+//! fits in padding the 4096-byte stride already had, it costs no alignment step (Mini: a
+//! 4,478,992-byte block, tail included, in a 4,481,024-byte stride); at Small's width it does
+//! not: the block is exactly 4374 × 4096 B before the tail, so the 16 bytes buy a 4375th page
+//! (`nvfp4_expert_stride` = 17,920,000, +0.023% — `native-fp4-census.md` §1). The kernel finds
+//! the tail right after `down_scale`, so the factor costs no descriptor field.
 //!
 //! **The only transformation is a row permutation.** The vendor's `w13` rows interleave gate and
 //! up (`[g0, u0, g1, u1, …]`, `Interleave` LOAD:243–250); the block stores gate rows then up rows

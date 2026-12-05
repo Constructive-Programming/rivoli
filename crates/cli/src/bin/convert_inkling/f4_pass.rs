@@ -64,7 +64,7 @@ impl Pass<'_> {
     /// and walks the rows, so the de-interleave exists once for both converters.
     pub(super) fn quantize_mxfp8(&self, consumed: &mut HashSet<String>, l: usize) -> Result<bool> {
         let p = expert_prefix(l);
-        super::mark_mxfp8_consumed(consumed, &p);
+        super::nvfp4_pass::mark_mxfp8_consumed(consumed, &p);
         f4::quantize_layer_mxfp8(self.spec(l), self.src, &p)
     }
 
