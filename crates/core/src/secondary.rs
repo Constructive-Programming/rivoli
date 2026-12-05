@@ -188,7 +188,7 @@ pub fn plan_expert_tier(
     let Some(rem) = rem.checked_sub(scratch_bytes.0) else {
         return ExpertTierPlan::empty();
     };
-    let capacity = rem / expert_bytes.get();
+    let capacity = rem / expert_bytes;
     let count = capacity.min(u64::try_from(total_experts).unwrap_or(u64::MAX)) as usize;
     if count == 0 {
         return ExpertTierPlan::empty();
