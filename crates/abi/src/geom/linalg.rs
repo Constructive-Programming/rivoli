@@ -10,10 +10,24 @@ pub const GEMV_BLOCK: u32 = ROWS_PER_BLOCK * WAVE;
 pub const FP8_LUT_ENTRIES: u32 = 256;
 /// `gemv_fp8`'s dynamic LDS: the LUT only.
 pub const GEMV_FP8_LDS_BYTES: u32 = FP8_LUT_ENTRIES * F32;
+/// Output rows one split-K block folds for `rows` token rows — the `O` of
+/// `gemv_fp8_splitk_rows::<R, O>`, so the launcher's block count and the kernel's fold both
+/// read it here. The eight-row verify width folds four, because it is the one route whose
+/// activation refill traffic binds (`crates/kernels/src/prelude/dot_fp8.rs`'s note on
+/// `fp8_dot_strided_rows`); every narrower width keeps the C's one row per block.
+pub const fn splitk_rows_per_block(rows: u32) -> u32 {
+    if rows >= 8 { 4 } else { 1 }
+}
+
 /// `gemv_fp8_splitk`'s dynamic LDS for `rows` token rows, carved by the kernel in this order:
-/// `lut[FP8_LUT_ENTRIES] | part[rows][ROWS_PER_BLOCK]` (one partial per wave per row).
+/// `lut[FP8_LUT_ENTRIES] | part[rows_per_block][rows][ROWS_PER_BLOCK]` (one partial per wave
+/// per output row per token row). Saturating, because a refused `nrow` still reaches this
+/// arithmetic before its refusal is read.
 pub const fn gemv_fp8_splitk_lds_bytes(rows: u32) -> u32 {
-    (FP8_LUT_ENTRIES + rows * ROWS_PER_BLOCK) * F32
+    let part = splitk_rows_per_block(rows)
+        .saturating_mul(rows)
+        .saturating_mul(ROWS_PER_BLOCK);
+    (FP8_LUT_ENTRIES + part).saturating_mul(F32)
 }
 // The LUT is filled one entry per thread, so a block must cover it.
 const _: () = assert!(FP8_LUT_ENTRIES <= GEMV_BLOCK);

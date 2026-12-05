@@ -1,11 +1,11 @@
 --- a/src/prelude/dot_fp8.rs
 +++ b/src/prelude/dot_fp8.rs
-@@ -155,7 +155,7 @@
-         for_strided::<U>(span.start, n4, span.stride, |j| {
-             let (s, l) = fp8_meta(w, j, bsh);
-             for (r, a) in acc.iter_mut().enumerate() {
--                *a = fmuladd(s, quad(fp8_x(x, r, j << 2), l), *a);
-+                *a += s * quad(fp8_x(x, r, j << 2), l); // PLANT: the accumulator fma split
+@@ -215,7 +215,7 @@
+             for (a, wk) in acc.iter_mut().zip(w) {
+                 let (s, l) = fp8_meta(*wk, j, bsh);
+                 for (r, v) in a.iter_mut().enumerate() {
+-                    *v = fmuladd(s, quad(xs[r], l), *v);
++                    *v += s * quad(xs[r], l); // PLANT: the accumulator fma split
+                 }
              }
          });
-     }

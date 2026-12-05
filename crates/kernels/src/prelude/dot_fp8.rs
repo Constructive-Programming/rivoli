@@ -73,34 +73,88 @@ pub unsafe fn fp8_dot_strided_r<const R: usize, const U: usize>(
     w: Fp8Row,
     span: LaneSpan,
 ) -> [f32; R] {
-    // At block 1 or 2 a quad would straddle tiles and get i0's scale; the tail is correct.
-    let n4 = if w.block >= 4 { w.i_dim >> 2 } else { 0 };
-    let bsh = blk_shift(w.block) as u32;
+    // SAFETY: the caller's contract; `O = 1` is this function's own instantiation, and one
+    // weight row is one row of the `O`-row form.
+    unsafe { fp8_dot_strided_rows::<R, 1, U>(x, &[w], span)[0] }
+}
+
+/// Strided fp8 dot of `R` activation rows against `O` weight rows through ONE read of `x`:
+/// `acc[k][r]` is `Σ_j s_k(j)·quad(x[r][4j..], lut[w_k[4j..]])` folded ascending in `j`, which
+/// is [`fp8_dot_strided_r`]'s chain for every `(k, r)` — `O` adds independent accumulators and
+/// ONE shared activation load, exactly as `R` does.
+///
+/// **Why `O` exists (measured on gfx1151, 2026-12-05).** At `O = 1` a block folds one weight
+/// row and re-reads the whole `x` (`R·i_dim` f32) for it, so the L1-refill traffic is
+/// `4R = 32` bytes per weight byte. `gemv_fp8_splitk_r8` ran at 72 GB/s, which is `2.3 TB/s /
+/// 32` — the part's L1-refill ceiling, not a DRAM limit — and the same ratio reads off the
+/// row-per-wave `gemv_fp8_r8`'s 139 GB/s at its `4` bytes per weight byte. `O` divides the
+/// ratio by `O` and touches no fold order, so every row stays bit-identical to `O = 1`.
+///
+/// # Safety
+/// As [`fp8_dot_strided_r`], for all `R` rows of `x` and every `w[k]`; the `O` weight rows must
+/// share `i_dim` and `block`.
+#[inline(always)]
+pub unsafe fn fp8_dot_strided_rows<const R: usize, const O: usize, const U: usize>(
+    x: RowsView,
+    w: &[Fp8Row; O],
+    span: LaneSpan,
+) -> [[f32; R]; O] {
+    let (n4, _) = fp8_steps(&w[0]);
     #[cfg(not(feature = "gfx10"))]
-    let mut acc = unsafe { fp8_dword_pass::<R, U>(x, w, span, n4) };
+    let mut acc = unsafe { fp8_dword_pass::<R, O, U>(x, w, span, n4) };
     #[cfg(feature = "gfx10")]
-    let mut acc = if R == 1 && U == 1 {
-        let mut a = [0.0f32; R];
+    let mut acc = if (R, O, U) == (1, 1, 1) {
+        let mut a = [[0.0f32; R]; O];
         // SAFETY: the caller's contract.
-        a[0] = unsafe { fp8_dword_pair(x, w, span, n4) };
+        a[0][0] = unsafe { fp8_dword_pair(x, w[0], span, n4) };
         a
     } else {
-        // SAFETY: the caller's contract. R > 1 or a deeper `U` keeps the C's measured
-        // schedule: R multiplies the register cost and those callers were measured at budget.
-        unsafe { fp8_dword_pass::<R, U>(x, w, span, n4) }
+        // SAFETY: the caller's contract. R > 1, O > 1 or a deeper `U` keeps the C's measured
+        // schedule: R and O multiply the register cost and those callers were measured at
+        // budget.
+        unsafe { fp8_dword_pass::<R, O, U>(x, w, span, n4) }
     };
     // SAFETY: the caller's obligation; `i < i_dim` keeps the byte and its tile scale in
     // bounds.
+    unsafe { fp8_tail(x, w, span, &mut acc) };
+    acc
+}
+
+/// `w`'s `(dword count, tile shift)`: the dword pass stops at `n4` dwords — at block 1 or 2 a
+/// quad would straddle tiles and get `i0`'s scale, so the tail is correct there — and the tile
+/// scale is indexed by `i >> bsh`.
+#[inline(always)]
+fn fp8_steps(w: &Fp8Row) -> (usize, u32) {
+    let n4 = if w.block >= 4 { w.i_dim >> 2 } else { 0 };
+    (n4, blk_shift(w.block) as u32)
+}
+
+/// The per-column tail after the dword pass, for every one of `O` weight rows: one column at a
+/// time, ascending, `fma(x·l, s, acc)` — the C's scalar tail.
+///
+/// # Safety
+/// As [`fp8_dot_strided_rows`].
+#[inline(always)]
+unsafe fn fp8_tail<const R: usize, const O: usize>(
+    x: RowsView,
+    w: &[Fp8Row; O],
+    span: LaneSpan,
+    acc: &mut [[f32; R]; O],
+) {
+    let (n4, bsh) = fp8_steps(&w[0]);
+    // SAFETY: the caller's obligation; `i < i_dim` keeps the byte and its tile scale in
+    // bounds.
     unsafe {
-        for_strided::<1>((n4 << 2) + span.start, w.i_dim, span.stride, |i| {
-            let l = *w.lut.add(usize::from(*w.w.add(i)));
-            let s = *w.scale.add(i >> bsh);
-            for (r, a) in acc.iter_mut().enumerate() {
-                *a = fmuladd(*x.at(r, i) * l, s, *a);
+        for_strided::<1>((n4 << 2) + span.start, w[0].i_dim, span.stride, |i| {
+            for (a, wk) in acc.iter_mut().zip(w) {
+                let l = *wk.lut.add(usize::from(*wk.w.add(i)));
+                let s = *wk.scale.add(i >> bsh);
+                for (r, v) in a.iter_mut().enumerate() {
+                    *v = fmuladd(*x.at(r, i) * l, s, *v);
+                }
             }
         });
     }
-    acc
 }
 
 /// One dword's tile scale and its four LUT-decoded weights.
@@ -132,7 +186,8 @@ unsafe fn fp8_x(x: RowsView, r: usize, i0: usize) -> [f32; 4] {
     }
 }
 
-/// The dword pass on its own: `U` dwords an iteration, ascending, no cross-thread reduction.
+/// The dword pass on its own: `U` dwords an iteration, ascending, `O` weight rows folded into
+/// one read of `x`'s `R` rows, no cross-thread reduction.
 ///
 /// One body for both arches because `fp8_dword_pair` is a different SCHEDULE of the same
 /// arithmetic, not a different sum; a second spelling of this loop would be the clone the
@@ -141,21 +196,27 @@ unsafe fn fp8_x(x: RowsView, r: usize, i0: usize) -> [f32; 4] {
 /// # Safety
 /// As [`fp8_dot_strided_r`], with `n4 = i_dim >> 2` its dword count.
 #[inline(always)]
-unsafe fn fp8_dword_pass<const R: usize, const U: usize>(
+unsafe fn fp8_dword_pass<const R: usize, const O: usize, const U: usize>(
     x: RowsView,
-    w: Fp8Row,
+    w: &[Fp8Row; O],
     span: LaneSpan,
     n4: usize,
-) -> [f32; R] {
-    let bsh = blk_shift(w.block) as u32;
-    let mut acc = [0.0f32; R];
+) -> [[f32; R]; O] {
+    let bsh = blk_shift(w[0].block) as u32;
+    let mut acc = [[0.0f32; R]; O];
     // SAFETY: the caller's obligation; `j < n4` keeps the dword read and `i0 + 3 < i_dim` in
     // bounds.
     unsafe {
         for_strided::<U>(span.start, n4, span.stride, |j| {
-            let (s, l) = fp8_meta(w, j, bsh);
-            for (r, a) in acc.iter_mut().enumerate() {
-                *a = fmuladd(s, quad(fp8_x(x, r, j << 2), l), *a);
+            // The activation columns are the SAME for every weight row: load them once, then
+            // fold each row's dword into them. `O = 1` is the old body, operation for
+            // operation.
+            let xs: [[f32; 4]; R] = core::array::from_fn(|r| fp8_x(x, r, j << 2));
+            for (a, wk) in acc.iter_mut().zip(w) {
+                let (s, l) = fp8_meta(*wk, j, bsh);
+                for (r, v) in a.iter_mut().enumerate() {
+                    *v = fmuladd(s, quad(xs[r], l), *v);
+                }
             }
         });
     }

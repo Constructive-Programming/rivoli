@@ -3,7 +3,10 @@
 
 use super::{Checked, by_rows, elementwise, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
-use rivoli_abi::geom::{GEMV_BLOCK, GEMV_FP8_LDS_BYTES, ROWS_PER_BLOCK, gemv_fp8_splitk_lds_bytes};
+use rivoli_abi::geom::{
+    GEMV_BLOCK, GEMV_FP8_LDS_BYTES, ROWS_PER_BLOCK, gemv_fp8_splitk_lds_bytes,
+    splitk_rows_per_block,
+};
 use rivoli_abi::kernarg::{Gemv, GemvFp8, Scaled, Vq, VqEncode};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -73,7 +76,8 @@ fn batched_checked<W>(a: &Gemv<W>, nrow: i32) -> Checked {
 
 /// The fp8 GEMV's refusals in the C's order — extents or `block` (1001), a tile that is not a
 /// power of two (1003, `blk_shift` needs one) — else its geometry at `rows` token rows: the
-/// row grid, or on the split-K route one block per output row. `nrow` is checked by
+/// row grid, or on the split-K route one block per `splitk_rows_per_block(rows)` output rows
+/// (four at the eight-row verify width). `nrow` is checked by
 /// [`fp8_checked`], which is why the selectable-`nrow` launcher keeps the C's ordered triple.
 fn fp8_geom(a: &GemvFp8, rows: u32, splitk: bool) -> Checked {
     let g = &a.gemv;
@@ -88,7 +92,7 @@ fn fp8_geom(a: &GemvFp8, rows: u32, splitk: bool) -> Checked {
         return Ok(grid);
     }
     Ok(Geometry {
-        blocks: g.o_dim as u32,
+        blocks: (g.o_dim as u32).div_ceil(splitk_rows_per_block(rows)),
         threads: GEMV_BLOCK,
         lds: LdsBytes(gemv_fp8_splitk_lds_bytes(rows)),
     })
