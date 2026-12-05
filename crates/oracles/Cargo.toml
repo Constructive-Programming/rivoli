@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 rivoli-core = { path = "../core" }
+rivoli-artifact = { path = "../artifact" }
 anyhow = "1"
 memmap2 = "0.9"
 # preserve_order is load-bearing in the old tree (tool-schema key order is a trained token
@@ -20,8 +21,3 @@ safetensors = { version = "0.8.0", default-features = false, features = ["alloc"
 # "FNV, not a sha256 dep" rule is about hashes this repo is free to pick).
 sha2 = "0.10"
 
-[dev-dependencies]
-# No `serde_json` line here: it was one, featureless, and cargo unified it with the
-# `preserve_order` entry above — so it bought nothing and would have QUIETLY handed the tests a
-# non-preserving parser the day that entry moved. Removed 2026-08-16.
-rivoli-artifact = { path = "../artifact" }

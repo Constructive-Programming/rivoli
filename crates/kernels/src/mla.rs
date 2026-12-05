@@ -30,18 +30,19 @@ use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, block_sum_lds, sync_threads};
 use crate::prelude::rowview::{RowsView, blk_shift};
 use core::intrinsics::{sqrt, unchecked_div, unchecked_rem};
-use rivoli_abi::geom::{ROW_BLOCK, absorb_nquad};
+use rivoli_abi::geom::{ROW_BLOCK, absorb_nquad, fp8_tiles};
 use rivoli_abi::kernarg::{
     ActQuantPrefix, GemvFp8Bf16, MlaAbsorb, MlaValue, QkNorm, RmsNormRows, RopeAdjacent,
 };
 
-/// Scale-tile columns of an `n`-column fp8 weight, `ceil(n / block)` in the C's `int`.
+/// Scale-tile columns of an `n`-column fp8 weight, `ceil(n / block)` — `geom::fp8_tiles`,
+/// the one spelling of the grid, so `gemv_fp8_bf16` at V4.1's block 32 and V4's 128 cannot
+/// disagree about a row's scale offset.
 ///
-/// # Safety
-/// `block > 0` — every caller's launcher refuses `block <= 0` (1001).
+/// `n > 0` and `block > 0`: every caller's launcher refuses both (1001).
 #[inline(always)]
-unsafe fn tiles(n: i32, block: i32) -> usize {
-    unchecked_div(n + block - 1, block) as usize
+fn tiles(n: i32, block: i32) -> usize {
+    fp8_tiles(n as u32, block as u32) as usize
 }
 
 /// One absorb thread's place: the LUT, its head, its quad's first column, the head's `kv_b` row

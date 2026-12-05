@@ -10,8 +10,17 @@ pub const ROW_BLOCK: u32 = 256;
 pub const ROW_LDS_BYTES: u32 = ROW_BLOCK * F32;
 const _: () = assert!(ROW_BLOCK.is_power_of_two());
 
-/// Elements per fp8 activation group — `kernel.py::act_quant`'s `block_size`, and the
-/// launcher's `row_len % ACT_QUANT_BLOCK` refusal (1002).
+/// Elements per fp8 activation group of the WAVE-group quantiser — `kernel.py::act_quant`'s
+/// V4 `block_size`, and `launch_act_quant_f8`'s `row_len % ACT_QUANT_BLOCK` refusal (1002).
+///
+/// **CORRECTED 2026-12-05 (V4.1 S3 audit).** This is V4-0731's block, not the activation
+/// block in general: V4.1's checkpoint is `weight_block_size [32,32]` with
+/// `activation_scheme: dynamic` on the same 32-wide groups, and
+/// `docs/investigations/v41-port.md` §3.4 names "a second hard-coded 128" as the defect the
+/// stage exists to prevent. The block-parameterised entry point is
+/// `launch_act_quant_f8_prefix` (its `block` is a kernarg field, its guard only
+/// `n % block == 0`), which already runs V4.1 at 32; this constant stays 128 because
+/// `act_quant_f8` is a frozen C twin whose group the bit-identity gate scores byte for byte.
 pub const ACT_QUANT_BLOCK: u32 = 128;
 /// Threads per `act_quant_f8` block: `ACT_QUANT_THREADS / WAVE` groups per block.
 pub const ACT_QUANT_THREADS: u32 = 256;
