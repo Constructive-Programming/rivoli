@@ -213,10 +213,12 @@ fn muse_glimmer_row_is_the_m7_truth() {
 fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
     let default_mode = parse_in(&MODES, "--mode", "int3-vq").expect("int3-vq parses");
     let default_attn = parse_in(&ATTNS, "--attn", "dense").expect("dense parses");
-    // The architectures with NO engine arm, which is the shorter and the fail-closed half of
-    // the statement. `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` is
-    // the cross-check that this exclusion and the arms `main` dispatches to are the same
-    // set — including, since S1, its previously unexercised no-arm branch.
+    // The architectures whose ROW refuses the defaults, which is the shorter and the
+    // fail-closed half of the statement — not "every architecture with no engine arm": V4.1
+    // has no arm either, but its row is V4's and accepts, with `main`'s named bail the
+    // deferral (`v41_shares_the_v4_row_cell_by_cell` pins that row; `main`'s
+    // `the_arms_and_the_legality_table_agree_about_who_can_start` owns the deferral state).
+    // A new variant is therefore checked here unless someone says its row refuses.
     const ARMLESS: [Arch; 1] = [Arch::QwenFlashNext];
     for arch in Arch::ALL.into_iter().filter(|a| !ARMLESS.contains(a)) {
         for flag in [Flag::Mode(default_mode), Flag::Attn(default_attn)] {
@@ -228,6 +230,23 @@ fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
                 flag.spelling()
             );
         }
+    }
+}
+
+/// V4.1's row IS V4's, cell by cell — the interim policy, stated as an assertion rather than
+/// a comment so a future edit to either row has to say which architecture it meant. The two
+/// checkpoints differ in constants (40 layers, `[32,32]` blocks, Engram, layered KV sources),
+/// not in what any flag can ask of them, so a cell that drifted here would be the engine
+/// treating an unanswered architectural question as answered.
+#[test]
+fn v41_shares_the_v4_row_cell_by_cell() {
+    for flag in Flag::ALL {
+        assert_eq!(
+            decide(Arch::V41, flag),
+            decide(Arch::DeepseekV4, flag),
+            "{}: V4.1's interim row must match V4's",
+            flag.spelling()
+        );
     }
 }
 

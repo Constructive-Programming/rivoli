@@ -11,6 +11,11 @@ pub mod arch;
 /// test helper because `convert_qwen` reads one at runtime — its exclusion list IS the census.
 pub mod census;
 pub mod drafter_config;
+/// DeepSeek-V4.1's Engram n-gram tables: the 48 bucket primes, the per-layer offsets and the
+/// rolling-XOR hash, derived in Rust from the checkpoint's four scalars. A separate module
+/// rather than part of [`v41_config`] because it is arithmetic the engine will spend, not a
+/// document shape it parses.
+pub mod engram;
 pub mod format;
 pub mod glimmer;
 pub mod glimmer_config;
@@ -50,6 +55,10 @@ pub mod qwen_encoding;
 pub mod schema;
 pub mod tiktoken;
 pub mod tokenizer;
+/// DeepSeek-V4.1-Flash-1017's config schema — its own wrapper (`text_config`,
+/// `quantization_config`, `vision_config`) because V4.1 is a new architecture, not a V4
+/// revision. The port plan is `docs/investigations/v41-port.md`.
+pub mod v41_config;
 pub mod v4_config;
 /// DeepSeek-V4's prompt encoding. A sibling of [`tokenizer`]'s GLM surface for the same reason
 /// [`glimmer_encoding`] is: V4's encoder builds a **string** that is tokenized afterwards where

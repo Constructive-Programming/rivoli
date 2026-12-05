@@ -63,7 +63,7 @@ mod oai;
 
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
-use rivoli_core::legality::{Arch, QWEN_ARM_NOT_BUILT};
+use rivoli_core::legality::{Arch, QWEN_ARM_NOT_BUILT, V41_ARM_NOT_BUILT};
 use rivoli_engine::{Decoded, Engine, GenSpec};
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
@@ -301,6 +301,7 @@ fn frame_prompt(
         // checkpoint whose own template ships with a `reasoning_effort` axis nothing here
         // renders yet (S5 owns it).
         Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        Arch::V41 => bail!("{V41_ARM_NOT_BUILT}"),
         // Inkling 2 Mini (S5, 2026-11-24): its own OpenAI-body renderer, which quotes the
         // checkpoint's `reasoning_effort` axis rather than collapsing it into a boolean — the
         // provider field `reasoning_effort` is passed through verbatim by `thinking_mode`.
@@ -361,6 +362,7 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> Result<(String, Stri
         // > is S6's, in the commit that gives this architecture a real arm and rewrites both
         // > matches anyway.
         Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        Arch::V41 => bail!("{V41_ARM_NOT_BUILT}"),
         // Inkling 2 Mini (S5, 2026-11-24): the OTHER half of the framing pair, landed with it
         // — `inkling_prompt` renders `<|message_model|><|content_thinking|>…` and
         // `split_inkling` reads exactly those markers back. Wiring one without the other is
