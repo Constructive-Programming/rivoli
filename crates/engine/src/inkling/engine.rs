@@ -22,9 +22,13 @@ use anyhow::{Result, ensure};
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::{ExpertDescF4, fill_u32, gpustream::HipStream};
 
-/// One accumulator row per STREAM, not per expert: every expert a stream runs adds into its
-/// stream's row, and [`rivoli_backend::launch_moe_acc_drain_to`] sums the rows once.
-pub(super) const MOE_ACC_ROWS: usize = 2;
+/// One accumulator row per PRODUCER, not per expert: every expert a producer runs adds into its
+/// row, and [`rivoli_backend::launch_moe_acc_drain_to`] sums the rows once. Row 0 is the compute
+/// stream, row 1 the miss stream, and row 2 the second device's expert tier
+/// ([`crate::secondary_moe::SECONDARY_ACC_ROW`]) — folded into the same accumulator before the
+/// drain, so the sum is one integer vector either way. Two rows on a single-GPU run and three
+/// when a tier exists; a row that received nothing contributes integer zero, which is exact.
+pub(super) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 
 /// The Inkling decode path's activation scratch and caches. Weights live in the pin.
 pub struct InklingScratch {
@@ -335,6 +339,10 @@ pub struct InklingEngine<'a> {
     pub(super) route_scores: Vec<f32>,
     pub(super) route_choice: Vec<f32>,
     pub(super) route_sel: Vec<usize>,
+    /// The subset of [`Self::route_sel`] the PRIMARY's pool serves: everything except the experts
+    /// the second device's tier owns, which are enqueued there and never submitted here. A copy
+    /// of `route_sel` on every run without a tier.
+    pub(super) route_pri: Vec<usize>,
     /// The router logits, read back as raw little-endian f32 — `route_into` takes bytes so the
     /// host copy needs no reinterpret step of its own.
     pub(super) router_host: Vec<u8>,
@@ -455,6 +463,7 @@ impl<'a> InklingEngine<'a> {
             route_scores: vec![0.0; n_experts],
             route_choice: vec![0.0; n_experts],
             route_sel: Vec::with_capacity(cfg.num_experts_per_tok),
+            route_pri: Vec::with_capacity(cfg.num_experts_per_tok),
             router_host: vec![0u8; n_experts * 4],
             row_host: vec![0u8; cfg.unpadded_vocab_size * 4],
             pick_host: vec![0u8; 8],

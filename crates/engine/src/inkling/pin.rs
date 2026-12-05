@@ -20,6 +20,7 @@ use crate::resident::{Bf16Weight, place_bf16, place_f32};
 use crate::routed::RoutedPool;
 use crate::seam::Fetched;
 use crate::secondary::SecondaryHead;
+use crate::secondary_moe::SecondaryMoETier;
 use anyhow::{Context, Result, bail, ensure};
 use core::ptr;
 use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors};
@@ -191,6 +192,10 @@ pub enum ExpertBackend {
         routed: Box<RoutedPool>,
         pinned_experts: usize,
         total_experts: usize,
+        /// Option 2's expert half: a static slice of the routed experts on the second device,
+        /// computed concurrently with this device's remaining experts. `None` on every
+        /// single-GPU run, under `--trace`, and when the pool already holds the whole set.
+        secondary_moe: Option<Box<SecondaryMoETier>>,
     },
 }
 
@@ -389,13 +394,30 @@ impl InklingPin {
     /// Expert-slot hits and fills, at this backend's granularity. Small's are the pool's own
     /// counters, read at this instant — a copy kept here could disagree with the pool it
     /// describes, and the run's closing rebase ([`Fetched::since`]) reads the same numbers.
+    ///
+    /// **The second device's tier hits are added to `hits`**, and they belong there: an expert
+    /// the tier owns served its demand access without an NVMe read, which is exactly what a hit
+    /// means. Leaving them out would make a run with a tier report misses it never paid.
     pub fn fetched(&self) -> Fetched {
         match &self.backend {
             ExpertBackend::Bf16 { fetched, .. } => *fetched,
-            ExpertBackend::MxFp8 { routed, .. } => Fetched {
-                hits: routed.hits(),
+            ExpertBackend::MxFp8 {
+                routed,
+                secondary_moe,
+                ..
+            } => Fetched {
+                hits: routed.hits() + secondary_moe.as_ref().map_or(0, |t| t.hits()),
                 misses: routed.misses(),
             },
+        }
+    }
+
+    /// The second device's expert tier, on Small's backend only and only when Option 2 placed
+    /// one. `None` on Mini, on a single-GPU run, and under `--trace`.
+    pub fn secondary_moe_mut(&mut self) -> Option<&mut SecondaryMoETier> {
+        match &mut self.backend {
+            ExpertBackend::MxFp8 { secondary_moe, .. } => secondary_moe.as_deref_mut(),
+            ExpertBackend::Bf16 { .. } => None,
         }
     }
 

@@ -14,9 +14,11 @@
 //! **What Glimmer does NOT have, and why nothing here fakes it.** No routed format
 //! (`--mode` names how routed experts are stored, and there are none — the weights are
 //! bf16), no cache policy (a cyclic dense scan makes every fixed subset of size `k`
-//! equally good, so the axis collapses to one answer), no routed-expert trace, no
-//! speculative head. `rivoli_core::legality`'s `MuseGlimmer` row is where each of those
-//! is said out loud to the user rather than silently ignored.
+//! equally good, so the axis collapses to one answer), no routed-expert trace. The
+//! speculative head is the ARTIFACT's DFlash/DFlash2 `drafter/` sub-directory (`--mtp`),
+//! opened by `spec` when the directory carries one; `rivoli_core::legality`'s
+//! `MuseGlimmer` row accepts the flag and the engine refuses an artifact without the
+//! sub-artifact by name rather than silently ignoring it.
 //!
 //! # Where the shape differs from [`crate::glm`], and why the two loops are separate
 //!
@@ -40,6 +42,11 @@ pub mod geometry;
 
 #[cfg(feature = "rocm")]
 pub mod decode;
+// The DFlash drafter (v1 and v2) on its own device. Its own file because it owns device state
+// the decode loop does not: a weight slab, five layers' absolute-position KV caches, and the
+// host-resident selector codebooks.
+#[cfg(feature = "rocm")]
+pub mod drafter;
 #[cfg(feature = "rocm")]
 pub mod engine;
 #[cfg(feature = "rocm")]
@@ -53,6 +60,11 @@ mod layer;
 pub mod pin;
 #[cfg(feature = "rocm")]
 mod place;
+// `spec` is `--mtp`: the drafter's state, the batched target verify and the greedy acceptance
+// rule. Its own module because `decode.rs` and `forward.rs` are both near their soft caps and
+// because the acceptance protocol is one author, not a branch inside the autoregressive loop.
+#[cfg(feature = "rocm")]
+mod spec;
 // `tail` is the Option 2 half: `lm_head` plus a contiguous layer suffix on a second card. A
 // child module rather than more of `pin.rs` because that file is at its soft line cap, and
 // because the tail owns device state the pin deliberately does not: a second card's slab, its

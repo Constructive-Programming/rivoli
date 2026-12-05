@@ -15,7 +15,7 @@ use std::path::Path;
 /// phase reads as missing from both populations, like any unrowed kernel. That a row reaches
 /// EVERY phase or selectable instantiation (a split needs a shape that splits) is argued by
 /// the row's shapes, at the row.
-pub(super) const LAUNCHED_BY: [(&str, &str); 29] = [
+pub(super) const LAUNCHED_BY: [(&str, &str); 31] = [
     // `rivoli_mla_attend`: the split-KV attend, then (when the plan splits) the combine. Its
     // gate row's shapes reach both: `nr` from 1 (one split) past 2048 (16).
     ("mla_latent_attend", "mla_attend"),
@@ -29,6 +29,10 @@ pub(super) const LAUNCHED_BY: [(&str, &str); 29] = [
     ("gemv_fp8_r2", "gemv_fp8"),
     ("gemv_fp8_splitk", "gemv_fp8"),
     ("gemv_fp8_splitk_r2", "gemv_fp8"),
+    // The four- and eight-row verify kernels: each is ORACLE_VALIDATED (its suite scores every
+    // row against `gemv_fp8` at nrow = 1), and each one's split-K phase is rowed under it.
+    ("gemv_fp8_splitk_r4", "gemv_fp8_r4"),
+    ("gemv_fp8_splitk_r8", "gemv_fp8_r8"),
     ("gemv_i8_r2", "gemv_i8"),
     ("gemv_f32_r2", "gemv_f32"),
     // The gate, then the blend, on one stream.

@@ -45,7 +45,7 @@ use super::geometry::PREFILL_CHUNK;
 use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs, check_pick, proj, read_f32};
 use super::pin::ProjPin;
 use super::tail::Chunk;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rivoli_backend::{
     NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_logit_softcap,
     launch_rmsnorm_single, launch_rmsnorm_weightless_batch,
@@ -107,17 +107,26 @@ impl GlimmerEngine<'_> {
     /// matrix, because the drafter shares that matrix unnormed. A port that folds it is
     /// correct until the drafter lands.
     fn embed(&mut self, token: u32, dst: *mut f32) -> Result<()> {
-        ensure!(
-            (token as usize) < self.cfg.vocab,
-            "token {token} is past this model's vocabulary of {}",
-            self.cfg.vocab
-        );
         // **Cleared HERE, not only set in `sample`.** A forward that errors mid-layer leaves
         // the previous position's logits in the buffer, and a caller that logs the error and
         // reads `logits()` would get a plausible vector for the wrong position. Clearing at
         // the start of every forward makes the accessor's answer "the last COMPLETED sample
         // or nothing".
         self.sampled = false;
+        self.embed_row(token, dst)
+    }
+
+    /// The row half of [`Self::embed`], with no `sampled` bookkeeping — shared with the
+    /// speculative verify, whose rows must be the same normed embedding the decode loop's are.
+    ///
+    /// `&self`, so the verify can call it while its drafter state is mutably borrowed: the two
+    /// are different fields of the engine.
+    pub(super) fn embed_row(&self, token: u32, dst: *mut f32) -> Result<()> {
+        ensure!(
+            (token as usize) < self.cfg.vocab,
+            "token {token} is past this model's vocabulary of {}",
+            self.cfg.vocab
+        );
         let hidden = self.cfg.hidden;
         // SAFETY: `embed` is `[vocab, hidden]` bf16 in the pin and `token < vocab`; `dst` is
         // `hidden` writable f32, the caller's obligation.
@@ -221,6 +230,20 @@ impl GlimmerEngine<'_> {
                 };
                 self.layer(unsafe { xs.add(i * hidden) }, &h, at)?;
             }
+            // **The drafter's context is captured HERE, per chunk, while the rows are live.**
+            // The residual stream after layer `l` is the reference's `hidden_states[l + 1]`,
+            // and the encoder concatenates exactly the layers the drafter's config names.
+            if let Some(slot) = self.capture_slot(l) {
+                self.spec
+                    .as_mut()
+                    .context("a capture slot without a drafter")?
+                    .capture_rows(xs as *const f32, chunk.len(), slot)?;
+            }
+        }
+        // One ingest per chunk, in `block_size` slices — the drafter's cache now ends at
+        // `base + chunk.len()`, so the first draft after the prompt sees the whole prefix.
+        if let Some(spec) = self.spec.as_mut() {
+            spec.ingest_capture(chunk.len(), base)?;
         }
         if let Some(tail) = &mut self.tail {
             // The chunk's rows cross in ONE peer copy — the same reorder that makes a streamed

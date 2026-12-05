@@ -29,6 +29,7 @@
 
 use super::geometry::{PREFILL_CHUNK, check_footprint_inputs, slots_of};
 use super::pin::{GlimmerPin, GlimmerPinCfg, scratch};
+use super::spec::{SpecOpen, SpecState};
 use super::tail::GlimmerTail;
 use crate::device::DeviceBuf;
 use anyhow::{Result, ensure};
@@ -41,6 +42,11 @@ pub struct GlimmerEngine<'a> {
     /// The offloaded suffix and `lm_head`, on the secondary card — `None` on every single-GPU
     /// run, and the only thing that decides whether the primary's head path or the tail's runs.
     pub(super) tail: Option<GlimmerTail>,
+    /// The DFlash/DFlash2 drafter and the batched verify scratch — `Some` exactly when
+    /// `--mtp` opened this engine over an artifact that carries a `drafter/` sub-directory.
+    /// **The target's layer stack stays entirely on the primary whenever this is `Some`**, so
+    /// `tail` is always `None` here (see [`GlimmerPinCfg::mtp`]).
+    pub(super) spec: Option<SpecState>,
     pub(super) cfg: &'a GlimmerTextConfig,
     /// 1e-5 — the two pre-norms, the weightless QK-norm, the embedding norm, the final norm.
     /// The per-layer pre/post norms take their epsilons from
@@ -130,6 +136,7 @@ impl<'a> GlimmerEngine<'a> {
         Ok(Self {
             pin,
             tail,
+            spec: None,
             cfg,
             eps_pre: cfg.rms_norm_eps as f32,
             x: scratch(cfg.hidden)?,
@@ -162,8 +169,23 @@ impl<'a> GlimmerEngine<'a> {
     /// by construction rather than by two call sites agreeing.
     pub fn open_cfg(dir: &str, cfg: &'a GlimmerTextConfig, pin: GlimmerPinCfg) -> Result<Self> {
         let n_ctx = pin.n_ctx;
+        let (mtp, secondary_gpu) = (pin.mtp, pin.secondary_gpu);
         let pin = GlimmerPin::build(dir, cfg, pin)?;
-        Self::new(pin, cfg, n_ctx)
+        let mut eng = Self::new(pin, cfg, n_ctx)?;
+        // **The drafter opens AFTER the pin, and that ordering is the memory rule.** The pin's
+        // placement has already been decided with `--mtp` suppressing the Option 2 tail, so the
+        // secondary card is untouched when [`SpecState::open`] probes it; the drafter and its
+        // `lm_head` copy are planned against the card's full free memory.
+        if mtp {
+            let open = SpecOpen {
+                dir,
+                cfg,
+                n_ctx,
+                secondary_gpu,
+            };
+            eng.spec = Some(SpecState::open(open, &eng.pin)?);
+        }
+        Ok(eng)
     }
 
     /// Open `dir` as a Glimmer engine on the primary device alone.
@@ -184,6 +206,7 @@ impl<'a> GlimmerEngine<'a> {
                 capacity,
                 n_ctx,
                 secondary_gpu: false,
+                mtp: false,
             },
         )
     }

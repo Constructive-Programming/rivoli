@@ -411,7 +411,13 @@ pub fn try_offload_int8_head(
 }
 
 /// [`HeadSpec`] for every routed arm: the config's `f64` epsilon rounded to f32, no softcap,
-/// and the arm's own kernel (`launch_gemm_bf16` at `m = 1`, which is the primary head's too).
+/// and the arm's own kernel — [`launch_gemv_bf16`](rivoli_backend::launch_gemv_bf16), which is
+/// the PRIMARY head's kernel since 2026-12-05 too, so the two rungs stay bit-identical.
+///
+/// It was `launch_gemm_bf16` at `m = 1` until then. The GEMM's one-wave-per-output grid ran
+/// the head at 175 GB/s on the 8060S and 251 GB/s on the RX 5700; the GEMV's wave-per-row grid
+/// measured 235 and 400+ GB/s — ~4 ms/token on Glimmer's primary and ~2.6 ms on V4's.
+///
 /// One constructor because the literal is five lines under rustfmt and identical across GLM,
 /// V4 and K3.
 pub fn head_spec(hidden: usize, vocab: usize, eps: f32) -> HeadSpec {
@@ -420,7 +426,7 @@ pub fn head_spec(hidden: usize, vocab: usize, eps: f32) -> HeadSpec {
         vocab,
         eps,
         softcap: None,
-        use_gemv_bf16: false,
+        use_gemv_bf16: true,
     }
 }
 

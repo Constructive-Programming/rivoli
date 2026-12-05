@@ -39,7 +39,9 @@ use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs, check_pick, proj, 
 use super::pin::{GlimmerLayerPin, ProjPin};
 use super::place::{self, Schema};
 use crate::resident::Bf16Weight;
-use crate::secondary::{SecondaryBuf, SecondaryHead, SecondaryTier, budget_of, probe_secondary};
+use crate::secondary::{
+    PeerStage, SecondaryBuf, SecondaryHead, SecondaryTier, budget_of, probe_secondary,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use rivoli_artifact::format::Safetensors;
 use rivoli_artifact::glimmer_config::GlimmerTextConfig;
@@ -265,6 +267,7 @@ pub(super) fn build(
         kc: placed.kc,
         vc: placed.vc,
         xs: SecondaryBuf::new(dev, PREFILL_CHUNK.min(n_ctx) * hidden * 4)?,
+        stage: PeerStage::new(PREFILL_CHUNK.min(n_ctx) * hidden * 4)?,
         xn: SecondaryBuf::new(dev, hidden * 4)?,
         br: SecondaryBuf::new(dev, hidden * 4)?,
         q: SecondaryBuf::new(dev, qd * 4)?,
@@ -351,6 +354,9 @@ pub(super) struct GlimmerTail {
     vc: Vec<SecondaryBuf>,
     /// One residual row per prefill position — the decode path's single row is row 0.
     xs: SecondaryBuf,
+    /// The pinned bounce buffer `xs` is filled through — one transfer per token, so the
+    /// arena is allocated with the tail rather than per call (see [`PeerStage`]).
+    stage: PeerStage,
     xn: SecondaryBuf,
     br: SecondaryBuf,
     q: SecondaryBuf,
@@ -409,9 +415,11 @@ impl GlimmerTail {
 
     /// Copy `chunk`'s hidden rows from the primary into `xs`.
     ///
-    /// **The peer copy is the whole primary→secondary traffic of a token.** For a decode it is
-    /// `hidden · 4` bytes — 26 KB at this model's 6656 — and the primitive joins the primary's
-    /// null stream first, so "the primary has enqueued it" is enough.
+    /// **This transfer is the whole primary→secondary traffic of a token.** For a decode it is
+    /// `hidden · 4` bytes — 26 KB at this model's 6656 — and it rides the pinned [`PeerStage`]
+    /// rather than `hipMemcpyPeer`, whose cold-pair wake-up measured 1.5–10 ms. The stage's
+    /// blocking D2H drains the primary's null stream, so "the primary has enqueued it" is
+    /// enough.
     fn pull(&mut self, chunk: Chunk, src: *const f32) -> Result<()> {
         ensure!(
             chunk.rows <= self.rows(),
@@ -422,7 +430,10 @@ impl GlimmerTail {
         let bytes = chunk.rows * self.hidden * 4;
         // SAFETY: `src` is `chunk.rows · hidden` live f32 on the primary — the engine's `x` for
         // a decode, the head of its `xs` for a prefill — and `bytes` is inside `xs`.
-        unsafe { self.xs.copy_from_primary(src.cast(), bytes) }
+        unsafe {
+            self.stage
+                .primary_to_secondary(&mut self.xs, src.cast(), bytes)
+        }
     }
 
     /// Run layers `split..n_layers` over `chunk`, layer-major.

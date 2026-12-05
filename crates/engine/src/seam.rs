@@ -140,10 +140,8 @@ pub const TF_SCORING_NOT_BUILT: &str = "teacher-forced scoring (--ppl) is not in
 /// The token-emission protocol every decode loop shares — **one author for "is this token
 /// output?", "may the run continue?" and "what did the run measure?".**
 ///
-/// The arms' LOOPS are deliberately separate and stay so: GLM's is one async flow wrapped
-/// around a streamed expert pool, Glimmer's is synchronous because its fill is a host memcpy
-/// with nothing to await. What is not an architectural fact is the protocol around them, and
-/// it must not be reimplemented per arm.
+/// The arms' LOOPS stay separate — GLM's async flow around a streamed pool, Glimmer's
+/// synchronous host memcpy — but the protocol around them must not be reimplemented per arm.
 ///
 /// **`old:` has the receipt.** Its Glimmer driver pushed the stop token and then tested for
 /// it, so an EOS-terminated run rendered the marker into the printed completion and reported
@@ -179,10 +177,8 @@ impl<'a> Emit<'a> {
     /// streams from it and returns false when the client hangs up, otherwise a closed
     /// connection would keep the sole-tenant GPU busy for the rest of the budget.
     pub(crate) fn offer(&mut self, tok: u32, sink: &mut dyn FnMut(u32) -> bool) -> bool {
-        // The zero-budget check lives HERE, at the protocol's one author, because the
-        // push-then-check shape below emits one token at ngen 0 (review 2026-08-16). Both
-        // CLI doors already refuse zero; this is for the library caller that computes
-        // `budget - prompt.len()` and lands on it.
+        // The zero-budget check lives HERE, at the protocol's one author: the push-then-check
+        // shape below emits one token at ngen 0, and a library caller can land on it.
         if self.ngen == 0 || self.eos.contains(&tok) {
             return false;
         }
@@ -190,6 +186,11 @@ impl<'a> Emit<'a> {
         // `sink` is called before the budget is consulted, exactly as the two hand-written
         // loops did: the caller is told about the token it just got even when it is the last.
         sink(tok) && self.ids.len() < self.ngen
+    }
+
+    /// The budget a speculative step clamps its verify block against.
+    pub(crate) fn remaining(&self) -> usize {
+        self.ngen.saturating_sub(self.ids.len())
     }
 
     /// Close the run: the ids, the stats over `decode`, and the phase profile — built and
@@ -238,11 +239,8 @@ impl<'a> Emit<'a> {
 /// What [`Engine::open`] needs REGARDLESS of architecture: the run's device budget and the
 /// context it will allocate KV for. Bundled for the same reason as [`GenSpec`].
 ///
-/// **The routed knobs left this struct at M7**, when the second arm arrived. They were four
-/// of its six fields and all four are GLM-shaped — a format, a cache policy, a 2Q split and
-/// a routed-expert trace path — so a dense arm made to fill them in would be filling in
-/// fields nothing spends, which is the exact lie `rivoli_core::legality` exists to stop.
-/// They now ride with the config that makes them meaningful, in [`ArchCfg::Glm`].
+/// **The routed knobs left this struct at M7**: they were GLM-shaped, so a dense arm filling
+/// them in would be filling fields nothing spends (`rivoli_core::legality`'s exact lie).
 pub struct OpenSpec {
     /// `--max-mem` in GiB, taken LITERALLY when present. `None` auto-sizes; see
     /// [`OS_RESERVE`].
@@ -251,6 +249,8 @@ pub struct OpenSpec {
     pub max_ctx: usize,
     /// `--no-secondary-gpu`'s inverse: may a discovered secondary device hold the pinned hot tail + `lm_head`?
     pub secondary_gpu: bool,
+    /// `--mtp`: DFlash/DFlash2 speculative decode; refused without `drafter/manifest.json`.
+    pub mtp: bool,
 }
 
 /// The routed-expert pool's startup knobs — the ones that describe a POOL, which every routed
@@ -470,6 +470,7 @@ impl<'a> Engine<'a> {
                     capacity,
                     n_ctx: spec.max_ctx,
                     secondary_gpu: spec.secondary_gpu,
+                    mtp: spec.mtp,
                 };
                 let e = crate::glimmer::engine::GlimmerEngine::open_cfg(dir, &cfg.text, pin)?;
                 Ok(Engine::Glimmer(e))

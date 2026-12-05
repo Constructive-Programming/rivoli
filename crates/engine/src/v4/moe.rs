@@ -22,6 +22,7 @@ use super::engine::{Fp8Bf16Gemv, MOE_ACC_ROWS, V4Engine, desc_of_f4};
 use super::geometry::FP8_BLOCK;
 use crate::device::as_le_bytes;
 use crate::routed::Selection;
+use crate::secondary_moe::{TierDispatch, TierKernel, TierWeights};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, device_sync, launch_act_quant_f8, launch_gemv_f32,
@@ -191,6 +192,38 @@ impl V4Engine<'_> {
         Ok(())
     }
 
+    /// Split this row's selection into the experts the primary's pool serves and the ones the
+    /// second device owns, and ENQUEUE the latter there.
+    ///
+    /// The activation is ready: [`Self::gate`]'s blocking logits readback drained the null
+    /// stream that produced `xq`, and nothing is enqueued on this device between that readback
+    /// and this call — so the peer copy's own join finds the stream already retired, and the
+    /// bytes it moves are settled rather than merely enqueued.
+    ///
+    /// `pri_sel` is a copy of `sel` on every run without a tier, which is what keeps the pool's
+    /// batch exactly the batch it has always seen (P4: the memory knob moves bytes, never text).
+    fn split_secondary(&mut self, layer: usize, t: usize) -> Result<()> {
+        self.pri_sel.clear();
+        let Some(sec) = self.pin.secondary_moe.as_mut() else {
+            self.pri_sel.extend_from_slice(&self.sel);
+            return Ok(());
+        };
+        for &expert in &self.sel {
+            if !sec.contains(layer, expert) {
+                self.pri_sel.push(expert);
+            }
+        }
+        let dim = self.cfg.hidden;
+        // SAFETY: `xq` holds `max_m * dim` f32 and `t < m <= max_m`.
+        let x = unsafe { self.xq.ptr().cast::<f32>().add(t * dim) };
+        let weights = TierWeights::Absolute(&self.wexpert_host);
+        let kernel = TierKernel::F4Swiglu {
+            limit: self.cfg.swiglu_limit as f32,
+        };
+        sec.enqueue(TierDispatch::new(layer, &self.sel, weights, x), kernel)?;
+        Ok(())
+    }
+
     /// The routed experts for token row `t`, accumulated onto the sublayer buffer's row `t`.
     ///
     /// One row at a time, and that is structural rather than a simplification: `launch/moe.rs`
@@ -199,8 +232,13 @@ impl V4Engine<'_> {
     /// attention is the only operation here with a cross-token dependency.
     fn routed_experts(&mut self, layer: usize, t: usize, shared_rows: Option<usize>) -> Result<()> {
         let dim = self.cfg.hidden;
+        // FIRST, and deliberately before the pool: an expert the second device owns is enqueued
+        // there and never submitted here. It costs this device no slot and no NVMe read, and the
+        // pool's pinned prefix then serves the experts that really stream. The launch is
+        // asynchronous on that device's null stream, so everything below runs beside it.
+        self.split_secondary(layer, t)?;
         {
-            let (out, choice, sel) = (&mut self.resolved, &self.choice, &self.sel);
+            let (out, choice, sel) = (&mut self.resolved, &self.choice, &self.pri_sel);
             self.pin.routed.submit(
                 Selection {
                     layer,
@@ -230,6 +268,15 @@ impl V4Engine<'_> {
             self.shared_expert(layer, rows)?;
         }
         self.launch_ranges(t, n_res)?;
+        // JOIN 3: `launch_ranges` ended with a device-wide sync, so the primary's rows are
+        // settled; the tier joins ITS device inside `merge_into` and peer-copies its row into
+        // row `SECONDARY_ACC_ROW` before the drain reads it. Nothing was enqueued this layer
+        // when the selection missed the tier, and then this is a no-op that leaves the row at
+        // the zero the previous drain wrote.
+        if let Some(sec) = self.pin.secondary_moe.as_mut() {
+            // SAFETY: `moe_acc` is `MOE_ACC_ROWS * dim` u64 on the primary.
+            unsafe { sec.merge_into(self.moe_acc.ptr_mut().cast::<u64>())? };
+        }
         // SAFETY: the sublayer buffer's row `t` is `dim` f32 and holds the shared expert's
         // output; `acc` is `MOE_ACC_ROWS * dim` u64 and both contributing streams drained in
         // `launch_ranges`. `gain` is 1.0: this arm has no magnitude sweep, and a knob whose
@@ -266,13 +313,16 @@ impl V4Engine<'_> {
         self.descs_host.fill(ExpertDescF4::null());
         let mut n_res = 0;
         let mut c = 0;
+        // `pri_sel`, not `sel`: the pool resolved the primary's experts only, so its
+        // `slots`/`tickets` are indexed by position in THAT list. The weights still come from
+        // the absolute-id scatter, which holds the tier's experts too.
         for resident in [true, false] {
-            for i in 0..self.sel.len() {
+            for i in 0..self.pri_sel.len() {
                 if self.resolved.tickets[i].is_resident() != resident {
                     continue;
                 }
                 self.descs_host[c] = desc_of_f4(&self.resolved.slots[i]);
-                self.wexpert_launch[c] = self.wexpert_host[self.sel[i]];
+                self.wexpert_launch[c] = self.wexpert_host[self.pri_sel[i]];
                 c += 1;
             }
             if resident {
@@ -306,7 +356,7 @@ impl V4Engine<'_> {
         let acc = self.moe_acc.ptr_mut().cast::<u64>();
         // SAFETY: `moe_acc` is `MOE_ACC_ROWS * dim` u64; this is row 1, in bounds.
         let acc_miss = unsafe { acc.add(dim) };
-        for i in 0..self.sel.len() {
+        for i in 0..self.pri_sel.len() {
             if self.resolved.tickets[i].is_resident() {
                 self.pin.routed.wait_on(self.resolved.tickets[i], cs)?;
             }
@@ -322,7 +372,7 @@ impl V4Engine<'_> {
         }
         // The compact index ascends in the same order `stage_launch_order` wrote, so straggler
         // `j` reads descriptor `n_res + j`.
-        for (j, i) in (0..self.sel.len())
+        for (j, i) in (0..self.pri_sel.len())
             .filter(|&i| !self.resolved.tickets[i].is_resident())
             .enumerate()
         {

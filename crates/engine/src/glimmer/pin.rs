@@ -39,6 +39,7 @@ use super::geometry::{PIN_SLACK, ProjFmt, STREAM_SLOTS, layer_bytes};
 use super::place::{Schema, layer_tails, layer_tensor_name, place_global, place_layer, place_norm};
 use super::tail::{self, GlimmerTail, Offload};
 use crate::device::{DeviceBuf, DeviceTier};
+use crate::secondary::SecondaryTier;
 use anyhow::{Result, ensure};
 use rivoli_artifact::{
     format::{Dtype, Safetensors},
@@ -283,6 +284,12 @@ pub struct GlimmerPinCfg {
     /// pre-Option-2 path byte for byte; a `true` on a one-GPU box is the same path, because
     /// [`super::tail::plan`] returns the empty plan when no card is found.
     pub secondary_gpu: bool,
+    /// `--mtp`: the artifact's `drafter/` sub-directory is opened and the decode loop verifies
+    /// its blocks. **This SUPPRESSES Option 2's tail offload** — the drafter (3.1 GB fp8) and
+    /// its `lm_head` copy (2.68 GB) are what fill the secondary card, and a tail suffix beside
+    /// them would over-commit it. The target's whole stack stays on the primary, whose GTT has
+    /// room for all 52 layers; see `super::spec`.
+    pub mtp: bool,
 }
 
 /// The Muse Glimmer weight set: the pinned prefix, plus [`STREAM_SLOTS`] slots for the rest.
@@ -348,6 +355,18 @@ pub struct GlimmerPin {
 impl GlimmerPin {
     /// Build from artifact directory `dir`, pinning as many whole layers as the budget allows.
     pub fn build(dir: &str, cfg: &GlimmerTextConfig, pin: GlimmerPinCfg) -> Result<Self> {
+        // **`--mtp`'s artifact fact is the first refusal**, before the artifact is even opened:
+        // the flag is accepted by the legality table (which cannot see the directory), so this
+        // is the door that tells a user their artifact has no drafter instead of silently
+        // decoding autoregressively.
+        if pin.mtp {
+            let manifest = format!("{dir}/drafter/manifest.json");
+            ensure!(
+                std::path::Path::new(&manifest).is_file(),
+                "--mtp requested, but {manifest} is absent — convert a DFlash or DFlash2 \
+                 drafter first with convert_glimmer_drafter"
+            );
+        }
         // **The cheap refusals first, then the 55.712 GB allocation.** `open_dir` is where a
         // missing or malformed shard is found; it sat BELOW `DeviceTier::new` in `old:` until
         // review pointed out that this made a stale artifact pay a full-model allocation
@@ -534,6 +553,47 @@ impl GlimmerPin {
         self.n_primary
     }
 
+    /// One row of the target's `embed_tokens`, decoded from the artifact's bf16 to f32 **on
+    /// the HOST** — the drafter's noise rows.
+    ///
+    /// The artifact is mmap'd in this pin, so this is a slice of the existing mapping rather
+    /// than a device readback: the reference embeds its block RAW (the target's own forward
+    /// norms the embedding afterwards), and a D2H of one row would join the device for bytes
+    /// already in host memory.
+    pub fn embed_row(&self, tok: u32) -> Result<Vec<f32>> {
+        let (o_dim, i_dim) = (self.embed.o_dim, self.embed.i_dim);
+        ensure!(
+            (tok as usize) < o_dim,
+            "token {tok} is past this model's embedding of {o_dim} rows"
+        );
+        let (bytes, dtype, shape) = self.src.raw("model.language_model.embed_tokens.weight")?;
+        ensure!(
+            dtype == Dtype::Bf16 && shape == [o_dim, i_dim],
+            "embed_tokens is {shape:?} {dtype:?}, but this config implies [{o_dim}, {i_dim}] \
+             BF16 — the artifact and the config describe different models"
+        );
+        // The shape check above makes the slice exact; `start + i_dim * 2` is the row's end.
+        let start = tok as usize * i_dim * 2;
+        Ok(bytes[start..start + i_dim * 2]
+            .chunks_exact(2)
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .collect())
+    }
+
+    /// Upload `lm_head` into a secondary tier — the drafter's own copy on ITS device.
+    ///
+    /// [`DraftIo::head`](super::drafter::DraftIo) must point at memory on the drafter's device,
+    /// so an `--mtp` run whose drafter lives on the RX 5700 cannot borrow the primary's head
+    /// across the bus. [`place_global`] performs the same `[vocab, hidden]` bf16 shape check
+    /// the primary's placement does.
+    pub(super) fn place_head_on(
+        &self,
+        tier: &mut SecondaryTier,
+        cfg: &GlimmerTextConfig,
+    ) -> Result<Bf16Weight> {
+        place_global(tier, &self.src, cfg, "lm_head.weight")
+    }
+
     /// Hand the secondary-card tail to the engine that will drive it. `None` on a
     /// single-GPU run.
     ///
@@ -575,7 +635,15 @@ fn plan_placement(
     pin: &GlimmerPinCfg,
     fmt: ProjFmt,
 ) -> Result<(Offload, Partition, usize)> {
-    let off = if pin.secondary_gpu {
+    // **`--mtp` takes the whole model on the primary, deliberately.** The secondary card is
+    // budgeted for the drafter and its `lm_head` copy (3.1 + 2.68 GB on the fp8 DFlash2), and
+    // the planner would otherwise move `lm_head` plus as many tail layers as fit — leaving no
+    // room for the drafter and forcing it back onto the primary, where it competes with the
+    // target for the same bandwidth. The primary's 124.5 GiB GTT holds all 52 layers, so this
+    // costs no residency at all.
+    let off = if pin.mtp {
+        Offload::primary(cfg.n_layers, pin.n_ctx)
+    } else if pin.secondary_gpu {
         tail::plan(cfg, pin.n_ctx, fmt)?
     } else {
         Offload::primary(cfg.n_layers, pin.n_ctx)

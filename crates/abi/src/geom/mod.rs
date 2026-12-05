@@ -34,6 +34,8 @@ mod attn;
 pub use attn::*;
 mod blockindex;
 pub use blockindex::*;
+mod dflash2;
+pub use dflash2::*;
 mod fwd;
 pub use fwd::*;
 mod indexer;

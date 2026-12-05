@@ -19,19 +19,23 @@ use super::kvcompress::LayerCompressor;
 use super::rope::{self, Params};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::resident::Fp8Weight;
-use crate::routed::{ExpertSlot, ResolvedBatch};
+use crate::routed::ResolvedBatch;
 use crate::v4::pin::{CompressorWeights, V4Pin};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::v4_config::V4Config;
 use rivoli_backend::gpustream::HipStream;
 use rivoli_backend::{ExpertDescF4, fill_u32};
 
-/// Rows of the fixed-point MoE accumulator — ONE PER STREAM, which is what
-/// `launch_moe_acc_drain`'s `rows` argument means and not one per expert. Residents
-/// accumulate into row 0 on the compute stream and misses into row 1 on the miss stream, so
-/// the two never contend for a cache line and there is no cross-stream join. Same value and
-/// same reason as [`crate::glm::engine::MOE_ACC_ROWS`].
-pub(super) const MOE_ACC_ROWS: usize = 2;
+/// Rows of the fixed-point MoE accumulator — ONE PER PRODUCER, which is what
+/// `launch_moe_acc_drain`'s `rows` argument means and not one per expert. Residents accumulate
+/// into row 0 on the compute stream and misses into row 1 on the miss stream, so the two never
+/// contend for a cache line and there is no cross-stream join; Option 2's second device is the
+/// third producer, and [`crate::secondary_moe`] folds its row into the same accumulator before
+/// the drain. Two rows on a single-GPU run, three when a secondary expert tier exists — the
+/// constant is [`crate::secondary_moe::MOE_ACC_ROWS`]' so the tier's row index and this
+/// allocation cannot disagree, and a drain over a row that never received a contribution is
+/// exact because it adds integer zero.
+pub(super) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 
 /// `-inf` as f32 bits, for [`fill_u32`].
 ///
@@ -279,6 +283,11 @@ pub struct V4Engine<'a> {
     /// tomorrow; zeros make `choice == scores`, which is what a bias-free gate means.
     pub(super) zero_bias: Vec<f32>,
     pub(super) sel: Vec<usize>,
+    /// The subset of [`Self::sel`] the PRIMARY's pool serves: everything except the experts
+    /// `pin.secondary_moe` owns, which are enqueued on that device and never submitted here.
+    /// A copy of `sel` on every single-GPU run, so the pool sees exactly the batch it always
+    /// saw.
+    pub(super) pri_sel: Vec<usize>,
     /// `[n_experts]` f32 indexed by ABSOLUTE expert id, zero for every expert this token did
     /// not route to. The kernel SKIPS a zero weight, so the zeros are correctness and not
     /// thrift. This is the scatter `moe.rs`'s launch-order gather reads from.
@@ -329,6 +338,51 @@ pub struct V4Engine<'a> {
     pub(super) prof: crate::telemetry::Phases,
 }
 
+/// What [`V4Engine::new`] derives from the pin before a single buffer is allocated: the
+/// admitted ceiling's arithmetic, every layer's persistent state and its classification, and
+/// the indexer bank built from that same classification.
+struct Admitted {
+    range: std::ops::Range<usize>,
+    max_m: usize,
+    idx_cols: usize,
+    a_kv_rows: usize,
+    dims: Dims,
+    dim: usize,
+    hc: usize,
+    nhd: usize,
+    n_desc: usize,
+    layers: Vec<DeviceLayer>,
+    indexer: Option<IndexerBank>,
+}
+
+impl Admitted {
+    fn of(pin: &V4Pin, cfg: &V4Config, max_ctx: usize) -> Result<Self> {
+        let range = pin.range();
+        let ceil = admit(&range, cfg, max_ctx)?;
+        let (max_m, idx_cols, a_kv_rows) = (ceil.max_m(), ceil.idx_cols(cfg), ceil.a_kv_rows());
+        let dims = Dims::from_config(cfg).context("v4 attention dims from the artifact")?;
+        let (dim, hc, hd) = (cfg.hidden, cfg.hc_mult, cfg.head_dim);
+        let (nhd, n_desc) = (cfg.n_heads * hd, cfg.n_experts);
+        let (layers, kinds) = layer_states(pin, cfg, ceil)?;
+        // The scored-selection bank, built from the same classification the layers were —
+        // `None` below the boundary, where its absence IS the below-cap byte-identity.
+        let indexer = IndexerBank::new(pin, cfg, &kinds, ceil)?;
+        Ok(Self {
+            range,
+            max_m,
+            idx_cols,
+            a_kv_rows,
+            dims,
+            dim,
+            hc,
+            nhd,
+            n_desc,
+            layers,
+            indexer,
+        })
+    }
+}
+
 impl<'a> V4Engine<'a> {
     /// Build the engine over `pin`: allocate every per-token buffer and every layer's
     /// persistent state ONCE, so the decode loop allocates nothing.
@@ -336,63 +390,63 @@ impl<'a> V4Engine<'a> {
     /// `max_ctx` is the run's hard ceiling AND what the whole-prompt pass is sized for — see
     /// [`V4Engine::max_m`] for why this arm has no smaller number to use.
     pub fn new(pin: V4Pin, cfg: &'a V4Config, max_ctx: usize) -> Result<Self> {
-        let range = pin.range();
-        let ceil = admit(&range, cfg, max_ctx)?;
-        let (max_m, idx_cols, a_kv_rows) = (ceil.max_m(), ceil.idx_cols(cfg), ceil.a_kv_rows());
-        let dims = Dims::from_config(cfg).context("v4 attention dims from the artifact")?;
-        let (dim, hc, hd) = (cfg.hidden, cfg.hc_mult, cfg.head_dim);
-        let (nhd, n_desc) = (cfg.n_heads * hd, cfg.n_experts);
-        let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
-        let (layers, kinds) = layer_states(&pin, cfg, ceil)?;
-        // The scored-selection bank, built from the same classification the layers were —
-        // `None` below the boundary, where its absence IS the below-cap byte-identity.
-        let indexer = IndexerBank::new(&pin, cfg, &kinds, ceil)?;
+        let admitted = Admitted::of(&pin, cfg, max_ctx)?;
+        let mut e = Self::assemble(admitted, pin, cfg, max_ctx)?;
+        e.ensure_f4_dispatch()?;
+        e.reset()?;
+        Ok(e)
+    }
 
-        let mut e = Self {
-            dims,
+    /// The allocation half of [`Self::new`]: every device buffer and host vector, in one
+    /// literal so the field list stays the census of what a decode allocates.
+    fn assemble(a: Admitted, pin: V4Pin, cfg: &'a V4Config, max_ctx: usize) -> Result<Self> {
+        let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
+        Ok(Self {
+            dims: a.dims,
             rope: RopeTables::new(cfg, max_ctx),
-            layers,
-            range,
+            layers: a.layers,
+            range: a.range,
             max_ctx,
-            max_m,
-            step_ids: Vec::with_capacity(max_m),
-            h: [f32s(max_m * hc * dim)?, f32s(max_m * hc * dim)?],
+            max_m: a.max_m,
+            step_ids: Vec::with_capacity(a.max_m),
+            h: [f32s(a.max_m * a.hc * a.dim)?, f32s(a.max_m * a.hc * a.dim)?],
             cur: 0,
-            xw: f32s(max_m * dim)?,
-            xq: f32s(max_m * dim)?,
-            post: f32s(max_m * hc)?,
-            comb: f32s(max_m * hc * hc)?,
-            head_pre: f32s(hc)?,
-            sub: f32s(max_m * dim)?,
-            a_qr: f32s(max_m * cfg.q_lora_rank)?,
-            a_qrq: f32s(max_m * cfg.q_lora_rank)?,
-            a_q: f32s(max_m * nhd)?,
-            a_kv: f32s(a_kv_rows * hd + cfg.q_lora_rank)?,
-            a_kv_rows,
-            a_o: f32s(max_m * nhd)?,
-            a_y: f32s(max_m * cfg.o_groups * cfg.o_lora_rank)?,
-            idx_host: Vec::with_capacity(max_m * idx_cols),
-            idx_dev: DeviceBuf::new(max_m * idx_cols * size_of::<i32>())?,
-            indexer,
-            gate_logits: f32s(max_m * n_desc)?,
+            xw: f32s(a.max_m * a.dim)?,
+            xq: f32s(a.max_m * a.dim)?,
+            post: f32s(a.max_m * a.hc)?,
+            comb: f32s(a.max_m * a.hc * a.hc)?,
+            head_pre: f32s(a.hc)?,
+            sub: f32s(a.max_m * a.dim)?,
+            a_qr: f32s(a.max_m * cfg.q_lora_rank)?,
+            a_qrq: f32s(a.max_m * cfg.q_lora_rank)?,
+            a_q: f32s(a.max_m * a.nhd)?,
+            a_kv: f32s(a.a_kv_rows * cfg.head_dim + cfg.q_lora_rank)?,
+            a_kv_rows: a.a_kv_rows,
+            a_o: f32s(a.max_m * a.nhd)?,
+            a_y: f32s(a.max_m * cfg.o_groups * cfg.o_lora_rank)?,
+            idx_host: Vec::with_capacity(a.max_m * a.idx_cols),
+            idx_dev: DeviceBuf::new(a.max_m * a.idx_cols * size_of::<i32>())?,
+            indexer: a.indexer,
+            gate_logits: f32s(a.max_m * a.n_desc)?,
             gl_host: Vec::new(),
-            scores: vec![0.0; n_desc],
-            choice: vec![0.0; n_desc],
-            zero_bias: vec![0.0; n_desc],
+            scores: vec![0.0; a.n_desc],
+            choice: vec![0.0; a.n_desc],
+            zero_bias: vec![0.0; a.n_desc],
             sel: Vec::with_capacity(cfg.top_k),
-            wexpert_host: vec![0.0; n_desc],
-            wexpert_launch: vec![0.0; n_desc],
-            wexpert: f32s(n_desc)?,
-            descs_host: vec![ExpertDescF4::null(); n_desc],
-            descs: DeviceBuf::new(n_desc * size_of::<ExpertDescF4>())?,
+            pri_sel: Vec::with_capacity(cfg.top_k),
+            wexpert_host: vec![0.0; a.n_desc],
+            wexpert_launch: vec![0.0; a.n_desc],
+            wexpert: f32s(a.n_desc)?,
+            descs_host: vec![ExpertDescF4::null(); a.n_desc],
+            descs: DeviceBuf::new(a.n_desc * size_of::<ExpertDescF4>())?,
             resolved: ResolvedBatch::default(),
             // `MOE_ACC_ROWS` rows of ONE token's hidden width: the routed experts are launched
             // per token, because the FP4 kernel refuses `nrow != 1`.
-            moe_acc: DeviceBuf::new(MOE_ACC_ROWS * dim * size_of::<u64>())?,
-            moe_h: f32s(n_desc * cfg.moe_inter)?,
-            sh_g: f32s(max_m * cfg.moe_inter)?,
-            sh_u: f32s(max_m * cfg.moe_inter)?,
-            head_x: f32s(dim)?,
+            moe_acc: DeviceBuf::new(MOE_ACC_ROWS * a.dim * size_of::<u64>())?,
+            moe_h: f32s(a.n_desc * cfg.moe_inter)?,
+            sh_g: f32s(a.max_m * cfg.moe_inter)?,
+            sh_u: f32s(a.max_m * cfg.moe_inter)?,
+            head_x: f32s(a.dim)?,
             logits: f32s(cfg.vocab)?,
             argmax_dev: DeviceBuf::new(ARGMAX_BYTES)?,
             argmax_host: Vec::new(),
@@ -404,10 +458,7 @@ impl<'a> V4Engine<'a> {
             prof: crate::telemetry::Phases::default(),
             pin,
             cfg,
-        };
-        e.ensure_f4_dispatch()?;
-        e.reset()?;
-        Ok(e)
+        })
     }
 
     /// The pool is single-format and this arm builds `ExpertDescF4` unconditionally, so a
@@ -450,8 +501,9 @@ impl<'a> V4Engine<'a> {
             )?;
         }
         self.cur = 0;
-        self.hits0 = self.pin.routed.hits();
-        self.misses0 = self.pin.routed.misses();
+        let f = self.fetched();
+        self.hits0 = f.hits;
+        self.misses0 = f.misses;
         Ok(())
     }
 
@@ -462,10 +514,16 @@ impl<'a> V4Engine<'a> {
         self.max_ctx
     }
 
-    /// The pool's fetch counters as one pair — totals; the arm rebases with
+    /// The pool's fetch counters plus the secondary tier's hits — totals; the arm rebases with
     /// `Fetched::since`.
+    ///
+    /// An expert the tier owns is a HIT in the pool's vocabulary: the demand access was served
+    /// without an NVMe read. Counting only the pool's own numbers would under-report every tier
+    /// hit and make a run with Option 2's expert tier look like it missed more than it did.
     pub(super) fn fetched(&self) -> crate::seam::Fetched {
-        self.pin.routed.fetched()
+        let mut f = self.pin.routed.fetched();
+        f.hits += self.pin.secondary_moe.as_ref().map_or(0, |t| t.hits());
+        f
     }
 }
 
@@ -636,25 +694,13 @@ impl Fp8Bf16Gemv {
     }
 }
 
-/// Build one expert's `ExpertDescF4` from its resolved pool slot.
+/// [`crate::secondary_moe::desc_of`] under this arm's name — the six-pointer builder this
+/// arm's launch-order gather reads.
 ///
-/// Six byte addresses in, six byte addresses out — which is the whole reason [`ExpertSlot`]
-/// stopped carrying a typed `scales` pointer. `.f4`'s e8m0 scales are ONE byte, `.i4`'s are
-/// f32 and `.vq3`'s bf16, and GLM's builder casts to `*const u16` for its two formats; this
-/// one casts nothing, because `ExpertDescF4` already says `*const u8`.
-///
-/// What it cannot check: `.f4` and `.i4` tile IDENTICALLY for 25% of all `i_dim`, both models'
-/// dimensions included, so a slot resolved through the wrong format's offsets finds every
-/// projection at exactly the right address and then decodes e2m1 nibbles against the wrong
-/// scale grid. The header magic and the descriptor TYPE are the entire separation — the type
-/// is this function's return and the magic is `ExpertSet::open_routed`'s.
-pub(super) fn desc_of_f4(s: &ExpertSlot) -> ExpertDescF4 {
-    ExpertDescF4 {
-        gate_packed: s.gate.packed,
-        gate_scale: s.gate.scale,
-        up_packed: s.up.packed,
-        up_scale: s.up.scale,
-        down_packed: s.down.packed,
-        down_scale: s.down.scale,
-    }
-}
+/// It moved to `secondary_moe` when the second device's expert tier needed the identical six
+/// assignments: two copies are a clone the duplication gate counts and a pair that can drift
+/// field by field. The `.f4`/`.i4` ambiguity that makes those assignments load-bearing — both
+/// formats tile identically for 25% of all `i_dim`, so a slot resolved through the wrong
+/// offsets finds every projection at the right address and decodes against the wrong scale
+/// grid — is argued at the definition.
+pub(super) use crate::secondary_moe::desc_of as desc_of_f4;

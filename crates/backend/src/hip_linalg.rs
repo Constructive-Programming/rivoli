@@ -17,9 +17,9 @@
 use crate::hip::{HashSpan, ensure_hip_status, launchers};
 use crate::launch::{
     rivoli_argmax, rivoli_embed_bf16_row_bcast, rivoli_embed_i8_row, rivoli_flag_nonfinite,
-    rivoli_gemm_bf16, rivoli_gemv_bf16, rivoli_gemv_f32, rivoli_gemv_fp8, rivoli_gemv_fp8_bf16,
-    rivoli_gemv_i4, rivoli_gemv_i8, rivoli_gemv_vq, rivoli_hash_rows, rivoli_vadd,
-    rivoli_vq_encode,
+    rivoli_gemm_bf16, rivoli_gemv_bf16, rivoli_gemv_bf16_r4, rivoli_gemv_bf16_r8, rivoli_gemv_f32,
+    rivoli_gemv_fp8, rivoli_gemv_fp8_bf16, rivoli_gemv_fp8_r4, rivoli_gemv_fp8_r8, rivoli_gemv_i4,
+    rivoli_gemv_i8, rivoli_gemv_vq, rivoli_hash_rows, rivoli_vadd, rivoli_vq_encode,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -206,6 +206,49 @@ launchers! {
         y: *mut f32,
     );
 
+    /// fp8-e4m3 block-scaled GEMV at FOUR token rows through ONE read of the weights — the
+    /// verify-block shape. `x` is `4·i_dim` f32 and `y` is `4·o_dim`; row `r` is bit-identical
+    /// to [`launch_gemv_fp8`] on that row alone, on both the rowwise and split-K routes (the
+    /// same `i_dim >= 4096` threshold picks between them).
+    ///
+    /// A caller with a remainder (`rows % 4 != 0`) runs this for each full group and
+    /// [`launch_gemv_fp8`] for the tail rows; the kernels are the same arithmetic either way.
+    ///
+    /// # Safety
+    /// Device pointers live until the next [`device_sync`]: `x` (`4·i_dim` f32), `packed`
+    /// (`o_dim·i_dim` bytes), `scale` (block-scale f32), `y` (`4·o_dim` f32).
+    launch_gemv_fp8_r4 => rivoli_gemv_fp8_r4(GemvFp8 { gemv: Gemv { x, w: Scaled { packed, scale }, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, block: block as i32 }), "gemv_fp8_r4" (
+        x: *const f32,
+        packed: *const u8,
+        scale: *const f32,
+        o_dim: usize as i32,
+        i_dim: usize as i32,
+        block: usize as i32,
+        y: *mut f32,
+    );
+
+    /// fp8-e4m3 block-scaled GEMV at EIGHT token rows through ONE read of the weights — the
+    /// DFlash2 verify-block width, so one step reads the target's 25.8 GB of projections once
+    /// instead of twice (measured 2026-12-05 on gfx1151: ~185 ms for the 52 layers at `R = 8`
+    /// against two `R = 4` passes). Row `r` is bit-identical to [`launch_gemv_fp8`] on that row,
+    /// on both the rowwise and split-K routes (the same `i_dim >= 4096` threshold picks them).
+    ///
+    /// A caller with a remainder runs [`launch_gemv_fp8_r4`] then [`launch_gemv_fp8`] for the
+    /// tail rows; the kernels are the same arithmetic either way.
+    ///
+    /// # Safety
+    /// Device pointers live until the next [`device_sync`]: `x` (`8·i_dim` f32), `packed`
+    /// (`o_dim·i_dim` bytes), `scale` (block-scale f32), `y` (`8·o_dim` f32).
+    launch_gemv_fp8_r8 => rivoli_gemv_fp8_r8(GemvFp8 { gemv: Gemv { x, w: Scaled { packed, scale }, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, block: block as i32 }), "gemv_fp8_r8" (
+        x: *const f32,
+        packed: *const u8,
+        scale: *const f32,
+        o_dim: usize as i32,
+        i_dim: usize as i32,
+        block: usize as i32,
+        y: *mut f32,
+    );
+
     /// fp8-e4m3 GEMV with 128x128 block scales and a bf16-rounded output.
     ///
     /// `x` is `m` rows of `groups` consecutive `k`-wide slices; output row `j` reads slice
@@ -310,6 +353,44 @@ launchers! {
     /// (`o_dim·i_dim` u16), `y` (`o_dim` f32), none aliasing another. `stream` is a live
     /// `hipStream_t`, or null for the default stream.
     launch_gemv_bf16 => rivoli_gemv_bf16(Gemv { x, w, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, stream), "gemv_bf16" (
+        x: *const f32,
+        w: *const u16,
+        o_dim: usize as i32,
+        i_dim: usize as i32,
+        y: *mut f32,
+        stream: *mut c_void,
+    );
+
+    /// bf16 GEMV at FOUR token rows through ONE read of the weights — the verify-block shape,
+    /// and the `lm_head` call that makes a 16-row verify read it four times instead of sixteen.
+    /// Row `r` of `y` is bit-identical to [`launch_gemv_bf16`] on that row when `i_dim % 4 == 0`
+    /// (the shared row-alignment condition; a caller with a remainder runs `launch_gemv_bf16`
+    /// for the tail rows).
+    ///
+    /// # Safety
+    /// Async device pointers live until `stream`'s completion: `x` (`4·i_dim` f32), `w`
+    /// (`o_dim·i_dim` u16), `y` (`4·o_dim` f32), none aliasing another. `stream` is a live
+    /// `hipStream_t`, or null for the default stream.
+    launch_gemv_bf16_r4 => rivoli_gemv_bf16_r4(Gemv { x, w, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, stream), "gemv_bf16_r4" (
+        x: *const f32,
+        w: *const u16,
+        o_dim: usize as i32,
+        i_dim: usize as i32,
+        y: *mut f32,
+        stream: *mut c_void,
+    );
+
+    /// bf16 GEMV at EIGHT token rows through ONE read of the weights — the DFlash2 verify
+    /// block's `lm_head` call, which reads the 2.68 GB head once per step instead of twice. Row
+    /// `r` of `y` is bit-identical to [`launch_gemv_bf16`] on that row when `i_dim % 4 == 0` (the
+    /// shared row-alignment condition; a remainder runs [`launch_gemv_bf16_r4`] then
+    /// [`launch_gemv_bf16`] for the tail rows).
+    ///
+    /// # Safety
+    /// Async device pointers live until `stream`'s completion: `x` (`8·i_dim` f32), `w`
+    /// (`o_dim·i_dim` u16), `y` (`8·o_dim` f32), none aliasing another. `stream` is a live
+    /// `hipStream_t`, or null for the default stream.
+    launch_gemv_bf16_r8 => rivoli_gemv_bf16_r8(Gemv { x, w, y, o_dim: o_dim as i32, i_dim: i_dim as i32 }, stream), "gemv_bf16_r8" (
         x: *const f32,
         w: *const u16,
         o_dim: usize as i32,
