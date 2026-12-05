@@ -22,11 +22,16 @@
 //! match [`rename_verbatim`] or the run REFUSES — an unrecognised tensor is a hard error, not
 //! a silently dropped one.
 //!
-//! **Three format knobs beyond the repack, all P5 (bytes/token).** `--f4` quantizes the routed
+//! **Four format knobs beyond the repack, all P5 (bytes/token).** `--f4` quantizes the routed
 //! experts into `L{ll}.f4` — MXFP4, half of `.mxfp8`'s bytes, which nearly doubles the experts a
 //! fixed pin can hold — through the shared [`f4`] module; it is LOSSY, so `--verify` is refused
-//! and the paired-dNLL gate scores it. `--fp8` quantizes the five large dense attention
-//! projections per layer to block-scaled FP8 in `resident.safetensors`. `--from-mxfp8` reads an
+//! and the paired-dNLL gate scores it. `--nvfp4` stores the vendor's MAIN-repo NVFP4 layers
+//! (L0–39) VERBATIM as `L{ll}.nvfp4` — the pass Mini's converter uses, shared through
+//! [`nvfp4_pass`] — and its MXFP8 layers (L40–47) as `--nvfp4-tail` says (`mxfp8` verbatim, or
+//! `f4`); the manifest then tiles the model between `nvfp4_source` and that tail's block, which
+//! is why it takes the whole checkpoint rather than a `--from`/`--to` slice. `--fp8` quantizes
+//! the five large dense attention projections per layer to block-scaled FP8 in
+//! `resident.safetensors`. `--from-mxfp8` reads an
 //! already-converted `.mxfp8` artifact (EITHER member's) instead of the checkpoint: the resident
 //! set is its own output, so only the `--fp8` rewrite is left, and the expert half is a
 //! HARDLINK when `--f4` is absent — 564 GB of Small experts for an inode instead of a copy.
@@ -38,9 +43,8 @@ use std::os::unix::fs::FileExt;
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{
-    ArtifactDirs, Dtype, FormatMeta, LayerInputs, LayerShape, Mxfp8Layer, SafeWriter, Safetensors,
-    TensorData, f4_layer_range, f4_source, finish_artifact, has_f4_source, has_mxfp8_source,
-    mxfp8_expert_prefix, mxfp8_layer_range, mxfp8_source, require_aux,
+    ArtifactDirs, Dtype, LayerInputs, LayerShape, Mxfp8Layer, SafeWriter, Safetensors, TensorData,
+    finish_artifact, mxfp8_expert_prefix, mxfp8_layer_range, require_aux,
 };
 use rivoli_artifact::inkling_config::{Inkling2Config, InklingTextConfig};
 use rivoli_artifact::inkling_convert::{
@@ -58,12 +62,27 @@ use rivoli_artifact::quant::{
 #[path = "inkling/f4.rs"]
 mod f4;
 
+// `--nvfp4`'s expert pass, the same file `convert_inkling` includes: Mini walks one shard,
+// Small resolves one layer's shard set at a time through the checkpoint's index.
+#[path = "inkling/nvfp4_pass.rs"]
+mod nvfp4_pass;
+
+// `manifest.json`'s assembly, split out for the 800-line soft cap when `--nvfp4` added the
+// second format's blocks.
+#[path = "convert_inkling_small/manifest.rs"]
+mod manifest;
+use manifest::{build_manifest, ensure_same_container, held_range, text_config_from_manifest};
+
 /// The multimodal wrapper's vision tower. Excluded BY PREFIX: every one of its names starts
 /// with this, and none of them is a text tensor.
 const VISION_PREFIX: &str = "model.visual.";
 
 /// The head before unpadding — the one text tensor whose rows are cut rather than copied.
 const UNEMBED: &str = "model.llm.unembed.weight";
+
+/// `--nvfp4`'s two expert ranges: the native NVFP4 layers, then the MXFP8 tail's — what the
+/// manifest states and what decides each layer file's extension.
+type Split = (std::ops::Range<usize>, std::ops::Range<usize>);
 
 // NOTE: doc comments on the FIELDS below are USER-FACING — clap renders them as `--help`.
 #[derive(Parser)]
@@ -125,6 +144,23 @@ struct Args {
     /// disk for its experts.
     #[arg(long)]
     from_mxfp8: bool,
+
+    /// Store the vendor's native NVFP4 layers VERBATIM as `L{ll}.nvfp4` (its codes, e4m3 scales
+    /// per 16 and amax/denominator, w13 rows de-interleaved, nothing decoded) and its MXFP8
+    /// layers as `--nvfp4-tail` says. Exclusive with `--f4`/`--from-mxfp8`, and it takes the
+    /// WHOLE checkpoint: the manifest tiles every layer between the two formats.
+    #[arg(long)]
+    nvfp4: bool,
+    #[arg(long, value_enum, default_value_t = nvfp4_pass::Tail::Mxfp8, requires = "nvfp4")]
+    nvfp4_tail: nvfp4_pass::Tail,
+}
+
+impl Args {
+    /// The native pass's tail container, `None` unless `--nvfp4` was given: clap materializes a
+    /// defaulted value even without its flag, so the FLAG decides which mode runs.
+    fn tail(&self) -> Option<nvfp4_pass::Tail> {
+        self.nvfp4.then_some(self.nvfp4_tail)
+    }
 }
 
 fn validate_flags(
@@ -140,6 +176,11 @@ fn validate_flags(
         from < to && to <= n_layers,
         "--from {from} / --to {to} is not a non-empty range inside [0, num_hidden_layers={n_layers})"
     );
+    ensure!(
+        !a.nvfp4 || (from == 0 && to == n_layers),
+        "--nvfp4's manifest tiles every layer between nvfp4_source and its tail, so it converts \
+         the WHOLE checkpoint: --from {from} / --to {to} is not available"
+    );
     Ok(from..to)
 }
 
@@ -152,6 +193,11 @@ fn check_verify_contradictions(a: &Args) -> Result<()> {
         ensure!(
             !a.f4,
             "--f4 quantizes experts, so --verify byte-identity does not apply"
+        );
+        ensure!(
+            !a.nvfp4,
+            "--nvfp4 stores a row permutation of the vendor's bytes, not a copy; --verify \
+             byte-identity does not apply"
         );
         ensure!(
             !a.from_mxfp8,
@@ -169,6 +215,19 @@ fn check_mode_contradictions(a: &Args) -> Result<()> {
     ensure!(
         !(a.f4 && a.resident_only),
         "--f4 asks for .f4 layer files and --resident-only writes none"
+    );
+    ensure!(
+        !(a.nvfp4 && a.resident_only),
+        "--nvfp4 asks for native layer files and --resident-only writes none"
+    );
+    ensure!(
+        !(a.nvfp4 && a.f4),
+        "--nvfp4 and --f4 each claim the routed experts in a different container; pick one"
+    );
+    ensure!(
+        !(a.nvfp4 && a.from_mxfp8),
+        "--from-mxfp8 reads an artifact's experts; --nvfp4 needs the vendor checkpoint's NVFP4 \
+         tensors"
     );
     ensure!(
         !(a.fp8 && a.skip_resident),
@@ -212,8 +271,8 @@ fn main() -> Result<()> {
         .transpose()?;
     let want = validate_flags(&a, text.num_hidden_layers, source)?;
     let range = prepare_out_dir(&a, &text, &want)?;
-    let written = execute_passes(&a, dirs, &text, &want)?;
-    publish_artifact(dirs, &range, &a)?;
+    let (written, split) = execute_passes(&a, dirs, &text, &want)?;
+    publish_artifact(dirs, &range, &a, split.as_ref())?;
     eprintln!(
         "convert_inkling_small: done — {} → {} ({written} layer files; layers [{}, {}))",
         a.src_dir, a.out_dir, range.start, range.end
@@ -242,7 +301,7 @@ fn prepare_out_dir(
     );
     let out_path = std::path::Path::new(&a.out_dir);
     if !a.resident_only {
-        ensure_same_container(out_path, a.f4)?;
+        ensure_same_container(out_path, a)?;
     }
     resolve_manifest_range(
         out_path,
@@ -256,7 +315,7 @@ fn execute_passes(
     dirs: ArtifactDirs<'_>,
     t: &InklingTextConfig,
     want: &std::ops::Range<usize>,
-) -> Result<usize> {
+) -> Result<(usize, Option<Split>)> {
     if !a.verify_only && !a.skip_resident {
         match a.from_mxfp8 {
             true => resident_from_artifact(dirs, a.fp8)?,
@@ -264,8 +323,8 @@ fn execute_passes(
         };
     }
     match (a.resident_only, a.from_mxfp8) {
-        (true, _) => Ok(0),
-        (false, true) => layers_from_artifact(dirs, t, a.f4, want),
+        (true, _) => Ok((0, None)),
+        (false, true) => Ok((layers_from_artifact(dirs, t, a.f4, want)?, None)),
         (false, false) => write_layer_files(dirs, t, a, want),
     }
 }
@@ -274,6 +333,7 @@ fn publish_artifact(
     dirs: ArtifactDirs<'_>,
     range: &std::ops::Range<usize>,
     a: &Args,
+    split: Option<&Split>,
 ) -> Result<()> {
     if a.verify_only {
         return Ok(());
@@ -285,39 +345,9 @@ fn publish_artifact(
     finish_artifact(
         "convert_inkling_small",
         dirs,
-        &build_manifest(std::path::Path::new(&a.src_dir), range, a)?,
+        &build_manifest(std::path::Path::new(&a.src_dir), range, a, split)?,
         INKLING_AUX,
     )
-}
-
-/// Refuse to change an artifact's expert CONTAINER in place.
-///
-/// The provenance key is what tells the loader which layer files exist, and one artifact holds
-/// ONE container: a run that rewrote an `.mxfp8` artifact's layers as `.f4` would stamp
-/// `f4_source` over a range in which the untouched layers are still `.mxfp8` — the loader would
-/// walk to a `.f4` file that was never written, which reads as a damaged artifact. A fresh
-/// directory (or the flag the artifact already matches) is the fix, and saying so costs one
-/// comparison.
-fn ensure_same_container(out_dir: &std::path::Path, f4: bool) -> Result<()> {
-    if std::fs::metadata(out_dir.join("manifest.json")).is_err() {
-        return Ok(());
-    }
-    let dir = out_dir.to_string_lossy();
-    let held_f4 = has_f4_source(&dir);
-    // A bf16 artifact carries neither key and has no container to disagree about; the `.mxfp8`
-    // reader refuses it by name a few lines later, which is the message a reader wants.
-    if !held_f4 && !has_mxfp8_source(&dir) {
-        return Ok(());
-    }
-    ensure!(
-        held_f4 == f4,
-        "{} already holds a .{} expert set and this run writes .{} — one artifact holds ONE \
-         container, so convert into a fresh directory or drop the flag",
-        out_dir.display(),
-        if held_f4 { "f4" } else { "mxfp8" },
-        if f4 { "f4" } else { "mxfp8" }
-    );
-    Ok(())
 }
 
 /// The three refusals both members' converters owe before a weight is touched, with the tiktoken
@@ -336,44 +366,6 @@ fn preflight_dirs(dirs: ArtifactDirs<'_>, from_artifact: bool) -> Result<Artifac
         "the tiktoken vocabulary the runtime reads",
     )?;
     Ok(dirs)
-}
-
-/// The shared text config out of an artifact's `manifest.json`, whichever MEMBER wrote it.
-///
-/// [`Inkling2Config::load`] and `Inkling2LoopConfig::load` each assert their own member's root
-/// and absent-or-present fields — right for a checkpoint, wrong here: a `--from-mxfp8` run must
-/// accept either member's artifact, and the shared struct is exactly the part both write.
-fn text_config_from_manifest(dir: &std::path::Path) -> Result<InklingTextConfig> {
-    let path = dir.join("manifest.json");
-    let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))?;
-    serde_json::from_value(v["text_config"].clone())
-        .with_context(|| format!("{} carries no `text_config`", path.display()))
-}
-
-/// The layer range this artifact already claims, or `None` when there is no manifest yet.
-///
-/// A manifest that EXISTS but carries neither provenance block is an error rather than a fresh
-/// start: it is another format's artifact, and stamping this one's provenance over it would
-/// silently reinterpret every file in the directory.
-///
-/// The KEY decides which format's reader runs, and that is not cosmetic: an `--f4` run removes
-/// `mxfp8_source` (the loader sniffs it first and would commit to files that are not there), so
-/// asking the `.mxfp8` reader about an `.f4` artifact would refuse the converter's own output on
-/// the next resume.
-fn held_range(
-    out_dir: &std::path::Path,
-    n_layers: usize,
-) -> Result<Option<std::ops::Range<usize>>> {
-    if std::fs::metadata(out_dir.join("manifest.json")).is_err() {
-        return Ok(None);
-    }
-    let dir = out_dir.to_string_lossy();
-    match has_f4_source(&dir) {
-        true => f4_layer_range(&dir, n_layers).map(Some),
-        false => mxfp8_layer_range(&dir, n_layers).map(Some),
-    }
 }
 
 /// Every non-expert TEXT tensor, renamed into the first-party state-dict names and written to
@@ -462,20 +454,23 @@ fn resident_from_artifact(dirs: ArtifactDirs<'_>, fp8: bool) -> Result<usize> {
 /// Convert (and optionally verify) every routed-expert layer in the requested range, one shard
 /// set at a time.
 ///
-/// A layer's four source tensors are selected by [`mxfp8_expert_prefix`] — the SAME spelling
-/// the repacker reads them under — so a wrong prefix cannot select a shard whose tensors the
-/// next step cannot find; it selects nothing and `open_indexed` refuses by name.
+/// A layer's source tensors — four at MXFP8, eight at NVFP4 — are selected by
+/// [`mxfp8_expert_prefix`], the SAME spelling the repacker reads them under, so a wrong prefix
+/// cannot select a shard whose tensors the next step cannot find; it selects nothing and
+/// `open_indexed` refuses by name.
 fn write_layer_files(
     dirs: ArtifactDirs<'_>,
     t: &InklingTextConfig,
     a: &Args,
     want: &std::ops::Range<usize>,
-) -> Result<usize> {
+) -> Result<(usize, Option<Split>)> {
     let dims = (t.hidden_size, t.intermediate_size);
+    if let Some(tail) = a.tail() {
+        return write_native_layers(dirs, t, (tail, want));
+    }
     for layer in want.clone() {
         let prefix = mxfp8_expert_prefix(layer);
-        let src = Safetensors::open_indexed(dirs.src, |n| n.starts_with(&prefix))
-            .with_context(|| format!("open the shard(s) holding layer {layer}'s experts"))?;
+        let src = nvfp4_pass::open_layer(dirs.src, layer)?;
         if a.f4 {
             let spec = f4::F4LayerSpec {
                 out_dir: dirs.out,
@@ -502,8 +497,37 @@ fn write_layer_files(
             .mode(!a.verify_only, a.verify || a.verify_only)
             .run()?;
     }
-    ensure_layers_present(dirs, want, if a.f4 { "f4" } else { "mxfp8" })?;
-    Ok(want.end - want.start)
+    ensure_layers_present(dirs, want, |_| if a.f4 { "f4" } else { "mxfp8" })?;
+    Ok((want.end - want.start, None))
+}
+
+/// `--nvfp4`: the shared pass over the whole checkpoint, one indexed shard set per layer, then
+/// the gate that every file the run claims is on disk with the extension its dtype names.
+fn write_native_layers(
+    dirs: ArtifactDirs<'_>,
+    t: &InklingTextConfig,
+    (tail, want): (nvfp4_pass::Tail, &std::ops::Range<usize>),
+) -> Result<(usize, Option<Split>)> {
+    let pass = nvfp4_pass::Pass {
+        t,
+        out_dir: dirs.out,
+        tail,
+        tool: "convert_inkling_small",
+    };
+    let mut consumed = std::collections::HashSet::new();
+    let (native, rest) = pass.layers_indexed(dirs.src, want.clone(), &mut consumed)?;
+    let tail_ext = match tail {
+        nvfp4_pass::Tail::Mxfp8 => "mxfp8",
+        nvfp4_pass::Tail::F4 => "f4",
+    };
+    ensure_layers_present(
+        dirs,
+        want,
+        |l| {
+            if l < native.end { "nvfp4" } else { tail_ext }
+        },
+    )?;
+    Ok((want.len(), Some((native, rest))))
 }
 
 /// The gate: every layer in the range is on disk afterwards, with the extension this run writes.
@@ -514,10 +538,10 @@ fn write_layer_files(
 fn ensure_layers_present(
     dirs: ArtifactDirs<'_>,
     want: &std::ops::Range<usize>,
-    ext: &str,
+    ext: impl Fn(usize) -> &'static str,
 ) -> Result<()> {
     for layer in want.clone() {
-        let path = format!("{}/L{layer:02}.{ext}", dirs.out);
+        let path = format!("{}/L{layer:02}.{}", dirs.out, ext(layer));
         ensure!(
             std::fs::metadata(&path).is_ok(),
             "{path} is missing after the conversion of layers [{}, {}) — the run reported \
@@ -550,7 +574,7 @@ fn layers_from_artifact(
         }
     }
     let ext = if f4_mode { "f4" } else { "mxfp8" };
-    ensure_layers_present(dirs, want, ext)?;
+    ensure_layers_present(dirs, want, |_| ext)?;
     Ok(want.len())
 }
 
@@ -672,77 +696,4 @@ fn hardlink_layer(dirs: ArtifactDirs<'_>, layer: usize) -> Result<()> {
 /// nested path to descend ([`copy_tiktoken`]'s job) — only the copy and the same arrival check.
 fn copy_flat_tiktoken(dirs: ArtifactDirs<'_>) -> Result<()> {
     rivoli_artifact::inkling_convert::copy_tiktoken_from(dirs, TIKTOKEN_ARTIFACT)
-}
-
-/// `manifest.json` = the source config VERBATIM (wrapper and all) + the `format` section +
-/// this member's provenance blocks.
-///
-/// Under `--from-mxfp8` the source is an ARTIFACT, so its manifest is loaded verbatim instead of
-/// being rebuilt from `config.json` (an artifact need not carry one), and `format` is restamped
-/// because this build's VQ parameters are what the loader checks.
-///
-/// **`mxfp8_source` and `f4_source` are mutually exclusive here**, for the reason
-/// [`held_range`] gives: the loader sniffs `mxfp8_source` first, so an `.f4` artifact carrying
-/// both would commit to layer files it does not hold.
-fn build_manifest(
-    src_dir: &std::path::Path,
-    layers: &std::ops::Range<usize>,
-    a: &Args,
-) -> Result<serde_json::Value> {
-    let src_str = src_dir.to_string_lossy();
-    let mut manifest = match a.from_mxfp8 {
-        true => {
-            let path = src_dir.join("manifest.json");
-            let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            serde_json::from_slice(&raw).with_context(|| format!("parse {}", path.display()))?
-        }
-        false => FormatMeta::manifest_from_config(src_dir, FP8_BLOCK)?,
-    };
-    manifest["format"] = serde_json::to_value(FormatMeta::current(FP8_BLOCK))?;
-    let mut prov = manifest.get("inkling_source").cloned().unwrap_or_else(|| {
-        serde_json::json!({
-            "tool": "convert_inkling_small",
-            "src": src_str.as_ref(),
-            "member": "inkling2",
-        })
-    });
-    prov["tool"] = serde_json::json!("convert_inkling_small");
-    if a.fp8 {
-        prov["dense"] = serde_json::json!("fp8-block128");
-    }
-    manifest["inkling_source"] = prov;
-    // Which container the layer files are in is a fact about DISK, so a `--resident-only` run —
-    // which writes none — must leave both keys exactly as it found them and only record the
-    // trunk. Restamping `mxfp8-streamed` over an `.f4` artifact would be a manifest that lies
-    // about every file in the directory.
-    if !a.resident_only {
-        let experts = if a.f4 {
-            "f4-streamed"
-        } else {
-            "mxfp8-streamed"
-        };
-        manifest["inkling_source"]["experts"] = serde_json::json!(experts);
-        if a.f4 {
-            // `.f4` REPLACES the `.mxfp8` set, so the other key must go: the loader sniffs
-            // `mxfp8_source` first and would commit to files this artifact does not hold.
-            let _ = manifest
-                .as_object_mut()
-                .context("the manifest is not a JSON object")?
-                .remove("mxfp8_source");
-            manifest["f4_source"] = f4_source("convert_inkling_small", &src_str, layers.clone());
-            // `f4_source`'s literal says `fp4->fp4 (repack)`, which is true of V4 and K3 and
-            // false here: every expert this run wrote was fitted from MXFP8 by `quantize_f4_row`.
-            manifest["f4_source"]["chain"] = serde_json::json!("mxfp8 -> fp4 (quantize)");
-        } else if a.from_mxfp8 {
-            // The layer files are HARDLINKS of the source's, so the chain is the source's own
-            // repack with this artifact's directory and range.
-            manifest["mxfp8_source"] =
-                mxfp8_source("convert_inkling_small", &src_str, layers.clone());
-            manifest["mxfp8_source"]["chain"] = serde_json::json!("fp8->fp8 (hardlink)");
-        } else {
-            manifest["mxfp8_source"] =
-                mxfp8_source("convert_inkling_small", &src_str, layers.clone());
-        }
-    }
-    Ok(manifest)
 }
