@@ -60,7 +60,7 @@ pub(super) unsafe fn proj(x: *const f32, w: &ProjPin, out: *mut f32, i_dim: usiz
     // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
     match w {
         ProjPin::Bf16(w) => unsafe {
-            launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
+            launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, 1, out, NULL_STREAM)
         },
         ProjPin::Fp8(w) => unsafe {
             launch_gemv_fp8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, 1, out)

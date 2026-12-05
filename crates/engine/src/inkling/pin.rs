@@ -195,6 +195,10 @@ pub enum ExpertBackend {
         /// multi-format artifact — the tier is filled from ONE set, so only a homogeneous
         /// `.mxfp8`/`.f4` pin plans one (`mxfp8::plan_secondary_moe`).
         secondary_moe: Option<Box<SecondaryMoETier>>,
+        /// The token rows the pools' batches were sized for (`PinCfg::batch_rows`): 1 on every
+        /// stock placement, `--verify-probe K`'s K on a k-row verify — so a build carrying the
+        /// probe pins its experts exactly as stock until the flag is asked.
+        batch_rows: usize,
     },
 }
 
@@ -386,6 +390,28 @@ impl InklingPin {
             .map(|p| (&mut *p.routed, p.set.fmt()))
     }
 
+    /// The ONE container every pool streams, or `None` when this pin has no pool or its blocks
+    /// disagree (Mini's native `.nvfp4` + `.f4` artifact).
+    ///
+    /// The k-row verify asks this because its batched MoE range exists for `.f4` alone: a
+    /// mixed-format artifact has no single answer to give, and a caller that assumed one would
+    /// run a `.f4` kernel over another container's slots.
+    pub fn routed_fmt(&self) -> Option<RoutedFmt> {
+        let ExpertBackend::MxFp8 { pools, .. } = &self.backend else {
+            return None;
+        };
+        let first = pools.first()?.set.fmt();
+        pools.iter().all(|p| p.set.fmt() == first).then_some(first)
+    }
+
+    /// The token rows one routed dispatch may carry: the pool's batch sizing, 1 without a pool.
+    pub fn batch_rows(&self) -> usize {
+        match &self.backend {
+            ExpertBackend::MxFp8 { batch_rows, .. } => *batch_rows,
+            ExpertBackend::Bf16 { .. } => 1,
+        }
+    }
+
     /// How many units the budget pinned, and how many stream — in THIS backend's granularity:
     /// whole layers on Mini, single experts on Small.
     pub fn residency(&self) -> (usize, usize) {
@@ -415,6 +441,7 @@ impl InklingPin {
             ExpertBackend::MxFp8 {
                 pools,
                 secondary_moe,
+                ..
             } => Fetched {
                 hits: pools.iter().map(|p| p.routed.hits()).sum::<u64>()
                     + secondary_moe.as_ref().map_or(0, |t| t.hits()),

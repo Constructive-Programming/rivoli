@@ -51,7 +51,7 @@ const N_EXPERTS: usize = 8;
 /// The LOOPED member's shape: Mini's OWN schedule — 24 stored layers, the core `6..18` run once
 /// more than the prefix does, a post-loop suffix — with only the widths narrowed.
 ///
-/// **The layer count is not free.** `replay_pass` refuses a pass whose bank never grew past the
+/// **The layer count is not free.** `pass_start` refuses a pass whose bank never grew past the
 /// pre-loop boundary (`n_bank > pre_blocks + 1`), so a shorter model would not exercise the loop
 /// at all: the core pass has to close at least two block boundaries of its own, and layer 12 is
 /// the second one.

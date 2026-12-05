@@ -29,10 +29,22 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("gemv_fp8_r2", "gemv_fp8"),
     ("gemv_fp8_splitk", "gemv_fp8"),
     ("gemv_fp8_splitk_r2", "gemv_fp8"),
-    // The four- and eight-row verify kernels: each is ORACLE_VALIDATED (its suite scores every
-    // row against `gemv_fp8` at nrow = 1), and each one's split-K phase is rowed under it.
+    // The four- and eight-row verify kernels have dedicated launchers of their own name
+    // (`rivoli_gemv_fp8_r4`/`_r8`, `rivoli_gemv_bf16_r4`/`_r8`), so they are rowed under their
+    // own names; only their split-K phases — which no `_r4`/`_r8` launcher names directly —
+    // ride the multi-row launcher here.
     ("gemv_fp8_splitk_r4", "gemv_fp8_r4"),
     ("gemv_fp8_splitk_r8", "gemv_fp8_r8"),
+    // The k-row speculative verify (2026-12-01): R = 3 on the row-grid route has no dedicated
+    // launcher, so `nrow` picks it through `gemv_fp8`. No C twin — the tag's launcher refuses
+    // `nrow > 2` — so `gemv_fp8`'s gate row reaches only R = 1/2 and this one is scored
+    // row-for-row against R = 1 by `kernel_rows_gemv.rs` (`ROW_SUITES`).
+    ("gemv_fp8_r3", "gemv_fp8"),
+    // The bf16 GEMV's rows (same date): `nrow` 2..=3 picks R through `gemv_bf16` (R = 4 has
+    // its own launcher). No C twin at any R; each is scored against R = 1 by
+    // `kernel_rows_gemv.rs`, held there by `ROW_SUITES`.
+    ("gemv_bf16_r2", "gemv_bf16"),
+    ("gemv_bf16_r3", "gemv_bf16"),
     ("gemv_i8_r2", "gemv_i8"),
     ("gemv_f32_r2", "gemv_f32"),
     // The gate, then the blend, on one stream.
@@ -48,13 +60,31 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("moe_gateup_i4_r2", "moe_expert_range_i4"),
     ("moe_down_i4", "moe_expert_range_i4"),
     ("moe_down_i4_r2", "moe_expert_range_i4"),
-    // The fp4 pairs: two passes each, R = 1 only.
+    // The fp4 pairs: two passes each, R = 1 only (Inkling's f32 range also R = 2..=4, below).
     ("moe_gateup_f4", "moe_expert_range_f4"),
     ("moe_down_f4", "moe_expert_range_f4"),
     ("moe_gateup_f4_situ", "moe_expert_range_f4_situ"),
     ("moe_down_f4_weighted", "moe_expert_range_f4_situ"),
     ("moe_gateup_f4_situ_f32", "moe_expert_range_f4_situ_f32"),
     ("moe_down_f4_weighted_f32", "moe_expert_range_f4_situ_f32"),
+    // Its k-row speculative-verify pairs (2026-12-01), picked by `nrow` 2..=4. The range's
+    // `ORACLE_VALIDATED` suite runs `nrow = 1` only; `kernel_rows_moe_f4.rs` scores these
+    // against it per token, held there by `ROW_SUITES`.
+    ("moe_gateup_f4_situ_f32_r2", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r2",
+        "moe_expert_range_f4_situ_f32",
+    ),
+    ("moe_gateup_f4_situ_f32_r3", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r3",
+        "moe_expert_range_f4_situ_f32",
+    ),
+    ("moe_gateup_f4_situ_f32_r4", "moe_expert_range_f4_situ_f32"),
+    (
+        "moe_down_f4_weighted_f32_r4",
+        "moe_expert_range_f4_situ_f32",
+    ),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

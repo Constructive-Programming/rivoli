@@ -87,37 +87,26 @@ impl<'a> PrimaryHead<'a> {
     /// `xn` is `hidden` live f32 and `out` is `vocab` writable f32 on [`DeviceId::PRIMARY`],
     /// no argument aliases another, and the calling thread is on the primary.
     unsafe fn project(&self, xn: *const u8, out: *mut u8, spec: HeadSpec) {
+        // One row, the head's extents and the f32 view of the buffers: every arm below reads
+        // the same three things, so they are named once here.
+        let (o_dim, i_dim) = (spec.vocab, spec.hidden);
+        let (xn, out) = (xn.cast::<f32>(), out.cast::<f32>());
         match *self {
             Self::Bf16Gemv { head, .. } => {
                 let w = dev(&u16b(head));
                 // SAFETY: the caller's contract; the null stream orders the upload's H2D
                 // before the launch (HIP's `hipMemcpy` waits for completion).
                 unsafe {
-                    launch_gemv_bf16(
-                        xn.cast(),
-                        w.ptr().cast(),
-                        spec.vocab,
-                        spec.hidden,
-                        out.cast(),
-                        NULL_STREAM,
-                    )
-                    .expect("gemv_bf16");
+                    launch_gemv_bf16(xn, w.ptr().cast(), o_dim, i_dim, 1, out, NULL_STREAM)
+                        .expect("gemv_bf16");
                 }
             }
             Self::Bf16Gemm { head, .. } => {
                 let w = dev(&u16b(head));
                 // SAFETY: the caller's contract.
                 unsafe {
-                    launch_gemm_bf16(
-                        xn.cast(),
-                        w.ptr().cast(),
-                        out.cast(),
-                        1,
-                        spec.vocab,
-                        spec.hidden,
-                        NULL_STREAM,
-                    )
-                    .expect("gemm_bf16");
+                    launch_gemm_bf16(xn, w.ptr().cast(), out, 1, o_dim, i_dim, NULL_STREAM)
+                        .expect("gemm_bf16");
                 }
             }
             Self::Int8 { packed, scale, .. } => {
@@ -125,16 +114,8 @@ impl<'a> PrimaryHead<'a> {
                 let s = dev(&f32b(scale));
                 // SAFETY: the caller's contract.
                 unsafe {
-                    launch_gemv_i8(
-                        xn.cast(),
-                        p.ptr(),
-                        s.ptr().cast(),
-                        spec.vocab,
-                        spec.hidden,
-                        1,
-                        out.cast(),
-                    )
-                    .expect("gemv_i8");
+                    launch_gemv_i8(xn, p.ptr(), s.ptr().cast(), o_dim, i_dim, 1, out)
+                        .expect("gemv_i8");
                 }
             }
         }

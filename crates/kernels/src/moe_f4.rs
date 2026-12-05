@@ -13,7 +13,8 @@
 //!   (L2).
 
 use crate::moe::{down, gate_up, nib_row, routed};
-// `U` as in `moe.rs`; only R=1 is instantiated for fp4.
+// `U` as in `moe.rs`. V4's and K3's kernels instantiate R = 1 only; Inkling's f32 pair
+// (`moe_mxfp8.rs`) instantiates R = 1..=4 for the k-row speculative verify.
 use crate::prelude::dot_nib::{F4, F4_GROUP, NIBBLE_BATCHED_UNROLL as U, dot_nib_wave_r};
 use crate::prelude::formats::rbf16;
 use crate::prelude::{situ_glu, swiglu_clamped};
@@ -23,28 +24,35 @@ use rivoli_abi::kernarg::{MoeF4, MoeF4Situ, MoeRange};
 // The launcher refuses by the ABI crate's group, the dot strides by the prelude's.
 const _: () = assert!(F4_GROUP == rivoli_abi::geom::F4_GROUP as usize);
 
-/// Both pass-1 kernels' row mapping and dots (`moe_f4.hip::f4_gate_up_dots`); `store(e·R + t,
-/// g, u)` is the value lane 0 writes — the two kernels' activations.
+/// Every fp4 pass-1 kernel's row mapping and dots (`moe_f4.hip::f4_gate_up_dots`) at `R` token
+/// rows; `store(e·R + t, g, u)` is the value lane 0 writes — the kernels' activations.
 #[inline(always)]
-pub(crate) unsafe fn gateup_f4(r: &MoeRange<ExpertDescF4>, store: impl Fn(usize, f32, f32) -> f32) {
+pub(crate) unsafe fn gateup_f4<const R: usize>(
+    r: &MoeRange<ExpertDescF4>,
+    store: impl Fn(usize, f32, f32) -> f32,
+) {
     let hidden = r.span.hidden;
     let dots = |d: &ExpertDescF4, j, x, lane| {
         let g = nib_row::<F4>(d.gate_packed, d.gate_scale, (j, hidden));
         let u = nib_row::<F4>(d.up_packed, d.up_scale, (j, hidden));
         (
-            dot_nib_wave_r::<1, U, F4>(x, g, lane),
-            dot_nib_wave_r::<1, U, F4>(x, u, lane),
+            dot_nib_wave_r::<R, U, F4>(x, g, lane),
+            dot_nib_wave_r::<R, U, F4>(x, u, lane),
         )
     };
     gate_up(r, dots, store);
 }
 
-/// Both pass-2 kernels: the fp4 down dot, `contribution(e·R + t, dv)` deciding what is added.
+/// Every fp4 pass-2 kernel at `R` token rows: the fp4 down dot, `contribution(e·R + t, dv)`
+/// deciding what is added.
 #[inline(always)]
-pub(crate) unsafe fn down_f4(r: &MoeRange<ExpertDescF4>, contribution: impl Fn(usize, f32) -> Option<f32>) {
+pub(crate) unsafe fn down_f4<const R: usize>(
+    r: &MoeRange<ExpertDescF4>,
+    contribution: impl Fn(usize, f32) -> Option<f32>,
+) {
     let inter = r.span.inter;
     let dot = |d: &ExpertDescF4, o, h, lane| {
-        dot_nib_wave_r::<1, U, F4>(
+        dot_nib_wave_r::<R, U, F4>(
             h,
             nib_row::<F4>(d.down_packed, d.down_scale, (o, inter)),
             lane,
@@ -57,7 +65,7 @@ pub(crate) unsafe fn down_f4(r: &MoeRange<ExpertDescF4>, contribution: impl Fn(u
 /// because the gate has no lower clamp and `NaN · 0` is not `0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_gateup_f4(a: MoeF4) {
-    gateup_f4(&a.range, |k, g, u| {
+    gateup_f4::<1>(&a.range, |k, g, u| {
         let sw = swiglu_clamped(g, u, a.limit);
         let w = *a.range.wexpert.add(k);
         if w == 0.0 { 0.0 } else { rbf16(sw * w) }
@@ -67,13 +75,13 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_f4(a: MoeF4) {
 /// K3's pass 1: `bf16(situ_glu(g, u))`, every expert in the range, no routing weight.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ(a: MoeF4Situ) {
-    gateup_f4(&a.range, |_, g, u| rbf16(situ_glu(g, u, a.b1, a.b2)));
+    gateup_f4::<1>(&a.range, |_, g, u| rbf16(situ_glu(g, u, a.b1, a.b2)));
 }
 
 /// V4's pass 2: `fixed(bf16(dv))` for every row — the routing weight is already in `h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_down_f4(a: MoeF4) {
-    down_f4(&a.range, |_, dv| Some(rbf16(dv)));
+    down_f4::<1>(&a.range, |_, dv| Some(rbf16(dv)));
 }
 
 /// K3's pass 2: `fixed(bf16(dv) · w)`, skipped where `w == 0` (`moe_f4.hip` argues why the
@@ -83,5 +91,5 @@ pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted(a: MoeF4Situ) {
     // `routed` multiplies `w · y` where the C wrote `y · w`: IEEE multiplication commutes, so
     // only a NaN's payload could differ, and `moe_fixed` clamps every NaN to the same bound.
     let routed = routed(a.range.wexpert);
-    down_f4(&a.range, |k, dv| routed(k, rbf16(dv)));
+    down_f4::<1>(&a.range, |k, dv| routed(k, rbf16(dv)));
 }

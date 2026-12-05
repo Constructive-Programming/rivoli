@@ -269,6 +269,7 @@ impl V4Engine<'_> {
                     self.pin.head.packed,
                     self.cfg.vocab,
                     dim,
+                    1,
                     out,
                     NULL_STREAM,
                 )?;

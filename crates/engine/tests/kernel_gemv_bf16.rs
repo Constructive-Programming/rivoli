@@ -61,6 +61,7 @@ impl Operands {
                 self.w,
                 self.o_dim,
                 self.i_dim,
+                1,
                 self.y,
                 std::ptr::null_mut(),
             )

@@ -1,0 +1,228 @@
+//! The no-C-twin waivers — [`ORACLE_VALIDATED`] and [`ROW_SUITES`] — and their both-ends
+//! checks, split out of `kernel_coverage.rs` (2026-12-03) to keep that file under the 800-line
+//! soft cap, as `launched_by.rs` was.
+
+use super::launched_by::LAUNCHED_BY;
+use super::{Cited, LAUNCH_STEM, bullet, common, shipped_kernels};
+use std::path::Path;
+
+/// New-model kernels with no legacy C twin — owner direction 2026-11-24: inkling needs no C
+/// versions. Each is validated against the first-party CPU oracle (`rivoli_oracles`) and the S3
+/// anchor through its oracle suite, NOT the C→Rust bit-identity harness, so it is waived the
+/// C-twin gate row. It still owes a `=>` launchers row (the arrows census) and an oracle suite
+/// (the oracle census). `(kernel, suite)` is checked at both ends in
+/// [`super::every_rust_kernel_has_a_gate_row_and_a_launchers_row`]: the name is in `rowed` —
+/// a shipped kernel's own row name, or the `LAUNCHED_BY` launcher of a multi-kernel pair — and
+/// the suite exists and cites its launcher. A row dies loudly when its kernel stops being
+/// shipped or its suite stops covering it — the same both-ends discipline as
+/// [`super::DEFERRED`], not an exemption list. A launcher whose suite runs `nrow = 1` does not
+/// reach its `R >= 2` instantiations; [`ROW_SUITES`] holds those. The four/eight-row GEMV
+/// launchers' `kernel_gemv_r4.rs` entry scores every row directly.
+pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
+    ("l2_clip", "kernel_inkling_l2clip.rs"),
+    ("scaled_l2_clip", "kernel_inkling_l2clip.rs"),
+    ("log_scaled_l2_clip", "kernel_inkling_l2clip.rs"),
+    ("mxfp8_dequant", "kernel_inkling_dequant.rs"),
+    ("nvfp4_dequant", "kernel_inkling_dequant.rs"),
+    ("sconv", "kernel_inkling_sconv.rs"),
+    ("sconv_dynamic", "kernel_inkling_sconv.rs"),
+    ("vaxpy", "kernel_inkling_vaxpy.rs"),
+    ("sink_attend", "kernel_inkling_sink_attend.rs"),
+    ("message_gate", "kernel_inkling_message_gate.rs"),
+    ("kv_scatter", "kernel_inkling_kv_scatter.rs"),
+    ("rel_bias_gather", "kernel_inkling_rel_bias.rs"),
+    // Inkling-2 Small's MXFP8 routed-expert pair rides its RANGE LAUNCHER's name, not either
+    // kernel's: the two phases are one `launch_moe_expert_range_mxfp8_situ` call, which is
+    // what the suite cites and what `LAUNCHED_BY` rows them under. The check below therefore
+    // asks whether the name is in `rowed` — the launcher names plus the ungrouped kernels —
+    // rather than in the shipped-kernel list, which holds only the two phases.
+    ("moe_expert_range_mxfp8_situ", "kernel_inkling_moe_mxfp8.rs"),
+    (
+        "moe_expert_range_f4_situ_f32",
+        "kernel_inkling_moe_f4_f32.rs",
+    ),
+    // Inkling 2 Mini's native NVFP4 pair, scored at `NVFP4_EXPERT_REL_TOL` against N0's oracle on
+    // real Mini expert bytes (`docs/investigations/inkling-nvfp4.md`).
+    ("moe_expert_range_nvfp4_situ", "kernel_inkling_moe_nvfp4.rs"),
+    // The decode projections' bf16 GEMV: NEW in the rewrite, so there is no C twin to score
+    // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
+    // `gemm_bf16` could not simply be widened instead).
+    ("gemv_bf16", "kernel_gemv_bf16.rs"),
+    // The verify-block pairs at four and eight rows: each has a dedicated launcher of its own
+    // name, and no C twin, so `kernel_gemv_r4.rs` scores every row bit for bit against the
+    // single-row launch.
+    ("gemv_fp8_r4", "kernel_gemv_r4.rs"),
+    ("gemv_bf16_r4", "kernel_gemv_r4.rs"),
+    ("gemv_fp8_r8", "kernel_gemv_r4.rs"),
+    ("gemv_bf16_r8", "kernel_gemv_r4.rs"),
+    // DFlash2's two, likewise new in the rewrite: the reference is `z-lab/dflash/model.py`, so
+    // there is no C twin to score bit-for-bit. `kernel_dflash2.rs` ports the conv and the top-16
+    // to the CPU and is the oracle the waiver cites.
+    ("grouped_dyn_conv_f32", "kernel_dflash2.rs"),
+    ("row_topk16_f32", "kernel_dflash2.rs"),
+];
+
+/// The [`ORACLE_VALIDATED`] both-ends check: each waived name is a row name (`rowed`), and its
+/// oracle suite exists and cites its launcher. A waiver covering a kernel nothing checks is
+/// refused — the same discipline as [`super::DEFERRED`], split out to keep the census under the
+/// code-health length cap.
+pub(super) fn assert_oracle_validated(rowed: &[String]) {
+    let cited = Cited::of(&[Path::new("crates/engine/tests")]);
+    for (kernel, suite) in ORACLE_VALIDATED {
+        // `rowed`, not the shipped-kernel list: an ungrouped kernel's rowed name IS its own
+        // name, and a `LAUNCHED_BY` phase's is its launcher's — which `stale_launched_by`
+        // separately holds to a shipped kernel, a named static and a launch. So a row here
+        // still dies loudly when its kernel or its launcher leaves the tree.
+        assert!(
+            rowed.iter().any(|k| k == kernel),
+            "ORACLE_VALIDATED names `{kernel}`, which is neither a shipped gpu-kernel nor the \
+             launcher of one — delete the row"
+        );
+        assert!(
+            common::repo_root()
+                .join("crates/engine/tests")
+                .join(suite)
+                .exists(),
+            "ORACLE_VALIDATED `{kernel}`: oracle suite {suite} does not exist"
+        );
+        assert!(
+            cited.cites(kernel),
+            "ORACLE_VALIDATED `{kernel}`: no oracle cites launch_{kernel} — the waiver covers a \
+             kernel nothing checks"
+        );
+    }
+}
+
+/// `(kernel, suite)`: the `R >= 2` instantiations that ride a multi-row launcher and that NO
+/// C-twin bit-identity row can reach, paired with the suite that scores them row-for-row
+/// against `R = 1` — the k-row speculative verify's kernels (2026-12-03). A C-twin row reaches
+/// an instantiation only where the tag's C has one: `R <= 2`, and only under a launcher that
+/// has a C twin at all. So the population is DERIVED, not listed: every shipped `*_r<R>`
+/// kernel with `R >= 3`, plus every `R >= 2` one whose `LAUNCHED_BY` launcher is in
+/// [`ORACLE_VALIDATED`] — less the phases of a dedicated `_r<R>` launcher (the four/eight-row
+/// GEMVs' split-K twins), whose launcher's own row suite already scores every row it runs. The
+/// four/eight-row kernels themselves are `ORACLE_VALIDATED` through that suite. `gemv_fp8_r2`
+/// is outside the derived population (its C row reaches it) and is held here anyway, because
+/// `kernel_rows_gemv.rs` is what proves it row-identical to `R = 1`. Checked at both ends by
+/// [`every_rust_only_row_instantiation_has_its_row_suite`].
+///
+/// Why it exists: `LAUNCHED_BY` once credited `gemv_fp8_r3`/`_r4` to `gemv_fp8`, whose C-twin
+/// row cannot reach `R > 2`, and the f4_f32 `_r2..r4` pairs to a range suite that runs
+/// `nrow = 1` only — so deleting either row suite left every census green. (CORRECTED
+/// 2026-12-05: the four/eight-row kernels now have launchers of their own name and are
+/// `ORACLE_VALIDATED` through `kernel_gemv_r4.rs`; R = 3 still rides `gemv_fp8`, and the
+/// dedicated launchers' split-K phases are excluded from the derived population below.)
+const ROW_SUITES: &[(&str, &str)] = &[
+    ("gemv_fp8_r2", "kernel_rows_gemv.rs"),
+    ("gemv_fp8_r3", "kernel_rows_gemv.rs"),
+    ("gemv_bf16_r2", "kernel_rows_gemv.rs"),
+    ("gemv_bf16_r3", "kernel_rows_gemv.rs"),
+    ("moe_gateup_f4_situ_f32_r2", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_weighted_f32_r2", "kernel_rows_moe_f4.rs"),
+    ("moe_gateup_f4_situ_f32_r3", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_weighted_f32_r3", "kernel_rows_moe_f4.rs"),
+    ("moe_gateup_f4_situ_f32_r4", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_weighted_f32_r4", "kernel_rows_moe_f4.rs"),
+];
+
+/// The `R` a kernel's `_r<R>` suffix names, if it has one.
+fn rows_of(kernel: &str) -> Option<u32> {
+    kernel.rsplit_once("_r")?.1.parse().ok()
+}
+
+/// Why `(kernel, suite)` cannot stand, or `None`. The suite must exist, cite the kernel's
+/// `LAUNCHED_BY` launcher (`launch_<l>(`) and loop over `NROWS` (`in NROWS`), and the row
+/// suites' shared `common::NROWS` literal (`common/rows.rs`) must hold `R` — the literal is the
+/// declared population and the loop is what makes it the launched one. Residual, stated: a
+/// suite that loops `NROWS` over a different launcher than the cited one would pass; both live
+/// row suites launch every launcher they cite inside their `NROWS` loop.
+fn refusal(kernel: &str, suite: &str) -> Option<String> {
+    let r = rows_of(kernel).filter(|&r| r >= 2);
+    let launcher = LAUNCHED_BY
+        .iter()
+        .find(|(k, _)| *k == kernel)
+        .map(|(_, l)| *l);
+    let (Some(r), Some(l)) = (r, launcher) else {
+        return Some("not an `_r<R>` (R >= 2) kernel with a LAUNCHED_BY launcher".into());
+    };
+    if !shipped_kernels().iter().any(|k| k == kernel) {
+        return Some("not a shipped gpu-kernel".into());
+    }
+    let path = common::repo_root().join("crates/engine/tests").join(suite);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Some(format!("suite {suite} does not exist"));
+    };
+    let dense: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let rows_rs = common::repo_root().join("crates/engine/tests/common/rows.rs");
+    let shared = std::fs::read_to_string(&rows_rs).unwrap_or_else(|e| panic!("{rows_rs:?}: {e}"));
+    let shared: String = shared.chars().filter(|c| !c.is_whitespace()).collect();
+    let nrows: Vec<u32> = shared
+        .split_once("constNROWS:[usize;")
+        .and_then(|(_, rest)| rest.split_once("]=[")?.1.split_once(']'))
+        .map(|(list, _)| list.split(',').filter_map(|n| n.parse().ok()).collect())
+        .unwrap_or_default();
+    let checks = [
+        (
+            text.contains(&format!("{LAUNCH_STEM}{l}(")),
+            "never calls launch_<launcher>(",
+        ),
+        (
+            nrows.contains(&r),
+            "runs a `common::NROWS` that lacks this R",
+        ),
+        (dense.contains("inNROWS"), "never loops over `NROWS`"),
+    ];
+    let (_, why) = checks.iter().find(|(ok, _)| !ok)?;
+    Some(format!("{suite} {why} (launcher `{l}`, R = {r})"))
+}
+
+/// [`ROW_SUITES`] at both ends: every row stands ([`refusal`]) and is listed once, and every
+/// instantiation of the derived population has a row.
+#[test]
+fn every_rust_only_row_instantiation_has_its_row_suite() {
+    let waived = |l: &str| ORACLE_VALIDATED.iter().any(|(k, _)| *k == l);
+    let owed: Vec<String> = LAUNCHED_BY
+        .iter()
+        .filter(|(k, l)| {
+            let r = rows_of(k);
+            // A phase of a dedicated `_r<R>` launcher (`gemv_fp8_splitk_r4` under
+            // `gemv_fp8_r4`) is already scored row-for-row by that launcher's own suite.
+            let dedicated = r.is_some() && r == rows_of(l);
+            !dedicated && r.is_some_and(|r| r >= 3 || (r >= 2 && waived(l)))
+        })
+        .map(|(k, _)| k.to_string())
+        .collect();
+    assert!(
+        !owed.is_empty(),
+        "the derived row population is empty — wrong scan?"
+    );
+    let mut report: Vec<String> = ROW_SUITES
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(k, s))| {
+            let twice = ROW_SUITES[..i].iter().any(|(e, _)| *e == k);
+            let why = if twice {
+                Some("listed twice".into())
+            } else {
+                refusal(k, s)
+            };
+            Some(format!("stale ROW_SUITES row ({k}, {s}): {}", why?))
+        })
+        .collect();
+    let unrowed: Vec<&String> = owed
+        .iter()
+        .filter(|k| !ROW_SUITES.iter().any(|(r, _)| r == k))
+        .collect();
+    if !unrowed.is_empty() {
+        report.push(format!(
+            "R >= 2 instantiations no C-twin row reaches, with no ROW_SUITES row:\n  {}",
+            bullet(&unrowed)
+        ));
+    }
+    assert!(report.is_empty(), "\n\n{}", report.join("\n\n"));
+    println!(
+        "{} Rust-only row instantiations, each scored row-for-row by its suite ({} rows)",
+        owed.len(),
+        ROW_SUITES.len()
+    );
+}

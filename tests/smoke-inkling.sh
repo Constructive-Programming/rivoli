@@ -14,7 +14,7 @@
 # proof a proof of THIS gate rather than of a bespoke reading.
 #
 # **What is deliberately NOT here.** No per-flag matrix: Mini's row of the legality table has
-# exactly one supported matrix cell (dense attention, bf16 experts, fixed layer prefix), and the
+# exactly one supported decode cell (dense attention), and the
 # refusals below are the part that regresses silently — a flag that stops refusing is a scope cut
 # nobody decided. Both members are covered by crates/core/src/legality/tests.rs; THIS script runs
 # a Mini artifact only, so Small's row has no cell here until S6 gives it an arm.
@@ -86,8 +86,15 @@ refuse streaming "does not offer the choice" --attn streaming --bench 1
 refuse misa "does not offer the choice" --attn misa --bench 1
 # The block partition is a fixed layer prefix: the policy is not a choice either.
 refuse cache-policy "fixed LAYER PREFIX" --cache-policy lru --bench 1
-# No v2 expert-fetch trace on the bf16 arm.
-refuse trace "expert-fetch trace" --trace "$SCRATCH/trace.bin" --bench 1
+# `--trace` is the ARTIFACT's fact (2026-12-01): a pool-less (bf16-routed) artifact is refused
+# at open, before the device is touched; a pool-backed one (`f4_source`/`mxfp8_source` in its
+# manifest) writes the v2 trace, checked in the GPU cells below. Every Mini artifact on rh-anine
+# is pool-backed (2026-12-01), so the refusal cell is dormant there and SAYS so.
+if grep -q '"f4_source"\|"mxfp8_source"' "$ARTIFACT/manifest.json"; then
+    echo "  skipped: refuse trace — $ARTIFACT has an expert pool (see the trace cell below)"
+else
+    refuse trace "NO EXPERT POOL" --trace "$SCRATCH/trace.bin" --bench 1
+fi
 # The ONE cell that refuses even though the arm exists: the draft stack is excluded by name.
 refuse mtp "DRAFT STACK IS NOT IN THE ARTIFACT" --mtp --bench 1
 # clap-level exclusivity — the `requires` spelling was measured inert (clap 4.6.6), so these
@@ -110,6 +117,20 @@ if [ -n "$PINNED_IDS" ]; then
     ok "4/4 ids match the pinned reference decode"
 else
     ok "4 ids produced, NOT PINNED (set PINNED_IDS once parity records them): [$GOT]"
+fi
+
+# --- trace cell (2026-12-01): on a pool-backed artifact `--trace` writes one v2 line per layer
+# visit, so the line count is a positive multiple of Mini's 48 visits (6 + 3 x 12 + 6). The
+# count is printed, so a capture that wrote nothing cannot read as a pass.
+if grep -q '"f4_source"\|"mxfp8_source"' "$ARTIFACT/manifest.json"; then
+    cell "trace: one v2 line per layer visit"
+    flock "$LOCK" "$BIN" "$ARTIFACT" --max-mem "$MEM" --ctx 512 --prompt "Hi" --bench 2 \
+        --trace "$SCRATCH/trace.v2" >"$SCRATCH/trace.out" 2>"$SCRATCH/trace.err" ||
+        red trace "decode with --trace failed rc=$? — see trace.err"
+    N=$(grep -vc '^#' "$SCRATCH/trace.v2" || true)
+    [ "$N" -gt 0 ] && [ $((N % 48)) -eq 0 ] ||
+        red trace "$N trace lines is not a positive multiple of 48 layer visits"
+    ok "$N lines = $((N / 48)) positions x 48 visits"
 fi
 
 # --- fallback cell: --mode is a LOUD fallback, not a refusal, and the user must be told ---

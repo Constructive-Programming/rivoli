@@ -275,6 +275,43 @@ pub(crate) struct Args {
     #[cfg(all(feature = "rocm", feature = "corruption-probe"))]
     #[arg(long, value_name = "LIST", requires = "divergence_log", value_parser = parse_folds)]
     pub(crate) divergence_folds: Option<rivoli_engine::probe::Folds>,
+
+    /// DIAGNOSTIC: score the k-row speculative verify against serial greedy on the `--bench`
+    /// input, K rows per verify (1-4), instead of benchmarking the decode. Inkling 2 only; the
+    /// batched path needs an artifact with `.f4` routed experts.
+    ///
+    /// Decodes N tokens serially, recording a bit fold of every position's logits; then replays
+    /// the prompt and, at every decoded position, verifies the next K tokens per row and batched
+    /// from the cached state, comparing each row's logits BITWISE to the record, rolls the
+    /// windows back, and continues serially. Sizes the routed pool's batch for K rows. Prints the
+    /// placement, the examined counts and the per-k step wall against the serial step; exits
+    /// non-zero on any mismatch or on an examined count short of what N and K imply.
+    // Gated on `rocm` as well, `--divergence-log`'s reason: the probe is device work, and a flag a
+    // deviceless build accepted and could not spend is a knob nothing spends. `--trace` is refused
+    // beside it: the batched union submit hands the trace only its last row's candidates.
+    #[cfg(all(feature = "rocm", feature = "verify-probe"))]
+    #[arg(long, value_name = "K", requires = "bench",
+          conflicts_with_all = ["port", "dump_ids", "trace"], value_parser = parse_verify_rows)]
+    pub(crate) verify_probe: Option<rivoli_engine::inkling::verify_tally::VerifyRows>,
+}
+
+impl Args {
+    /// Token rows one routed submit may carry: `--verify-probe K`'s K, else 1 — so a build that
+    /// carries the probe places experts exactly as stock until the flag is given.
+    pub(crate) fn batch_rows(&self) -> usize {
+        #[cfg(all(feature = "rocm", feature = "verify-probe"))]
+        if let Some(k) = self.verify_probe {
+            return k.get();
+        }
+        1
+    }
+}
+
+/// `--verify-probe`'s parser: the row count's one range check, at the door.
+#[cfg(all(feature = "rocm", feature = "verify-probe"))]
+fn parse_verify_rows(s: &str) -> Result<rivoli_engine::inkling::verify_tally::VerifyRows, String> {
+    let k: usize = s.parse().map_err(|e| format!("{e}"))?;
+    k.try_into().map_err(|e: anyhow::Error| format!("{e:#}"))
 }
 
 /// `--divergence-folds`' parser, so clap refuses a bad spec before the artifact loads.
