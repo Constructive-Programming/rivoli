@@ -302,11 +302,16 @@ fn layer_into(out: &mut Vec<ResidentTensor>, layer: usize, cfg: &V41TextConfig) 
     let hd = cfg.head_dim;
     let qdim = cfg.num_attention_heads * hd;
     let mi = cfg.moe_intermediate_size;
-    for name in ["attn_norm", "ffn_norm", "attn.q_norm", "attn.kv_norm"] {
+    for (name, dim) in [
+        ("attn_norm", h),
+        ("ffn_norm", h),
+        ("attn.q_norm", cfg.q_lora_rank),
+        ("attn.kv_norm", hd),
+    ] {
         out.push(tensor(
             format!("{base}.{name}.weight"),
             Emit::WidenToF32,
-            vec![h],
+            vec![dim],
         ));
     }
     out.push(tensor(
@@ -364,7 +369,7 @@ fn hc_into(out: &mut Vec<ResidentTensor>, base: &str, cfg: &V41TextConfig) {
         out.push(tensor(
             format!("{base}.{hc}_fn"),
             Emit::Verbatim(Dtype::F32),
-            vec![HC_MIX * cfg.hc_mult, h * (cfg.hc_mult + 1)],
+            vec![HC_MIX * cfg.hc_mult, h * cfg.hc_mult],
         ));
         out.push(tensor(
             format!("{base}.{hc}_scale"),
