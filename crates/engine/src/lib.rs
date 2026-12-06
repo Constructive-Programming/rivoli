@@ -45,6 +45,9 @@ pub mod routed;
 // Ungating costs a stock build ~100 lines of host arithmetic it will not call, and buys
 // every prescribed command the tests. `Scored` next door is ungated on exactly this
 // argument. The per-arm `score()` loops stay behind the feature — they name a device.
+/// The routed-MoE machinery the two `.f4` arms share: one algorithm, per-arm inputs.
+#[cfg(feature = "rocm")]
+pub(crate) mod moe_shared;
 pub mod score;
 pub mod seam;
 /// Option 2's execution half: the logit head (and later a layer suffix) on a second, discrete
@@ -63,6 +66,12 @@ pub mod telemetry;
 // tables and row selection are arithmetic over a config that touches no device, and they are
 // the half where a wrong answer is silent. `v4.rs` carries the argument.
 pub mod v4;
+/// DeepSeek-V4.1-Flash-1017's storage half — the resident set with its `.f4` routed pool and
+/// the two row-addressed Engram tables. Gated like `v4`'s device modules, because every item
+/// names a `DeviceTier` or an open side file; the schedule it reads is ungated in
+/// `rivoli_core::v41_schedule`.
+#[cfg(feature = "rocm")]
+pub mod v41;
 
 // The seam's vocabulary, hoisted to the crate root: `rivoli_engine::Engine` is what a
 // consumer programs against, and making it name the module the enum happens to live in is

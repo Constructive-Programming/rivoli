@@ -13,29 +13,19 @@
 //! **Every device buffer is allocated once, here.** A decode allocates nothing on the hot
 //! path, which is `crate::glm::engine`'s rule and the reason both engines' `new` are long.
 
+use super::ROWS;
 use super::blocksel::IndexerBank;
 use super::geometry::{Dims, LayerKind, tightest_ratio};
 use super::kvcompress::LayerCompressor;
 use super::rope::{self, Params};
 use crate::device::{DeviceBuf, as_le_bytes};
+use crate::moe_shared::{MoeDims, MoeState};
 use crate::resident::Fp8Weight;
-use crate::routed::ResolvedBatch;
 use crate::v4::pin::{CompressorWeights, V4Pin};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::v4_config::V4Config;
+use rivoli_backend::fill_u32;
 use rivoli_backend::gpustream::HipStream;
-use rivoli_backend::{ExpertDescF4, fill_u32};
-
-/// Rows of the fixed-point MoE accumulator — ONE PER PRODUCER, which is what
-/// `launch_moe_acc_drain`'s `rows` argument means and not one per expert. Residents accumulate
-/// into row 0 on the compute stream and misses into row 1 on the miss stream, so the two never
-/// contend for a cache line and there is no cross-stream join; Option 2's second device is the
-/// third producer, and [`crate::secondary_moe`] folds its row into the same accumulator before
-/// the drain. Two rows on a single-GPU run, three when a secondary expert tier exists — the
-/// constant is [`crate::secondary_moe::MOE_ACC_ROWS`]' so the tier's row index and this
-/// allocation cannot disagree, and a drain over a row that never received a contribution is
-/// exact because it adds integer zero.
-pub(super) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 
 /// `-inf` as f32 bits, for [`fill_u32`].
 ///
@@ -43,7 +33,7 @@ pub(super) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 /// has to weigh `exp(-inf - m) == 0`; a zero weighs `exp(0 - m)` — a plausible number and a
 /// wrong pooling window. Named rather than spelled at its call site because `fill_u32` takes a
 /// `u32` and the defect is a `0` there.
-pub(super) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
+pub(crate) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
 
 /// Device argmax result bytes: one i32 index then one f32 value.
 ///
@@ -52,7 +42,7 @@ pub(super) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
 /// D2H the tail already pays; V4's equivalent would need a `launch_flag_nonfinite` per layer,
 /// which is a diagnostic this arm has not needed yet and would be a one-line addition beside
 /// the end-of-layer join if it ever does.
-pub(super) const ARGMAX_BYTES: usize = 8;
+pub(crate) const ARGMAX_BYTES: usize = 8;
 
 /// Both rotary tables, device-resident, with the per-layer selection happening at exactly ONE
 /// site.
@@ -72,7 +62,7 @@ pub(super) const ARGMAX_BYTES: usize = 8;
 /// second copy of its decision. A `match kind { Plain => .., _ => .. }` accessor was written
 /// first in the reference and rejected as "a second place to state the same fact, and
 /// therefore a second place to state it wrongly".
-pub(super) struct RopeTables {
+pub(crate) struct RopeTables {
     /// `(theta bits, original_seq_len) -> table`. At most two entries on any real config; a
     /// `Vec` because a two-entry linear scan beats a hash and the key half is `f32::to_bits`,
     /// which has no `Hash` worth reaching for.
@@ -86,11 +76,21 @@ impl RopeTables {
     /// `max_pos` is the context this decode was sized for; it enters no weight and only sizes
     /// the tables.
     fn new(cfg: &V4Config, max_pos: usize) -> Self {
+        // Built ONCE, from the config's own rotary fields. `Params` the type is what keeps
+        // `compress_rope_theta` and `original_seq_len` travelling together.
+        Self::from_params(Params::compressed(cfg), cfg.rope_theta as f32, max_pos)
+    }
+
+    /// The same table set from an already-resolved parameter pair — the V4.1 arm's entry.
+    ///
+    /// `Params` is the type that keeps `theta` and `original_seq_len` travelling together,
+    /// and it is config-agnostic; only its CONSTRUCTION reads a checkpoint's fields. A
+    /// second table implementation for the sibling arm would be a second place for the
+    /// per-layer selection to be wrong.
+    pub(crate) fn from_params(compressed: Params, rope_theta: f32, max_pos: usize) -> Self {
         Self {
-            // Built ONCE, from the config's own rotary fields. `Params` the type is what keeps
-            // `compress_rope_theta` and `original_seq_len` travelling together.
-            compressed: Params::compressed(cfg),
-            rope_theta: cfg.rope_theta as f32,
+            compressed,
+            rope_theta,
             max_pos,
             tables: Vec::new(),
         }
@@ -101,7 +101,7 @@ impl RopeTables {
     /// `&mut self` because it uploads on first use: a table is `max_pos * rope_head_dim` f32
     /// (512 KB at 2048 positions), and building both eagerly would upload one a run may never
     /// touch — a 43-layer artifact reaches both, a 2-layer fixture only one.
-    pub(super) fn for_layer(&mut self, kind: LayerKind) -> Result<*const f32> {
+    pub(crate) fn for_layer(&mut self, kind: LayerKind) -> Result<*const f32> {
         let p = rope::for_layer(self.compressed, self.rope_theta, kind);
         let key = (p.theta.to_bits(), p.original_seq_len);
         if let Some((_, buf)) = self.tables.iter().find(|(k, _)| *k == key) {
@@ -272,46 +272,9 @@ pub struct V4Engine<'a> {
     /// pipeline; this engine owns only the lifetime and the reset.
     pub(super) indexer: Option<IndexerBank>,
 
-    pub(super) gate_logits: DeviceBuf,
-    pub(super) gl_host: Vec<u8>,
-    pub(super) scores: Vec<f32>,
-    pub(super) choice: Vec<f32>,
-    /// `n_experts` zeros, for a HASH layer's routing call. **Not an empty slice:**
-    /// `route_into` computes `choice` by zipping `scores` with `bias`, so an empty `bias`
-    /// leaves `choice` holding the PREVIOUS layer's values and the top-k then selects on them.
-    /// A hash layer discards that selection, so it would be harmless today and a landmine
-    /// tomorrow; zeros make `choice == scores`, which is what a bias-free gate means.
-    pub(super) zero_bias: Vec<f32>,
-    pub(super) sel: Vec<usize>,
-    /// The subset of [`Self::sel`] the PRIMARY's pool serves: everything except the experts
-    /// `pin.secondary_moe` owns, which are enqueued on that device and never submitted here.
-    /// A copy of `sel` on every single-GPU run, so the pool sees exactly the batch it always
-    /// saw.
-    pub(super) pri_sel: Vec<usize>,
-    /// `[n_experts]` f32 indexed by ABSOLUTE expert id, zero for every expert this token did
-    /// not route to. The kernel SKIPS a zero weight, so the zeros are correctness and not
-    /// thrift. This is the scatter `moe.rs`'s launch-order gather reads from.
-    pub(super) wexpert_host: Vec<f32>,
-    /// `[n_experts]` f32 in LAUNCH order — the descriptor index space the device buffers
-    /// share (residents first, misses after). Entries past this row's selection are never
-    /// written after construction, so they stay zero, and a zero weight makes a
-    /// wrongly-computed launch range write `h = 0` instead of plausible values — the same
-    /// defence the null descriptors give the pointer side.
-    pub(super) wexpert_launch: Vec<f32>,
-    pub(super) wexpert: DeviceBuf,
-    pub(super) descs_host: Vec<ExpertDescF4>,
-    pub(super) descs: DeviceBuf,
-    /// The pool's answer for the current layer: slots + tickets, in selection order.
-    pub(super) resolved: ResolvedBatch,
-    pub(super) moe_acc: DeviceBuf,
-    /// `[n_experts, inter]` f32 — indexed by the same launch-order descriptor index as
-    /// `descs`/`wexpert` per the launcher's contract, so it is sized for the DESCRIPTOR count
-    /// and not for one range's `e_count`. A caller that read these as range-relative would run
-    /// off the end the first time it passed `e_start > 0`, which is the first thing a
-    /// two-stream pipeline does.
-    pub(super) moe_h: DeviceBuf,
-    pub(super) sh_g: DeviceBuf,
-    pub(super) sh_u: DeviceBuf,
+    /// The routed path's whole state — router scratch, pool result, streams. Shared with
+    /// the V4.1 arm, so a fix to the ticket protocol cannot land in one arm only.
+    pub(super) moe: MoeState,
 
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
@@ -319,13 +282,12 @@ pub struct V4Engine<'a> {
     pub(super) argmax_host: Vec<u8>,
 
     /// Resident experts' partials run here, concurrently with the fetch stream's loads.
+    #[allow(dead_code)]
+    // streams now owned by MoeState; kept while V4Engine struct layout stabilizes
     pub(super) compute_stream: HipStream,
-    /// Experts whose bytes are still arriving launch HERE, not on the compute stream — a
-    /// stream is FIFO, so a wait enqueued on the compute stream is only reached after the
-    /// residents finish, putting the GPU's wake latency on the critical path.
+    #[allow(dead_code)]
     pub(super) miss_stream: HipStream,
-    /// The shared-expert chain's stream: off the null stream so the routed path's blocking
-    /// H2D copies stop ordering behind it. See `moe.rs`, which owns the joins.
+    #[allow(dead_code)]
     pub(super) shared_stream: HipStream,
     /// Pool counters at the last [`V4Engine::reset`], so a second `generate` on one engine
     /// reports ITS lookups and not the first run's folded in. Captured once in the
@@ -427,25 +389,17 @@ impl<'a> V4Engine<'a> {
             idx_host: Vec::with_capacity(a.max_m * a.idx_cols),
             idx_dev: DeviceBuf::new(a.max_m * a.idx_cols * size_of::<i32>())?,
             indexer: a.indexer,
-            gate_logits: f32s(a.max_m * a.n_desc)?,
-            gl_host: Vec::new(),
-            scores: vec![0.0; a.n_desc],
-            choice: vec![0.0; a.n_desc],
-            zero_bias: vec![0.0; a.n_desc],
-            sel: Vec::with_capacity(cfg.top_k),
-            pri_sel: Vec::with_capacity(cfg.top_k),
-            wexpert_host: vec![0.0; a.n_desc],
-            wexpert_launch: vec![0.0; a.n_desc],
-            wexpert: f32s(a.n_desc)?,
-            descs_host: vec![ExpertDescF4::null(); a.n_desc],
-            descs: DeviceBuf::new(a.n_desc * size_of::<ExpertDescF4>())?,
-            resolved: ResolvedBatch::default(),
-            // `MOE_ACC_ROWS` rows of ONE token's hidden width: the routed experts are launched
-            // per token, because the FP4 kernel refuses `nrow != 1`.
-            moe_acc: DeviceBuf::new(MOE_ACC_ROWS * a.dim * size_of::<u64>())?,
-            moe_h: f32s(a.n_desc * cfg.moe_inter)?,
-            sh_g: f32s(a.max_m * cfg.moe_inter)?,
-            sh_u: f32s(a.max_m * cfg.moe_inter)?,
+            moe: MoeState::new(MoeDims {
+                dim: a.dim,
+                inter: cfg.moe_inter,
+                n_experts: a.n_desc,
+                top_k: cfg.top_k,
+                limit: cfg.swiglu_limit as f32,
+                route_scale: cfg.routed_scale as f32,
+                max_m: a.max_m,
+                rows: ROWS,
+                fp8_block: super::geometry::FP8_BLOCK,
+            })?,
             head_x: f32s(a.dim)?,
             logits: f32s(cfg.vocab)?,
             argmax_dev: DeviceBuf::new(ARGMAX_BYTES)?,
@@ -487,23 +441,14 @@ impl<'a> V4Engine<'a> {
         if let Some(bank) = &mut self.indexer {
             bank.reset()?;
         }
+        let f = self.fetched();
+        reset_tail(f, &mut self.cur, &mut self.hits0, &mut self.misses0);
         // `launch_moe_acc_drain` resets `acc` to zero as it converts, so this is only the
         // FIRST use's initialisation — but `hipMalloc` does not zero, and an accumulator that
         // starts at garbage adds a fixed-point garbage vector to layer 0's first token and
         // nothing else. One `fill_u32` per sequence; GLM pays the same one for the same
         // reason.
-        // SAFETY: allocated at exactly this size, nothing in flight.
-        unsafe {
-            fill_u32(
-                self.moe_acc.ptr_mut(),
-                0,
-                MOE_ACC_ROWS * self.cfg.hidden * size_of::<u64>(),
-            )?;
-        }
-        self.cur = 0;
-        let f = self.fetched();
-        self.hits0 = f.hits;
-        self.misses0 = f.misses;
+        self.moe.reset(self.cfg.hidden)?;
         Ok(())
     }
 
@@ -532,13 +477,13 @@ impl<'a> V4Engine<'a> {
 /// the one place that happens, so neither constructor can be handed a `max_m` the ceiling does
 /// not imply.
 #[derive(Clone, Copy)]
-pub(super) struct Ceiling {
+pub(crate) struct Ceiling {
     max_ctx: usize,
     max_m: usize,
 }
 
 impl Ceiling {
-    fn new(max_ctx: usize) -> Result<Self> {
+    pub(crate) fn new(max_ctx: usize) -> Result<Self> {
         // The largest prompt this engine can be handed, and therefore what every `[m, ..]`
         // buffer is sized for. `max_ctx - 1` and not `max_ctx`: a run that spent the whole
         // ceiling on its prompt has no room to generate, so `Emit` would stop before the
@@ -554,12 +499,12 @@ impl Ceiling {
     }
 
     /// The KV ceiling, in tokens — [`V4Engine::max_ctx`].
-    pub(super) fn max_ctx(self) -> usize {
+    pub(crate) fn max_ctx(self) -> usize {
         self.max_ctx
     }
 
     /// Query rows every `[m, ..]` buffer is sized for — [`V4Engine::max_m`].
-    pub(super) fn max_m(self) -> usize {
+    pub(crate) fn max_m(self) -> usize {
         self.max_m
     }
 
@@ -612,6 +557,46 @@ fn admit(range: &std::ops::Range<usize>, cfg: &V4Config, max_ctx: usize) -> Resu
     Ok(ceil)
 }
 
+/// Bound a step's rows and its starting position against the engine's ceiling; returns the row
+/// count.
+///
+/// One function for both V4 arms because they refuse the SAME two overruns and a second copy
+/// is where one of them stops refusing: `m` rows into buffers sized for `max_m`, and a position
+/// the rotary tables were not sized for. The pair travels as a tuple so neither can be handed
+/// the other's number.
+pub(crate) fn bind_step(
+    ids: &[u32],
+    start_pos: usize,
+    (max_m, max_ctx): (usize, usize),
+) -> Result<usize> {
+    let m = ids.len();
+    ensure!(
+        m > 0 && m <= max_m,
+        "{m} rows into buffers sized for {max_m}"
+    );
+    ensure!(
+        start_pos + m <= max_ctx,
+        "position {} exceeds the {max_ctx} this engine was sized for",
+        start_pos + m
+    );
+    Ok(m)
+}
+
+/// The tail every arm's `reset` shares: the residual stream starts at buffer 0 and the pool
+/// counters are rebased onto the sequence that is about to start.
+///
+/// `f` is passed rather than read here because reading it borrows the whole engine, which the
+/// three `&mut` fields below would contradict.
+pub(crate) fn reset_tail(
+    f: crate::seam::Fetched,
+    cur: &mut usize,
+    hits: &mut u64,
+    misses: &mut u64,
+) {
+    *cur = 0;
+    f.rebase(hits, misses);
+}
+
 /// Each layer's ABSOLUTE id and class, in engine order — the shape [`IndexerBank::new`] reads.
 type Classified = Vec<(usize, LayerKind)>;
 
@@ -661,12 +646,12 @@ fn layer_states(
 /// `proj` takes positionally is the only `usize` among its arguments, so no two extents can
 /// trade places silently.
 #[derive(Clone, Copy)]
-pub(super) struct Fp8Bf16Gemv {
+pub(crate) struct Fp8Bf16Gemv {
     /// `[m, k]` f32, **already fp8-quantized**.
-    pub(super) x: *const f32,
-    pub(super) m: usize,
-    pub(super) k: usize,
-    pub(super) stream: *mut std::ffi::c_void,
+    pub(crate) x: *const f32,
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) stream: *mut std::ffi::c_void,
 }
 
 impl Fp8Bf16Gemv {
@@ -675,7 +660,7 @@ impl Fp8Bf16Gemv {
     /// # Safety
     /// `x` holds `m * k` **already fp8-quantized** f32, `w` is a pin placement, `out` holds
     /// `m * n_out` f32, none aliasing another, all live until `stream` completes.
-    pub(super) unsafe fn proj(self, w: Fp8Weight, n_out: usize, out: *mut f32) -> Result<()> {
+    pub(crate) unsafe fn proj(self, w: Fp8Weight, n_out: usize, out: *mut f32) -> Result<()> {
         // SAFETY: forwarded verbatim from this function's own contract.
         unsafe {
             rivoli_backend::launch_gemv_fp8_bf16(
@@ -693,14 +678,3 @@ impl Fp8Bf16Gemv {
         }
     }
 }
-
-/// [`crate::secondary_moe::desc_of`] under this arm's name — the six-pointer builder this
-/// arm's launch-order gather reads.
-///
-/// It moved to `secondary_moe` when the second device's expert tier needed the identical six
-/// assignments: two copies are a clone the duplication gate counts and a pair that can drift
-/// field by field. The `.f4`/`.i4` ambiguity that makes those assignments load-bearing — both
-/// formats tile identically for 25% of all `i_dim`, so a slot resolved through the wrong
-/// offsets finds every projection at the right address and decodes against the wrong scale
-/// grid — is argued at the definition.
-pub(super) use crate::secondary_moe::desc_of as desc_of_f4;

@@ -22,14 +22,12 @@
 use std::io::Write;
 
 use anyhow::{Context, Result, bail, ensure};
-use rivoli_artifact::engram::HEAD_DIM;
+// The 264-byte row stride comes from the format crate, where the engine's reader also takes
+// it, so the writer and `rivoli_engine::v41::engram` cannot disagree about it.
+use rivoli_artifact::engram::{HEAD_DIM, ROW_BYTES, SCALE_BYTES};
 use rivoli_artifact::format::{Dtype, Safetensors};
 
 use super::census::EngramTable;
-
-/// One interleaved row: the 256-dim fp8 weight, then its 8 e8m0 block scales.
-pub const ROW_BYTES: usize = HEAD_DIM + SCALE_BYTES;
-const SCALE_BYTES: usize = 8;
 /// Rows packed per write/compare window — 4,096 × 264 B ≈ 1.1 MB.
 const CHUNK_ROWS: usize = 4_096;
 /// Chunks between progress lines, so a 101 GB file reports roughly every 280 MB.

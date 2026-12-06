@@ -473,7 +473,7 @@ pub fn f4_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usiz
         std::path::Path::new(dir),
         (
             "f4_source",
-            "convert_v4, convert_k3, convert_inkling, or convert_inkling_small",
+            "convert_v4, convert_v41, convert_k3, convert_inkling, or convert_inkling_small",
         ),
         n_layers,
     )

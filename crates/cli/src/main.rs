@@ -27,11 +27,10 @@ use rivoli_artifact::{
     k3_config::K3Config,
     tokenizer::Tokenizer,
     v4_config::V4Config,
+    v41_config::V41Config,
 };
 use rivoli_core::cache::TwoQSplit;
-use rivoli_core::legality::{
-    Arch, Flag, Mode, Outcome, QWEN_ARM_NOT_BUILT, V41_ARM_NOT_BUILT, decide,
-};
+use rivoli_core::legality::{Arch, Flag, Mode, Outcome, QWEN_ARM_NOT_BUILT, decide};
 use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 
 // Private to the binary rather than `pub` in `lib.rs`: these have exactly one consumer,
@@ -184,11 +183,13 @@ fn main() -> Result<()> {
         // refuses `--mode` and `--attn`, which every invocation asks for — and the ARMS test
         // below ties those two halves together. S6 replaces this arm with a real one.
         Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
-        // The eighth architecture, and a DIFFERENT armless shape from Qwen's: V4.1's legality
-        // row is V4's, so `check_legality` accepts a bare invocation and THIS bail is
-        // reachable — which is why it quotes its own const rather than borrowing Qwen's. The
-        // config schema and Engram tables exist; the engine arm is the whole deferral.
-        Arch::V41 => bail!("{V41_ARM_NOT_BUILT}"),
+        // The eighth architecture: routed like V4 (`.f4` pool, no format choice), with its own
+        // config type because the checkpoint is a different architecture — forty layers, fp8
+        // at `[32, 32]`, four shared KV producers, two Engram tables.
+        Arch::V41 => {
+            let cfg = V41Config::load(&a.model)?;
+            open_and_run(&a, &tok, inv, ArchCfg::V41(&cfg, pool_knobs(&a)))
+        }
         // **The Mini arm (S5, 2026-11-24), now carrying `PoolKnobs` (2026-11-25)** — the
         // container is the ARTIFACT's fact: its converted bf16 artifact partitions the experts
         // by a fixed layer prefix and has no pool, its native `.mxfp8` artifact streams them
@@ -587,7 +588,7 @@ mod tests {
         // Hand-written, on the same argument as `legality::ARCH_COUNT`: no test can observe
         // a `match`'s arms, so the list is stated and the assertion is what binds it. Adding
         // an arm to `main` without a row here leaves that architecture unchecked.
-        const ARMS: [Arch; 6] = [
+        const ARMS: [Arch; 7] = [
             Arch::GlmMoeDsa,
             Arch::MuseGlimmer,
             Arch::DeepseekV4,
@@ -597,6 +598,8 @@ mod tests {
             Arch::Inkling2Loop,
             // S6's Small-MXFP8 arm, same contract.
             Arch::Inkling2,
+            // V4.1's engine arm landed with `tests/smoke-v41.sh`, so it is no longer deferred.
+            Arch::V41,
         ];
         let Ok(a) = <Args as clap::Parser>::try_parse_from(["rivoli", "DIR", "--bench", "1"])
         else {
@@ -608,13 +611,10 @@ mod tests {
             2,
             "a no-flag run asks for --mode and --attn and nothing else; got {defaults:?}"
         );
-        // Architectures whose table row is LIVE but whose engine arm is deferred behind a
-        // named bail. V4.1 is the first: it shares V4's row (so a bare invocation is
-        // accepted) while `main` refuses at the door — the biconditional below would call
-        // that a bug, and the whole point of the state is that it is reachable and worded.
-        // A row here without an arm in `main` leaves the deferral unasserted; an arm in
-        // `main` without a row here is caught by the disjointness check.
-        const DEFERRED: [Arch; 1] = [Arch::V41];
+        // No architecture is deferred any more: the last one (V4.1) got its arm in the change
+        // that landed `tests/smoke-v41.sh`. The empty list is kept rather than deleted so the
+        // biconditional below still states the state a future deferral would take.
+        const DEFERRED: [Arch; 0] = [];
         for arch in Arch::ALL {
             let refused = defaults
                 .iter()
