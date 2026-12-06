@@ -33,6 +33,7 @@ use crate::resident::PinCfg;
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::k3_config::K3Config;
 use rivoli_artifact::v4_config::V4Config;
+use rivoli_artifact::v41_config::V41Config;
 use rivoli_core::cache::TwoQSplit;
 use rivoli_core::legality::Arch;
 
@@ -128,6 +129,13 @@ impl Fetched {
             hits: self.hits - start.hits,
             misses: self.misses - start.misses,
         }
+    }
+
+    /// Make this reading the baseline [`Self::since`] rebases against — the arm's per-run
+    /// counters, written once rather than as the same two assignments in every arm.
+    pub fn rebase(self, hits: &mut u64, misses: &mut u64) {
+        *hits = self.hits;
+        *misses = self.misses;
     }
 }
 
@@ -367,6 +375,10 @@ pub enum ArchCfg<'a> {
     /// MXFP8 and the converter repacks it byte for byte — which is why this arm carries no
     /// [`RoutedFmt`] and `--mode` falls back loudly.
     Inkling(&'a Inkling2Config, PoolKnobs<'a>),
+    /// DeepSeek-V4.1-Flash-1017 — routed like V4 (a `.f4` pool and no format choice), so the
+    /// same [`PoolKnobs`], and the text config is the borrowed authority: its Engram tables
+    /// and shared-attention schedule are read by the engine, never re-derived here.
+    V41(&'a V41Config, PoolKnobs<'a>),
 }
 
 impl ArchCfg<'_> {
@@ -394,6 +406,7 @@ impl ArchCfg<'_> {
             Self::K3(..) => Arch::KimiK3,
             Self::InklingLoop(..) => Arch::Inkling2Loop,
             Self::Inkling(..) => Arch::Inkling2,
+            Self::V41(..) => Arch::V41,
         }
     }
 }
@@ -425,6 +438,10 @@ pub enum Engine<'a> {
     V4(crate::v4::engine::V4Engine<'a>),
     K3(crate::k3::engine::K3Engine<'a>),
     Inkling(crate::inkling::engine::InklingEngine<'a>),
+    /// Boxed although the enum already allows large variants: this arm's state is the largest
+    /// of the seven (forty window caches plus four shared compressed regions), and the box
+    /// costs one allocation at startup against a per-request-sized value on `main`'s stack.
+    V41(Box<crate::v41::engine::V41Engine<'a>>),
 }
 
 /// A backendless build has no arm at all, and says so in the type: `Infallible` makes the
@@ -523,6 +540,13 @@ impl<'a> Engine<'a> {
                 (capacity, knobs, spec.secondary_gpu),
                 spec.max_ctx,
             )?)),
+            ArchCfg::V41(cfg, knobs) => {
+                let text = cfg.text();
+                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+                let pin = crate::v41::pin::V41Pin::build(dir, text, pin)?;
+                let e = crate::v41::engine::V41Engine::new(dir, pin, text, spec.max_ctx)?;
+                Ok(Engine::V41(Box::new(e)))
+            }
         }
     }
 
@@ -571,6 +595,8 @@ impl<'a> Engine<'a> {
             Engine::K3(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
             Engine::Inkling(e) => e.max_ctx(),
+            #[cfg(feature = "rocm")]
+            Engine::V41(e) => e.max_ctx(),
             #[cfg(not(feature = "rocm"))]
             Engine::Never(never, _) => match *never {},
         }
@@ -666,6 +692,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.decode(req, sink),
                 Engine::K3(e) => e.decode(req, sink),
                 Engine::Inkling(e) => e.decode(req, sink),
+                Engine::V41(e) => e.decode(req, sink),
             }
         }
     }
@@ -706,6 +733,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.score(ids),
                 Engine::K3(e) => e.score(ids),
                 Engine::Inkling(e) => e.score(ids),
+                Engine::V41(e) => e.score(ids),
             }
         }
     }

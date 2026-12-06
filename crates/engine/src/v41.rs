@@ -9,11 +9,14 @@
 //! parameterised by an arch flag would be one `if` away from placing a V4 layer out of a V4.1
 //! artifact, and every one of those differences is silent when it happens.
 //!
-//! **What is here is the storage half, not the loop.** [`pin`] resolves the resident set and
-//! the routed pool; [`engram`] owns the two side files' row fetch. The engine, the layer loop
-//! and the shared-KV/indexer/candidate state machine land together in the next change, and
-//! this module deliberately does not guess at them: a half-written loop is a wrong-answer
-//! path no shape check can see.
+//! **What is here.** [`pin`] resolves the resident set and the routed pool; [`engram`] owns
+//! the two side files' row fetch; [`engine`] allocates the per-token state (forty window
+//! caches, four shared compressed regions, the indexer's key caches and every scratch
+//! buffer); [`forward`] is the layer loop with the Engram blocks and the hyper-connection
+//! sandwich; [`attn`] is the shared-KV attention and the two-level scored selection;
+//! [`compress`] is the four KV producers; [`moe`] is the routed/shared expert block; and
+//! [`decode`] is the greedy loop. [`geometry`] is the widths, deviceless in the sense that it
+//! names no device, though the module itself is gated with the rest of the arm.
 //!
 //! **Gated on the backend**, unlike [`crate::v4`]'s arithmetic modules: every item below names
 //! a `DeviceTier`, an `ExpertSet` or a `File` handle the engine opens. The schedule this arm
@@ -34,7 +37,14 @@
 //! Nothing in that table is a parameter of [`crate::v4`]'s loop, and the port doc
 //! (`docs/investigations/v41-port.md` §3) carries the full diff.
 
+pub mod attn;
+pub mod compress;
+pub mod decode;
+pub mod engine;
 pub mod engram;
+pub mod forward;
+pub mod geometry;
+pub mod moe;
 pub mod pin;
 
 /// Rows one routed-expert submit carries.

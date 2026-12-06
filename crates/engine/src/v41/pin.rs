@@ -137,6 +137,10 @@ pub struct V41LayerPin {
     /// The always-resident fp8 e4m3 shared expert — NOT in the `.f4`, which names the routed
     /// experts only. [`V4_PROJ`]'s `[w1, w3, w2]` order is gate/up/down.
     pub shared: Fp8Mlp,
+    /// `ffn.gate.weight`, `[n_routed_experts, hidden]` bf16. The router's projection — the
+    /// reference calls `linear(x.float(), self.weight.float())`, so the checkpoint's bf16 is
+    /// widened on the fly; this arm hands the bf16 to the GEMV and lets the kernel read it.
+    pub gate_w: Bf16Weight,
     pub bias: RouterBias,
     pub hc_attn: HyperConn,
     pub hc_ffn: HyperConn,
@@ -308,6 +312,7 @@ fn place_layer(from: Fp8Source<'_>, cfg: &V41TextConfig, l: usize) -> Result<V41
         wo_a,
         wo_b,
         shared: place_shared(Fp8Source::new(tier, st, block), l)?,
+        gate_w: place_bf16(tier, st, &format!("{gate}.weight"))?,
         bias: RouterBias {
             text: read_bias(st, &format!("{gate}.bias"), cfg.n_routed_experts)?,
             vision: read_bias(st, &format!("{gate}.bias_vl"), cfg.n_routed_experts)?,

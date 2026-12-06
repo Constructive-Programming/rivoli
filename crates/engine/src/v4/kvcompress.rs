@@ -55,7 +55,7 @@ use std::ffi::c_void;
 /// would be strictly better — it would REPLACE the f32 rather than adding to it — but that
 /// changes `CompressorWeights`' field types and every reader with them, and this is the
 /// engine's bug to fix, not the loader's.
-pub(super) fn narrow_to_bf16(src: *const f32, n: usize) -> Result<DeviceBuf> {
+pub(crate) fn narrow_to_bf16(src: *const f32, n: usize) -> Result<DeviceBuf> {
     let mut bytes = Vec::new();
     // SAFETY: `src` is a pin placement of at least `n` f32 (its `[cd, dim]` extent, computed
     // by the caller from the same `Geom` the kernel is handed), and no kernel is in flight —

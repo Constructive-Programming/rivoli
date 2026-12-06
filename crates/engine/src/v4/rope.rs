@@ -40,13 +40,34 @@ impl Params {
     /// swapped, which is what [`for_layer`] does.
     pub fn compressed(cfg: &V4Config) -> Self {
         let rs = &cfg.rope_scaling;
+        Self::of(
+            cfg.qk_rope_head_dim,
+            cfg.compress_rope_theta,
+            (
+                rs.original_max_position_embeddings,
+                rs.factor,
+                rs.beta_fast as f64,
+                rs.beta_slow as f64,
+            ),
+        )
+    }
+
+    /// The compressed set from a config's five rotary fields, in the order every V4-family
+    /// config spells them.
+    ///
+    /// `V4Config` and `V41TextConfig` carry the same numbers under the same names but are
+    /// distinct types (their `rope_scaling` blocks are distinct structs too), so the literal
+    /// lives here once and each arm passes its own — a second copy is how `theta` and
+    /// `original_seq_len` stop travelling together.
+    pub fn of(rope_head_dim: usize, theta: f64, scaling: (usize, f64, f64, f64)) -> Self {
+        let (original_seq_len, factor, beta_fast, beta_slow) = scaling;
         Self {
-            rope_head_dim: cfg.qk_rope_head_dim,
-            theta: cfg.compress_rope_theta as f32,
-            original_seq_len: rs.original_max_position_embeddings,
-            factor: rs.factor as f32,
-            beta_fast: rs.beta_fast as f32,
-            beta_slow: rs.beta_slow as f32,
+            rope_head_dim,
+            theta: theta as f32,
+            original_seq_len,
+            factor: factor as f32,
+            beta_fast: beta_fast as f32,
+            beta_slow: beta_slow as f32,
         }
     }
 }

@@ -16,7 +16,7 @@
 use crate::{BENCH_PROMPT, args::Args};
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::tokenizer::Tokenizer;
-use rivoli_core::legality::{ATTNS, Arch, MODES, QWEN_ARM_NOT_BUILT, V41_ARM_NOT_BUILT, name_in};
+use rivoli_core::legality::{ATTNS, Arch, MODES, QWEN_ARM_NOT_BUILT, name_in};
 use rivoli_engine::{Engine, GenSpec};
 use std::io::Write as _;
 
@@ -111,9 +111,11 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // hide is the worst-shaped one available: a prompt framed in SOME model's markers,
         // encoded, counted against `--ctx`, and reported as a bench that ran.
         Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
-        // Same door as `main`'s: the table accepts this architecture, so the second door must
-        // refuse rather than frame a prompt in borrowed markers. No encoder exists yet.
-        Arch::V41 => bail!("{V41_ARM_NOT_BUILT}"),
+        // RAW, on K3's argument: V4.1 ships a chat template (S6 owns its hand-port), but a
+        // bench prompt is document continuation and raw encoding is the honest spelling of
+        // that. Framing it in another model's markers would be the failure `frame_prompt`
+        // exists to stop.
+        Arch::V41 => tok.encode(text),
         // Inkling 2 Mini (S5, 2026-11-24): its own chat template, rendered as a STRING and
         // then tokenized — Glimmer's shape, not GLM's id list, and not V4's encoder. That the
         // markers become single ids is the shipped tokenizer's doing; feeding this checkpoint

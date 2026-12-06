@@ -162,6 +162,16 @@ impl Phases {
         now
     }
 
+    /// Close a span into the bucket one sublayer half belongs to.
+    ///
+    /// The two V4 arms express the half as a `bool` (`for ffn in [false, true]`), so the
+    /// `ffn`-or-`attend` decision is made here rather than as a `match` at each of their
+    /// stamp sites — two spellings of it is two places for a phase to land in the wrong
+    /// bucket, which the bucket-sum gate reads as a dropped stamp.
+    pub fn lap_sublayer(&mut self, ffn: bool, since: std::time::Instant) {
+        self.lap(if ffn { Phase::Ffn } else { Phase::Attend }, since);
+    }
+
     /// The counters since `start` — how a decode loop rebases past the prefill, exactly
     /// as every arm already rebases its hit/miss counters (stats describe steady-state
     /// decode, and the prefill is warm-up).

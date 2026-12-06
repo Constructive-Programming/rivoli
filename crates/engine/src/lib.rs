@@ -45,6 +45,9 @@ pub mod routed;
 // Ungating costs a stock build ~100 lines of host arithmetic it will not call, and buys
 // every prescribed command the tests. `Scored` next door is ungated on exactly this
 // argument. The per-arm `score()` loops stay behind the feature — they name a device.
+/// The routed-MoE machinery the two `.f4` arms share: one algorithm, per-arm inputs.
+#[cfg(feature = "rocm")]
+pub(crate) mod moe_shared;
 pub mod score;
 pub mod seam;
 /// Option 2's execution half: the logit head (and later a layer suffix) on a second, discrete
