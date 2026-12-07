@@ -217,39 +217,72 @@ impl V41Engine<'_> {
     /// Every row goes through the same layer loop, with `at.seqlen` naming the row count —
     /// the attention block is what serialises the ring writes per row, so row `t` sees
     /// exactly the cache a single-row pass at `start_pos + t` would have seen.
-    pub fn forward_verify(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<u32>> {
-        let m = self.begin_step(ids, start_pos)?;
+    /// Verify `[cur, draft...]`: run all layers once over `1 + draft.len()` rows, invoking
+    /// `on_hiddens` as soon as the final target layer (`last_dspark_layer`) has been captured so
+    /// the secondary GPU can start `commit_window` while primary finishes layer 39 + target heads.
+    ///
+    /// Projects target `lm_head` row-by-row stopping immediately at the first rejection
+    /// (`target != draft[t]`), skipping `lm_head` GEMVs on rejected suffix rows.
+    pub fn forward_verify_greedy<F>(
+        &mut self,
+        (cur, start_pos): (u32, usize),
+        draft: &[u32],
+        on_hiddens: F,
+    ) -> Result<(usize, u32)>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let mut ids = Vec::with_capacity(draft.len() + 1);
+        ids.push(cur);
+        ids.extend_from_slice(draft);
+        let m = self.begin_step(&ids, start_pos)?;
         self.cur = 0;
-        self.embed_step(ids)?;
-        self.run_layers(Extent {
-            seqlen: m,
-            start_pos,
-        })?;
-        self.head_rows(m)
+        self.embed_step(&ids)?;
+        self.run_layers_with_hook(
+            Extent {
+                seqlen: m,
+                start_pos,
+            },
+            on_hiddens,
+        )?;
+        self.match_draft_heads(draft)
     }
 
-    /// The layer loop, shared by the macro-generated one-row [`Self::forward`] shape and the
-    /// verify form above.
-    fn run_layers(&mut self, at: Extent) -> Result<()> {
+    /// Run every layer over `at`, invoking `on_hiddens` immediately after the final DSpark
+    /// target layer has been captured so RX 5700 overlaps `commit_window` with layer 39 + head.
+    fn run_layers_with_hook<F>(&mut self, at: Extent, mut on_hiddens: F) -> Result<()>
+    where
+        F: FnMut(&[f32]) -> Result<()>,
+    {
+        let last_capture = self.cfg.dspark_target_layer_ids.iter().copied().max();
         for l in self.range.clone() {
             self.pre_layer(l, at)?;
+            if self.dspark_capture && last_capture == Some(l) {
+                on_hiddens(&self.dspark_hidden)?;
+            }
             self.layer(l, at)?;
         }
         Ok(())
     }
 
-    /// Every row's head tail: collapse, norm, project, argmax.
-    fn head_rows(&mut self, m: usize) -> Result<Vec<u32>> {
-        let mut out = Vec::with_capacity(m);
-        for t in 0..m {
-            let dst = self.head_x.ptr_mut().cast();
-            self.hc_blend(t, 1, dst)?;
-            self.head_finish(std::time::Instant::now())?;
-            out.push(self.row_argmax()?);
+    /// Project target `lm_head` row-by-row, stopping at the first mismatch against `draft`.
+    fn match_draft_heads(&mut self, draft: &[u32]) -> Result<(usize, u32)> {
+        for (t, &d) in draft.iter().enumerate() {
+            let tok = self.head_row(t)?;
+            if tok != d {
+                return Ok((t, tok));
+            }
         }
-        Ok(out)
+        Ok((draft.len(), self.head_row(draft.len())?))
     }
 
+    /// One row's head tail: collapse, norm, project, argmax.
+    fn head_row(&mut self, t: usize) -> Result<u32> {
+        let dst = self.head_x.ptr_mut().cast();
+        self.hc_blend(t, 1, dst)?;
+        self.head_finish(std::time::Instant::now())?;
+        self.row_argmax()
+    }
     /// This row's greedy token — the decode loop's own argmax over the same buffers.
     fn row_argmax(&mut self) -> Result<u32> {
         if let Some(head) = self.pin.secondary_head.as_mut() {

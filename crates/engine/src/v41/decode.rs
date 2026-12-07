@@ -12,7 +12,7 @@
 
 use super::dspark::DsparkDrafter;
 use super::engine::V41Engine;
-use crate::device::{DeviceBuf, as_le_bytes};
+use crate::device::DeviceBuf;
 use crate::resident::Bf16Weight;
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use crate::v4::decode::{GreedyArm, greedy_arm_impl};
@@ -48,7 +48,9 @@ struct DraftStep<'a> {
     pos: usize,
     max_rows: usize,
     min_conf: f32,
-    main_hidden: &'a [f32],
+    /// `None` when `pos` was already committed into the drafter's window KV rings during the
+    /// target verify step's layer-39 overlap.
+    main_hidden: Option<&'a [f32]>,
     noise_embed: &'a [f32],
 }
 
@@ -84,6 +86,7 @@ fn topk_confidence(vals: &[f32]) -> f32 {
 /// put `hipMalloc`s on the hot path, which is the rule this engine's constructors exist to keep.
 struct DsparkProbe {
     hidden: DeviceBuf,
+    hidden_bytes: Vec<u8>,
     logits: DeviceBuf,
     bias_dev: DeviceBuf,
     bias_host: Vec<u8>,
@@ -91,6 +94,8 @@ struct DsparkProbe {
     topk_idx: DeviceBuf,
     vals_host: Vec<u8>,
     idx_host: Vec<u8>,
+    seed_embed: Vec<f32>,
+    seed_bytes: Vec<u8>,
 }
 
 impl DsparkProbe {
@@ -98,6 +103,7 @@ impl DsparkProbe {
         let topk_bytes = TOP_K * size_of::<f32>();
         Ok(Self {
             hidden: DeviceBuf::new(block * dim * size_of::<f32>())?,
+            hidden_bytes: Vec::with_capacity(block * dim * size_of::<f32>()),
             logits: DeviceBuf::new(block * vocab * size_of::<f32>())?,
             bias_dev: DeviceBuf::new(vocab * size_of::<f32>())?,
             bias_host: Vec::with_capacity(vocab * size_of::<f32>()),
@@ -105,9 +111,10 @@ impl DsparkProbe {
             topk_idx: DeviceBuf::new(topk_bytes)?,
             vals_host: Vec::with_capacity(topk_bytes),
             idx_host: Vec::with_capacity(topk_bytes),
+            seed_embed: Vec::with_capacity(dim),
+            seed_bytes: Vec::with_capacity(dim * size_of::<u16>()),
         })
     }
-
     /// Add a pre-fetched Markov bias to `row_ptr`, reduce to top-16 on GPU, and return
     /// `(winner_id, top1_confidence)`.
     fn score_row(&mut self, row_ptr: *mut f32, vocab: usize) -> Result<(u32, f32)> {
@@ -186,11 +193,19 @@ impl DsparkProbe {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let seed_embed = embed_row(&eng.pin.embed, step.seed)?;
-        let hidden =
-            drafter.draft_hidden(step.main_hidden, (&seed_embed, step.noise_embed), step.pos)?;
+        embed_row_into(
+            &eng.pin.embed,
+            step.seed,
+            &mut self.seed_bytes,
+            &mut self.seed_embed,
+        )?;
+        drafter.draft_hidden_bytes(
+            (step.main_hidden, step.pos),
+            (&self.seed_embed, step.noise_embed),
+            &mut self.hidden_bytes,
+        )?;
         self.hidden
-            .copy_in_at(0, as_le_bytes(&hidden[..limit * dim]))?;
+            .copy_in_at(0, &self.hidden_bytes[..limit * dim * size_of::<f32>()])?;
         // Enqueue `lm_head` on primary GPU asynchronously, then immediately run row 0's
         // `markov_bias` on the secondary GPU so the two cards overlap.
         self.project_head(eng.pin.head.packed, (limit, vocab, dim))?;
@@ -212,30 +227,39 @@ impl DsparkProbe {
         Ok(out)
     }
 }
-/// Row `tok` of a bf16 embedding placement, widened to f32.
-///
-/// bf16 is the top half of an f32, so the widening is a shift rather than a conversion table.
-fn embed_row(w: &Bf16Weight, tok: u32) -> Result<Vec<f32>> {
+
+/// Row `tok` of a bf16 embedding placement, widened to f32 into caller-reused buffers.
+fn embed_row_into(w: &Bf16Weight, tok: u32, bytes: &mut Vec<u8>, out: &mut Vec<f32>) -> Result<()> {
     ensure!(
         (tok as usize) < w.o_dim,
         "embedding row {tok} is outside the {} the artifact holds",
         w.o_dim
     );
     let width = w.i_dim;
-    let mut bytes = Vec::with_capacity(width * size_of::<u16>());
     // SAFETY: `packed` is the `[o_dim, i_dim]` placement, the row is bounds-checked above, and
     // the readback blocks on the null stream, so no kernel is in flight over the row.
     unsafe {
         DeviceBuf::copy_out_raw(
             w.packed.add(tok as usize * width).cast(),
             width * size_of::<u16>(),
-            &mut bytes,
+            bytes,
         )?;
     }
-    Ok(bytes
-        .chunks_exact(2)
-        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
-        .collect())
+    out.clear();
+    out.extend(
+        bytes
+            .chunks_exact(2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)),
+    );
+    Ok(())
+}
+
+/// Row `tok` of a bf16 embedding placement, widened to f32.
+fn embed_row(w: &Bf16Weight, tok: u32) -> Result<Vec<f32>> {
+    let mut bytes = Vec::with_capacity(w.i_dim * size_of::<u16>());
+    let mut out = Vec::with_capacity(w.i_dim);
+    embed_row_into(w, tok, &mut bytes, &mut out)?;
+    Ok(out)
 }
 
 /// Offer the accepted draft tokens in order. False means the run is over — a stop token, a
@@ -249,29 +273,27 @@ fn emit_drafts(emit: &mut Emit<'_>, draft: &[u32], sink: TokenSink<'_>) -> bool 
 ///
 /// On a rejection (`hit < draft.len()`), each compressor's pooling carry is restored to its
 /// state immediately after row `hit` (`cur` plus the `hit` accepted drafts), discarding only
-/// the rejected suffix rows' deposits.
 fn verify_block(
     eng: &mut V41Engine<'_>,
+    drafter: &mut DsparkDrafter,
     draft: &[u32],
-    cur: u32,
-    pos: usize,
+    (cur, pos): (u32, usize),
 ) -> Result<(usize, u32)> {
     let hist_len = eng.history.len();
-    let mut verify = Vec::with_capacity(draft.len() + 1);
-    verify.push(cur);
-    verify.extend_from_slice(draft);
-    let target = eng.forward_verify(&verify, pos)?;
+    // Overlap committing ALL `1 + draft.len()` captured hiddens into RX 5700's window KV
+    // rings while primary GPU finishes layer 39 + target `lm_head`. Safe because any rejected
+    // suffix slots sit at `(pos + t) % window` beyond the new `visible` bound and are
+    // overwritten before being read on future steps.
+    let m = draft.len() + 1;
+    let (hit, next) = eng.forward_verify_greedy((cur, pos), draft, |hiddens| {
+        drafter.commit_window(hiddens, pos, m)
+    })?;
     eng.flush_trace()?;
-    let hit = target
-        .iter()
-        .zip(draft)
-        .position(|(t, d)| t != d)
-        .unwrap_or(draft.len());
     if hit < draft.len() {
         eng.restore_compressors_after_row(hit)?;
     }
     eng.truncate_history(hist_len + hit + 1);
-    Ok((hit, target[hit]))
+    Ok((hit, next))
 }
 
 /// Lossless DSpark speculative decode: prefill the target, then alternate the 3-layer drafter
@@ -302,7 +324,6 @@ pub(crate) fn dspark_decode(
         wall.elapsed().as_secs_f64(),
         f0.misses - eng.misses0(),
     );
-    let row_w = eng.cfg.dspark_target_layer_ids.len() * eng.cfg.hidden_size;
     drafter.prefill(eng.dspark_hidden(), spec.prompt.len())?;
     let decode_wall = std::time::Instant::now();
     let prof0 = eng.phases();
@@ -311,35 +332,31 @@ pub(crate) fn dspark_decode(
     let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
     let mut pos = spec.prompt.len();
     let mut cur = eng.argmax()?;
-    let mut hidden_row = spec.prompt.len() - 1;
     let (mut accepted, mut drafted, mut gated) = (0usize, 0usize, 0usize);
     while emit.offer(cur, sink) {
         // The budget clamps the block: a verify row past the last token is a position spent
         // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
         let k_max = block.min(emit.remaining());
-        let main_hidden = &eng.dspark_hidden()[hidden_row * row_w..(hidden_row + 1) * row_w];
+        // `pos - 1` was already committed into the drafter's window KV rings by `prefill` (step 0)
+        // or by the previous verify pass's overlapped `commit_window` at layer 39.
         let step = DraftStep {
             seed: cur,
             pos: pos - 1,
             max_rows: k_max,
             min_conf,
-            main_hidden,
+            main_hidden: None,
             noise_embed: &noise_embed,
         };
         let draft = probe.draft(eng, drafter, step)?;
         gated += k_max - draft.len();
-        let (hit, next) = verify_block(eng, &draft, cur, pos)?;
+        let (hit, next) = verify_block(eng, drafter, &draft, (cur, pos))?;
         accepted += hit;
         drafted += draft.len();
         if !emit_drafts(&mut emit, &draft[..hit], sink) {
             break;
         }
-        if hit > 0 {
-            drafter.commit_window(&eng.dspark_hidden()[..hit * row_w], pos, hit)?;
-        }
         pos += hit + 1;
         cur = next;
-        hidden_row = hit;
     }
     let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
     tracing::info!(

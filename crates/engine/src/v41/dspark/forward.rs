@@ -29,11 +29,13 @@ use rivoli_backend::{
     DeviceGuard, ExpertDescF4, NULL_STREAM, launch_act_quant_f8_prefix,
     launch_embed_bf16_row_bcast, launch_gather_attn_shared_kv, launch_gemv_bf16, launch_gemv_f32,
     launch_gemv_fp8_bf16, launch_hc_head_collapse, launch_moe_acc_drain,
-    launch_moe_expert_range_f4, launch_rmsnorm_batch, launch_rope_adjacent,
+    launch_moe_expert_range_f4_batch, launch_rmsnorm_batch, launch_rope_adjacent,
+    launch_swiglu_clamped_bf16, memcpy_dtod_async,
 };
-use rivoli_backend::{launch_swiglu_clamped_bf16, memcpy_dtod_async};
-use rivoli_core::num::Scoring;
 use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
+
+/// Deduplicated expert ids and per-row `(expert_id, weight)` picks for one batched MoE chunk.
+type ChunkRoutes = (Vec<usize>, Vec<Vec<(usize, f32)>>);
 
 impl DsparkDrafter {
     /// The 5-row draft: `[seed_embed, noise × 4]` through 3 DSpark layers, collapsed and normed.
@@ -43,21 +45,27 @@ impl DsparkDrafter {
     /// `dspark_noise_token_id`; rows 1.. carry the noise embedding. Returns the collapsed,
     /// normed hidden `[block · dim]` the head and Markov head consume.
     ///
-    /// The two embeddings are ONE tuple parameter because they are one input — the block's row
-    /// 0 and its rows 1.. — and the arity gate refuses the flat five-argument form.
-    pub fn draft_hidden(
+    /// Enqueue the full 3-layer draft forward on `self.pin.dev` and copy the resulting
+    /// `[block · dim]` f32 bytes into `out_bytes` (zero per-step Vec allocations).
+    ///
+    /// When `main_hidden` is `None`, the caller already committed `start_pos` into all 3 window
+    /// KV rings (via `commit_window` overlapped with target layer 39 + head), so `draft_main`
+    /// and the per-layer `main_kv` ring write are skipped.
+    pub fn draft_hidden_bytes(
         &mut self,
-        main_hidden: &[f32],
+        (main_hidden, start_pos): (Option<&[f32]>, usize),
         (seed_embed, noise_embed): (&[f32], &[f32]),
-        start_pos: usize,
-    ) -> Result<Vec<f32>> {
+        out_bytes: &mut Vec<u8>,
+    ) -> Result<()> {
         let g = self.geom;
-        ensure!(
-            main_hidden.len() == 3 * g.dim,
-            "DSpark draft: {} main values, want {}",
-            main_hidden.len(),
-            3 * g.dim
-        );
+        if let Some(mh) = main_hidden {
+            ensure!(
+                mh.len() == 3 * g.dim,
+                "DSpark draft: {} main values, want {}",
+                mh.len(),
+                3 * g.dim
+            );
+        }
         ensure!(
             seed_embed.len() == g.dim && noise_embed.len() == g.dim,
             "DSpark draft: embeddings are {} and {}, want {}",
@@ -71,24 +79,40 @@ impl DsparkDrafter {
         );
         let _guard = DeviceGuard::enter(self.pin.dev)?;
         self.ensure_freqs(start_pos + g.block + 1)?;
-        self.draft_main(main_hidden)?;
+        let write_main = if let Some(mh) = main_hidden {
+            self.draft_main(mh)?;
+            true
+        } else {
+            false
+        };
         self.load_draft_inputs(seed_embed, noise_embed)?;
         self.init_pre_mix()?;
         for layer in 0..self.layers.len() {
-            self.sublayer(layer, false, start_pos)?;
+            self.sublayer(layer, (false, write_main), start_pos)?;
             self.swap_pre_mix();
-            self.sublayer(layer, true, start_pos)?;
+            self.sublayer(layer, (true, write_main), start_pos)?;
             self.swap_pre_mix();
         }
         self.collapse_and_norm()?;
         let n = g.block * g.dim;
-        let mut bytes = Vec::with_capacity(n * size_of::<f32>());
         self.scratch
             .xw
-            .copy_out_prefix(&mut bytes, n * size_of::<f32>())?;
-        Ok(read_f32(&bytes))
+            .copy_out_prefix(out_bytes, n * size_of::<f32>())
     }
 
+    /// The 5-row draft: `[seed_embed, noise × 4]` through 3 DSpark layers, collapsed and normed.
+    pub fn draft_hidden(
+        &mut self,
+        main_hidden: &[f32],
+        embeds: (&[f32], &[f32]),
+        start_pos: usize,
+    ) -> Result<Vec<f32>> {
+        let mut bytes = std::mem::take(&mut self.hidden_bytes);
+        let res = self.draft_hidden_bytes((Some(main_hidden), start_pos), embeds, &mut bytes);
+        let out = res.map(|()| read_f32(&bytes));
+        self.hidden_bytes = bytes;
+        out
+    }
     /// `DSparkMarkovHead.forward`'s logit bias for one token, into a caller-reused byte buffer.
     pub fn markov_bias_into(&mut self, token_id: u32, out_bytes: &mut Vec<u8>) -> Result<()> {
         let g = self.geom;
@@ -222,25 +246,21 @@ impl DsparkDrafter {
     /// Broadcast the seed embedding to row 0 and the noise embedding to rows 1.., `hc` times.
     fn load_draft_inputs(&mut self, seed_embed: &[f32], noise_embed: &[f32]) -> Result<()> {
         let g = self.geom;
-        let mut host = vec![0.0f32; g.block * g.hc * g.dim];
         for t in 0..g.block {
             let src = if t == 0 { seed_embed } else { noise_embed };
             for c in 0..g.hc {
                 let at = (t * g.hc + c) * g.dim;
-                host[at..at + g.dim].copy_from_slice(src);
+                self.draft_h_host[at..at + g.dim].copy_from_slice(src);
             }
         }
-        self.scratch.h[0].copy_in_at(0, as_le_bytes(&host))
+        self.scratch.h[0].copy_in_at(0, as_le_bytes(&self.draft_h_host))
     }
 
     /// `make_identity_pre_mix`: `[1, 0, 0, 0]` per draft row.
     fn init_pre_mix(&mut self) -> Result<()> {
-        let g = self.geom;
-        let mut host = vec![0.0f32; g.block * g.hc];
-        for t in 0..g.block {
-            host[t * g.hc] = 1.0;
-        }
-        self.scratch.pre_mix.copy_in_at(0, as_le_bytes(&host))?;
+        self.scratch
+            .pre_mix
+            .copy_in_at(0, as_le_bytes(&self.init_pre_host))?;
         self.cur = 0;
         Ok(())
     }
@@ -250,7 +270,12 @@ impl DsparkDrafter {
     }
 
     /// One `Block.forward` half: the sandwich, then attention or the MoE, then the expansion.
-    fn sublayer(&mut self, layer: usize, ffn: bool, start_pos: usize) -> Result<()> {
+    fn sublayer(
+        &mut self,
+        layer: usize,
+        (ffn, write_main): (bool, bool),
+        start_pos: usize,
+    ) -> Result<()> {
         let g = self.geom;
         let sn = {
             let lp = &self.pin.layers[layer];
@@ -269,14 +294,13 @@ impl DsparkDrafter {
         unsafe { launch_rmsnorm_batch(xw, sn.norm, m, g.dim, g.eps, NULL_STREAM)? };
         match ffn {
             true => self.moe(layer)?,
-            false => self.attention(layer, start_pos)?,
+            false => self.attention(layer, start_pos, write_main)?,
         }
         let y = self.scratch.h[1 - cur].ptr_mut().cast::<f32>();
         let (post, comb) = (
             self.scratch.post.ptr().cast::<f32>(),
             self.scratch.comb.ptr().cast::<f32>(),
         );
-        // SAFETY: `sub` is `m · dim`, `residual` and `y` are `m · hc · dim` and DISTINCT buffers
         // (`dst != cur`), `post`/`comb` are the tables `hc_tables` wrote above.
         unsafe {
             hc_post(HcExpand {
@@ -360,9 +384,9 @@ impl DsparkDrafter {
     }
 
     /// `DSparkAttention.forward` for a draft step: ring slot, concatenation, then the attend.
-    fn attention(&mut self, layer: usize, start_pos: usize) -> Result<()> {
+    fn attention(&mut self, layer: usize, start_pos: usize, write_main: bool) -> Result<()> {
         let g = self.geom;
-        self.qkv_chain(layer, start_pos)?;
+        self.qkv_chain(layer, start_pos, write_main)?;
         let cache = self.layers[layer].window_kv.ptr_mut().cast::<f32>();
         let main_kv = self.scratch.main_kv.ptr().cast::<f32>();
         let kv = self.scratch.kv.ptr().cast::<f32>();
@@ -370,15 +394,17 @@ impl DsparkDrafter {
         let (win, hd, m) = (g.window, g.head_dim, g.block);
         let row = hd * size_of::<f32>();
         // SAFETY: `cache` is `win · hd` and `slot < win`; `cat` is `(win + m) · hd`; `kv` is
-        // `m · hd`; the three copies are between distinct allocations.
+        // `m · hd`; the copies are between distinct allocations.
         unsafe {
-            let slot = start_pos % win;
-            memcpy_dtod_async(
-                cache.add(slot * hd).cast(),
-                main_kv.cast(),
-                row,
-                NULL_STREAM,
-            )?;
+            if write_main {
+                let slot = start_pos % win;
+                memcpy_dtod_async(
+                    cache.add(slot * hd).cast(),
+                    main_kv.cast(),
+                    row,
+                    NULL_STREAM,
+                )?;
+            }
             memcpy_dtod_async(cat.cast(), cache.cast(), win * row, NULL_STREAM)?;
             memcpy_dtod_async(cat.add(win * hd).cast(), kv.cast(), m * row, NULL_STREAM)?;
         }
@@ -387,9 +413,9 @@ impl DsparkDrafter {
         self.attend_project(layer, start_pos, visible + m)
     }
 
-    /// The q chain, then the draft KV rows and the main model's own row through
-    /// [`Self::kv_rows`].
-    fn qkv_chain(&mut self, layer: usize, start_pos: usize) -> Result<()> {
+    /// The q chain, then the draft KV rows and (when `write_main`) the main model's own row
+    /// through [`Self::kv_rows`].
+    fn qkv_chain(&mut self, layer: usize, start_pos: usize, write_main: bool) -> Result<()> {
         let g = self.geom;
         let (wq_a, wq_b, q_norm) = {
             let lp = &self.pin.layers[layer];
@@ -450,7 +476,10 @@ impl DsparkDrafter {
             )?;
         }
         self.kv_rows(layer, (xq, kv), (m, start_pos + 1))?;
-        self.kv_rows(layer, (main_x, main_kv), (1, start_pos))
+        if write_main {
+            self.kv_rows(layer, (main_x, main_kv), (1, start_pos))?;
+        }
+        Ok(())
     }
 
     /// The gathered attention, the inverse rotation, and the grouped `wo_a` / `wo_b`.
@@ -531,7 +560,11 @@ impl DsparkDrafter {
 
     /// `get_dspark_topk_idxs`: the same row list for every draft row —
     /// `[0 .. visible) ∪ [window .. window + block)` over the concatenated buffer.
+    /// Cached once uploaded for a given `visible`, eliminating USB4 H2D once `visible == window`.
     fn upload_idxs(&mut self, visible: usize, topk: usize) -> Result<()> {
+        if self.idx_uploaded_visible == Some(visible) {
+            return Ok(());
+        }
         let g = self.geom;
         let mut n = 0;
         for _ in 0..g.block {
@@ -547,10 +580,13 @@ impl DsparkDrafter {
         debug_assert_eq!(n, g.block * topk);
         self.scratch
             .idxs
-            .copy_in_at(0, as_le_bytes(&self.idx_host[..n]))
+            .copy_in_at(0, as_le_bytes(&self.idx_host[..n]))?;
+        self.idx_uploaded_visible = Some(visible);
+        Ok(())
     }
 
-    /// `MoE.forward`: the router, the shared expert, then 3 resident MXFP4 experts per row.
+    /// `MoE.forward`: the router (batched in pairs via `gemv_f32` r2), shared expert, then
+    /// deduplicated `R = 2..=4` batched MXFP4 experts across the 5 draft rows.
     fn moe(&mut self, layer: usize) -> Result<()> {
         let g = self.geom;
         let (gate_w, shared) = {
@@ -560,33 +596,32 @@ impl DsparkDrafter {
         let xw = self.scratch.xw.ptr().cast::<f32>();
         let xq = self.scratch.xq.ptr_mut().cast::<f32>();
         let logits = self.scratch.gate_logits.ptr_mut().cast::<f32>();
-        // SAFETY: `xw` is `block · dim` and `xq` the same; `gate_w` is the `[n_experts, dim]`
-        // resident router; `logits` is `block · n_experts`. One null stream orders them.
+        // SAFETY: `xw` is `block · dim` and `xq` the same; `gate_w` is `[n_experts, dim]`;
+        // `logits` is `block · n_experts`. `dim % 4 == 0`, so `nrow = 2` is bit-identical to `1`.
         unsafe {
-            for t in 0..g.block {
+            let mut t = 0usize;
+            while t < g.block {
+                let r = (g.block - t).min(2);
                 launch_gemv_f32(
                     xw.add(t * g.dim),
                     gate_w,
                     g.n_experts,
                     g.dim,
-                    1,
+                    r,
                     logits.add(t * g.n_experts),
                     NULL_STREAM,
                 )?;
+                t += r;
             }
             launch_act_quant_f8_prefix(xw, xq, g.block, g.dim, g.dim, FP8_BLOCK, NULL_STREAM)?;
         }
-        // The one blocking D2H on this path: routing is host math.
+        // The one blocking D2H per layer: routing is host math.
         self.scratch
             .gate_logits
             .copy_out_prefix(&mut self.gl_host, g.block * g.n_experts * size_of::<f32>())?;
         self.shared_expert(shared)?;
-        for t in 0..g.block {
-            self.routed_row(layer, t)?;
-        }
-        Ok(())
+        self.routed_batched(layer)
     }
-
     /// The always-resident fp8 shared expert over every draft row, into `sub`.
     fn shared_expert(&mut self, shared: crate::resident::Fp8Mlp) -> Result<()> {
         let g = self.geom;
@@ -631,75 +666,146 @@ impl DsparkDrafter {
         Ok(())
     }
 
-    /// One draft row's router: select top-k on `score + bias`, weight by the raw scores.
-    fn routed_row(&mut self, layer: usize, t: usize) -> Result<()> {
+    /// Route all `g.block` draft rows on host, upload every descriptor + weight once per chunk,
+    /// and launch deduplicated `R = 1..=4` MXFP4 expert batches (`r = 4` + tail `r = 1`).
+    fn routed_batched(&mut self, layer: usize) -> Result<()> {
+        let g = self.geom;
+        let mut t0 = 0usize;
+        while t0 < g.block {
+            let r = (g.block - t0).min(4);
+            let n_desc = self.pack_routed_chunk(layer, t0, r)?;
+            self.launch_routed_chunk(t0, r, n_desc)?;
+            t0 += r;
+        }
+        Ok(())
+    }
+
+    /// Route one row `t` on host and return its `(expert_id, normalized_weight)` pairs.
+    fn route_one(&mut self, layer: usize, t: usize) -> Result<Vec<(usize, f32)>> {
         let g = self.geom;
         let n = g.n_experts;
         let logits = &self.gl_host[t * n * 4..(t + 1) * n * 4];
         let bias_ptr = self.pin.layers[layer].bias.as_ptr();
-        // SAFETY: the pin's bias is `n_experts` f32 (its length is checked at load) and lives as
-        // long as the drafter.
+        // SAFETY: the pin's bias is `n_experts` f32 and lives as long as the drafter.
         let bias = unsafe { std::slice::from_raw_parts(bias_ptr, n) };
-        let policy = RoutePolicy {
-            top_k: g.top_k,
-            scoring: Scoring::SqrtSoftplus,
-        };
-        let scratch = RouteScratch {
-            scores: &mut self.scores,
-            choice: &mut self.choice,
-            sel: &mut self.sel,
-        };
-        route_into(logits, bias, policy, scratch);
+        route_into(
+            logits,
+            bias,
+            RoutePolicy {
+                top_k: g.top_k,
+                scoring: rivoli_core::num::Scoring::SqrtSoftplus,
+            },
+            RouteScratch {
+                scores: &mut self.scores,
+                choice: &mut self.choice,
+                sel: &mut self.sel,
+            },
+        );
         let sum: f32 = self.sel.iter().map(|&e| self.scores[e]).sum();
         ensure!(
             sum > 0.0 && sum.is_finite(),
             "layer {layer} row {t}: routing weights sum to {sum}"
         );
         let scale = g.route_scale / sum;
-        let (off, slot) = {
-            let lp = &self.pin.layers[layer];
-            (lp.expert_off, lp.expert_slot)
-        };
-        let base = self.pin.layers[layer].experts.ptr();
-        for (i, &e) in self.sel.iter().enumerate() {
-            // SAFETY: `e < n_experts` and the slab holds `n_experts · slot` bytes.
-            let picked = unsafe { crate::routed::slot_at(base.add(e * slot), &off) };
-            self.descs_host[i] = crate::secondary_moe::desc_of(&picked);
-            self.wexpert_host[i] = self.scores[e] * scale;
-        }
-        let k = self.sel.len();
+        Ok(self
+            .sel
+            .iter()
+            .map(|&e| (e, self.scores[e] * scale))
+            .collect())
+    }
+
+    /// Deduplicate the `r` rows `[t0 .. t0 + r)`'s selected experts into `descs_host` /
+    /// `wexpert_host` (row-major `[r, n_desc]`) and upload both in one pair of USB4 copies.
+    fn pack_routed_chunk(&mut self, layer: usize, t0: usize, r: usize) -> Result<usize> {
+        let (union, rows_sel) = self.collect_chunk_routes(layer, t0, r)?;
+        let n_desc = union.len();
+        self.fill_chunk_tables(layer, &union, &rows_sel);
         self.scratch
             .descs
-            .copy_in_at(0, as_le_bytes(&self.descs_host[..k]))?;
+            .copy_in_at(0, as_le_bytes(&self.descs_host[..n_desc]))?;
         self.scratch
             .wexpert
-            .copy_in_at(0, as_le_bytes(&self.wexpert_host[..k]))?;
+            .copy_in_at(0, as_le_bytes(&self.wexpert_host[..r * n_desc]))?;
+        Ok(n_desc)
+    }
+
+    /// Route `r` rows `[t0 .. t0 + r)` and collect their deduplicated expert union.
+    fn collect_chunk_routes(&mut self, layer: usize, t0: usize, r: usize) -> Result<ChunkRoutes> {
+        let mut union = Vec::with_capacity(r * self.geom.top_k);
+        let mut rows_sel = Vec::with_capacity(r);
+        for row in 0..r {
+            let picks = self.route_one(layer, t0 + row)?;
+            for &(e, _) in &picks {
+                if !union.contains(&e) {
+                    union.push(e);
+                }
+            }
+            rows_sel.push(picks);
+        }
+        Ok((union, rows_sel))
+    }
+
+    /// Populate `descs_host` and expert-major `wexpert_host[n_desc, r]` (`e * r + row`, matching
+    /// `moe_gateup_f4_impl`'s `wexpert[e * R + t]` indexing) from the chunk's union.
+    fn fill_chunk_tables(&mut self, layer: usize, union: &[usize], rows_sel: &[Vec<(usize, f32)>]) {
+        let (off, slot, base) = {
+            let lp = &self.pin.layers[layer];
+            (lp.expert_off, lp.expert_slot, lp.experts.ptr())
+        };
+        let (r, n_desc) = (rows_sel.len(), union.len());
+        for (u, &e) in union.iter().enumerate() {
+            // SAFETY: `e < n_experts` and the slab holds `n_experts · slot` bytes.
+            let picked = unsafe { crate::routed::slot_at(base.add(e * slot), &off) };
+            self.descs_host[u] = crate::secondary_moe::desc_of(&picked);
+        }
+        self.wexpert_host[..n_desc * r].fill(0.0);
+        for (row, picks) in rows_sel.iter().enumerate() {
+            for &(e, w) in picks {
+                if let Some(u) = union.iter().position(|&id| id == e) {
+                    self.wexpert_host[u * r + row] = w;
+                }
+            }
+        }
+    }
+
+    /// Dispatch one `r`-row MXFP4 chunk (`1..=4`) and drain its fixed-point accumulators onto `sub`.
+    fn launch_routed_chunk(&mut self, t0: usize, r: usize, n_desc: usize) -> Result<()> {
+        let g = self.geom;
         let xq = self.scratch.xq.ptr().cast::<f32>();
         let descs = self.scratch.descs.ptr().cast::<ExpertDescF4>();
         let wexpert = self.scratch.wexpert.ptr().cast::<f32>();
         let h = self.scratch.moe_h.ptr_mut().cast::<f32>();
         let acc = self.scratch.acc.ptr_mut().cast::<u64>();
         let sub = self.scratch.sub.ptr_mut().cast::<f32>();
-        // SAFETY: `xq` row `t` is `dim` quantized f32 and 16-byte aligned; `descs`/`wexpert` hold
-        // `k` entries; `h` is `k · inter`; `acc` is one row of `dim` u64 (zeroed by the previous
-        // drain); the drain adds the routed sum onto the shared expert's `sub` row.
+        // SAFETY: `xq + t0*dim` holds `r` rows; `descs` holds `n_desc`; `wexpert` holds
+        // `r * n_desc`; `h` holds `r * n_desc * inter`; `acc` holds `r * dim` u64 (zeroed by
+        // the previous drain); `sub + t0*dim` holds `r * dim` f32.
         unsafe {
-            launch_moe_expert_range_f4(
-                xq.add(t * g.dim),
+            launch_moe_expert_range_f4_batch(
+                xq.add(t0 * g.dim),
                 g.dim,
                 g.inter,
                 0,
-                k,
-                k,
+                n_desc,
+                n_desc,
                 descs,
                 wexpert,
                 g.swiglu_limit,
                 h,
                 acc,
-                1,
+                r,
                 NULL_STREAM,
             )?;
-            launch_moe_acc_drain(sub.add(t * g.dim), acc, g.dim, 1, 1.0, NULL_STREAM)?;
+            for row in 0..r {
+                launch_moe_acc_drain(
+                    sub.add((t0 + row) * g.dim),
+                    acc.add(row * g.dim),
+                    g.dim,
+                    1,
+                    1.0,
+                    NULL_STREAM,
+                )?;
+            }
         }
         Ok(())
     }
