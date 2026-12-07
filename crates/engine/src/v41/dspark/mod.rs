@@ -144,8 +144,12 @@ struct DsparkScratch {
     post: SecondaryBuf,
     /// `[block, hc, hc]` — `hc_pre`'s doubly-stochastic comb.
     comb: SecondaryBuf,
-    /// `[block, hc]` — the incoming collapse mix.
+    /// `[block, hc]` — the incoming collapse mix, and a constant `[1, 0, 0, 0]` template on device.
     pre_mix: SecondaryBuf,
+    init_pre_dev: SecondaryBuf,
+    /// `[dim]` each — resident noise embedding (uploaded once) and per-step seed embedding (20 KB).
+    seed_embed: SecondaryBuf,
+    noise_embed: SecondaryBuf,
     /// `[block, hc]` — the next sublayer's mix, swapped with `pre_mix` after every half.
     head_pre: SecondaryBuf,
     /// `[block, q_lora]` — the q bottleneck.
@@ -198,6 +202,9 @@ impl DsparkScratch {
             post: f32_buf(dev, m * g.hc)?,
             comb: f32_buf(dev, m * g.hc * g.hc)?,
             pre_mix: f32_buf(dev, m * g.hc)?,
+            init_pre_dev: f32_buf(dev, m * g.hc)?,
+            seed_embed: f32_buf(dev, g.dim)?,
+            noise_embed: f32_buf(dev, g.dim)?,
             head_pre: f32_buf(dev, m * g.hc)?,
             qr: f32_buf(dev, m * g.q_lora)?,
             q: f32_buf(dev, m * g.nhd())?,
@@ -248,9 +255,8 @@ pub struct DsparkDrafter {
     noise_token_id: u32,
     /// Router logits, D2H'd once per draft: routing is host math.
     gl_host: Vec<u8>,
-    /// Reusable draft-input broadcast buffer (`[block, hc, dim]`) and constant identity `pre_mix`.
-    draft_h_host: Vec<f32>,
-    init_pre_host: Vec<f32>,
+    /// True once `noise_embed` has been uploaded to `scratch.noise_embed` on `pin.dev`.
+    noise_uploaded: bool,
     /// Reusable D2H byte buffer for `draft_hidden`.
     hidden_bytes: Vec<u8>,
     scores: Vec<f32>,
@@ -294,10 +300,7 @@ impl DsparkDrafter {
             cur: 0,
             noise_token_id: cfg.dspark_noise_token_id,
             gl_host: Vec::new(),
-            draft_h_host: vec![0.0; geom.block * geom.hc * geom.dim],
-            init_pre_host: (0..geom.block * geom.hc)
-                .map(|i| if i % geom.hc == 0 { 1.0 } else { 0.0 })
-                .collect(),
+            noise_uploaded: false,
             hidden_bytes: Vec::with_capacity(geom.block * geom.dim * size_of::<f32>()),
             scores: vec![0.0; geom.n_experts],
             choice: vec![0.0; geom.n_experts],
@@ -307,6 +310,12 @@ impl DsparkDrafter {
             idx_host: vec![0; geom.block * (geom.window + geom.block)],
             idx_uploaded_visible: None,
         };
+        let init_pre: Vec<f32> = (0..geom.block * geom.hc)
+            .map(|i| if i % geom.hc == 0 { 1.0 } else { 0.0 })
+            .collect();
+        me.scratch
+            .init_pre_dev
+            .copy_in_at(0, crate::device::as_le_bytes(&init_pre))?;
         // `hipMalloc` does not zero, and the first drain READS the accumulator before resetting
         // it, so garbage here would add to layer 0's first row. The window rings are zeroed for
         // the same reason: a draft's row list can name a slot the prompt never reached.

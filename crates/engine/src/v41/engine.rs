@@ -132,7 +132,6 @@ pub struct V41Engine<'a> {
     pub(super) ix_keys: DeviceBuf,
     pub(super) ix_w: DeviceBuf,
     pub(super) ix_score: DeviceBuf,
-    pub(super) ix_w_host: Vec<u8>,
     pub(super) ix_score_host: Vec<u8>,
 
     /// The two Engram tables and the device/host staging one apply needs.
@@ -140,12 +139,11 @@ pub struct V41Engine<'a> {
     pub(super) eng_rows: DeviceBuf,
     pub(super) eng_kv: DeviceBuf,
     pub(super) eng_rows_host: Vec<f32>,
-    pub(super) eng_kv_host: Vec<u8>,
     pub(super) eng_h_host: Vec<u8>,
-    /// `q_weight · k_weight`, `[hc · dim]` per Engram slot — the only use of either tensor.
-    pub(super) eng_weight: Vec<Vec<f32>>,
-
-    /// The head's collapse output (`hc` values) and the row the model norm and the head read.
+    /// In-flight background prefetch of layer 14's Engram rows (launched at layer 0).
+    pub(super) eng_prefetch: Option<std::thread::JoinHandle<Result<Vec<f32>>>>,
+    /// `q_weight · k_weight` resident on device (`[hc · dim]` f32 per Engram slot).
+    pub(super) eng_weight: Vec<DeviceBuf>,
     /// `hc_pre_mix` carries `pre_mix` (`[max_m, hc]`) across sublayers: `make_identity_pre_mix`
     /// at layer 0, then each sublayer's `hc_mixes` produces `pre_mix` for the *next* sublayer.
     pub(super) head_pre: DeviceBuf,
@@ -224,14 +222,13 @@ impl<'a> V41Engine<'a> {
             ix_keys: f32s(max_ctx * geom.index_head_dim)?,
             ix_w: f32s(max_m * geom.index_n_heads)?,
             ix_score: f32s(max_m * max_ctx)?,
-            ix_w_host: Vec::new(),
             ix_score_host: Vec::new(),
             engram: EngramTables::open(dir)?,
-            eng_rows: f32s(ENGRAM_ROW_F32)?,
-            eng_kv: f32s(geom.hc_dim() + geom.dim)?,
-            eng_rows_host: vec![0.0; ENGRAM_ROW_F32],
-            eng_kv_host: Vec::new(),
+            eng_rows: f32s(max_m * ENGRAM_ROW_F32)?,
+            eng_kv: f32s(max_m * (geom.hc_dim() + geom.dim))?,
+            eng_rows_host: vec![0.0; max_m * ENGRAM_ROW_F32],
             eng_h_host: Vec::new(),
+            eng_prefetch: None,
             eng_weight: engram_weights(&pin, geom.hc_dim())?,
             head_x: f32s(geom.dim)?,
             logits: f32s(cfg.vocab_size)?,
@@ -474,11 +471,9 @@ fn build_indexer(
     }))
 }
 
-/// `q_weight · k_weight` per Engram slot, read back once at construction.
-///
-/// The reference multiplies the two [hc, dim] tensors and uses the product and nothing else;
-/// doing it here costs 160 KB of host memory and retires two resident reads per token.
-fn engram_weights(pin: &V41Pin, width: usize) -> Result<Vec<Vec<f32>>> {
+/// `q_weight · k_weight` per Engram slot, computed once at construction and uploaded to device
+/// so `launch_engram_gate_f32` runs without host round-trips.
+fn engram_weights(pin: &V41Pin, width: usize) -> Result<Vec<DeviceBuf>> {
     let mut out = Vec::with_capacity(ENGRAM_LAYERS.len());
     for &l in ENGRAM_LAYERS.iter() {
         let ew = pin
@@ -494,9 +489,14 @@ fn engram_weights(pin: &V41Pin, width: usize) -> Result<Vec<Vec<f32>>> {
             DeviceBuf::copy_out_raw(ew.q.cast(), width * size_of::<f32>(), &mut q)?;
             DeviceBuf::copy_out_raw(ew.k.cast(), width * size_of::<f32>(), &mut k)?;
         }
-        let q = read_f32(&q);
-        let k = read_f32(&k);
-        out.push(q.iter().zip(&k).map(|(a, b)| a * b).collect());
+        let prod: Vec<f32> = read_f32(&q)
+            .iter()
+            .zip(read_f32(&k).iter())
+            .map(|(a, b)| a * b)
+            .collect();
+        let mut dev = DeviceBuf::new(width * size_of::<f32>())?;
+        dev.copy_in_at(0, crate::device::as_le_bytes(&prod))?;
+        out.push(dev);
     }
     Ok(out)
 }

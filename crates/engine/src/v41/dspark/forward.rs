@@ -243,24 +243,49 @@ impl DsparkDrafter {
         self.main_embed_chain(hidden, x, 1)
     }
 
-    /// Broadcast the seed embedding to row 0 and the noise embedding to rows 1.., `hc` times.
+    /// Broadcast `seed_embed` (20 KB USB4 H2D) to row 0 and resident `noise_embed` (uploaded
+    /// once) to rows 1.., `hc` times each on RX 5700 — avoiding a 400 KB USB4 upload per step.
     fn load_draft_inputs(&mut self, seed_embed: &[f32], noise_embed: &[f32]) -> Result<()> {
         let g = self.geom;
-        for t in 0..g.block {
-            let src = if t == 0 { seed_embed } else { noise_embed };
-            for c in 0..g.hc {
-                let at = (t * g.hc + c) * g.dim;
-                self.draft_h_host[at..at + g.dim].copy_from_slice(src);
+        if !self.noise_uploaded {
+            self.scratch
+                .noise_embed
+                .copy_in_at(0, as_le_bytes(noise_embed))?;
+            self.noise_uploaded = true;
+        }
+        self.scratch
+            .seed_embed
+            .copy_in_at(0, as_le_bytes(seed_embed))?;
+        let row_bytes = g.dim * size_of::<f32>();
+        let h0 = self.scratch.h[0].ptr_mut().cast::<f32>();
+        let seed_ptr = self.scratch.seed_embed.ptr();
+        let noise_ptr = self.scratch.noise_embed.ptr();
+        // SAFETY: `h[0]` holds `block · hc · dim` f32; `seed_embed`/`noise_embed` hold `dim` f32;
+        // all live on `self.pin.dev` and distinct.
+        unsafe {
+            for t in 0..g.block {
+                let src = if t == 0 { seed_ptr } else { noise_ptr };
+                for c in 0..g.hc {
+                    let dst = h0.add((t * g.hc + c) * g.dim).cast();
+                    memcpy_dtod_async(dst, src, row_bytes, NULL_STREAM)?;
+                }
             }
         }
-        self.scratch.h[0].copy_in_at(0, as_le_bytes(&self.draft_h_host))
+        Ok(())
     }
 
-    /// `make_identity_pre_mix`: `[1, 0, 0, 0]` per draft row.
+    /// `make_identity_pre_mix`: copy the constant `[1, 0, 0, 0]` template on device (zero USB4).
     fn init_pre_mix(&mut self) -> Result<()> {
-        self.scratch
-            .pre_mix
-            .copy_in_at(0, as_le_bytes(&self.init_pre_host))?;
+        let bytes = self.geom.block * self.geom.hc * size_of::<f32>();
+        // SAFETY: `pre_mix` and `init_pre_dev` are distinct `block · hc` f32 buffers on `pin.dev`.
+        unsafe {
+            memcpy_dtod_async(
+                self.scratch.pre_mix.ptr_mut(),
+                self.scratch.init_pre_dev.ptr(),
+                bytes,
+                NULL_STREAM,
+            )?;
+        }
         self.cur = 0;
         Ok(())
     }

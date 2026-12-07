@@ -66,6 +66,10 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // to the CPU and is the oracle the waiver cites.
     ("grouped_dyn_conv_f32", "kernel_dflash2.rs"),
     ("row_topk16_f32", "kernel_dflash2.rs"),
+    // V4.1 Engram gate and double-bf16-rounded weight scale (2026-12-07): new in the rewrite,
+    // replacing per-layer host D2H/H2D round-trips; oracle-validated by `kernel_v41_ops.rs`.
+    ("engram_gate_f32", "kernel_v41_ops.rs"),
+    ("bf16_scale_inplace_f32", "kernel_v41_ops.rs"),
 ];
 
 /// The [`ORACLE_VALIDATED`] both-ends check: each waived name is a row name (`rowed`), and its

@@ -10,21 +10,21 @@
 use crate::hip::{ensure_hip_status, launchers};
 use crate::launch::{
     Rows, rivoli_act_quant_f4_rotated, rivoli_act_quant_f8, rivoli_act_quant_f8_prefix,
-    rivoli_grouped_dyn_conv_f32, rivoli_kv_scatter, rivoli_l2_clip, rivoli_layernorm,
-    rivoli_log_scaled_l2_clip, rivoli_logit_softcap, rivoli_message_gate, rivoli_mxfp8_dequant,
-    rivoli_nvfp4_dequant, rivoli_qk_norm, rivoli_rel_bias_gather, rivoli_rmsnorm_batch,
-    rivoli_rmsnorm_centered_single, rivoli_rmsnorm_single, rivoli_rmsnorm_weightless_batch,
-    rivoli_rope_adjacent, rivoli_rope_interleave, rivoli_rope_split_half, rivoli_row_topk16_f32,
-    rivoli_scaled_l2_clip, rivoli_sconv, rivoli_sconv_dynamic, rivoli_sigmoid_gate,
-    rivoli_sink_attend, rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16,
-    rivoli_vaxpy,
+    rivoli_bf16_scale_inplace_f32, rivoli_engram_gate_f32, rivoli_grouped_dyn_conv_f32,
+    rivoli_kv_scatter, rivoli_l2_clip, rivoli_layernorm, rivoli_log_scaled_l2_clip,
+    rivoli_logit_softcap, rivoli_message_gate, rivoli_mxfp8_dequant, rivoli_nvfp4_dequant,
+    rivoli_qk_norm, rivoli_rel_bias_gather, rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single,
+    rivoli_rmsnorm_single, rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent,
+    rivoli_rope_interleave, rivoli_rope_split_half, rivoli_row_topk16_f32, rivoli_scaled_l2_clip,
+    rivoli_sconv, rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_sink_attend,
+    rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
-    ActQuantPrefix, Axpy, F4Rotate, Gate, GateClamped, GateSitu, GroupedDynConv, InPlaceBinary,
-    KvScatter, L2Clip, LayerNorm, LogScaledL2Clip, MessageGate, Mxfp8Dequant, Nvfp4Dequant, QkNorm,
-    RelBiasGather, RmsNormRows, Rope, RopeAdjacent, RowNorm, RowTopK16, ScaledL2Clip, Sconv,
-    SconvDynamic, SinkAttend, Softcap, WeightlessNorm,
+    ActQuantPrefix, Axpy, Bf16Scale, EngramGate, F4Rotate, Gate, GateClamped, GateSitu,
+    GroupedDynConv, InPlaceBinary, KvScatter, L2Clip, LayerNorm, LogScaledL2Clip, MessageGate,
+    Mxfp8Dequant, Nvfp4Dequant, QkNorm, RelBiasGather, RmsNormRows, Rope, RopeAdjacent, RowNorm,
+    RowTopK16, ScaledL2Clip, Sconv, SconvDynamic, SinkAttend, Softcap, WeightlessNorm,
 };
 use std::ffi::c_void;
 
@@ -749,6 +749,47 @@ launchers! {
         indices: *mut i32,
         rows: usize as i32,
         vocab: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// V4.1 Engram gate on device: per-(row, hc) normalised weighted dot + signed sqrt + sigmoid
+    /// + `h += gate · value`. No C twin; oracle-validated.
+    ///
+    /// # Safety
+    /// `h` is `rows · hc · dim` writable f32, `kv` is `rows · (hc + 1) · dim` f32, `weight` is
+    /// `hc · dim` f32; live until `stream` completes.
+    launch_engram_gate_f32 => rivoli_engram_gate_f32(EngramGate {
+        h,
+        kv,
+        weight,
+        rows: rows as i32,
+        hc: hc as i32,
+        dim: dim as i32,
+        eps,
+    }, stream), "engram_gate_f32" (
+        h: *mut f32,
+        kv: *const f32,
+        weight: *const f32,
+        rows: usize as i32,
+        hc: usize as i32,
+        dim: usize as i32,
+        eps: f32,
+        stream: *mut c_void,
+    );
+
+    /// In-place double-bf16-rounded scale (`x[i] = bf16(bf16(x[i]) * scale)`), eliminating the
+    /// host D2H/H2D round-trip in V4.1's `fold_weight_scale`. No C twin; oracle-validated.
+    ///
+    /// # Safety
+    /// `x` is `n` writable f32, live until `stream` completes.
+    launch_bf16_scale_inplace_f32 => rivoli_bf16_scale_inplace_f32(Bf16Scale {
+        x,
+        n: n as i32,
+        scale,
+    }, stream), "bf16_scale_inplace_f32" (
+        x: *mut f32,
+        n: usize as i32,
+        scale: f32,
         stream: *mut c_void,
     );
 }

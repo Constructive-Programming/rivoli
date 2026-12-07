@@ -15,8 +15,7 @@ use crate::prelude::reduce::{WAVE, wave_sum};
 use crate::prelude::rowview::for_strided;
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::ELEMENTWISE_BLOCK;
-use rivoli_abi::kernarg::{EmbedBf16, HcHeadBlend, HcHeadGate};
-
+use rivoli_abi::kernarg::{Bf16Scale, EmbedBf16, EngramGate, HcHeadBlend, HcHeadGate};
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn embed_bf16_row_bcast(a: EmbedBf16) {
     let hidden = a.hidden as usize;
@@ -78,4 +77,57 @@ pub unsafe extern "gpu-kernel" fn hc_head_collapse_blend(a: HcHeadBlend) {
         acc = fma(*a.pre.add(t * hc + c), *flat.add(c * dim + d), acc);
     }
     *a.y.add(id) = rbf16(acc);
+}
+
+/// One wave per `(row, hc_copy)` pair: normalised weighted dot of `h[row, c]` against
+/// `kv[row, c]` using `weight[c]`, signed sqrt + sigmoid, then `h[row, c] += gate * value[row]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn engram_gate_f32(a: EngramGate) {
+    let id = bid() as usize;
+    let (hc, dim) = (a.hc as usize, a.dim as usize);
+    if id >= a.rows as usize * hc {
+        return;
+    }
+    // SAFETY: `hc > 0`, `dim > 0` — checked by launcher (1001).
+    let (row, c) = (unchecked_div(id, hc), unchecked_rem(id, hc));
+    let h_ptr = a.h.add((row * hc + c) * dim);
+    let kv_base = a.kv.add(row * (hc + 1) * dim);
+    let k_ptr = kv_base.add(c * dim);
+    let v_ptr = kv_base.add(hc * dim);
+    let w_ptr = a.weight.add(c * dim);
+    let lane = tid() as usize;
+    let (mut sq_h, mut sq_k, mut dot) = (0.0f32, 0.0f32, 0.0f32);
+    for_strided::<1>(lane, dim, WAVE, |i| {
+        let hv = *h_ptr.add(i);
+        let kv = *k_ptr.add(i);
+        sq_h = fma(hv, hv, sq_h);
+        sq_k = fma(kv, kv, sq_k);
+        dot = fma(hv * kv, *w_ptr.add(i), dot);
+    });
+    let mean_h = wave_sum(sq_h) / dim as f32;
+    let mean_k = wave_sum(sq_k) / dim as f32;
+    let dot_sum = wave_sum(dot);
+    let gate = if lane == 0 {
+        let rstd = (1.0 / sqrt(mean_h + a.eps)) * (1.0 / sqrt(mean_k + a.eps));
+        let z = dot_sum * rstd * (1.0 / sqrt(dim as f32));
+        let mag = if z < 0.0 { -z } else { z };
+        let mag = if mag > 1e-6 { mag } else { 1e-6 };
+        let signed = if z < 0.0 { -sqrt(mag) } else { sqrt(mag) };
+        1.0 / (1.0 + exp(-signed))
+    } else {
+        0.0
+    };
+    let gate = wave_shuffle(gate, 0);
+    for_strided::<1>(lane, dim, WAVE, |i| {
+        *h_ptr.add(i) = fma(gate, *v_ptr.add(i), *h_ptr.add(i));
+    });
+}
+
+/// In-place double-bf16-rounded scale: `x[i] = bf16(bf16(x[i]) * scale)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn bf16_scale_inplace_f32(a: Bf16Scale) {
+    elementwise(a.n, |i| {
+        let r = rbf16(*a.x.add(i));
+        *a.x.add(i) = rbf16(r * a.scale);
+    });
 }

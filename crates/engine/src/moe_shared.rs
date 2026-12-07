@@ -64,15 +64,15 @@ pub(crate) enum GateWeight {
 }
 
 impl GateWeight {
-    /// One router row: `out = x · wᵀ`.
+    /// `nrow` router rows (`1` or `2`): `out = x · wᵀ`.
     ///
     /// # Safety
-    /// `x` holds `d.dim` f32, `out` holds `d.n_experts` f32, and the weight is a resident
-    /// f32 placement; none aliases another and all outlive the null stream.
-    unsafe fn row(self, x: *const f32, d: &MoeDims, out: *mut f32) -> Result<()> {
+    /// `x` holds `nrow · d.dim` f32, `out` holds `nrow · d.n_experts` f32, and the weight is a
+    /// resident f32 placement; `d.dim % 4 == 0`; none aliases another and all outlive `NULL_STREAM`.
+    unsafe fn rows(self, (x, out): (*const f32, *mut f32), d: &MoeDims, nrow: usize) -> Result<()> {
         let GateWeight::F32(w) = self;
         // SAFETY: forwarded verbatim from this function's own contract.
-        unsafe { launch_gemv_f32(x, w, d.n_experts, d.dim, 1, out, NULL_STREAM) }
+        unsafe { launch_gemv_f32(x, w, d.n_experts, d.dim, nrow, out, NULL_STREAM) }
     }
 }
 
@@ -336,9 +336,13 @@ impl MoeState {
         // SAFETY: `x`/`xq` are `m * dim`; `gate_logits` is `max_m * n_experts`; the gate
         // weight is a resident placement. Every launch is on the null stream.
         unsafe {
-            for t in 0..io.m {
+            let mut t = 0usize;
+            while t < io.m {
+                let r = (io.m - t).min(2);
                 // The router reads the UNQUANTIZED activation.
-                io.gate.row(x.add(t * dim), d, logits.add(t * n_experts))?;
+                io.gate
+                    .rows((x.add(t * dim), logits.add(t * n_experts)), d, r)?;
+                t += r;
             }
             launch_act_quant_f8_prefix(x, xq, io.m, dim, dim, d.fp8_block, NULL_STREAM)?;
         }

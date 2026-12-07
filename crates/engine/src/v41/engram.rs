@@ -17,8 +17,6 @@
 //! arrive; validating the whole 24-id set first also means a refusal cannot leave the output
 //! holding 23 dequantized rows and one stale one.
 
-use std::{fs::File, os::unix::fs::FileExt};
-
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::engram::{
     ENGRAM_LAYERS, HASH_COLS, HEAD_DIM, HashLayout, LAYER_IDS, NUM_EMBEDDINGS, PAD_TOKEN_ID,
@@ -27,6 +25,7 @@ use rivoli_artifact::engram::{
 use rivoli_artifact::quant::f4::e8m0;
 use rivoli_artifact::v41_config::QUANT_BLOCK;
 use rivoli_core::num::e4m3_to_f32;
+use std::{fs::File, os::unix::fs::FileExt, sync::Arc};
 
 /// The two Engram tables, indexed by the schedule's slot (`0` at layer 1, `1` at layer 14).
 ///
@@ -35,8 +34,8 @@ use rivoli_core::num::e4m3_to_f32;
 /// the vendor's table, so a slot index and a hash column cannot be interpreted under two
 /// different drawings.
 pub struct EngramTables {
-    /// `ENGRAM_LAYERS` open files, in [`LAYER_IDS`] order.
-    files: Vec<File>,
+    /// `ENGRAM_LAYERS` open files, in [`LAYER_IDS`] order (Arc-wrapped for async prefetch).
+    files: Vec<Arc<File>>,
     layout: HashLayout,
     /// S5 compressed token map (`[vocab_size] -> compressed_id`), built once from `tokenizer.json`.
     token_map: Vec<u32>,
@@ -63,7 +62,7 @@ impl EngramTables {
                 len == want,
                 "{path}: {len} bytes, expected {want} ({rows} rows of {ROW_BYTES} B)"
             );
-            files.push(file);
+            files.push(Arc::new(file));
         }
         let tok_path = std::path::Path::new(dir).join("tokenizer.json");
         let token_map = build_compressed_token_map(&tok_path)?;
@@ -115,16 +114,7 @@ impl EngramTables {
             "Engram output is {} f32, expected {HASH_COLS}·{HEAD_DIM}",
             out_f32.len()
         );
-        let rows = NUM_EMBEDDINGS
-            .get(slot)
-            .copied()
-            .with_context(|| format!("Engram slot {slot} is outside 0..{ENGRAM_LAYERS}"))?;
-        for &id in row_ids {
-            ensure!(
-                id < rows,
-                "Engram row id {id} is outside table {slot}'s 0..{rows}"
-            );
-        }
+        validate_ids(slot, row_ids)?;
         let file = self
             .files
             .get(slot)
@@ -132,6 +122,47 @@ impl EngramTables {
         read_rows(file, row_ids, out_f32)
             .with_context(|| format!("Engram table L{:02}", LAYER_IDS[slot]))
     }
+
+    /// Spawn a background thread to prefetch & dequantize `batches.len()` Engram rows for `slot`
+    /// (used at layer 0 to prefetch layer 14's 24 rows per token during layers 0..13).
+    pub fn prefetch_batch(
+        &self,
+        slot: usize,
+        batches: Vec<[u64; HASH_COLS]>,
+    ) -> Result<std::thread::JoinHandle<Result<Vec<f32>>>> {
+        for row_ids in &batches {
+            validate_ids(slot, row_ids)?;
+        }
+        let file = Arc::clone(
+            self.files
+                .get(slot)
+                .with_context(|| format!("Engram table {slot} is not open"))?,
+        );
+        let layer_id = LAYER_IDS[slot];
+        Ok(std::thread::spawn(move || {
+            let stride = HASH_COLS * HEAD_DIM;
+            let mut out = vec![0.0f32; batches.len() * stride];
+            for (t, ids) in batches.iter().enumerate() {
+                read_rows(&file, ids, &mut out[t * stride..(t + 1) * stride])
+                    .with_context(|| format!("Engram prefetch L{layer_id:02}"))?;
+            }
+            Ok(out)
+        }))
+    }
+}
+
+fn validate_ids(slot: usize, row_ids: &[u64; HASH_COLS]) -> Result<()> {
+    let rows = NUM_EMBEDDINGS
+        .get(slot)
+        .copied()
+        .with_context(|| format!("Engram slot {slot} is outside 0..{ENGRAM_LAYERS}"))?;
+    for &id in row_ids {
+        ensure!(
+            id < rows,
+            "Engram row id {id} is outside table {slot}'s 0..{rows}"
+        );
+    }
+    Ok(())
 }
 
 /// `<dir>/L01.engram` / `<dir>/L14.engram`, from the schedule's layer ids so the reader and

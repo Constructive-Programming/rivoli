@@ -45,9 +45,9 @@ use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 // what made the clone was the ADJACENCY, not the exact import set.
 mod args;
 mod bench;
+mod dpm;
 mod nll;
 mod serve;
-
 // `Args` and the two questions the legality table asks about it. Imported rather than
 // re-exported: `bench` and `nll` name `crate::args::Args` directly, so there is one path
 // to the type and no second spelling for a reader to wonder about.
@@ -316,6 +316,8 @@ fn invocation<'a>(
 /// seam — and it comes from `cfg.arch()` rather than a fifth parameter, because the config
 /// already knows which architecture it is.
 fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>) -> Result<()> {
+    // Lock GPU DPM to `high` for the run when sysfs is writable; Drop restores prior level.
+    let _dpm_guard = dpm::GpuPerfGuard::lock_high();
     // Read BEFORE the config moves into `Engine::open`. `ArchCfg` is not `Copy`, so this
     // ordering is the borrow checker's, not a preference.
     let arch = cfg.arch();

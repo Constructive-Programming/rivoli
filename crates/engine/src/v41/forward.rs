@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
-    NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_fp8_bf16, launch_hc_head_collapse,
-    launch_rmsnorm_batch,
+    NULL_STREAM, launch_act_quant_f8_prefix, launch_engram_gate_f32, launch_gemv_fp8_bf16,
+    launch_hc_head_collapse, launch_rmsnorm_batch,
 };
 use rivoli_core::v41_schedule::{LayerId, engram_slot};
 
@@ -154,9 +154,13 @@ impl V41Engine<'_> {
     }
 
     /// V4.1's Engram block runs at the START of its layer, before attention (layers 1 and 14).
-    /// When DSpark hidden capture is enabled, also captures `h.mean(dim=2)` of the last token
-    /// at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) before attention runs.
+    /// Layer 0 kicks off an async background prefetch of layer 14's Engram rows so all 24 disk
+    /// reads overlap with layers 0..13. When DSpark hidden capture is enabled, captures
+    /// `h.mean(dim=2)` at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) in ONE contiguous D2H.
     fn pre_layer(&mut self, layer: usize, at: Extent) -> Result<()> {
+        if layer == self.range.start {
+            self.start_engram_prefetch(at, 1)?;
+        }
         if let Some(slot) = LayerId::new(layer).and_then(engram_slot) {
             self.apply_engram(layer, at, slot as usize)?;
         }
@@ -172,35 +176,82 @@ impl V41Engine<'_> {
         Ok(())
     }
 
-    /// Copy row `row` of `h[cur]` (`[hc, dim]` f32) into `eng_h_host`.
-    fn read_hc_row(&mut self, row: usize) -> Result<()> {
+    /// Compute the `at.seqlen` Engram hash id arrays for `slot`.
+    fn engram_hash_ids(&self, at: Extent, slot: usize) -> Vec<[u64; HASH_COLS]> {
+        (0..at.seqlen)
+            .map(|t| {
+                let pos = at.start_pos + t;
+                let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
+                for (back, slot_tok) in toks.iter_mut().enumerate() {
+                    if pos >= back {
+                        *slot_tok = self.engram.compress_id(self.history[pos - back]);
+                    }
+                }
+                self.engram.layout().hash_position(slot, &toks)
+            })
+            .collect()
+    }
+
+    /// Launch background prefetch of `slot`'s Engram rows (`slot == 1` = layer 14) at layer 0.
+    fn start_engram_prefetch(&mut self, at: Extent, slot: usize) -> Result<()> {
+        let ids = self.engram_hash_ids(at, slot);
+        self.eng_prefetch = Some(self.engram.prefetch_batch(slot, ids)?);
+        Ok(())
+    }
+
+    /// Copy `rows` contiguous rows of `h[cur]` (`[rows, hc, dim]` f32) into `eng_h_host`.
+    fn read_hc_rows(&mut self, rows: usize) -> Result<()> {
         let width = self.geom.hc * self.geom.dim;
-        // SAFETY: `row` is within `m`; `h[cur]` holds `m * hc * dim` f32 on primary.
+        // SAFETY: `rows <= m`; `h[cur]` holds `m * hc * dim` f32 on primary.
         unsafe {
             DeviceBuf::copy_out_raw(
-                self.h[self.cur].ptr().cast::<f32>().add(row * width).cast(),
-                width * size_of::<f32>(),
+                self.h[self.cur].ptr().cast(),
+                rows * width * size_of::<f32>(),
                 &mut self.eng_h_host,
             )
         }
     }
 
-    /// Capture `h[cur][0..rows].mean(dim=hc)` into slot `idx` of `dspark_hidden` (`[rows, 3, dim]`).
+    /// Capture `h[cur][0..rows].mean(dim=hc)` into slot `idx` of `dspark_hidden` (`[rows, 3, dim]`)
+    /// using ONE contiguous D2H instead of `rows` per-row synchronous copies.
     fn capture_dspark_hiddens(&mut self, idx: usize, rows: usize) -> Result<()> {
         let (hc, dim) = (self.geom.hc, self.geom.dim);
+        let width = hc * dim;
         let n_slots = self.cfg.dspark_target_layer_ids.len();
         let row_stride = n_slots * dim;
         self.dspark_hidden.resize(rows * row_stride, 0.0);
+        self.read_hc_rows(rows)?;
+        let h_all = read_f32(&self.eng_h_host);
         let inv = (hc as f32).recip();
         for row in 0..rows {
-            self.read_hc_row(row)?;
-            let h = read_f32(&self.eng_h_host);
+            let h = &h_all[row * width..(row + 1) * width];
             let base = row * row_stride + idx * dim;
             for (d, out) in self.dspark_hidden[base..base + dim].iter_mut().enumerate() {
                 *out = (0..hc).map(|c| h[c * dim + d]).sum::<f32>() * inv;
             }
         }
         Ok(())
+    }
+
+    /// Gather `m` Engram rows for `slot`, reusing the layer-0 background prefetch for layer 14.
+    fn take_engram_rows(&mut self, at: Extent, slot: usize) -> Result<Vec<f32>> {
+        if slot == 1
+            && let Some(handle) = self.eng_prefetch.take()
+        {
+            return handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Engram prefetch thread panicked"))?;
+        }
+        let stride = HASH_COLS * HEAD_DIM;
+        let ids = self.engram_hash_ids(at, slot);
+        for (t, row_ids) in ids.iter().enumerate() {
+            self.engram.fetch_rows(
+                slot,
+                row_ids,
+                &mut self.eng_rows_host[t * stride..(t + 1) * stride],
+            )?;
+        }
+        Ok(self.eng_rows_host[..at.seqlen * stride].to_vec())
     }
     /// The final collapse (`layer.hc_pre(h, pre_mix)` using the last layer's `ffn_pre`),
     /// the model norm, and the head projection.
@@ -307,7 +358,7 @@ impl V41Engine<'_> {
     /// are 80 KB per layer per token — the cost of that absence, stated rather than hidden.
     fn apply_engram(&mut self, layer: usize, at: Extent, slot: usize) -> Result<()> {
         let (dim, hc, eps) = (self.geom.dim, self.geom.hc, self.geom.norm_eps);
-        let width = hc * dim;
+        let (m, width) = (at.seqlen, hc * dim);
         let out_len = width + dim;
         let wkv = self
             .pin
@@ -320,86 +371,44 @@ impl V41Engine<'_> {
             slot < self.eng_weight.len(),
             "an Engram slot without its gate weight"
         );
-        for t in 0..at.seqlen {
-            let pos = at.start_pos + t;
-            let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
-            for (back, slot_tok) in toks.iter_mut().enumerate() {
-                if pos >= back {
-                    *slot_tok = self.engram.compress_id(self.history[pos - back]);
-                }
-            }
-            let ids = self.engram.layout().hash_position(slot, &toks);
-            self.engram
-                .fetch_rows(slot, &ids, &mut self.eng_rows_host)?;
-            self.eng_rows
-                .copy_in_at(0, as_le_bytes(&self.eng_rows_host))?;
-            // SAFETY: `eng_rows` is `HASH_COLS * HEAD_DIM` f32; `eng_kv` is `out_len`; the
-            // weight is a pin placement; one null stream orders the quantization and the
-            // projection. The quantization is the reference's `linear()`: an fp8 weight takes
-            // an fp8-quantized activation at the same block.
-            unsafe {
-                launch_act_quant_f8_prefix(
-                    self.eng_rows.ptr_mut().cast(),
-                    self.eng_rows.ptr_mut().cast(),
-                    1,
-                    HASH_COLS * HEAD_DIM,
-                    HASH_COLS * HEAD_DIM,
-                    crate::v41::geometry::FP8_BLOCK,
-                    NULL_STREAM,
-                )?;
-                launch_gemv_fp8_bf16(
-                    self.eng_rows.ptr().cast(),
-                    wkv.packed,
-                    wkv.scale,
-                    1,
-                    out_len,
-                    HASH_COLS * HEAD_DIM,
-                    crate::v41::geometry::FP8_BLOCK,
-                    1,
-                    self.eng_kv.ptr_mut().cast(),
-                    NULL_STREAM,
-                )?;
-            }
-            self.eng_kv
-                .copy_out_prefix(&mut self.eng_kv_host, out_len * size_of::<f32>())?;
-            let kv = read_f32(&self.eng_kv_host);
-            self.read_hc_row(t)?;
-            let mut h = read_f32(&self.eng_h_host);
-            eng_gate(&mut h, &kv, &self.eng_weight[slot], (hc, dim, eps));
-            self.h[self.cur].copy_in_at(t * width * size_of::<f32>(), as_le_bytes(&h))?;
+        let stride = HASH_COLS * HEAD_DIM;
+        let rows_f32 = self.take_engram_rows(at, slot)?;
+        self.eng_rows.copy_in_at(0, as_le_bytes(&rows_f32))?;
+        // SAFETY: `eng_rows` is `m · stride` f32; `eng_kv` is `m · out_len` f32; batched
+        // `launch_gemv_fp8_bf16` runs R=4 chunks over all `m` rows in one weight pass.
+        unsafe {
+            launch_act_quant_f8_prefix(
+                self.eng_rows.ptr_mut().cast(),
+                self.eng_rows.ptr_mut().cast(),
+                m,
+                stride,
+                stride,
+                crate::v41::geometry::FP8_BLOCK,
+                NULL_STREAM,
+            )?;
+            launch_gemv_fp8_bf16(
+                self.eng_rows.ptr().cast(),
+                wkv.packed,
+                wkv.scale,
+                m,
+                out_len,
+                stride,
+                crate::v41::geometry::FP8_BLOCK,
+                1,
+                self.eng_kv.ptr_mut().cast(),
+                NULL_STREAM,
+            )?;
+            launch_engram_gate_f32(
+                self.h[self.cur].ptr_mut().cast(),
+                self.eng_kv.ptr().cast(),
+                self.eng_weight[slot].ptr().cast(),
+                m,
+                hc,
+                dim,
+                eps,
+                NULL_STREAM,
+            )?;
         }
         Ok(())
     }
-}
-
-/// The Engram gate, per `(token, hc copy)`: a normalised dot of the stream against the key,
-/// a signed square root, and a sigmoid — then `h += gate · value`.
-fn eng_gate(h: &mut [f32], kv: &[f32], weight: &[f32], (hc, dim, eps): (usize, usize, f32)) {
-    let value = &kv[hc * dim..];
-    for c in 0..hc {
-        // The gate is computed from immutable views and only then applied: `row` borrows `h`,
-        // and the update below needs it mutably.
-        let gate = {
-            let row = &h[c * dim..(c + 1) * dim];
-            let key = &kv[c * dim..(c + 1) * dim];
-            let mean = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>() / dim as f32;
-            let rstd = (mean(row) + eps).sqrt().recip() * (mean(key) + eps).sqrt().recip();
-            let dot: f32 = row
-                .iter()
-                .zip(key)
-                .zip(&weight[c * dim..(c + 1) * dim])
-                .map(|((h, k), w)| h * k * w)
-                .sum::<f32>()
-                * rstd
-                * (dim as f32).powf(-0.5);
-            sigmoid(dot.abs().max(1e-6).sqrt().copysign(dot))
-        };
-        for (dst, v) in h[c * dim..(c + 1) * dim].iter_mut().zip(value) {
-            *dst += gate * v;
-        }
-    }
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
 }

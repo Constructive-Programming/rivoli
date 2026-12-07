@@ -35,10 +35,10 @@ use rivoli_backend::abi::ScoreDims;
 use rivoli_backend::hip::ScoreBufs;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f4_rotated, launch_act_quant_f8_prefix,
-    launch_gather_attn_shared_kv, launch_gemm_bf16, launch_gemv_fp8_bf16,
-    launch_index_score_blocks, launch_rmsnorm_batch, launch_rope_adjacent, memcpy_dtod_async,
+    launch_bf16_scale_inplace_f32, launch_gather_attn_shared_kv, launch_gemm_bf16,
+    launch_gemv_fp8_bf16, launch_index_score_blocks, launch_rmsnorm_batch, launch_rope_adjacent,
+    memcpy_dtod_async,
 };
-use rivoli_core::num;
 use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES};
 
 impl V41Engine<'_> {
@@ -539,20 +539,12 @@ impl V41Engine<'_> {
         self.fold_weight_scale(rows * h)
     }
 
-    /// `weights_proj(x) · (ihd^-1/2 · h^-1/2)`, both stores bf16-rounded.
+    /// `weights_proj(x) · (ihd^-1/2 · h^-1/2)`, both stores bf16-rounded, on device.
     fn fold_weight_scale(&mut self, n: usize) -> Result<()> {
-        self.ix_w
-            .copy_out_prefix(&mut self.ix_w_host, n * size_of::<f32>())?;
         let scale = (self.geom.index_head_dim as f32).powf(-0.5)
             * (self.geom.index_n_heads as f32).powf(-0.5);
-        let scaled: Vec<u8> = read_f32(&self.ix_w_host)
-            .into_iter()
-            .flat_map(|v| {
-                let r = num::bf16_to_f32(num::f32_to_bf16(v));
-                num::bf16_to_f32(num::f32_to_bf16(r * scale)).to_le_bytes()
-            })
-            .collect();
-        self.ix_w.copy_in_at(0, &scaled)
+        // SAFETY: `ix_w` holds `n` f32 on primary; `NULL_STREAM` orders after `gemm_bf16`.
+        unsafe { launch_bf16_scale_inplace_f32(self.ix_w.ptr_mut().cast(), n, scale, NULL_STREAM) }
     }
 
     /// The layer-20 level-one mask: block score is the best position's, the newest block is
