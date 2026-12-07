@@ -11,6 +11,7 @@ table, not something encoded in code names.
 |---|---|---|---|---|---|---|
 | GLM-5.2 | 753B / 40B | 256 (8) | MLA[^mla] | VQ3, INT4[^vq] | 3.0[^glm-tps] | [N/A](https://artificialanalysis.ai/models/glm-5-2)[^na] |
 | DeepSeek-V4-flash | 284B / 13B | 256+1 (6) | MQA, SWA + blocks[^v4] | FP4 | 9.2[^v4-tps] | [N/A](https://artificialanalysis.ai/models/deepseek-v4-flash)[^na] |
+| DeepSeek-V4.1-Flash | 579B / 15B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 4.4[^v41-tps] | — |
 | Kimi-K3 | 2.8T / 104B | 896+2 (16) | KDA + MLA[^k3] | MXFP4[^mx] | —[^none] | [17](https://artificialanalysis.ai/models/kimi-k3)[^k3-ii] |
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | —[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
@@ -23,6 +24,7 @@ table, not something encoded in code names.
 |---|---|---|---|---|---|---|---|
 | GLM-5.2 | ✓ | ✓ | ✓ | ✓ | 32/32 ids | 12/12 | stale-read defect[^det] |
 | DeepSeek-V4-flash | ✓ | ✓ | ✓[^v4-serve] | — | 30/32 ids[^tie] | 3/3 | NLL-by-position gate |
+| DeepSeek-V4.1-Flash | ✓ | ✓ | ✓[^v4-serve] | — | Engram 12/12 | — | device HC blend, Engram map, parity |
 | Kimi-K3 | ✓ | ✓[^k3-dec] | ✗[^k3-serve] | — | KDA 2.3e-7[^k3-ref] | — | context alloc. vs. floor[^k3-ctx] |
 | Muse Glimmer | ✓ | ✓ | ✓ | ✓ | goldens 3/3 | halves[^halves] | drafter[^dflash] |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ | 8/8 ids | 16/16 | — |
@@ -56,6 +58,12 @@ left out of the artifact. The repository's `docs/` hold the evidence for every r
 
 [^v4-tps]: 9.17 tok/s, 512 tokens, `--max-mem 100`, 2026-08-16. Its prompt was not
     recorded, so the arm has not been reproduced.
+[^v41-p]: 40 text layers (9.37 GiB resident + 268.95 GiB routed FP4 + 188.8 GiB Engram tables on NVMe).
+
+[^v41-tps]: 4.40 tok/s (227.2 ms/tok), 64 tokens, `--max-mem 100 --ctx 2048 --no-secondary-gpu`, 2026-12-07 (5,168 / 15,360 routed experts pinned = 33.6%; 12,148 hits / 2,972 misses; includes a per-sublayer host HC `pre_mix` round-trip not yet moved to device).
+
+[^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two 188.8 GiB Engram n-gram tables streamed from NVMe via `pread`.
+
 
 [^none]: No witnessed decode speed yet.
 
