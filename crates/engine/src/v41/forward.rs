@@ -167,7 +167,7 @@ impl V41Engine<'_> {
                 .iter()
                 .position(|&l| l == layer)
         {
-            self.capture_dspark_hidden(idx, at.seqlen - 1)?;
+            self.capture_dspark_hiddens(idx, at.seqlen)?;
         }
         Ok(())
     }
@@ -185,17 +185,20 @@ impl V41Engine<'_> {
         }
     }
 
-    /// Capture `h[cur][row].mean(dim=hc)` into slot `idx` of `dspark_hidden` (`[3, dim]`).
-    fn capture_dspark_hidden(&mut self, idx: usize, row: usize) -> Result<()> {
-        self.read_hc_row(row)?;
+    /// Capture `h[cur][0..rows].mean(dim=hc)` into slot `idx` of `dspark_hidden` (`[rows, 3, dim]`).
+    fn capture_dspark_hiddens(&mut self, idx: usize, rows: usize) -> Result<()> {
         let (hc, dim) = (self.geom.hc, self.geom.dim);
-        let h = read_f32(&self.eng_h_host);
         let n_slots = self.cfg.dspark_target_layer_ids.len();
-        self.dspark_hidden.resize(n_slots * dim, 0.0);
+        let row_stride = n_slots * dim;
+        self.dspark_hidden.resize(rows * row_stride, 0.0);
         let inv = (hc as f32).recip();
-        let dst = &mut self.dspark_hidden[idx * dim..(idx + 1) * dim];
-        for (d, out) in dst.iter_mut().enumerate() {
-            *out = (0..hc).map(|c| h[c * dim + d]).sum::<f32>() * inv;
+        for row in 0..rows {
+            self.read_hc_row(row)?;
+            let h = read_f32(&self.eng_h_host);
+            let base = row * row_stride + idx * dim;
+            for (d, out) in self.dspark_hidden[base..base + dim].iter_mut().enumerate() {
+                *out = (0..hc).map(|c| h[c * dim + d]).sum::<f32>() * inv;
+            }
         }
         Ok(())
     }

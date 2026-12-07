@@ -42,6 +42,7 @@ impl V41Engine<'_> {
 struct DraftStep<'a> {
     seed: u32,
     pos: usize,
+    main_hidden: &'a [f32],
     noise_embed: &'a [f32],
 }
 
@@ -84,11 +85,8 @@ impl DsparkProbe {
             drafter.block_size(),
         );
         let seed_embed = embed_row(&eng.pin.embed, step.seed)?;
-        let hidden = drafter.draft_hidden(
-            eng.dspark_hidden(),
-            (&seed_embed, step.noise_embed),
-            step.pos,
-        )?;
+        let hidden =
+            drafter.draft_hidden(step.main_hidden, (&seed_embed, step.noise_embed), step.pos)?;
         self.hidden.copy_in_at(0, as_le_bytes(&hidden))?;
         let (x, out) = (self.hidden.ptr_mut().cast(), self.logits.ptr_mut().cast());
         let head = &eng.pin.head;
@@ -215,9 +213,8 @@ pub(crate) fn dspark_decode(
         wall.elapsed().as_secs_f64(),
         f0.misses - eng.misses0(),
     );
-    // The drafter's window rings are seeded from the last prompt row's captured hidden — the
-    // only row `dspark_capture` retains, and the one the first draft attends from.
-    drafter.prefill(eng.dspark_hidden(), 1)?;
+    let row_w = eng.cfg.dspark_target_layer_ids.len() * eng.cfg.hidden_size;
+    drafter.prefill(eng.dspark_hidden(), spec.prompt.len())?;
     let decode_wall = std::time::Instant::now();
     let prof0 = eng.phases();
     let block = drafter.block_size();
@@ -225,14 +222,17 @@ pub(crate) fn dspark_decode(
     let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
     let mut pos = spec.prompt.len();
     let mut cur = eng.argmax()?;
+    let mut hidden_row = spec.prompt.len() - 1;
     let (mut accepted, mut drafted) = (0usize, 0usize);
     while emit.offer(cur, sink) {
         // The budget clamps the block: a verify row past the last token is a position spent
         // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
         let k = block.min(emit.remaining());
+        let main_hidden = &eng.dspark_hidden()[hidden_row * row_w..(hidden_row + 1) * row_w];
         let step = DraftStep {
             seed: cur,
-            pos,
+            pos: pos - 1,
+            main_hidden,
             noise_embed: &noise_embed,
         };
         let draft = probe.draft(eng, drafter, step)?;
@@ -244,6 +244,7 @@ pub(crate) fn dspark_decode(
         }
         pos += hit + 1;
         cur = next;
+        hidden_row = hit;
     }
     let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
     tracing::info!("DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%)");
