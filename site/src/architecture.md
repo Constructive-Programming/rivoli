@@ -38,3 +38,12 @@ bit-for-bit against the original HIP C++ implementation it replaced, at a pinned
 `rivoli <artifact>` takes a converted artifact directory: a manifest, codebooks, resident
 tensors, per-layer expert files and a tokenizer. The artifact names its own architecture.
 CLI flags are checked against it at startup, and an illegal one is refused with the reason.
+
+## Heterogeneous secondary-GPU offload
+
+When a second supported ROCm GPU is present (such as a discrete RX 5700 `gfx1010` over USB4
+paired with a unified-memory `gfx1151` APU), `rivoli-core::secondary::plan_tail` extends the
+pin onto its VRAM: `lm_head` (and, on dense models, a contiguous tail of trailing layers)
+runs on the secondary GPU with one peer transfer per token, freeing primary memory for
+additional pinned MoE experts. Both architectures are compiled into the same Rust kernel
+binary and dispatched per device; `--no-secondary-gpu` disables offload.
