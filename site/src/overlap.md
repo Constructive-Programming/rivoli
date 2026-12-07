@@ -47,3 +47,11 @@ all take the same path. The loop has nothing to branch on, so it cannot branch w
 
 Waits can be enqueued on the device before their producer exists, and any wait can be
 released from the host. So a fetch that fails returns an error instead of hanging the GPU.
+
+## Row-addressed side tables (Engram)
+
+DeepSeek-V4.1-Flash adds two n-gram embedding tables (188.8 GiB total) whose lookups are
+uniform across ~16M-row buckets, so caching them has no working set to exploit. Instead of
+pinning or mmap-ing them, rivoli stores each table as a flat row-addressed side file
+(`L01.engram`, `L14.engram`) and fetches the 24 hashed rows per token with direct `pread`
+calls (12,672 B/token), dequantizing `e4m3 × e8m0` on the fly.
