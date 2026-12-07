@@ -195,9 +195,10 @@ pub(crate) struct Args {
     /// Minimum top-16 softmax confidence (`0.0..=1.0`) required to keep a DSpark draft row.
     ///
     /// Truncates the draft block at the first row below this threshold so uncertain drafts
-    /// never enter `verify_block` or trigger wasted NVMe expert misses. `0.0` keeps all rows
-    /// unconditionally.
-    #[arg(long, value_name = "PROB", default_value_t = 0.0)]
+    /// never enter `verify_block` or trigger wasted NVMe expert misses. Default `0.85` (peak
+    /// of the witnessed V4.1 sweep: 6.04 vs 4.89 tok/s baseline, +23.5%); `0.0` disables
+    /// truncation.
+    #[arg(long, value_name = "PROB", default_value_t = 0.85)]
     pub(crate) dspark_min_conf: f32,
 
     /// Write the generated token ids, one per line, under a header naming the arm.
