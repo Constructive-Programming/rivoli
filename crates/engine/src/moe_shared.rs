@@ -288,19 +288,16 @@ impl MoeState {
         // `top_k` row its pin range-checked at load.
         let bias = unsafe { std::slice::from_raw_parts(io.bias, n) };
         let hash = !io.hash.is_null();
-        route_into(
-            logits,
-            bias,
-            RoutePolicy {
-                top_k: k,
-                scoring: Scoring::SqrtSoftplus,
-            },
-            RouteScratch {
-                scores: &mut self.scores,
-                choice: &mut self.choice,
-                sel: &mut self.sel,
-            },
-        );
+        let policy = RoutePolicy {
+            scoring: Scoring::SqrtSoftplus,
+            top_k: k,
+        };
+        let scratch = RouteScratch {
+            sel: &mut self.sel,
+            choice: &mut self.choice,
+            scores: &mut self.scores,
+        };
+        route_into(logits, bias, policy, scratch);
         if hash {
             let tok = io.tokens.get(t).copied().unwrap_or(0) as usize;
             // SAFETY: a hash layer's `tid2eid` was range-checked into a `[tokens, top_k]`

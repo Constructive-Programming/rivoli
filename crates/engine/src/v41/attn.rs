@@ -27,6 +27,7 @@ use super::geometry::{FP8_BLOCK, KV_QUANT_BLOCK};
 use super::pin::{IndexerWeights, V41LayerPin};
 use crate::device::as_le_bytes;
 use crate::v4::engine::Fp8Bf16Gemv;
+use crate::v4::geometry::LayerKind;
 use crate::v4::select::{Extent, Sel, SelRule, compress_offset, scored_rows};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::quant::read_f32;
@@ -42,12 +43,21 @@ use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES};
 
 impl V41Engine<'_> {
     /// The whole attention sublayer for `layer` over the rows `at` names.
+    ///
+    /// A decode block (`m > 1` rows at `start_pos > 0`) goes through
+    /// [`Self::attention_rows`]: the ring holds exactly `window` rows, so each row is
+    /// written and attended before the next one lands — a batch written ahead would
+    /// overwrite the oldest slots an earlier row's own window still reads.
     pub(super) fn attention_block(&mut self, layer: usize, at: Extent) -> Result<()> {
         self.geom.validate()?;
         self.qkv_project(layer, at)?;
         self.compress_and_place(layer, at)?;
-        let cols = self.select(layer, at)?;
-        self.attend(layer, at, cols)?;
+        if row_batch(at) {
+            self.attention_rows(layer, at)?;
+        } else {
+            let cols = self.select(layer, at)?;
+            self.attend(layer, at, cols)?;
+        }
         self.output_project(layer, at)
     }
 
@@ -56,7 +66,7 @@ impl V41Engine<'_> {
         let g = self.geom;
         let (nh, hd, dim) = (g.n_heads, g.head_dim, g.dim);
         let (q_lora, eps) = (g.q_lora_rank, g.norm_eps);
-        let m = at.query_rows();
+        let m = at.seqlen;
         let (freqs, lp) = self.layer_rope(layer)?;
         let (wq_a, wq_b, wkv) = (lp.wq_a, lp.wq_b, lp.wkv);
         let (q_norm, kv_norm) = (lp.q_norm, lp.kv_norm);
@@ -95,15 +105,52 @@ impl V41Engine<'_> {
             // The WHOLE post-RoPE entry at block 32 — not V4's partial `d - rd` at 64.
             launch_act_quant_f8_prefix(kv, kv, m, hd, hd, KV_QUANT_BLOCK, NULL_STREAM)?;
         }
-        self.write_window(layer, at)
+        // A decode block writes each row immediately before that row attends (see
+        // `attention_rows`); every other call seeds the whole window here.
+        match row_batch(at) {
+            true => Ok(()),
+            false => self.write_window(layer, at),
+        }
     }
 
-    /// Seed this layer's window: the prompt rows at prefill (into the shared prefill buffer
-    /// and the decode ring), one ring slot at decode.
+    /// Seed this layer's window ring: the prompt rows at prefill (into the shared prefill
+    /// buffer and the ring), one ring slot per decode row.
     fn write_window(&mut self, layer: usize, at: Extent) -> Result<()> {
+        match at.is_prefill() {
+            true => self.write_prompt_window(layer, at),
+            false => {
+                (0..at.seqlen).try_for_each(|t| self.write_window_row(layer, t, at.start_pos + t))
+            }
+        }
+    }
+
+    /// Copy `a_kv`'s row `row` into the ring slot that holds position `pos`.
+    fn write_window_row(&mut self, layer: usize, row: usize, pos: usize) -> Result<()> {
+        let (win, hd) = (self.geom.window, self.geom.head_dim);
+        let cache = self.layers[layer - self.range.start]
+            .cache
+            .ptr_mut()
+            .cast::<f32>();
+        let kv = self.a_kv.ptr().cast::<f32>();
+        let bytes = hd * size_of::<f32>();
+        // SAFETY: `a_kv` holds every row of this step; `(pos % win) * hd + hd` is inside the
+        // ring by construction, and `cache` and `a_kv` are distinct allocations.
+        unsafe {
+            memcpy_dtod_async(
+                cache.add((pos % win) * hd).cast(),
+                kv.add(row * hd).cast(),
+                bytes,
+                NULL_STREAM,
+            )
+        }
+    }
+
+    /// The prefill seed: the prompt rows into the shared prefill buffer, and its last
+    /// `window` rows into the ring in position order.
+    fn write_prompt_window(&mut self, layer: usize, at: Extent) -> Result<()> {
         let (win, hd) = (self.geom.window, self.geom.head_dim);
         let li = layer - self.range.start;
-        let m = at.query_rows();
+        let m = at.seqlen;
         let row = hd * size_of::<f32>();
         let kv = self.a_kv.ptr().cast::<f32>();
         let cache = self.layers[li].cache.ptr_mut().cast::<f32>();
@@ -112,11 +159,6 @@ impl V41Engine<'_> {
         // inside `cache`'s `window` prefix by the arithmetic below. `memcpy_dtod_async`
         // requires non-overlap, and these are three distinct allocations.
         unsafe {
-            if !at.is_prefill() {
-                let slot = at.start_pos % win;
-                memcpy_dtod_async(cache.add(slot * hd).cast(), kv.cast(), row, NULL_STREAM)?;
-                return Ok(());
-            }
             memcpy_dtod_async(pf.cast(), kv.cast(), m * row, NULL_STREAM)?;
             if m <= win {
                 memcpy_dtod_async(cache.cast(), kv.cast(), m * row, NULL_STREAM)?;
@@ -277,14 +319,8 @@ impl V41Engine<'_> {
 
     /// Build this step's attend indices and upload them; returns the column count.
     fn select(&mut self, layer: usize, at: Extent) -> Result<usize> {
-        let li = layer - self.range.start;
-        let kind = self.layers[li].kind;
-        let sel = Sel {
-            win: self.geom.window,
-            kind,
-            index_topk: self.geom.index_topk,
-            at,
-        };
+        let kind = self.layers[layer - self.range.start].kind;
+        let sel = self.sel_at(kind, at);
         self.idx_host.clear();
         let shape = if kind.compressor_ratio().is_none() {
             sel.gather(&mut self.idx_host)?
@@ -292,7 +328,7 @@ impl V41Engine<'_> {
             let rows = at.query_rows();
             let comp = match INDEX_SOURCES.contains(&layer) {
                 true => {
-                    let rows_sel = self.index_selection(layer, at)?;
+                    let rows_sel = self.index_selection(layer, at, 0)?;
                     self.topk_width = rows_sel.first().map_or(0, Vec::len);
                     self.topk_host.clear();
                     self.topk_host.extend(rows_sel.iter().flatten());
@@ -322,8 +358,88 @@ impl V41Engine<'_> {
         Ok(shape.1)
     }
 
+    /// One row of a decode block's attend indices, at `row.pos`; returns the width.
+    fn select_row(&mut self, layer: usize, row: RowSel) -> Result<usize> {
+        let kind = self.layers[layer - self.range.start].kind;
+        let at = Extent {
+            seqlen: 1,
+            start_pos: row.pos,
+        };
+        let sel = self.sel_at(kind, at);
+        self.idx_host.clear();
+        let cols = match kind.compressor_ratio() {
+            None => sel.gather(&mut self.idx_host)?.1,
+            Some(_) => {
+                let comp = self.row_comp(layer, row)?;
+                sel.gather_scored(&[comp], &mut self.idx_host)?.1
+            }
+        };
+        self.idx_dev.copy_in_at(0, as_le_bytes(&self.idx_host))?;
+        Ok(cols)
+    }
+
+    /// One row's compressed-block selection: its own indexer ranking on a source, the
+    /// latest source's published rectangle everywhere else.
+    fn row_comp(&mut self, layer: usize, row: RowSel) -> Result<Vec<i32>> {
+        let w = self.topk_width;
+        let start = row.slot * w;
+        if !INDEX_SOURCES.contains(&layer) {
+            ensure!(
+                self.topk_valid,
+                "layer {layer} reads a selection no index source published"
+            );
+            return Ok(self.topk_host[start..start + w].to_vec());
+        }
+        let at = Extent {
+            seqlen: 1,
+            start_pos: row.pos,
+        };
+        let mut out = self
+            .index_selection(layer, at, row.slot)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        out.resize(w, -1);
+        self.topk_host[start..start + w].copy_from_slice(&out);
+        Ok(out)
+    }
+
+    /// The selection rectangle for `at` on a layer of class `kind`.
+    fn sel_at(&self, kind: LayerKind, at: Extent) -> Sel {
+        Sel {
+            win: self.geom.window,
+            kind,
+            index_topk: self.geom.index_topk,
+            at,
+        }
+    }
+
+    /// A decode block: one row at a time, each written into the ring and attended before
+    /// the next lands.
+    fn attention_rows(&mut self, layer: usize, at: Extent) -> Result<()> {
+        if INDEX_SOURCES.contains(&layer) {
+            let ratio = self.layers[layer - self.range.start].ratio;
+            // The last row is the widest; every row is padded to it so the layers between
+            // sources read one rectangle.
+            let w = ((at.start_pos + at.seqlen) / ratio).min(self.geom.index_topk);
+            self.topk_width = w;
+            self.topk_host.resize(at.seqlen * w, -1);
+            self.topk_valid = true;
+        }
+        for t in 0..at.seqlen {
+            let pos = at.start_pos + t;
+            self.write_window_row(layer, t, pos)?;
+            let cols = self.select_row(layer, RowSel { pos, slot: t })?;
+            self.attend_row(layer, t, cols)?;
+        }
+        Ok(())
+    }
+
     /// The indexer's q/weights/scores and the host top-k — the layer's own selection.
-    fn index_selection(&mut self, layer: usize, at: Extent) -> Result<Vec<Vec<i32>>> {
+    ///
+    /// `slot` is the row of the published selection and candidate mask this call fills; it
+    /// is 0 for a whole-prompt call and the row index inside a decode block.
+    fn index_selection(&mut self, layer: usize, at: Extent, slot: usize) -> Result<Vec<Vec<i32>>> {
         let li = layer - self.range.start;
         let kind = self.layers[li].kind;
         let ratio = self.layers[li].ratio;
@@ -338,9 +454,10 @@ impl V41Engine<'_> {
             n_comp,
             at,
             ratio,
+            slot,
         };
         if layer == self.cfg.candidate_source_layer_id {
-            self.publish_candidates(&scores, spec);
+            self.publish_candidates(&scores, spec)?;
         } else if layer > self.cfg.candidate_source_layer_id {
             self.apply_candidates(&mut scores, spec)?;
         }
@@ -440,11 +557,17 @@ impl V41Engine<'_> {
 
     /// The layer-20 level-one mask: block score is the best position's, the newest block is
     /// pinned, and the top blocks are kept.
-    fn publish_candidates(&mut self, scores: &[f32], spec: CandSpec) {
+    fn publish_candidates(&mut self, scores: &[f32], spec: CandSpec) -> Result<()> {
         let block = self.cfg.candidate_block_size.max(1);
         let blocks = spec.n_comp.div_ceil(block);
-        self.cand_host.clear();
-        self.cand_host.resize(spec.rows * blocks, false);
+        let stride = self.cand_stride();
+        ensure!(
+            (spec.slot + spec.rows) * stride <= self.cand_host.len(),
+            "candidate mask rows {}..{} overrun its {} rows",
+            spec.slot,
+            spec.slot + spec.rows,
+            self.cand_host.len() / stride
+        );
         for t in 0..spec.rows {
             let visible = match spec.at.is_prefill() {
                 true => (t + 1) / spec.ratio,
@@ -456,27 +579,36 @@ impl V41Engine<'_> {
                 block,
                 self.cfg.candidate_topk_blocks,
             );
-            self.cand_host[t * blocks..(t + 1) * blocks].copy_from_slice(&mask);
+            let row = (spec.slot + t) * stride;
+            self.cand_host[row..row + blocks].copy_from_slice(&mask);
         }
+        Ok(())
     }
 
     /// Mask the level-two scores to the source's candidate blocks.
     fn apply_candidates(&mut self, scores: &mut [f32], spec: CandSpec) -> Result<()> {
         let block = self.cfg.candidate_block_size.max(1);
-        let blocks = spec.n_comp.div_ceil(block);
+        let stride = self.cand_stride();
         ensure!(
-            self.cand_host.len() >= spec.rows * blocks,
+            (spec.slot + spec.rows) * stride <= self.cand_host.len(),
             "the candidate mask is narrower than this forward's {} positions",
             spec.n_comp
         );
         for (t, row) in scores.chunks_mut(spec.n_comp).enumerate() {
+            let base = (spec.slot + t) * stride;
             for (c, score) in row.iter_mut().enumerate() {
-                if !self.cand_host[t * blocks + c / block] {
+                if !self.cand_host[base + c / block] {
                     *score = f32::NEG_INFINITY;
                 }
             }
         }
         Ok(())
+    }
+
+    /// The candidate mask's row stride — one row per query row, `max_blocks` wide.
+    fn cand_stride(&self) -> usize {
+        let block = self.cfg.candidate_block_size.max(1);
+        self.ceil.max_ctx().div_ceil(block)
     }
 
     /// The pointer this layer scores against: its own cache on an owner, the owner's otherwise.
@@ -495,29 +627,52 @@ impl V41Engine<'_> {
 
     /// The attend call: one contiguous `[window ‖ compressed]` buffer, one index row set.
     fn attend(&mut self, layer: usize, at: Extent, cols: usize) -> Result<()> {
-        let li = layer - self.range.start;
-        let (nh, hd) = (self.geom.n_heads, self.geom.head_dim);
         let kv = match at.is_prefill() {
             true => self.pf.ptr().cast(),
-            false => self.layers[li].cache.ptr().cast(),
+            false => self.layers[layer - self.range.start].cache.ptr().cast(),
         };
+        let call = AttnCall {
+            kv,
+            row0: 0,
+            rows: at.seqlen,
+            cols,
+        };
+        self.attend_launch(layer, call)
+    }
+
+    /// One row of a decode block: its own `q`/`o` slice against the ring it just landed in.
+    fn attend_row(&mut self, layer: usize, row: usize, cols: usize) -> Result<()> {
+        let kv = self.layers[layer - self.range.start].cache.ptr().cast();
+        let call = AttnCall {
+            kv,
+            row0: row,
+            rows: 1,
+            cols,
+        };
+        self.attend_launch(layer, call)
+    }
+
+    /// One `launch_gather_attn_shared_kv`: `call.rows` rows of `q` from `call.row0`.
+    fn attend_launch(&mut self, layer: usize, call: AttnCall) -> Result<()> {
+        let (nh, hd) = (self.geom.n_heads, self.geom.head_dim);
         let sink = self.pin.layer(layer)?.attn_sink;
-        let q = self.a_q.ptr().cast();
-        let o = self.a_o.ptr_mut().cast();
-        // SAFETY: `q` is `m · nh · hd`, `kv` covers every row the selection names, `sink` is
-        // `nh` resident f32, `idxs` is the buffer just uploaded, and `o` is `m · nh · hd`.
+        let q = self.a_q.ptr().cast::<f32>();
+        let o = self.a_o.ptr_mut().cast::<f32>();
+        // SAFETY: `q` and `o` are `max_m · nh · hd` and `row0 + rows` is inside this step;
+        // `kv` covers every row the selection names, `sink` is `nh` resident f32, `idxs` is
+        // the buffer just uploaded.
         unsafe {
             launch_gather_attn_shared_kv(
-                q,
-                kv,
+                q.add(call.row0 * nh * hd),
+                call.kv,
                 sink,
                 self.idx_dev.ptr().cast(),
-                at.query_rows(),
+                call.rows,
                 nh,
                 hd,
-                cols,
+                call.cols,
                 (hd as f32).powf(-0.5),
-                o,
+                o.add(call.row0 * nh * hd),
                 NULL_STREAM,
             )
         }
@@ -528,7 +683,7 @@ impl V41Engine<'_> {
         let g = self.geom;
         let (nh, hd, dim) = (g.n_heads, g.head_dim, g.dim);
         let (groups, olora) = (g.o_groups, g.o_lora_rank);
-        let m = at.query_rows();
+        let m = at.seqlen;
         let (freqs, lp) = self.layer_rope(layer)?;
         let (wo_a, wo_b) = (lp.wo_a, lp.wo_b);
         let o = self.a_o.ptr_mut().cast::<f32>();
@@ -590,13 +745,13 @@ impl V41Engine<'_> {
         let g = self.geom;
         let (rows, width, groups, pos, inverse) = match shape {
             RopeShape::Attn { at, inverse } => (
-                at.query_rows() * g.n_heads,
+                at.seqlen * g.n_heads,
                 g.head_dim,
                 g.n_heads,
                 at.start_pos,
                 inverse,
             ),
-            RopeShape::Kv { at } => (at.query_rows(), g.head_dim, 1, at.start_pos, false),
+            RopeShape::Kv { at } => (at.seqlen, g.head_dim, 1, at.start_pos, false),
             RopeShape::Index { rows, groups, pos } => (rows, g.index_head_dim, groups, pos, false),
         };
         // SAFETY: `x` is `rows · width` live f32, `freqs` is this layer's table and
@@ -659,6 +814,31 @@ struct CandSpec {
     n_comp: usize,
     at: Extent,
     ratio: usize,
+    /// The first row of the published mask this call fills — nonzero only inside a decode
+    /// block, where each row is selected on its own.
+    slot: usize,
+}
+
+/// One query row of a decode block: where it sits, and the row of the published selection
+/// and candidate mask it owns.
+#[derive(Clone, Copy)]
+struct RowSel {
+    pos: usize,
+    slot: usize,
+}
+
+/// One gather-attend launch: the row range of `q`/`o`, the column count, and the KV base.
+#[derive(Clone, Copy)]
+struct AttnCall {
+    kv: *const f32,
+    row0: usize,
+    rows: usize,
+    cols: usize,
+}
+
+/// Is this call a decode block — several rows at a nonzero position?
+fn row_batch(at: Extent) -> bool {
+    !at.is_prefill() && at.seqlen > 1
 }
 
 /// The level-one block mask for one query row: `topk_blocks` blocks by their best position,

@@ -9,15 +9,108 @@
 //!   runs 3 DSpark layers (window KV + 5 draft KV rows, 128 MXFP4 experts top-3 + shared expert,
 //!   shift-by-one HC `pre_mix`), then `norm(hc_pre(h, pre_mix))` -> `head` + `markov_head` to
 //!   propose 5 draft tokens.
+//!
+//! The forward pass is [`forward.rs`]; this file owns the drafter's device state, the per-call
+//! scratch, and the rotary table every DSpark layer shares.
 
+pub mod forward;
 pub mod pin;
+pub mod prefill;
 
 pub use pin::{DsparkLayerPin, DsparkPin};
 
 use crate::secondary::SecondaryBuf;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use rivoli_artifact::v41_config::V41TextConfig;
-use rivoli_backend::{DeviceGuard, DeviceId};
+use rivoli_backend::{DeviceGuard, DeviceId, ExpertDescF4};
+
+/// The rotary table's initial row count. The DSpark layers have no compressor (`compress_ratios`
+/// tail is `[0, 0, 0]`), so there is no YaRN table to carry; the plain table grows by doubling
+/// from here as the main model's position advances.
+const FREQS_MIN_ROWS: usize = 1024;
+
+/// Every width and scalar the DSpark forward pass runs at, resolved once from the artifact.
+///
+/// `route_scale` is the config's `routed_scaling_factor` and `inter` its `moe_intermediate_size`:
+/// the DSpark tail carries only the expert COUNT and the per-token top-k, so the two numbers the
+/// routed path shares with the target model come from the target model's fields.
+#[derive(Clone, Copy)]
+pub(crate) struct DsparkGeom {
+    pub dim: usize,
+    pub hc: usize,
+    pub window: usize,
+    pub head_dim: usize,
+    pub rope_head_dim: usize,
+    pub q_lora: usize,
+    pub o_groups: usize,
+    pub o_lora: usize,
+    pub n_heads: usize,
+    pub inter: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub block: usize,
+    pub vocab: usize,
+    pub markov_rank: usize,
+    pub eps: f32,
+    pub hc_eps: f32,
+    pub hc_iters: usize,
+    pub swiglu_limit: f32,
+    pub route_scale: f32,
+    pub rope_theta: f32,
+}
+
+impl DsparkGeom {
+    pub(crate) fn from_config(cfg: &V41TextConfig) -> Self {
+        Self {
+            dim: cfg.hidden_size,
+            hc: cfg.hc_mult,
+            window: cfg.sliding_window,
+            head_dim: cfg.head_dim,
+            rope_head_dim: cfg.qk_rope_head_dim,
+            q_lora: cfg.q_lora_rank,
+            o_groups: cfg.o_groups,
+            o_lora: cfg.o_lora_rank,
+            n_heads: cfg.num_attention_heads,
+            inter: cfg.moe_intermediate_size,
+            n_experts: cfg.dspark_n_routed_experts,
+            top_k: cfg.dspark_num_experts_per_tok,
+            block: cfg.dspark_block_size,
+            vocab: cfg.vocab_size,
+            markov_rank: cfg.dspark_markov_rank,
+            eps: cfg.rms_norm_eps as f32,
+            hc_eps: cfg.hc_eps as f32,
+            hc_iters: cfg.hc_sinkhorn_iters,
+            swiglu_limit: cfg.swiglu_limit as f32,
+            route_scale: cfg.routed_scaling_factor as f32,
+            rope_theta: cfg.rope_theta as f32,
+        }
+    }
+
+    /// The one rotary parameter set a DSpark layer uses: the plain base, YaRN off
+    /// (`original_seq_len = 0`), which is `Attention.__init__`'s `compress_ratio == 0` branch.
+    pub(crate) fn rope_params(&self) -> crate::v4::rope::Params {
+        crate::v4::rope::Params::of(
+            self.rope_head_dim,
+            f64::from(self.rope_theta),
+            (0, 0.0, 0.0, 0.0),
+        )
+    }
+
+    /// One `wo_a` group's reduction extent — `n_heads · head_dim / o_groups`.
+    pub(crate) fn group_width(&self) -> usize {
+        self.n_heads * self.head_dim / self.o_groups
+    }
+
+    /// The attention output's width per row.
+    pub(crate) fn nhd(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    /// `o_groups · o_lora_rank` — `wo_a`'s output width, `wo_b`'s reduction extent.
+    pub(crate) fn groups_lora(&self) -> usize {
+        self.o_groups * self.o_lora
+    }
+}
 
 /// Per-layer window KV cache for one DSpark stage on `dev`.
 struct DsparkLayerState {
@@ -25,14 +118,143 @@ struct DsparkLayerState {
     window_kv: SecondaryBuf,
 }
 
+/// One f32 scratch buffer of `n` elements on `dev`.
+fn f32_buf(dev: DeviceId, n: usize) -> Result<SecondaryBuf> {
+    SecondaryBuf::new(dev, n * size_of::<f32>())
+}
+
+/// The per-call scratch, sized for the draft block once at construction.
+///
+/// Every buffer is allocated here rather than per token: a draft allocates nothing on the hot
+/// path, which is this engine's rule and the reason this `new` is long.
+struct DsparkScratch {
+    /// `[3 · dim]` — the captured target-layer mean hiddens, quantized in place.
+    main_hidden: SecondaryBuf,
+    /// `[dim]` — `main_norm(main_proj(main_hidden))`, quantized in place for every stage's `wkv`.
+    main_x: SecondaryBuf,
+    /// `[head_dim]` — one stage's `main_kv` at the main model's position.
+    main_kv: SecondaryBuf,
+    /// The residual stream, `[block, hc, dim]`, double-buffered because `hc_post` may not alias.
+    h: [SecondaryBuf; 2],
+    /// `[block, dim]` — the collapsed sublayer input, and the draft's returned hidden.
+    xw: SecondaryBuf,
+    /// `[block, dim]` — the sublayer output (`hc_post`'s `x`).
+    sub: SecondaryBuf,
+    /// `[block, hc]` — `hc_pre`'s post coefficients.
+    post: SecondaryBuf,
+    /// `[block, hc, hc]` — `hc_pre`'s doubly-stochastic comb.
+    comb: SecondaryBuf,
+    /// `[block, hc]` — the incoming collapse mix.
+    pre_mix: SecondaryBuf,
+    /// `[block, hc]` — the next sublayer's mix, swapped with `pre_mix` after every half.
+    head_pre: SecondaryBuf,
+    /// `[block, q_lora]` — the q bottleneck.
+    qr: SecondaryBuf,
+    /// `[block, n_heads · head_dim]` — the roped queries.
+    q: SecondaryBuf,
+    /// `[block, head_dim]` — the draft KV rows.
+    kv: SecondaryBuf,
+    /// `[block, n_heads · head_dim]` — the attended output.
+    o: SecondaryBuf,
+    /// `[block, o_groups · o_lora]` — `wo_a`'s output.
+    y: SecondaryBuf,
+    /// `[window + block, head_dim]` — the ring followed by this step's draft KV rows.
+    kv_cat: SecondaryBuf,
+    /// `[block · (window + block)]` i32 — the gathered row list, `topk` per draft row.
+    idxs: SecondaryBuf,
+    /// `[block, n_experts]` — the router logits.
+    gate_logits: SecondaryBuf,
+    /// `[block, dim]` — the fp8-quantized MoE input.
+    xq: SecondaryBuf,
+    /// `[top_k]` — this row's MXFP4 descriptors.
+    descs: SecondaryBuf,
+    /// `[top_k]` — this row's routing weights, by descriptor index.
+    wexpert: SecondaryBuf,
+    /// `[top_k, inter]` — the routed experts' gate/up scratch.
+    moe_h: SecondaryBuf,
+    /// `[dim]` u64 — the fixed-point routed accumulator, one stream's row.
+    acc: SecondaryBuf,
+    /// `[block, inter]` — the shared expert's gate and up halves.
+    shared_g: SecondaryBuf,
+    shared_u: SecondaryBuf,
+    /// `[markov_rank]` — one Markov embedding row, widened to f32.
+    markov_x: SecondaryBuf,
+    /// `[vocab]` — the Markov head's logit bias.
+    markov_out: SecondaryBuf,
+}
+
+impl DsparkScratch {
+    fn new(dev: DeviceId, g: DsparkGeom) -> Result<Self> {
+        let m = g.block;
+        Ok(Self {
+            main_hidden: f32_buf(dev, 3 * g.dim)?,
+            main_x: f32_buf(dev, g.dim)?,
+            main_kv: f32_buf(dev, g.head_dim)?,
+            h: [
+                f32_buf(dev, m * g.hc * g.dim)?,
+                f32_buf(dev, m * g.hc * g.dim)?,
+            ],
+            xw: f32_buf(dev, m * g.dim)?,
+            sub: f32_buf(dev, m * g.dim)?,
+            post: f32_buf(dev, m * g.hc)?,
+            comb: f32_buf(dev, m * g.hc * g.hc)?,
+            pre_mix: f32_buf(dev, m * g.hc)?,
+            head_pre: f32_buf(dev, m * g.hc)?,
+            qr: f32_buf(dev, m * g.q_lora)?,
+            q: f32_buf(dev, m * g.nhd())?,
+            kv: f32_buf(dev, m * g.head_dim)?,
+            o: f32_buf(dev, m * g.nhd())?,
+            y: f32_buf(dev, m * g.groups_lora())?,
+            kv_cat: f32_buf(dev, (g.window + m) * g.head_dim)?,
+            idxs: SecondaryBuf::new(dev, m * (g.window + m) * size_of::<i32>())?,
+            gate_logits: f32_buf(dev, m * g.n_experts)?,
+            xq: f32_buf(dev, m * g.dim)?,
+            descs: SecondaryBuf::new(dev, g.top_k * size_of::<ExpertDescF4>())?,
+            wexpert: f32_buf(dev, g.top_k)?,
+            moe_h: f32_buf(dev, g.top_k * g.inter)?,
+            acc: SecondaryBuf::new(dev, g.dim * size_of::<u64>())?,
+            shared_g: f32_buf(dev, m * g.inter)?,
+            shared_u: f32_buf(dev, m * g.inter)?,
+            markov_x: f32_buf(dev, g.markov_rank)?,
+            markov_out: f32_buf(dev, g.vocab)?,
+        })
+    }
+}
+
+/// The prompt-sized scratch, grown to the largest prompt seen and reused after that.
+struct PrefillScratch {
+    rows: usize,
+    /// `[rows, 3 · dim]` — the uploaded target hiddens, quantized in place.
+    hidden: SecondaryBuf,
+    /// `[rows, dim]` — `main_x` for the whole prompt, quantized in place.
+    x: SecondaryBuf,
+    /// `[rows, head_dim]` — one stage's window KV before it is scattered into the ring.
+    kv: SecondaryBuf,
+}
+
 /// Live 3-layer DSpark drafter state on `pin.dev` (RX 5700).
 pub struct DsparkDrafter {
     pub pin: DsparkPin,
     layers: Vec<DsparkLayerState>,
-    window: usize,
-    head_dim: usize,
-    block_size: usize,
+    geom: DsparkGeom,
+    scratch: DsparkScratch,
+    prefill: Option<PrefillScratch>,
+    /// The shared rotary table, built on first use and doubled when a position outruns it.
+    freqs: Option<SecondaryBuf>,
+    freqs_rows: usize,
+    /// The residual buffer `hc_post` wrote and the next sublayer reads.
+    cur: usize,
+    /// `dspark_noise_token_id` — the id the draft's rows 1.. carry in the reference's
+    /// `forward_embed`. The caller resolves the embedding; this is what it reports.
     noise_token_id: u32,
+    /// Router logits, D2H'd once per draft: routing is host math.
+    gl_host: Vec<u8>,
+    scores: Vec<f32>,
+    choice: Vec<f32>,
+    sel: Vec<usize>,
+    wexpert_host: Vec<f32>,
+    descs_host: Vec<ExpertDescF4>,
+    idx_host: Vec<i32>,
 }
 
 impl DsparkDrafter {
@@ -40,21 +262,43 @@ impl DsparkDrafter {
     pub fn new(pin: DsparkPin, cfg: &V41TextConfig) -> Result<Self> {
         let dev = pin.dev;
         let _guard = DeviceGuard::enter(dev)?;
-        let (window, head_dim) = (cfg.sliding_window, cfg.head_dim);
+        let geom = DsparkGeom::from_config(cfg);
+        ensure!(
+            pin.layers.len() == cfg.num_nextn_predict_layers,
+            "DSpark pin holds {} layers, config names {}",
+            pin.layers.len(),
+            cfg.num_nextn_predict_layers
+        );
         let mut layers = Vec::with_capacity(pin.layers.len());
         for _ in 0..pin.layers.len() {
             layers.push(DsparkLayerState {
-                window_kv: SecondaryBuf::new(dev, window * head_dim * size_of::<f32>())?,
+                window_kv: SecondaryBuf::new(dev, geom.window * geom.head_dim * size_of::<f32>())?,
             });
         }
-        Ok(Self {
+        let scratch = DsparkScratch::new(dev, geom)?;
+        let mut me = Self {
             pin,
             layers,
-            window,
-            head_dim,
-            block_size: cfg.dspark_block_size,
+            geom,
+            scratch,
+            prefill: None,
+            freqs: None,
+            freqs_rows: 0,
+            cur: 0,
             noise_token_id: cfg.dspark_noise_token_id,
-        })
+            gl_host: Vec::new(),
+            scores: vec![0.0; geom.n_experts],
+            choice: vec![0.0; geom.n_experts],
+            sel: Vec::with_capacity(geom.top_k),
+            wexpert_host: vec![0.0; geom.top_k],
+            descs_host: vec![ExpertDescF4::null(); geom.top_k],
+            idx_host: vec![0; geom.block * (geom.window + geom.block)],
+        };
+        // `hipMalloc` does not zero, and the first drain READS the accumulator before resetting
+        // it, so garbage here would add to layer 0's first row. The window rings are zeroed for
+        // the same reason: a draft's row list can name a slot the prompt never reached.
+        me.reset()?;
+        Ok(me)
     }
 
     pub fn device(&self) -> DeviceId {
@@ -66,23 +310,29 @@ impl DsparkDrafter {
     }
 
     pub fn block_size(&self) -> usize {
-        self.block_size
+        self.geom.block
     }
 
     pub fn noise_token_id(&self) -> u32 {
         self.noise_token_id
     }
 
-    /// Zero all 3 window KV rings between sequences.
+    /// Zero all 3 window KV rings and the routed accumulator between sequences.
     pub fn reset(&mut self) -> Result<()> {
         let _guard = DeviceGuard::enter(self.pin.dev)?;
-        let bytes = self.window * self.head_dim * size_of::<f32>();
+        let bytes = self.geom.window * self.geom.head_dim * size_of::<f32>();
         for l in &mut self.layers {
             // SAFETY: `window_kv` is `bytes` long on `self.pin.dev`; nothing in flight.
             unsafe {
                 rivoli_backend::fill_u32(l.window_kv.ptr_mut(), 0, bytes)?;
             }
         }
-        Ok(())
+        self.zero_routed_acc()
+    }
+
+    fn zero_routed_acc(&mut self) -> Result<()> {
+        let bytes = self.geom.dim * size_of::<u64>();
+        // SAFETY: `acc` is `bytes` long on `self.pin.dev`; nothing in flight.
+        unsafe { rivoli_backend::fill_u32(self.scratch.acc.ptr_mut(), 0, bytes) }
     }
 }

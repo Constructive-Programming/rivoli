@@ -183,6 +183,15 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) mtp: bool,
 
+    /// Path to a converted DSpark drafter artifact (e.g. `/var/db/rivoli/v41-dspark-f4`).
+    ///
+    /// When set on a V4.1 run, decode is lossless speculative: the 3-layer drafter drafts a
+    /// block on the secondary GPU and the target verifies it, so the emitted ids are the
+    /// target's own greedy ids. The drafter reserves that card's GDDR6, so the target's
+    /// secondary offload is suppressed for the run.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) dspark: Option<String>,
+
     /// Write the generated token ids, one per line, under a header naming the arm.
     ///
     /// Comparing decoded TEXT is not a substitute: different id sequences can decode to

@@ -1,11 +1,252 @@
-//! The V4.1 decode loop: device argmax and greedy generation.
+//! The V4.1 decode loop: device argmax, greedy generation, and the DSpark speculative path.
 //!
 //! The protocol is the seam's — `Emit` owns "is this token output?" and the phase profile —
-//! and the loop itself is [`crate::v4::decode`]'s, over this arm's buffers: one whole-prompt
-//! prefill, then one row per step. The FP4 expert kernel is `R = 1`-only, so there is no
-//! verify block to batch and `--mtp` is refused upstream by the legality table.
+//! and the plain loop itself is [`crate::v4::decode`]'s, over this arm's buffers: one
+//! whole-prompt prefill, then one row per step. The FP4 expert kernel is `R = 1`-only, so
+//! there is no verify block to batch and `--mtp` is refused upstream by the legality table.
+//!
+//! [`dspark_decode`] is the exception the other arms do not have: the 3-layer DSpark drafter
+//! proposes a block on the secondary GPU and ONE `k + 1`-row target pass verifies it. `R = 1`
+//! still holds — `forward_verify` serialises the rows through the same single-row layer loop
+//! — so the speculative arm buys target passes, not a batched kernel.
 
+use super::dspark::DsparkDrafter;
 use super::engine::V41Engine;
-use crate::v4::decode::greedy_arm_impl;
+use crate::device::{DeviceBuf, as_le_bytes};
+use crate::resident::Bf16Weight;
+use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
+use crate::v4::decode::{GreedyArm, greedy_arm_impl};
+use anyhow::{Result, ensure};
+use rivoli_artifact::quant::read_f32;
+use rivoli_backend::{NULL_STREAM, launch_gemm_bf16};
+use std::mem::size_of;
 
 greedy_arm_impl!(V41Engine<'_>, vocab_size);
+
+impl V41Engine<'_> {
+    /// Turn on the per-layer hidden capture the drafter seeds from. Off by default, so a
+    /// stock decode pays nothing for it: `pre_layer` tests the flag before any readback.
+    fn set_dspark_capture(&mut self, on: bool) {
+        self.dspark_capture = on;
+    }
+
+    /// The captured mean hidden of the last row of the step in flight, `[3 · dim]` in
+    /// `cfg.dspark_target_layer_ids` order.
+    fn dspark_hidden(&self) -> &[f32] {
+        &self.dspark_hidden
+    }
+}
+
+/// What one draft step needs from the loop's own state: the token the block is drafted from,
+/// the position the block starts at, and the noise embedding (constant for the whole run).
+struct DraftStep<'a> {
+    seed: u32,
+    pos: usize,
+    noise_embed: &'a [f32],
+}
+
+/// The primary-side scratch one draft needs: the block's normed hidden rows, their target-head
+/// logits, and the host copy the Markov bias is added to.
+///
+/// Allocated once per decode and reused every step — a draft that allocated per token would
+/// put two `hipMalloc`s on the hot path, which is the rule this engine's constructors exist
+/// to keep.
+struct DsparkProbe {
+    hidden: DeviceBuf,
+    logits: DeviceBuf,
+    logits_host: Vec<u8>,
+}
+
+impl DsparkProbe {
+    fn new(dim: usize, vocab: usize, block: usize) -> Result<Self> {
+        Ok(Self {
+            hidden: DeviceBuf::new(block * dim * size_of::<f32>())?,
+            logits: DeviceBuf::new(block * vocab * size_of::<f32>())?,
+            logits_host: Vec::new(),
+        })
+    }
+
+    /// One block's draft tokens: the drafter's hidden rows, the TARGET head's logits over
+    /// them, and the Markov bias of the row before each.
+    ///
+    /// The head is the target's own `lm_head` — the drafter ships no output projection — and
+    /// it is resident on the primary precisely because a loaded drafter suppresses the
+    /// secondary offload that would otherwise have moved it.
+    fn draft(
+        &mut self,
+        eng: &V41Engine<'_>,
+        drafter: &mut DsparkDrafter,
+        step: DraftStep<'_>,
+    ) -> Result<Vec<u32>> {
+        let (dim, vocab, block) = (
+            eng.cfg.hidden_size,
+            eng.cfg.vocab_size,
+            drafter.block_size(),
+        );
+        let seed_embed = embed_row(&eng.pin.embed, step.seed)?;
+        let hidden = drafter.draft_hidden(
+            eng.dspark_hidden(),
+            (&seed_embed, step.noise_embed),
+            step.pos,
+        )?;
+        self.hidden.copy_in_at(0, as_le_bytes(&hidden))?;
+        let (x, out) = (self.hidden.ptr_mut().cast(), self.logits.ptr_mut().cast());
+        let head = &eng.pin.head;
+        // SAFETY: `hidden` is `block · dim` f32, `logits` is `block · vocab` f32, and `head` is
+        // the resident `[vocab, dim]` bf16 placement; one null stream orders the H2D and the
+        // GEMV, and no parameter aliases another.
+        unsafe {
+            launch_gemm_bf16(x, head.packed, out, block, vocab, dim, NULL_STREAM)?;
+        }
+        self.logits
+            .copy_out_prefix(&mut self.logits_host, block * vocab * size_of::<f32>())?;
+        let logits = read_f32(&self.logits_host);
+        let mut out = Vec::with_capacity(block);
+        for logits_row in logits.chunks_exact(vocab) {
+            let prev = out.last().copied().unwrap_or(step.seed);
+            let bias = drafter.markov_bias(prev)?;
+            out.push(argmax_biased(logits_row, &bias));
+        }
+        Ok(out)
+    }
+}
+
+/// Row `tok` of a bf16 embedding placement, widened to f32.
+///
+/// bf16 is the top half of an f32, so the widening is a shift rather than a conversion table.
+fn embed_row(w: &Bf16Weight, tok: u32) -> Result<Vec<f32>> {
+    ensure!(
+        (tok as usize) < w.o_dim,
+        "embedding row {tok} is outside the {} the artifact holds",
+        w.o_dim
+    );
+    let width = w.i_dim;
+    let mut bytes = Vec::with_capacity(width * size_of::<u16>());
+    // SAFETY: `packed` is the `[o_dim, i_dim]` placement, the row is bounds-checked above, and
+    // the readback blocks on the null stream, so no kernel is in flight over the row.
+    unsafe {
+        DeviceBuf::copy_out_raw(
+            w.packed.add(tok as usize * width).cast(),
+            width * size_of::<u16>(),
+            &mut bytes,
+        )?;
+    }
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+        .collect())
+}
+
+/// Greedy argmax of `logits + bias` — the Markov head's whole contribution to a draft row.
+fn argmax_biased(logits: &[f32], bias: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut top = f32::NEG_INFINITY;
+    for (i, (&logit, &b)) in logits.iter().zip(bias).enumerate() {
+        let v = logit + b;
+        if v > top {
+            top = v;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Offer the accepted draft tokens in order. False means the run is over — a stop token, a
+/// closed sink, or the budget.
+fn emit_drafts(emit: &mut Emit<'_>, draft: &[u32], sink: TokenSink<'_>) -> bool {
+    draft.iter().all(|&tok| emit.offer(tok, sink))
+}
+
+/// One target verify pass over `[cur, draft...]`, with the exact-greedy rollback: the number
+/// of draft tokens the target reproduced, and the token after them.
+///
+/// The compressor snapshot is taken BEFORE the pass and restored only on a rejection: the
+/// pass's rows are otherwise the accepted prefix, whose pooling carry must stay.
+fn verify_block(
+    eng: &mut V41Engine<'_>,
+    draft: &[u32],
+    cur: u32,
+    pos: usize,
+) -> Result<(usize, u32)> {
+    let hist_len = eng.history.len();
+    let snaps = eng.snapshot_compressors()?;
+    let mut verify = Vec::with_capacity(draft.len() + 1);
+    verify.push(cur);
+    verify.extend_from_slice(draft);
+    let target = eng.forward_verify(&verify, pos)?;
+    eng.flush_trace()?;
+    let hit = target
+        .iter()
+        .zip(draft)
+        .position(|(t, d)| t != d)
+        .unwrap_or(draft.len());
+    if hit < draft.len() {
+        eng.restore_compressors(&snaps)?;
+    }
+    eng.truncate_history(hist_len + hit + 1);
+    Ok((hit, target[hit]))
+}
+
+/// Lossless DSpark speculative decode: prefill the target, then alternate the 3-layer drafter
+/// on the secondary GPU with ONE `k + 1`-row target verify pass, emitting only the tokens the
+/// target's own argmax confirms.
+///
+/// **Lossless by construction.** Every emitted draft token is one the target reproduced at
+/// that position; the first disagreement ends the block, the target's own token becomes the
+/// next `cur`, and the caches roll back to exactly that prefix. The ids are therefore the ones
+/// the plain greedy loop would have produced, at a fraction of its target passes.
+pub(crate) fn dspark_decode(
+    eng: &mut V41Engine<'_>,
+    drafter: &mut DsparkDrafter,
+    spec: GenSpec<'_>,
+    sink: TokenSink<'_>,
+) -> Result<Decoded> {
+    eng.set_dspark_capture(true);
+    ensure!(!spec.prompt.is_empty(), "empty prompt");
+    eng.reset()?;
+    drafter.reset()?;
+    let mut emit = Emit::new(&spec);
+    let wall = std::time::Instant::now();
+    eng.forward(spec.prompt, 0)?;
+    let f0 = eng.fetched();
+    tracing::info!(
+        "PREFILL: {} tokens in {:.1} s | {} expert reads",
+        spec.prompt.len(),
+        wall.elapsed().as_secs_f64(),
+        f0.misses - eng.misses0(),
+    );
+    // The drafter's window rings are seeded from the last prompt row's captured hidden — the
+    // only row `dspark_capture` retains, and the one the first draft attends from.
+    drafter.prefill(eng.dspark_hidden(), 1)?;
+    let decode_wall = std::time::Instant::now();
+    let prof0 = eng.phases();
+    let block = drafter.block_size();
+    let mut probe = DsparkProbe::new(eng.cfg.hidden_size, eng.cfg.vocab_size, block)?;
+    let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
+    let mut pos = spec.prompt.len();
+    let mut cur = eng.argmax()?;
+    let (mut accepted, mut drafted) = (0usize, 0usize);
+    while emit.offer(cur, sink) {
+        // The budget clamps the block: a verify row past the last token is a position spent
+        // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
+        let k = block.min(emit.remaining());
+        let step = DraftStep {
+            seed: cur,
+            pos,
+            noise_embed: &noise_embed,
+        };
+        let draft = probe.draft(eng, drafter, step)?;
+        let (hit, next) = verify_block(eng, &draft[..k], cur, pos)?;
+        accepted += hit;
+        drafted += k;
+        if !emit_drafts(&mut emit, &draft[..hit], sink) {
+            break;
+        }
+        pos += hit + 1;
+        cur = next;
+    }
+    let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
+    tracing::info!("DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%)");
+    let ph = eng.phases().since(&prof0);
+    Ok(emit.finish(decode_wall.elapsed(), eng.fetched().since(f0), &ph))
+}

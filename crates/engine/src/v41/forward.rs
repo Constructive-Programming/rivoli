@@ -48,7 +48,7 @@ impl V41Engine<'_> {
     /// One block: attention, then the FFN, each between its hyper-connection halves.
     fn layer(&mut self, layer: usize, at: Extent) -> Result<()> {
         if layer == self.range.start {
-            self.init_pre_mix(at.query_rows())?;
+            self.init_pre_mix(at.seqlen)?;
         }
         self.sublayer(layer, at, false)?;
         self.sublayer(layer, at, true)?;
@@ -75,7 +75,7 @@ impl V41Engine<'_> {
     /// 4. Run sublayer, `hc_post` expand, and swap `hc_pre_mix <-> head_pre` for the next.
     fn sublayer(&mut self, layer: usize, at: Extent, ffn: bool) -> Result<()> {
         let t = std::time::Instant::now();
-        let m = at.query_rows();
+        let m = at.seqlen;
         let lp = self.pin.layer(layer)?;
         let sn = sub_norm((lp.hc_attn, lp.attn_norm), (lp.hc_ffn, lp.ffn_norm), ffn);
         let g = self.hc_geom();
@@ -167,7 +167,7 @@ impl V41Engine<'_> {
                 .iter()
                 .position(|&l| l == layer)
         {
-            self.capture_dspark_hidden(idx, at.query_rows() - 1)?;
+            self.capture_dspark_hidden(idx, at.seqlen - 1)?;
         }
         Ok(())
     }
@@ -208,6 +208,61 @@ impl V41Engine<'_> {
         self.head_finish(t)
     }
 
+    /// A decode block: the full stack over `ids.len()` rows, returning each row's greedy
+    /// token. [`Self::forward`] is the one-row form; this is the DSpark verify form.
+    ///
+    /// Every row goes through the same layer loop, with `at.seqlen` naming the row count —
+    /// the attention block is what serialises the ring writes per row, so row `t` sees
+    /// exactly the cache a single-row pass at `start_pos + t` would have seen.
+    pub fn forward_verify(&mut self, ids: &[u32], start_pos: usize) -> Result<Vec<u32>> {
+        let m = self.begin_step(ids, start_pos)?;
+        self.cur = 0;
+        self.embed_step(ids)?;
+        self.run_layers(Extent {
+            seqlen: m,
+            start_pos,
+        })?;
+        self.head_rows(m)
+    }
+
+    /// The layer loop, shared by the macro-generated one-row [`Self::forward`] shape and the
+    /// verify form above.
+    fn run_layers(&mut self, at: Extent) -> Result<()> {
+        for l in self.range.clone() {
+            self.pre_layer(l, at)?;
+            self.layer(l, at)?;
+        }
+        Ok(())
+    }
+
+    /// Every row's head tail: collapse, norm, project, argmax.
+    fn head_rows(&mut self, m: usize) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(m);
+        for t in 0..m {
+            let dst = self.head_x.ptr_mut().cast();
+            self.hc_blend(t, 1, dst)?;
+            self.head_finish(std::time::Instant::now())?;
+            out.push(self.row_argmax()?);
+        }
+        Ok(out)
+    }
+
+    /// This row's greedy token — the decode loop's own argmax over the same buffers.
+    fn row_argmax(&mut self) -> Result<u32> {
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            let (idx, val) = head.argmax()?;
+            crate::v4::decode::finite_top(val)?;
+            return Ok(idx);
+        }
+        let vocab = self.cfg.vocab_size;
+        crate::v4::decode::argmax_primary(
+            &self.logits,
+            vocab,
+            &mut self.argmax_dev,
+            &mut self.argmax_host,
+        )
+    }
+
     /// Apply one Engram block to every row of this step.
     ///
     /// The 24 row reads are host `pread`s (the tables are 189 GiB and cannot be resident);
@@ -229,7 +284,7 @@ impl V41Engine<'_> {
             slot < self.eng_weight.len(),
             "an Engram slot without its gate weight"
         );
-        for t in 0..at.query_rows() {
+        for t in 0..at.seqlen {
             let pos = at.start_pos + t;
             let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
             for (back, slot_tok) in toks.iter_mut().enumerate() {

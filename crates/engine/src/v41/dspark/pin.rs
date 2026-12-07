@@ -36,6 +36,9 @@ pub struct DsparkLayerPin {
     /// Contiguous `[128, expert_slot_bytes]` MXFP4 expert slab on `dev`.
     pub experts: SecondaryBuf,
     pub expert_slot: usize,
+    /// The six projection offsets inside one expert's slot, from the artifact's own layout —
+    /// the offsets `launch_moe_expert_range_f4`'s descriptors are built at.
+    pub expert_off: [usize; 6],
 }
 
 /// Complete 3-layer DSpark drafter weight set resident on `dev`.
@@ -115,6 +118,7 @@ fn place_layer(
         hc_ffn: place_hc(tier, st, &format!("{base}.hc_ffn"))?,
         experts,
         expert_slot: f4.expert_slot(),
+        expert_off: f4.slot_offsets(),
     })
 }
 

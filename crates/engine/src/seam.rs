@@ -261,6 +261,10 @@ pub struct OpenSpec {
     pub secondary_gpu: bool,
     /// `--mtp`: DFlash/DFlash2 speculative decode; refused without `drafter/manifest.json`.
     pub mtp: bool,
+    /// `--dspark`: the converted 3-layer DSpark drafter's directory. V4.1 only; `None` keeps
+    /// the plain greedy loop, and `Some` also suppresses the target's secondary offload
+    /// because the drafter owns that card's GDDR6 whole.
+    pub dspark_dir: Option<String>,
 }
 
 /// The routed-expert pool's startup knobs — the ones that describe a POOL, which every routed
@@ -411,6 +415,28 @@ impl ArchCfg<'_> {
     }
 }
 
+/// The V4.1 arm: the decode engine and, when `--dspark` names an artifact, the 3-layer
+/// drafter resident on the secondary GPU.
+///
+/// The pair travels together because the speculative loop needs both and nothing outside
+/// this arm may reach either — every other caller of the seam sees the engine alone.
+#[cfg(feature = "rocm")]
+pub struct V41Arm<'a> {
+    eng: crate::v41::engine::V41Engine<'a>,
+    drafter: Option<crate::v41::dspark::DsparkDrafter>,
+}
+
+#[cfg(feature = "rocm")]
+impl V41Arm<'_> {
+    /// Greedy decode, speculative when a drafter is resident.
+    fn generate(&mut self, req: GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
+        match self.drafter.as_mut() {
+            Some(d) => crate::v41::decode::dspark_decode(&mut self.eng, d, req, sink),
+            None => self.eng.decode(req, sink),
+        }
+    }
+}
+
 /// The decode engines, one variant per architecture that has a loop.
 ///
 /// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers),
@@ -441,7 +467,7 @@ pub enum Engine<'a> {
     /// Boxed although the enum already allows large variants: this arm's state is the largest
     /// of the seven (forty window caches plus four shared compressed regions), and the box
     /// costs one allocation at startup against a per-request-sized value on `main`'s stack.
-    V41(Box<crate::v41::engine::V41Engine<'a>>),
+    V41(Box<V41Arm<'a>>),
 }
 
 /// A backendless build has no arm at all, and says so in the type: `Infallible` makes the
@@ -542,10 +568,15 @@ impl<'a> Engine<'a> {
             )?)),
             ArchCfg::V41(cfg, knobs) => {
                 let text = cfg.text();
-                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+                // The drafter owns the secondary card whole (7.4 GiB of 7.98): the target's
+                // hot tail and `lm_head` must not compete with it for the same GDDR6, so the
+                // offload the user asked for is suppressed exactly when a drafter loads.
+                let secondary = spec.secondary_gpu && spec.dspark_dir.is_none();
+                let pin = pin_cfg(capacity, knobs, secondary);
                 let pin = crate::v41::pin::V41Pin::build(dir, text, pin)?;
+                let drafter = open_dspark(spec.dspark_dir.as_deref(), text)?;
                 let e = crate::v41::engine::V41Engine::new(dir, pin, text, spec.max_ctx)?;
-                Ok(Engine::V41(Box::new(e)))
+                Ok(Engine::V41(Box::new(V41Arm { eng: e, drafter })))
             }
         }
     }
@@ -596,7 +627,7 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "rocm")]
             Engine::Inkling(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
-            Engine::V41(e) => e.max_ctx(),
+            Engine::V41(e) => e.eng.max_ctx(),
             #[cfg(not(feature = "rocm"))]
             Engine::Never(never, _) => match *never {},
         }
@@ -692,7 +723,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.decode(req, sink),
                 Engine::K3(e) => e.decode(req, sink),
                 Engine::Inkling(e) => e.decode(req, sink),
-                Engine::V41(e) => e.decode(req, sink),
+                Engine::V41(e) => e.generate(req, sink),
             }
         }
     }
@@ -733,7 +764,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.score(ids),
                 Engine::K3(e) => e.score(ids),
                 Engine::Inkling(e) => e.score(ids),
-                Engine::V41(e) => e.score(ids),
+                Engine::V41(e) => e.eng.score(ids),
             }
         }
     }
@@ -748,6 +779,23 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "teacher-forcing")]
         Ok(())
     }
+}
+
+/// Load the DSpark drafter when `--dspark` named an artifact directory.
+///
+/// `None` is the plain greedy loop. `Some` means the 3-layer drafter took the secondary
+/// card whole — which is why [`Engine::open`] suppresses the target's offload onto it.
+#[cfg(feature = "rocm")]
+fn open_dspark(
+    dir: Option<&str>,
+    cfg: &rivoli_artifact::v41_config::V41TextConfig,
+) -> Result<Option<crate::v41::dspark::DsparkDrafter>> {
+    let Some(dir) = dir else { return Ok(None) };
+    tracing::info!(
+        "DSpark drafter: {dir} resident on the secondary GPU; target offload suppressed"
+    );
+    let pin = crate::v41::dspark::DsparkPin::load(dir, cfg)?;
+    Ok(Some(crate::v41::dspark::DsparkDrafter::new(pin, cfg)?))
 }
 
 /// Open the Inkling 2 member `dir` holds, on the pin its CONTAINER implies.

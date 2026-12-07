@@ -18,7 +18,7 @@
 //! reuse vectors sized at construction, and the Engram gate reuses its own.
 
 use super::ROWS;
-use super::compress::Compressor;
+use super::compress::{CompSnapshot, Compressor};
 use super::engram::EngramTables;
 use super::geometry::{FP8_BLOCK, Geom};
 use crate::device::DeviceBuf;
@@ -27,7 +27,7 @@ use crate::v4::engine::{ARGMAX_BYTES, Ceiling, RopeTables, bind_step, reset_tail
 use crate::v4::geometry::LayerKind;
 use crate::v4::rope::Params;
 use crate::v41::pin::V41Pin;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::quant::read_f32;
 use rivoli_artifact::v41_config::V41TextConfig;
 use rivoli_backend::fill_u32;
@@ -345,6 +345,39 @@ impl<'a> V41Engine<'a> {
         self.history.extend_from_slice(ids);
         self.topk_valid = false;
         Ok(m)
+    }
+
+    /// Every KV producer's pooling carry, in layer order; `None` on layers with no
+    /// compressor. Taken before a speculative block, restored if the block is rejected.
+    pub fn snapshot_compressors(&self) -> Result<Vec<Option<CompSnapshot>>> {
+        self.layers
+            .iter()
+            .map(|st| st.comp.as_ref().map(Compressor::snapshot).transpose())
+            .collect()
+    }
+
+    /// Put every producer's carry back. `snaps` is exactly what
+    /// [`Self::snapshot_compressors`] returned — one entry per layer.
+    pub fn restore_compressors(&mut self, snaps: &[Option<CompSnapshot>]) -> Result<()> {
+        ensure!(
+            snaps.len() == self.layers.len(),
+            "{} compressor snapshot(s) for {} layers",
+            snaps.len(),
+            self.layers.len()
+        );
+        for (st, snap) in self.layers.iter_mut().zip(snaps) {
+            match (&mut st.comp, snap) {
+                (Some(c), Some(s)) => c.restore(s)?,
+                (None, None) => {}
+                _ => bail!("a layer's compressor and its snapshot disagree"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the ids past `len` — the history half of rolling a rejected verify block back.
+    pub fn truncate_history(&mut self, len: usize) {
+        self.history.truncate(len);
     }
 }
 

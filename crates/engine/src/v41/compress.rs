@@ -43,6 +43,15 @@ pub(super) struct CompCall {
     pub freqs: *const f32,
 }
 
+/// The finish operands every emit hands the kernel.
+fn comp_finish(call: CompCall, out: *mut f32) -> CompFinish {
+    CompFinish {
+        norm: call.norm,
+        freqs: call.freqs,
+        out,
+    }
+}
+
 /// One KV-source layer's pooling state and narrowed weights.
 pub(super) struct Compressor {
     geom: CompGeom,
@@ -63,6 +72,13 @@ pub(super) struct Compressor {
     ape: DeviceBuf,
     rows: usize,
     dim: usize,
+}
+
+/// A compressor's pooling carry, copied off the device: the state a rejected verify block
+/// must roll back to.
+pub struct CompSnapshot {
+    kv: Vec<u8>,
+    score: Vec<u8>,
 }
 
 impl Compressor {
@@ -140,10 +156,10 @@ impl Compressor {
     /// a group that has not closed yet deposits its rows and emits nothing.
     ///
     /// # Safety
-    /// `call.x` is `at.query_rows() · dim` live f32; `call.norm` is the compressor's `[d]`
-    /// RMSNorm weight; `call.freqs` is this layer's rotary table; all outlive the null stream.
+    /// `call.x` is `at.seqlen · dim` live f32; `call.norm` is the compressor's `[d]` RMSNorm
+    /// weight; `call.freqs` is this layer's rotary table; all outlive the null stream.
     pub(super) unsafe fn run(&mut self, call: CompCall, at: Extent) -> Result<usize> {
-        let rows = at.query_rows();
+        let rows = at.seqlen;
         ensure!(
             rows <= self.rows,
             "v4.1 compressor: {rows} rows into scratch sized for {}",
@@ -153,19 +169,37 @@ impl Compressor {
             // SAFETY: forwarded from this function's contract.
             return unsafe { self.run_ratio_one(call, rows, at.start_pos) };
         }
-        // SAFETY: forwarded from this function's contract.
-        unsafe { self.deposit(call.x, rows, at)? };
         let ratio = self.geom.ratio as usize;
-        let emitted = match at.is_prefill() {
-            true => at.seqlen / ratio,
-            false => usize::from((at.start_pos + 1).is_multiple_of(ratio)),
-        };
-        if emitted == 0 {
-            return Ok(0);
+        if at.is_prefill() {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { self.deposit(call.x, rows, at)? };
+            let emitted = rows / ratio;
+            if emitted > 0 {
+                // SAFETY: `deposit` left the rows the emit reads in place.
+                unsafe { self.finish_prefill(call, emitted)? };
+            }
+            return Ok(emitted);
         }
-        // SAFETY: forwarded from this function's contract; `deposit` left the rows the emit
-        // reads in place.
-        unsafe { self.finish(call, at, emitted)? };
+        // A decode block deposits and emits ONE ROW AT A TIME: the emit reads the carry
+        // state that the next row's deposit overwrites, so batching the deposits would emit
+        // every block from the last row's carry.
+        let mut emitted = 0;
+        for t in 0..rows {
+            let pos = at.start_pos + t;
+            let row = Extent {
+                seqlen: 1,
+                start_pos: pos,
+            };
+            // SAFETY: `call.x` is `rows · dim` live f32; row `t` starts at `t · dim`.
+            let x = unsafe { call.x.add(t * self.dim) };
+            // SAFETY: forwarded from this function's contract; one row at a time.
+            unsafe { self.deposit(x, 1, row)? };
+            if (pos + 1).is_multiple_of(ratio) {
+                // SAFETY: the deposit above left this row's completed group in the carry.
+                unsafe { self.finish_row(call, row, emitted)? };
+                emitted += 1;
+            }
+        }
         Ok(emitted)
     }
 
@@ -236,41 +270,74 @@ impl Compressor {
         }
     }
 
-    /// The block emit: `emitted` latents out of the row scratch (prefill) or the carry state
-    /// (decode), then the fp8 finish every cache holds.
+    /// The prefill emit: `emitted` latents out of the row scratch, then the fp8 finish.
     ///
     /// # Safety
     /// `call` is as in [`Self::run`]; `emitted > 0` and the rows it reads are deposited.
-    unsafe fn finish(&mut self, call: CompCall, at: Extent, emitted: usize) -> Result<()> {
+    unsafe fn finish_prefill(&mut self, call: CompCall, emitted: usize) -> Result<()> {
         let d = self.geom.d as usize;
         let out = self.blocks.ptr_mut().cast::<f32>();
-        let fin = CompFinish {
-            norm: call.norm,
-            freqs: call.freqs,
-            out,
-        };
+        let fin = comp_finish(call, out);
         // SAFETY: `out` is `emitted * d` f32 (`blocks`' own sizing), and the finish's
         // pointers are the caller's contract.
         unsafe {
-            if at.is_prefill() {
-                launch_kv_compress_prefill(
-                    self.proj_kv.ptr().cast(),
-                    self.proj_score.ptr().cast(),
-                    self.ape.ptr().cast(),
-                    &fin,
-                    &self.geom,
-                    emitted,
-                    NULL_STREAM,
-                )?;
-            } else {
-                let (kv, score) = (
-                    self.state_kv.ptr_mut().cast::<f32>(),
-                    self.state_score.ptr_mut().cast::<f32>(),
-                );
-                launch_kv_compress_decode(kv, score, &fin, &self.geom, at.start_pos, NULL_STREAM)?;
-            }
-            launch_act_quant_f8_prefix(out, out, emitted, d, d, KV_QUANT_BLOCK, NULL_STREAM)?;
+            launch_kv_compress_prefill(
+                self.proj_kv.ptr().cast(),
+                self.proj_score.ptr().cast(),
+                self.ape.ptr().cast(),
+                &fin,
+                &self.geom,
+                emitted,
+                NULL_STREAM,
+            )?;
+            launch_act_quant_f8_prefix(out, out, emitted, d, d, KV_QUANT_BLOCK, NULL_STREAM)
         }
-        Ok(())
+    }
+
+    /// One decode row's emit: the carry state out to row `slot` of `blocks`, then its finish.
+    ///
+    /// # Safety
+    /// `call` is as in [`Self::run`]; the row's deposit is complete and `slot` is inside
+    /// `blocks`.
+    unsafe fn finish_row(&mut self, call: CompCall, at: Extent, slot: usize) -> Result<()> {
+        let d = self.geom.d as usize;
+        // SAFETY: `blocks` holds `max_m · d` f32 and `slot < emitted <= max_m`.
+        let out = unsafe { self.blocks.ptr_mut().cast::<f32>().add(slot * d) };
+        let fin = comp_finish(call, out);
+        let (kv, score) = (
+            self.state_kv.ptr_mut().cast::<f32>(),
+            self.state_score.ptr_mut().cast::<f32>(),
+        );
+        // SAFETY: the finish reads the carry `deposit` just wrote; `out` is one row.
+        unsafe {
+            launch_kv_compress_decode(kv, score, &fin, &self.geom, at.start_pos, NULL_STREAM)?;
+            launch_act_quant_f8_prefix(out, out, 1, d, d, KV_QUANT_BLOCK, NULL_STREAM)
+        }
+    }
+
+    /// Copy the pooling carry off the device, so a rejected verify block can roll back.
+    ///
+    /// The two state buffers are the only thing `run` mutates across calls. A ratio-1
+    /// compressor carries nothing (its emit is a plain projection), so its snapshot is empty.
+    pub(super) fn snapshot(&self) -> Result<CompSnapshot> {
+        match self.geom.ratio {
+            1 => Ok(CompSnapshot {
+                kv: Vec::new(),
+                score: Vec::new(),
+            }),
+            _ => Ok(CompSnapshot {
+                kv: self.state_kv.copy_out()?,
+                score: self.state_score.copy_out()?,
+            }),
+        }
+    }
+
+    /// Put a snapshot's carry back; the inverse of [`Self::snapshot`].
+    pub(super) fn restore(&mut self, snap: &CompSnapshot) -> Result<()> {
+        if self.geom.ratio == 1 {
+            return Ok(());
+        }
+        self.state_kv.copy_in_at(0, &snap.kv)?;
+        self.state_score.copy_in_at(0, &snap.score)
     }
 }
