@@ -26,6 +26,7 @@ hot local NVMe under `/var/run/sys-gpu.lock` with an empty KFD contention witnes
 | **Inkling 2 Small** | 594B / 17B | 384 (8) | SWA + full, sinks, sconv | MXFP8, FP8 trunk, MXFP4 (`.f4`) | **6.39–7.54** (`FP8+.f4`, 100 GiB) · **3.31** (`FP8+.mxfp8`) · **3.05** (`BF16+.mxfp8`) | **decoding + serving** (`smoke-inkling-small.sh` 17/17; FP8 trunk paired-dNLL PASS) |
 | **Inkling 2 Mini** | 26B / 5.4B | 128 (8), middle 12 looped ×3 | SWA + full, sinks, sconv | BF16, FP8 trunk, MXFP8, MXFP4 | **24.19** (`FP8+.mxfp8`, 64 GiB) · **21.78** (`BF16+.mxfp8`) · **12.60** (12 GiB streaming) | **decoding + serving** (8/8 first-party parity; `smoke-inkling.sh` 16/16; FP8 trunk paired-dNLL PASS @ 5,471 tok) |
 | **DeepSeek-V4-Flash-0731** | 284B / 13B | 256+1 (6) | MQA, SWA + compressed blocks | native FP4 (`.f4`) | **9.17** (100 GiB, 512 tok) | **decoding + serving** (30/32 parity, near-ties; `smoke-v4.sh` 3/3) |
+| **DeepSeek-V4.1-Flash-1017** | 579B / 15B | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram | FP8 (32×32) + FP4 (`.f4`) | **4.40** (100 GiB, 64 tok) | **decoding + serving** (Engram oracle 12/12; hot-NVMe decode verified; device HC blend & parity open) |
 | **GLM-5.2** | 753B / 40B | 256 (8) | MLA + DSA lightning indexer | int3-vq, int4 | **3.03** (115 GiB, 512 tok, mean of 3 arms) | **decoding + serving** (32/32 parity; `smoke-glm.sh` 12/12) |
 | **Muse Glimmer-30B** | 30B dense | — | GQA 32/2, SWA 2048 + full | BF16, FP8 | 2.56 (bf16, pre-framing baseline) | **decoding + serving** (3/3 goldens; DFlash drafter converter + oracle) |
 | **Kimi-K3** | 2.8T / 104B | 896+2 (16) | 69 KDA linear + 24 gated MLA | native MXFP4 (`.f4`) | — (first 16-tok decode verified) | **decode-ready** (KDA 2.3e-7 vs reference) |
@@ -176,6 +177,7 @@ One converter per architecture lives under `crates/cli/src/bin/`:
 
 - `convert` (GLM-5.2 `.vq3`) + `fp8_to_i4` / `add_indexer`
 - `convert_v4` (DeepSeek-V4-Flash `.f4`)
+- `convert_v41` (DeepSeek-V4.1-Flash-1017 `.f4` + Engram tables)
 - `convert_glimmer` (`--fp8` optional) + `convert_glimmer_drafter`
 - `convert_k3` (Kimi-K3 `.f4`)
 - `convert_qwen` (Qwen3.8-Flash-Next)
