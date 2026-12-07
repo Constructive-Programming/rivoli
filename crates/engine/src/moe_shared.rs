@@ -20,8 +20,7 @@ use anyhow::{Result, ensure};
 use rivoli_backend::gpustream::HipStream;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, device_sync, launch_act_quant_f8, launch_act_quant_f8_prefix,
-    launch_gemv_bf16, launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4,
-    launch_swiglu_clamped_bf16,
+    launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4, launch_swiglu_clamped_bf16,
 };
 use rivoli_core::num::Scoring;
 use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
@@ -45,29 +44,22 @@ pub(crate) struct MoeDims {
     pub fp8_block: usize,
 }
 
-/// The router's weight dtype. V4's `ffn.gate.weight` is f32 in its pin; V4.1's is bf16.
+/// The router's weight pointer (`[n_routed_experts, dim]` f32 on both V4 and V4.1).
 #[derive(Clone, Copy)]
 pub(crate) enum GateWeight {
     F32(*const f32),
-    Bf16(*const u16),
 }
 
 impl GateWeight {
-    /// One router row: `out = x · wᵀ`, at the dtype this arm's checkpoint stores.
+    /// One router row: `out = x · wᵀ`.
     ///
     /// # Safety
     /// `x` holds `d.dim` f32, `out` holds `d.n_experts` f32, and the weight is a resident
-    /// placement of this variant's dtype; none aliases another and all outlive the null
-    /// stream.
+    /// f32 placement; none aliases another and all outlive the null stream.
     unsafe fn row(self, x: *const f32, d: &MoeDims, out: *mut f32) -> Result<()> {
-        let (n, k) = (d.n_experts, d.dim);
+        let GateWeight::F32(w) = self;
         // SAFETY: forwarded verbatim from this function's own contract.
-        unsafe {
-            match self {
-                GateWeight::F32(w) => launch_gemv_f32(x, w, n, k, 1, out, NULL_STREAM),
-                GateWeight::Bf16(w) => launch_gemv_bf16(x, w, n, k, 1, out, NULL_STREAM),
-            }
-        }
+        unsafe { launch_gemv_f32(x, w, d.n_experts, d.dim, 1, out, NULL_STREAM) }
     }
 }
 
