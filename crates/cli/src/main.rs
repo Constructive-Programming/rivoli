@@ -328,6 +328,7 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
             secondary_gpu: !a.no_secondary_gpu,
             mtp: a.mtp,
             dspark_dir: a.dspark.clone(),
+            dspark_min_conf: a.dspark_min_conf,
         },
     )?;
     match inv {

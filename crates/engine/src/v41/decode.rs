@@ -17,8 +17,11 @@ use crate::resident::Bf16Weight;
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use crate::v4::decode::{GreedyArm, greedy_arm_impl};
 use anyhow::{Result, ensure};
-use rivoli_backend::{NULL_STREAM, launch_argmax, launch_gemm_bf16, launch_vadd};
+use rivoli_backend::{NULL_STREAM, launch_gemm_bf16, launch_row_topk16_f32, launch_vadd};
 use std::mem::size_of;
+
+/// Candidate width of `launch_row_topk16_f32` (`rivoli_abi::geom::TOPK16`).
+const TOP_K: usize = 16;
 
 greedy_arm_impl!(V41Engine<'_>, vocab_size);
 
@@ -41,38 +44,106 @@ impl V41Engine<'_> {
 struct DraftStep<'a> {
     seed: u32,
     pos: usize,
+    max_rows: usize,
+    min_conf: f32,
     main_hidden: &'a [f32],
     noise_embed: &'a [f32],
 }
 
+/// Top-1 softmax probability over a descending top-16 logit slice (`v[0]` is the winner).
+///
+/// Reusing the shipped `row_topk16_f32` kernel keeps the D2H at 128 bytes per row instead of
+/// reading back `vocab` logits, and the tail outside the top-16 is negligible whenever the
+/// top token has high confidence (the regime that clears a gating threshold). Returns `0.0`
+/// if `v` is empty or `v[0]` is non-finite so a degenerate row is always gated out.
+fn topk_confidence(vals: &[f32]) -> f32 {
+    let Some(&top) = vals.first() else {
+        return 0.0;
+    };
+    if !top.is_finite() {
+        return 0.0;
+    }
+    let denom: f32 = vals
+        .iter()
+        .filter(|v| v.is_finite())
+        .map(|&v| (v - top).exp())
+        .sum();
+    if denom > 0.0 && denom.is_finite() {
+        1.0 / denom
+    } else {
+        0.0
+    }
+}
+
 /// The primary-side scratch one draft needs: the block's normed hidden rows, their target-head
-/// logits, and the host copy the Markov bias is added to.
+/// logits, the per-row Markov bias bounce, and the 16-entry top-k reduction buffers.
 ///
 /// Allocated once per decode and reused every step — a draft that allocated per token would
-/// put two `hipMalloc`s on the hot path, which is the rule this engine's constructors exist
+/// put `hipMalloc`s on the hot path, which is the rule this engine's constructors exist to keep.
 struct DsparkProbe {
     hidden: DeviceBuf,
     logits: DeviceBuf,
     bias_dev: DeviceBuf,
     bias_host: Vec<u8>,
-    argmax_dev: DeviceBuf,
-    argmax_host: Vec<u8>,
+    topk_vals: DeviceBuf,
+    topk_idx: DeviceBuf,
+    vals_host: Vec<u8>,
+    idx_host: Vec<u8>,
 }
 
 impl DsparkProbe {
     fn new(dim: usize, vocab: usize, block: usize) -> Result<Self> {
+        let topk_bytes = TOP_K * size_of::<f32>();
         Ok(Self {
             hidden: DeviceBuf::new(block * dim * size_of::<f32>())?,
             logits: DeviceBuf::new(block * vocab * size_of::<f32>())?,
             bias_dev: DeviceBuf::new(vocab * size_of::<f32>())?,
             bias_host: Vec::with_capacity(vocab * size_of::<f32>()),
-            argmax_dev: DeviceBuf::new(crate::v4::engine::ARGMAX_BYTES)?,
-            argmax_host: Vec::new(),
+            topk_vals: DeviceBuf::new(topk_bytes)?,
+            topk_idx: DeviceBuf::new(topk_bytes)?,
+            vals_host: Vec::with_capacity(topk_bytes),
+            idx_host: Vec::with_capacity(topk_bytes),
         })
     }
 
-    /// One block's draft tokens: the drafter's hidden rows, the TARGET head's logits over
-    /// them, and GPU-side Markov bias add + argmax (zero full-vocab logits D2H).
+    /// Select one draft row on GPU: add its Markov bias, reduce to top-16, and return
+    /// `(winner_id, top1_confidence)`.
+    fn pick_row(
+        &mut self,
+        (row_ptr, vocab): (*mut f32, usize),
+        drafter: &mut DsparkDrafter,
+        prev: u32,
+    ) -> Result<(u32, f32)> {
+        drafter.markov_bias_into(prev, &mut self.bias_host)?;
+        self.bias_dev.copy_in_at(0, &self.bias_host)?;
+        let bias_ptr = self.bias_dev.ptr().cast::<f32>();
+        let vals_ptr = self.topk_vals.ptr_mut().cast::<f32>();
+        let idx_ptr = self.topk_idx.ptr_mut().cast::<i32>();
+        // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `topk_vals`/`topk_idx` hold `TOPK16` words.
+        unsafe {
+            launch_vadd(row_ptr, bias_ptr, vocab)?;
+            launch_row_topk16_f32(row_ptr, vals_ptr, idx_ptr, 1, vocab, NULL_STREAM)?;
+        }
+        let topk_bytes = TOP_K * size_of::<f32>();
+        self.topk_vals
+            .copy_out_prefix(&mut self.vals_host, topk_bytes)?;
+        self.topk_idx.copy_out_prefix(&mut self.idx_host, 4)?;
+        let idx = i32::from_le_bytes([
+            self.idx_host[0],
+            self.idx_host[1],
+            self.idx_host[2],
+            self.idx_host[3],
+        ]);
+        ensure!(idx >= 0, "DSpark top-16 left a padding argmax");
+        let mut vals = [0.0f32; TOP_K];
+        for (slot, chunk) in vals.iter_mut().zip(self.vals_host.chunks_exact(4)) {
+            *slot = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        Ok((idx as u32, topk_confidence(&vals)))
+    }
+
+    /// One block's draft tokens, truncated at the first row whose top-1 confidence falls below
+    /// `step.min_conf` so low-confidence drafts never enter `verify_block` or trigger NVMe misses.
     fn draft(
         &mut self,
         eng: &V41Engine<'_>,
@@ -105,28 +176,17 @@ impl DsparkProbe {
                 NULL_STREAM,
             )?;
         }
-        let mut out = Vec::with_capacity(block);
-        for row in 0..block {
+        let limit = block.min(step.max_rows);
+        let mut out = Vec::with_capacity(limit);
+        for row in 0..limit {
             let prev = out.last().copied().unwrap_or(step.seed);
-            drafter.markov_bias_into(prev, &mut self.bias_host)?;
-            self.bias_dev.copy_in_at(0, &self.bias_host)?;
+            // SAFETY: `row < limit <= block`, so `row * vocab` is inside `self.logits`.
             let row_ptr = unsafe { logits.add(row * vocab) };
-            let bias_ptr = self.bias_dev.ptr().cast::<f32>();
-            let idx_ptr = self.argmax_dev.ptr_mut().cast::<i32>();
-            let val_ptr = unsafe { self.argmax_dev.ptr_mut().add(4).cast::<f32>() };
-            // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `argmax_dev` is 8 bytes.
-            unsafe {
-                launch_vadd(row_ptr, bias_ptr, vocab)?;
-                launch_argmax(row_ptr, vocab, idx_ptr, val_ptr)?;
+            let (tok, conf) = self.pick_row((row_ptr, vocab), drafter, prev)?;
+            if step.min_conf > 0.0 && conf < step.min_conf {
+                break;
             }
-            self.argmax_dev.copy_out_into(&mut self.argmax_host)?;
-            let idx = i32::from_le_bytes([
-                self.argmax_host[0],
-                self.argmax_host[1],
-                self.argmax_host[2],
-                self.argmax_host[3],
-            ]);
-            out.push(idx as u32);
+            out.push(tok);
         }
         Ok(out)
     }
@@ -166,8 +226,9 @@ fn emit_drafts(emit: &mut Emit<'_>, draft: &[u32], sink: TokenSink<'_>) -> bool 
 /// One target verify pass over `[cur, draft...]`, with the exact-greedy rollback: the number
 /// of draft tokens the target reproduced, and the token after them.
 ///
-/// The compressor snapshot is taken BEFORE the pass and restored only on a rejection: the
-/// pass's rows are otherwise the accepted prefix, whose pooling carry must stay.
+/// On a rejection (`hit < draft.len()`), each compressor's pooling carry is restored to its
+/// state immediately after row `hit` (`cur` plus the `hit` accepted drafts), discarding only
+/// the rejected suffix rows' deposits.
 fn verify_block(
     eng: &mut V41Engine<'_>,
     draft: &[u32],
@@ -175,7 +236,6 @@ fn verify_block(
     pos: usize,
 ) -> Result<(usize, u32)> {
     let hist_len = eng.history.len();
-    let snaps = eng.snapshot_compressors()?;
     let mut verify = Vec::with_capacity(draft.len() + 1);
     verify.push(cur);
     verify.extend_from_slice(draft);
@@ -187,7 +247,7 @@ fn verify_block(
         .position(|(t, d)| t != d)
         .unwrap_or(draft.len());
     if hit < draft.len() {
-        eng.restore_compressors(&snaps)?;
+        eng.restore_compressors_after_row(hit)?;
     }
     eng.truncate_history(hist_len + hit + 1);
     Ok((hit, target[hit]))
@@ -203,7 +263,7 @@ fn verify_block(
 /// the plain greedy loop would have produced, at a fraction of its target passes.
 pub(crate) fn dspark_decode(
     eng: &mut V41Engine<'_>,
-    drafter: &mut DsparkDrafter,
+    (drafter, min_conf): (&mut DsparkDrafter, f32),
     spec: GenSpec<'_>,
     sink: TokenSink<'_>,
 ) -> Result<Decoded> {
@@ -231,22 +291,25 @@ pub(crate) fn dspark_decode(
     let mut pos = spec.prompt.len();
     let mut cur = eng.argmax()?;
     let mut hidden_row = spec.prompt.len() - 1;
-    let (mut accepted, mut drafted) = (0usize, 0usize);
+    let (mut accepted, mut drafted, mut gated) = (0usize, 0usize, 0usize);
     while emit.offer(cur, sink) {
         // The budget clamps the block: a verify row past the last token is a position spent
         // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
-        let k = block.min(emit.remaining());
+        let k_max = block.min(emit.remaining());
         let main_hidden = &eng.dspark_hidden()[hidden_row * row_w..(hidden_row + 1) * row_w];
         let step = DraftStep {
             seed: cur,
             pos: pos - 1,
+            max_rows: k_max,
+            min_conf,
             main_hidden,
             noise_embed: &noise_embed,
         };
         let draft = probe.draft(eng, drafter, step)?;
-        let (hit, next) = verify_block(eng, &draft[..k], cur, pos)?;
+        gated += k_max - draft.len();
+        let (hit, next) = verify_block(eng, &draft, cur, pos)?;
         accepted += hit;
-        drafted += k;
+        drafted += draft.len();
         if !emit_drafts(&mut emit, &draft[..hit], sink) {
             break;
         }
@@ -258,7 +321,28 @@ pub(crate) fn dspark_decode(
         hidden_row = hit;
     }
     let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
-    tracing::info!("DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%)");
+    tracing::info!(
+        "DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%) | gated {gated} (min_conf={min_conf:.2})"
+    );
     let ph = eng.phases().since(&prof0);
     Ok(emit.finish(decode_wall.elapsed(), eng.fetched().since(f0), &ph))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::topk_confidence;
+
+    #[test]
+    fn topk_confidence_ranks_peaked_over_flat_and_rejects_nonfinite() {
+        let peaked = [10.0f32, 0.0, 0.0, 0.0];
+        let flat = [2.0f32, 2.0, 2.0, 2.0];
+        assert!(topk_confidence(&peaked) > 0.999);
+        assert!((topk_confidence(&flat) - 0.25).abs() < 1e-6);
+        assert_eq!(topk_confidence(&[]), 0.0);
+        assert_eq!(topk_confidence(&[f32::NAN, 1.0]), 0.0);
+        assert_eq!(topk_confidence(&[f32::INFINITY, 1.0]), 0.0);
+        // Padding `-inf` slots are ignored cleanly.
+        let padded = [3.0f32, 3.0, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        assert!((topk_confidence(&padded) - 0.5).abs() < 1e-6);
+    }
 }

@@ -265,6 +265,9 @@ pub struct OpenSpec {
     /// the plain greedy loop, and `Some` also suppresses the target's secondary offload
     /// because the drafter owns that card's GDDR6 whole.
     pub dspark_dir: Option<String>,
+    /// `--dspark-min-conf`: minimum top-16 softmax confidence (`0.0..=1.0`) for keeping a
+    /// DSpark draft row; `0.0` disables confidence truncation.
+    pub dspark_min_conf: f32,
 }
 
 /// The routed-expert pool's startup knobs — the ones that describe a POOL, which every routed
@@ -424,6 +427,7 @@ impl ArchCfg<'_> {
 pub struct V41Arm<'a> {
     eng: crate::v41::engine::V41Engine<'a>,
     drafter: Option<crate::v41::dspark::DsparkDrafter>,
+    dspark_min_conf: f32,
 }
 
 #[cfg(feature = "rocm")]
@@ -431,7 +435,12 @@ impl V41Arm<'_> {
     /// Greedy decode, speculative when a drafter is resident.
     fn generate(&mut self, req: GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
         match self.drafter.as_mut() {
-            Some(d) => crate::v41::decode::dspark_decode(&mut self.eng, d, req, sink),
+            Some(d) => crate::v41::decode::dspark_decode(
+                &mut self.eng,
+                (d, self.dspark_min_conf),
+                req,
+                sink,
+            ),
             None => self.eng.decode(req, sink),
         }
     }
@@ -566,18 +575,7 @@ impl<'a> Engine<'a> {
                 (capacity, knobs, spec.secondary_gpu),
                 spec.max_ctx,
             )?)),
-            ArchCfg::V41(cfg, knobs) => {
-                let text = cfg.text();
-                // The drafter owns the secondary card whole (7.4 GiB of 7.98): the target's
-                // hot tail and `lm_head` must not compete with it for the same GDDR6, so the
-                // offload the user asked for is suppressed exactly when a drafter loads.
-                let secondary = spec.secondary_gpu && spec.dspark_dir.is_none();
-                let pin = pin_cfg(capacity, knobs, secondary);
-                let pin = crate::v41::pin::V41Pin::build(dir, text, pin)?;
-                let drafter = open_dspark(spec.dspark_dir.as_deref(), text)?;
-                let e = crate::v41::engine::V41Engine::new(dir, pin, text, spec.max_ctx)?;
-                Ok(Engine::V41(Box::new(V41Arm { eng: e, drafter })))
-            }
+            ArchCfg::V41(cfg, knobs) => open_v41(dir, cfg.text(), (capacity, knobs), &spec),
         }
     }
 
@@ -781,21 +779,40 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// Load the DSpark drafter when `--dspark` named an artifact directory.
-///
-/// `None` is the plain greedy loop. `Some` means the 3-layer drafter took the secondary
-/// card whole — which is why [`Engine::open`] suppresses the target's offload onto it.
+/// Open the V4.1 engine arm and, when `--dspark` is set, its 3-layer drafter on the
+/// secondary GPU (suppressing target offload so the two do not compete for GDDR6).
 #[cfg(feature = "rocm")]
-fn open_dspark(
-    dir: Option<&str>,
-    cfg: &rivoli_artifact::v41_config::V41TextConfig,
-) -> Result<Option<crate::v41::dspark::DsparkDrafter>> {
-    let Some(dir) = dir else { return Ok(None) };
-    tracing::info!(
-        "DSpark drafter: {dir} resident on the secondary GPU; target offload suppressed"
+fn open_v41<'a>(
+    dir: &str,
+    cfg: &'a rivoli_artifact::v41_config::V41TextConfig,
+    (capacity, knobs): (usize, PoolKnobs<'_>),
+    spec: &OpenSpec,
+) -> Result<Engine<'a>> {
+    anyhow::ensure!(
+        (0.0..=1.0).contains(&spec.dspark_min_conf),
+        "--dspark-min-conf must be in 0.0..=1.0, got {}",
+        spec.dspark_min_conf
     );
-    let pin = crate::v41::dspark::DsparkPin::load(dir, cfg)?;
-    Ok(Some(crate::v41::dspark::DsparkDrafter::new(pin, cfg)?))
+    let secondary = spec.secondary_gpu && spec.dspark_dir.is_none();
+    let pin = crate::v41::pin::V41Pin::build(dir, cfg, pin_cfg(capacity, knobs, secondary))?;
+    let drafter = match spec.dspark_dir.as_deref() {
+        Some(d) => {
+            tracing::info!(
+                "DSpark drafter: {d} resident on the secondary GPU; target offload suppressed"
+            );
+            Some(crate::v41::dspark::DsparkDrafter::new(
+                crate::v41::dspark::DsparkPin::load(d, cfg)?,
+                cfg,
+            )?)
+        }
+        None => None,
+    };
+    let eng = crate::v41::engine::V41Engine::new(dir, pin, cfg, spec.max_ctx)?;
+    Ok(Engine::V41(Box::new(V41Arm {
+        eng,
+        drafter,
+        dspark_min_conf: spec.dspark_min_conf,
+    })))
 }
 
 /// Open the Inkling 2 member `dir` holds, on the pin its CONTAINER implies.

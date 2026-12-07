@@ -58,6 +58,7 @@ const ONE_GIB: OpenSpec = OpenSpec {
     mtp: false,
     // DSpark is a V4.1 arm; this gate opens an Inkling artifact.
     dspark_dir: None,
+    dspark_min_conf: 0.0,
 };
 
 /// One greedy run through the SEAM — the same request the direct arms make, so the only variable

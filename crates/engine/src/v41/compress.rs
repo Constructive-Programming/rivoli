@@ -70,6 +70,11 @@ pub(super) struct Compressor {
     /// `[ratio · d]` zeros: this checkpoint's `ape` was deleted, and the kernel's positional
     /// add must be the identity rather than a second table the artifact does not hold.
     ape: DeviceBuf,
+    /// Per-row carry snapshots captured during a multi-row decode block (`rows > 1`): entry `t`
+    /// holds `(state_kv, state_score)` immediately AFTER row `t` was deposited so a partial
+    /// speculative acceptance (`hit < draft.len()`) rolls back to `t == hit` instead of losing
+    /// the accepted prefix's deposits.
+    row_snaps: Vec<CompSnapshot>,
     rows: usize,
     dim: usize,
 }
@@ -80,7 +85,6 @@ pub struct CompSnapshot {
     kv: Vec<u8>,
     score: Vec<u8>,
 }
-
 impl Compressor {
     pub(super) fn new(
         cfg: &V41TextConfig,
@@ -115,6 +119,7 @@ impl Compressor {
             proj_score: f32s(max_m * d)?,
             blocks: f32s(max_m.div_ceil(ratio) * d)?,
             ape: f32s(ratio * d)?,
+            row_snaps: Vec::new(),
             rows: max_m,
             dim: cfg.hidden_size,
         };
@@ -182,8 +187,10 @@ impl Compressor {
         }
         // A decode block deposits and emits ONE ROW AT A TIME: the emit reads the carry
         // state that the next row's deposit overwrites, so batching the deposits would emit
-        // every block from the last row's carry.
+        // every block from the last row's carry. For multi-row verify blocks, capture the
+        // carry after each row so partial acceptance can restore to the exact accepted row.
         let mut emitted = 0;
+        self.row_snaps.clear();
         for t in 0..rows {
             let pos = at.start_pos + t;
             let row = Extent {
@@ -194,6 +201,9 @@ impl Compressor {
             let x = unsafe { call.x.add(t * self.dim) };
             // SAFETY: forwarded from this function's contract; one row at a time.
             unsafe { self.deposit(x, 1, row)? };
+            if rows > 1 {
+                self.row_snaps.push(self.snapshot()?);
+            }
             if (pos + 1).is_multiple_of(ratio) {
                 // SAFETY: the deposit above left this row's completed group in the carry.
                 unsafe { self.finish_row(call, row, emitted)? };
@@ -332,11 +342,18 @@ impl Compressor {
         }
     }
 
-    /// Put a snapshot's carry back; the inverse of [`Self::snapshot`].
-    pub(super) fn restore(&mut self, snap: &CompSnapshot) -> Result<()> {
+    /// Put the carry back to the state immediately after row `row` of the last multi-row
+    /// decode block, so rejected suffix rows are discarded while accepted rows stay deposited.
+    pub(super) fn restore_after_row(&mut self, row: usize) -> Result<()> {
         if self.geom.ratio == 1 {
             return Ok(());
         }
+        let snap = self.row_snaps.get(row).ok_or_else(|| {
+            anyhow::anyhow!(
+                "compressor has {} row snapshots, cannot restore row {row}",
+                self.row_snaps.len()
+            )
+        })?;
         self.state_kv.copy_in_at(0, &snap.kv)?;
         self.state_score.copy_in_at(0, &snap.score)
     }
