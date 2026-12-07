@@ -89,8 +89,8 @@ impl DsparkDrafter {
         Ok(read_f32(&bytes))
     }
 
-    /// `DSparkMarkovHead.forward`'s logit bias for one token: `head(embed_row(token_id))`.
-    pub fn markov_bias(&mut self, token_id: u32) -> Result<Vec<f32>> {
+    /// `DSparkMarkovHead.forward`'s logit bias for one token, into a caller-reused byte buffer.
+    pub fn markov_bias_into(&mut self, token_id: u32, out_bytes: &mut Vec<u8>) -> Result<()> {
         let g = self.geom;
         ensure!(
             (token_id as usize) < g.vocab,
@@ -114,10 +114,15 @@ impl DsparkDrafter {
             )?;
             launch_gemv_bf16(x, head.packed, head.o_dim, head.i_dim, 1, out, NULL_STREAM)?;
         }
-        let mut bytes = Vec::with_capacity(g.vocab * size_of::<f32>());
         self.scratch
             .markov_out
-            .copy_out_prefix(&mut bytes, g.vocab * size_of::<f32>())?;
+            .copy_out_prefix(out_bytes, g.vocab * size_of::<f32>())
+    }
+
+    /// `DSparkMarkovHead.forward`'s logit bias for one token: `head(embed_row(token_id))`.
+    pub fn markov_bias(&mut self, token_id: u32) -> Result<Vec<f32>> {
+        let mut bytes = Vec::with_capacity(self.geom.vocab * size_of::<f32>());
+        self.markov_bias_into(token_id, &mut bytes)?;
         Ok(read_f32(&bytes))
     }
 

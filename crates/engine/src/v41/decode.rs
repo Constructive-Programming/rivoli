@@ -17,8 +17,7 @@ use crate::resident::Bf16Weight;
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use crate::v4::decode::{GreedyArm, greedy_arm_impl};
 use anyhow::{Result, ensure};
-use rivoli_artifact::quant::read_f32;
-use rivoli_backend::{NULL_STREAM, launch_gemm_bf16};
+use rivoli_backend::{NULL_STREAM, launch_argmax, launch_gemm_bf16, launch_vadd};
 use std::mem::size_of;
 
 greedy_arm_impl!(V41Engine<'_>, vocab_size);
@@ -51,11 +50,13 @@ struct DraftStep<'a> {
 ///
 /// Allocated once per decode and reused every step — a draft that allocated per token would
 /// put two `hipMalloc`s on the hot path, which is the rule this engine's constructors exist
-/// to keep.
 struct DsparkProbe {
     hidden: DeviceBuf,
     logits: DeviceBuf,
-    logits_host: Vec<u8>,
+    bias_dev: DeviceBuf,
+    bias_host: Vec<u8>,
+    argmax_dev: DeviceBuf,
+    argmax_host: Vec<u8>,
 }
 
 impl DsparkProbe {
@@ -63,16 +64,15 @@ impl DsparkProbe {
         Ok(Self {
             hidden: DeviceBuf::new(block * dim * size_of::<f32>())?,
             logits: DeviceBuf::new(block * vocab * size_of::<f32>())?,
-            logits_host: Vec::new(),
+            bias_dev: DeviceBuf::new(vocab * size_of::<f32>())?,
+            bias_host: Vec::with_capacity(vocab * size_of::<f32>()),
+            argmax_dev: DeviceBuf::new(crate::v4::engine::ARGMAX_BYTES)?,
+            argmax_host: Vec::new(),
         })
     }
 
     /// One block's draft tokens: the drafter's hidden rows, the TARGET head's logits over
-    /// them, and the Markov bias of the row before each.
-    ///
-    /// The head is the target's own `lm_head` — the drafter ships no output projection — and
-    /// it is resident on the primary precisely because a loaded drafter suppresses the
-    /// secondary offload that would otherwise have moved it.
+    /// them, and GPU-side Markov bias add + argmax (zero full-vocab logits D2H).
     fn draft(
         &mut self,
         eng: &V41Engine<'_>,
@@ -88,27 +88,49 @@ impl DsparkProbe {
         let hidden =
             drafter.draft_hidden(step.main_hidden, (&seed_embed, step.noise_embed), step.pos)?;
         self.hidden.copy_in_at(0, as_le_bytes(&hidden))?;
-        let (x, out) = (self.hidden.ptr_mut().cast(), self.logits.ptr_mut().cast());
-        let head = &eng.pin.head;
-        // SAFETY: `hidden` is `block · dim` f32, `logits` is `block · vocab` f32, and `head` is
-        // the resident `[vocab, dim]` bf16 placement; one null stream orders the H2D and the
-        // GEMV, and no parameter aliases another.
+        let (x, logits) = (
+            self.hidden.ptr().cast::<f32>(),
+            self.logits.ptr_mut().cast::<f32>(),
+        );
+        // SAFETY: `hidden` is `block · dim` f32, `logits` is `block · vocab` f32, `head` is
+        // resident `[vocab, dim]` bf16; one null stream orders H2D and GEMM.
         unsafe {
-            launch_gemm_bf16(x, head.packed, out, block, vocab, dim, NULL_STREAM)?;
+            launch_gemm_bf16(
+                x,
+                eng.pin.head.packed,
+                logits,
+                block,
+                vocab,
+                dim,
+                NULL_STREAM,
+            )?;
         }
-        self.logits
-            .copy_out_prefix(&mut self.logits_host, block * vocab * size_of::<f32>())?;
-        let logits = read_f32(&self.logits_host);
         let mut out = Vec::with_capacity(block);
-        for logits_row in logits.chunks_exact(vocab) {
+        for row in 0..block {
             let prev = out.last().copied().unwrap_or(step.seed);
-            let bias = drafter.markov_bias(prev)?;
-            out.push(argmax_biased(logits_row, &bias));
+            drafter.markov_bias_into(prev, &mut self.bias_host)?;
+            self.bias_dev.copy_in_at(0, &self.bias_host)?;
+            let row_ptr = unsafe { logits.add(row * vocab) };
+            let bias_ptr = self.bias_dev.ptr().cast::<f32>();
+            let idx_ptr = self.argmax_dev.ptr_mut().cast::<i32>();
+            let val_ptr = unsafe { self.argmax_dev.ptr_mut().add(4).cast::<f32>() };
+            // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `argmax_dev` is 8 bytes.
+            unsafe {
+                launch_vadd(row_ptr, bias_ptr, vocab)?;
+                launch_argmax(row_ptr, vocab, idx_ptr, val_ptr)?;
+            }
+            self.argmax_dev.copy_out_into(&mut self.argmax_host)?;
+            let idx = i32::from_le_bytes([
+                self.argmax_host[0],
+                self.argmax_host[1],
+                self.argmax_host[2],
+                self.argmax_host[3],
+            ]);
+            out.push(idx as u32);
         }
         Ok(out)
     }
 }
-
 /// Row `tok` of a bf16 embedding placement, widened to f32.
 ///
 /// bf16 is the top half of an f32, so the widening is a shift rather than a conversion table.
@@ -133,20 +155,6 @@ fn embed_row(w: &Bf16Weight, tok: u32) -> Result<Vec<f32>> {
         .chunks_exact(2)
         .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
         .collect())
-}
-
-/// Greedy argmax of `logits + bias` — the Markov head's whole contribution to a draft row.
-fn argmax_biased(logits: &[f32], bias: &[f32]) -> u32 {
-    let mut best = 0usize;
-    let mut top = f32::NEG_INFINITY;
-    for (i, (&logit, &b)) in logits.iter().zip(bias).enumerate() {
-        let v = logit + b;
-        if v > top {
-            top = v;
-            best = i;
-        }
-    }
-    best as u32
 }
 
 /// Offer the accepted draft tokens in order. False means the run is over — a stop token, a
