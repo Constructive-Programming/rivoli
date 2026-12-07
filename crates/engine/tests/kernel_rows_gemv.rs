@@ -28,7 +28,7 @@
 //! Run on the device under `flock /var/run/sys-gpu.lock`, single-threaded (`--test-threads=1`).
 #![cfg(feature = "rocm")]
 
-use rivoli_backend::hip::{launch_gemv_bf16, launch_gemv_fp8};
+use rivoli_backend::hip::{launch_gemv_bf16, launch_gemv_fp8, launch_gemv_fp8_bf16};
 
 mod common;
 use common::{
@@ -152,6 +152,46 @@ fn gemv_fp8_k_rows_are_bit_identical_to_single_rows() {
         }
     }
     println!("gemv_fp8: {examined} outputs examined in all");
+}
+
+/// V4.1 / DSpark `gemv_fp8_bf16` multi-row chunks (`R = 2..=4` + `m = 5` chunk+tail + `groups > 1`)
+/// compared bit-for-bit against single-row `m = 1` launches.
+#[test]
+fn gemv_fp8_bf16_k_rows_are_bit_identical_to_single_rows() {
+    let mut examined = 0;
+    let null = std::ptr::null_mut();
+    for (s, &(o_dim, i_dim, block, groups)) in [
+        (256usize, 512usize, 128usize, 1usize),
+        (128, 384, 128, 4),
+        (1, 301, 128, 1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (codes, scales) = fp8_weights(o_dim, i_dim, block, 0x41 ^ s as u64);
+        let (wb, sb) = (dev(&codes), dev(&f32b(&scales)));
+        let (w, sc) = (wb.ptr(), sb.ptr() as *const f32);
+        let run_case = |nrow: usize, seed: u64| {
+            // SAFETY: `x` holds `nrow · groups · i_dim` f32, `y` holds `nrow · o_dim` f32.
+            let launch = |x, m, y| unsafe {
+                launch_gemv_fp8_bf16(x, w, sc, m, o_dim, i_dim, block, groups, y, null)
+            };
+            let c = Case {
+                o_dim,
+                i_dim: groups * i_dim,
+                nrow,
+                x_off: 0,
+                seed,
+            };
+            score(c, "gemv_fp8_bf16", &launch)
+        };
+        for nrow in NROWS {
+            examined += run_case(nrow, 0x41);
+        }
+        // Also exercise `m = 5` (one R = 4 chunk plus an R = 1 tail, DSpark's exact block size).
+        examined += run_case(5, 0x45);
+    }
+    println!("gemv_fp8_bf16: {examined} outputs examined in all");
 }
 
 /// bf16 codes over `2^-127..2^1` with both signs (no Inf/NaN exponent), paired columns.

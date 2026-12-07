@@ -301,24 +301,30 @@ pub unsafe extern "gpu-kernel" fn rope_adjacent(a: RopeAdjacent) {
     });
 }
 
-/// One WAVE per output; `x`'s row for output `j` is its group's (`groups` query heads sharing a
-/// weight slice); the single-row fp8 dot at its measured unroll; the store bf16-rounded.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16(a: GemvFp8Bf16) {
+/// `R` token rows through ONE read of `w[j]` (bf16-rounded output).
+///
+/// Each wave folds `R` consecutive rows `[r0 .. r0 + R)` for output `j` via `dot_fp8_wave_r`,
+/// keeping the exact per-row ascending fold order of `R = 1` so every row is bit-identical to
+/// `gemv_fp8_bf16` while reading weights once per `R` rows instead of `R` times.
+#[inline(always)]
+unsafe fn gemv_fp8_bf16_impl<const R: usize, const U: usize>(a: GemvFp8Bf16) {
     let lut = fp8_lut();
     let id = bid() as usize * ROWS_PER_BLOCK + tid() as usize / WAVE;
     let n_out = a.n_out as usize;
-    if id >= a.m as usize * n_out {
+    let m_chunks = unchecked_div(a.m as usize, R);
+    if id >= m_chunks * n_out {
         return;
     }
     // SAFETY: `n_out > 0`, `groups > 0`, `n_out % groups == 0` (1001, 1004).
-    let (r, j) = (unchecked_div(id, n_out), unchecked_rem(id, n_out));
+    let (chunk, j) = (unchecked_div(id, n_out), unchecked_rem(id, n_out));
+    let r0 = chunk * R;
     let k = a.k as usize;
+    let groups = a.groups as usize;
     // The C's `int` division, `(size_t)(j / (n_out / groups))`.
     let group = unchecked_div(j as i32, unchecked_div(a.n_out, a.groups)) as usize;
     let x = RowsView {
-        x: a.x.add((r * a.groups as usize + group) * k),
-        stride: 0,
+        x: a.x.add((r0 * groups + group) * k),
+        stride: groups * k,
     };
     let w = Fp8Row {
         w: a.w.add(j * k),
@@ -330,8 +336,34 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16(a: GemvFp8Bf16) {
         block: a.block,
     };
     let lane = tid() as usize & (WAVE - 1);
-    let [acc] = dot_fp8_wave_r::<1, FP8_SINGLE_ROW_UNROLL>(x, w, lane);
+    let accs = dot_fp8_wave_r::<R, U>(x, w, lane);
     if lane == 0 {
-        *a.out.add(r * n_out + j) = rbf16(acc);
+        for (t, &acc) in accs.iter().enumerate() {
+            *a.out.add((r0 + t) * n_out + j) = rbf16(acc);
+        }
     }
+}
+
+/// One WAVE per output; `x`'s row for output `j` is its group's (`groups` query heads sharing a
+/// weight slice); the single-row fp8 dot at its measured unroll; the store bf16-rounded.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16(a: GemvFp8Bf16) {
+    gemv_fp8_bf16_impl::<1, FP8_SINGLE_ROW_UNROLL>(a);
+}
+
+/// Multi-row `gemv_fp8_bf16` (`R = 2..=4`): reads each fp8 weight row once for `R` token rows.
+/// Unroll stays at 1 (matching `gemv_fp8_r2..4`) because `R` multiplies live accumulators.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r2(a: GemvFp8Bf16) {
+    gemv_fp8_bf16_impl::<2, 1>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r3(a: GemvFp8Bf16) {
+    gemv_fp8_bf16_impl::<3, 1>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r4(a: GemvFp8Bf16) {
+    gemv_fp8_bf16_impl::<4, 1>(a);
 }

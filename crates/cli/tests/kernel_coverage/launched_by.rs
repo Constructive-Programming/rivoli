@@ -47,6 +47,12 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("gemv_bf16_r3", "gemv_bf16"),
     ("gemv_i8_r2", "gemv_i8"),
     ("gemv_f32_r2", "gemv_f32"),
+    // V4 / V4.1 / DSpark fp8->bf16 GEMV multi-row chunks (`m` dispatched as R=4 chunks +
+    // R∈{1,2,3} tail inside `rivoli_gemv_fp8_bf16`), scored row-for-row against R = 1 by
+    // `kernel_rows_gemv.rs`, held there by `ROW_SUITES`.
+    ("gemv_fp8_bf16_r2", "gemv_fp8_bf16"),
+    ("gemv_fp8_bf16_r3", "gemv_fp8_bf16"),
+    ("gemv_fp8_bf16_r4", "gemv_fp8_bf16"),
     // The gate, then the blend, on one stream.
     ("hc_head_collapse_gate", "hc_head_collapse"),
     ("hc_head_collapse_blend", "hc_head_collapse"),

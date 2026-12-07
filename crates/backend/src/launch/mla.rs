@@ -21,6 +21,9 @@ static RMSNORM_BATCH: Kernel<RmsNormRows> = Kernel::new(c"rmsnorm_batch");
 static QK_NORM: Kernel<QkNorm> = Kernel::new(c"qk_norm");
 static ROPE_ADJACENT: Kernel<RopeAdjacent> = Kernel::new(c"rope_adjacent");
 static GEMV_FP8_BF16: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16");
+static GEMV_FP8_BF16_R2: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r2");
+static GEMV_FP8_BF16_R3: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r3");
+static GEMV_FP8_BF16_R4: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r4");
 
 /// The two MLA launchers' shared refusals after their extents: a power-of-two tile (1003, the
 /// kernels shift rather than divide) and an instantiated row count (1004), in the C's order.
@@ -163,14 +166,53 @@ pub(crate) unsafe fn rivoli_rope_adjacent(rows: Rows, a: RopeAdjacent, stream: *
 /// # Safety
 /// The `launch_gemv_fp8_bf16` contract.
 pub(crate) unsafe fn rivoli_gemv_fp8_bf16(a: GemvFp8Bf16, stream: *mut c_void) -> i32 {
-    let checked = if any_nonpositive(&[a.m, a.n_out, a.k, a.block, a.groups]) {
-        Err(1001)
-    } else if a.block & (a.block - 1) != 0 {
-        Err(1003)
-    } else if a.n_out % a.groups != 0 {
-        Err(1004)
-    } else {
-        Ok(wave_rows(i64::from(a.m) * i64::from(a.n_out)))
-    };
-    unsafe { run(&GEMV_FP8_BF16, checked, stream, &a) }
+    if any_nonpositive(&[a.m, a.n_out, a.k, a.block, a.groups]) {
+        return 1001;
+    }
+    if a.block & (a.block - 1) != 0 {
+        return 1003;
+    }
+    if a.n_out % a.groups != 0 {
+        return 1004;
+    }
+    // Dispatch `m` in R = 4 chunks (then exact tail R ∈ {1, 2, 3}) so every multi-row
+    // caller (DSpark 5-row draft, V4.1 verify, prefill) reads weights once per 4 rows while
+    // keeping bit-identity with `R = 1`.
+    let chunks = a.m / 4;
+    let rem = a.m % 4;
+    let x_row_stride = a.groups as usize * a.k as usize;
+    let y_row_stride = a.n_out as usize;
+    if chunks > 0 {
+        let mut head = a;
+        head.m = chunks * 4;
+        let rc = unsafe {
+            run(
+                &GEMV_FP8_BF16_R4,
+                Ok(wave_rows(i64::from(chunks) * i64::from(a.n_out))),
+                stream,
+                &head,
+            )
+        };
+        if rc != 0 {
+            return rc;
+        }
+    }
+    if rem > 0 {
+        let table = [&GEMV_FP8_BF16, &GEMV_FP8_BF16_R2, &GEMV_FP8_BF16_R3];
+        let r0 = (chunks * 4) as usize;
+        let mut tail = a;
+        tail.m = rem;
+        // SAFETY: `r0 + rem == a.m`, so both pointer offsets stay inside the caller's buffers.
+        tail.x = unsafe { a.x.add(r0 * x_row_stride) };
+        tail.out = unsafe { a.out.add(r0 * y_row_stride) };
+        return unsafe {
+            run(
+                table[(rem - 1) as usize],
+                Ok(wave_rows(i64::from(a.n_out))),
+                stream,
+                &tail,
+            )
+        };
+    }
+    0
 }
