@@ -153,6 +153,12 @@ pub(crate) unsafe fn rivoli_moe_acc_drain_to_s(a: AccDrainTo, stream: *mut c_voi
 
 static MOE_GATEUP_F4: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4");
 static MOE_DOWN_F4: Kernel<MoeF4> = Kernel::new(c"moe_down_f4");
+static MOE_GATEUP_F4_R2: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r2");
+static MOE_DOWN_F4_R2: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r2");
+static MOE_GATEUP_F4_R3: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r3");
+static MOE_DOWN_F4_R3: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r3");
+static MOE_GATEUP_F4_R4: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r4");
+static MOE_DOWN_F4_R4: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r4");
 static MOE_GATEUP_F4_SITU: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ");
 static MOE_DOWN_F4_WEIGHTED: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted");
 
@@ -195,33 +201,73 @@ pub(crate) struct DescRows {
     pub(crate) nrow: i32,
 }
 
+/// `w2`'s own input quantization, between the passes, over ONLY this range's `h` rows
+/// (`moe_f4.hip` argues both halves). `passes` runs it only after pass 1, so never on a
+/// refused range. ONE body because both V4 launchers run it, and the batch's `h` rows are
+/// `e·nrow + t`: the row's own quantize is independent of which row it is, which is the
+/// per-token identity the batch's row suite scores.
+///
 /// # Safety
-/// The `launch_moe_expert_range_f4` contract.
-pub(crate) unsafe fn rivoli_moe_expert_range_f4(a: MoeF4, c: DescRows, stream: *mut c_void) -> i32 {
+/// `h` holds `n_desc · nrow · inter` floats (the launcher contract) and the range is inside
+/// `n_desc` (1004).
+unsafe fn f4_requant(a: &MoeF4, c: DescRows, stream: *mut c_void) -> i32 {
+    let span = a.range.span;
+    let first = span.e_start as usize * c.nrow as usize * span.inter as usize;
+    let h = unsafe { a.range.h.add(first) };
+    unsafe { rivoli_act_quant_f8(h, span.e_count * c.nrow, span.inter, stream) }
+}
+
+/// Shared V4 fp4 range body (`nrow` table lookup, `f4_checked`, `f4_requant`, `passes`).
+unsafe fn f4_v4_range(
+    (a, c, stream): (&MoeF4, DescRows, *mut c_void),
+    pairs: &[(&Kernel<MoeF4>, &Kernel<MoeF4>)],
+    launch: impl Fn(&Kernel<MoeF4>, Geometry) -> i32,
+) -> i32 {
+    let pair = by_rows(pairs, c.nrow, 1003);
+    let (gateup, down) = pair.unwrap_or(pairs[0]);
     let span = a.range.span;
     let checked = f4_checked(
         &span,
-        (c.n_desc, by_rows(&[()], c.nrow, 1003)),
+        (c.n_desc, pair.map(drop)),
         ACT_QUANT_BLOCK as i32,
         &[a.limit],
     );
-    // `w2`'s own input quantization, between the passes, over ONLY this range's `h` rows
-    // (`moe_f4.hip` argues both halves). `passes` runs it only after pass 1, so never on a
-    // refused range.
-    let requant = || {
-        let first = span.e_start as usize * c.nrow as usize * span.inter as usize;
-        // SAFETY: `h` holds `n_desc · nrow · inter` floats (the launcher contract) and the
-        // range is inside `n_desc` (1004).
-        let h = unsafe { a.range.h.add(first) };
-        unsafe { rivoli_act_quant_f8(h, span.e_count * c.nrow, span.inter, stream) }
-    };
-    // SAFETY: the launcher contract covers the pass's buffers.
-    let up = |g| unsafe { MOE_GATEUP_F4.launch(g, stream, &a) };
-    // SAFETY: as above.
-    let down = |g| unsafe { MOE_DOWN_F4.launch(g, stream, &a) };
-    passes((span, checked), (up, down), requant, LdsBytes(0))
+    // SAFETY: `h` holds `n_desc · nrow · inter` floats and the range is inside `n_desc` (1004).
+    let requant = || unsafe { f4_requant(a, c, stream) };
+    let pass = |second: bool, g| launch(if second { down } else { gateup }, g);
+    passes(
+        (span, checked),
+        (|g| pass(false, g), |g| pass(true, g)),
+        requant,
+        LdsBytes(0),
+    )
 }
 
+/// # Safety
+/// The `launch_moe_expert_range_f4` contract.
+pub(crate) unsafe fn rivoli_moe_expert_range_f4(a: MoeF4, c: DescRows, stream: *mut c_void) -> i32 {
+    let f4_pair = [(&MOE_GATEUP_F4, &MOE_DOWN_F4)];
+    // SAFETY: forwarded from this function's contract.
+    unsafe { f4_v4_range((&a, c, stream), &f4_pair, |k, g| k.launch(g, stream, &a)) }
+}
+
+/// # Safety
+/// The `launch_moe_expert_range_f4_batch` contract.
+pub(crate) unsafe fn rivoli_moe_expert_range_f4_batch(
+    a: MoeF4,
+    c: DescRows,
+    stream: *mut c_void,
+) -> i32 {
+    // `R = nrow` token rows, 1..=4 (the k-row speculative verify), at index `R - 1`.
+    let f4_pairs = [
+        (&MOE_GATEUP_F4, &MOE_DOWN_F4),
+        (&MOE_GATEUP_F4_R2, &MOE_DOWN_F4_R2),
+        (&MOE_GATEUP_F4_R3, &MOE_DOWN_F4_R3),
+        (&MOE_GATEUP_F4_R4, &MOE_DOWN_F4_R4),
+    ];
+    // SAFETY: forwarded from this function's contract.
+    unsafe { f4_v4_range((&a, c, stream), &f4_pairs, |k, g| k.launch(g, stream, &a)) }
+}
 /// The SiTU range launchers' whole body: the `f4_checked` refusals (`nrow` refused where the
 /// launcher's `(gate/up, down)` table has no entry), then pass 1 and pass 2 on grids that grant
 /// the caller's dynamic LDS. ONE body because the formats differ only in their kernels and in

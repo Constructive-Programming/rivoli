@@ -25,9 +25,10 @@ use crate::hip::{ExpertDesc, ExpertDescF4, ensure_hip_status, launchers};
 use crate::launch::{
     DescRows, Rows, rivoli_attn_res, rivoli_gated_residual_collapse_f32, rivoli_hc_head_collapse,
     rivoli_hc_post, rivoli_hc_pre, rivoli_moe_acc_drain_s, rivoli_moe_acc_drain_to_s,
-    rivoli_moe_expert_range, rivoli_moe_expert_range_f4, rivoli_moe_expert_range_f4_situ,
-    rivoli_moe_expert_range_f4_situ_f32, rivoli_moe_expert_range_i4,
-    rivoli_moe_expert_range_mxfp8_situ, rivoli_moe_expert_range_nvfp4_situ,
+    rivoli_moe_expert_range, rivoli_moe_expert_range_f4, rivoli_moe_expert_range_f4_batch,
+    rivoli_moe_expert_range_f4_situ, rivoli_moe_expert_range_f4_situ_f32,
+    rivoli_moe_expert_range_i4, rivoli_moe_expert_range_mxfp8_situ,
+    rivoli_moe_expert_range_nvfp4_situ,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -84,6 +85,12 @@ pub type SituRangeLaunch = unsafe fn(
 //                                       collision. (`mla_absorb_fp8`/`mla_value_fp8`, listed
 //                                       here until 2026-08-16, moved to `hip_attn.rs` with
 //                                       their chain — that file's marker carries them now.)
+//   `moe_expert_range_f4` / `_f4_batch` (2026-12-07) identical declarations BY CONSTRUCTION:
+//                                       the batch row is the same C-twin ABI with a row-generic
+//                                       kernel behind it, and the one thing that differs —
+//                                       `nrow`'s 1..=4 table — is not in the signature. The
+//                                       census's `=>` rule wants each launcher to name its own
+//                                       statics, so there is no body to share either.
 //
 // Factoring either group behind a shared prefix is the thing this wall exists to prevent:
 // you could no longer read the C signature off the Rust declaration, and for the MoE trio it
@@ -207,6 +214,50 @@ launchers! {
     ///
     /// `x` and `h` must not ALIAS: both are `__restrict__` in the kernel.
     launch_moe_expert_range_f4 => rivoli_moe_expert_range_f4(MoeF4 { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: hidden as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, limit: swiglu_limit }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_f4" (
+        x: *const f32,
+        hidden: usize as i32,
+        inter: usize as i32,
+        e_start: usize as i32,
+        e_count: usize as i32,
+        n_desc: usize as i32,
+        descs: *const ExpertDescF4,
+        wexpert: *const f32,
+        swiglu_limit: f32,
+        h: *mut f32,
+        acc: *mut u64,
+        nrow: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// **DeepSeek-V4's k-row speculative verify** — [`launch_moe_expert_range_f4`]'s arithmetic
+    /// at `nrow = k` token rows through ONE read of each expert's weights, `k` in `1..=4`
+    /// (1003 outside it; the C-twin launcher above refuses `nrow > 1` at the same code, and its
+    /// bit-identity row pins that).
+    ///
+    /// Same ABI, same 1001–1006 refusals, same between-pass fp8 `h` re-quantization and the
+    /// same `wexpert`/`h` layout as [`launch_moe_expert_range_f4`] — **both indexed by the
+    /// ABSOLUTE descriptor id, so both are sized for `n_desc` and not for `e_count`**. The one
+    /// difference is that `nrow` picks the `R = k` instantiation of each pass instead of being
+    /// fixed at 1. Token `t`'s activation is `x[t·hidden ..]`; descriptor `e`'s routing weight
+    /// for token `t` is `wexpert[e·k + t]` (exactly `0` where token `t` did not route to `e` —
+    /// run the UNION of the `k` tokens' experts as one range); `h` row `e·k + t` holds that
+    /// pair's `inter` fp8-quantized activations; token `t` accumulates into
+    /// `acc[t·hidden + o]`.
+    ///
+    /// Row `t`'s accumulator words and drained value are BIT-IDENTICAL to an `nrow = 1` launch
+    /// over token `t` alone: each row's dots keep `R = 1`'s order, the between-pass quantize is
+    /// per row, and the fixed-point add is an integer, so arrival order is moot
+    /// (`kernel_rows_moe_f4.rs`). Draining `k` tokens takes
+    /// [`launch_moe_expert_range_f4_situ_f32`]'s form —
+    /// `launch_moe_acc_drain_to(out, acc, n = k·hidden, rows = lanes)`, `out` being `k·hidden`
+    /// f32 with token `t` at `t·hidden` and lane `l` at `acc + l·k·hidden`.
+    ///
+    /// # Safety
+    /// [`launch_moe_expert_range_f4`]'s alignment, aliasing and stream-lifetime contract, with
+    /// its buffers widened by `nrow`: `x` is `nrow·hidden` f32, `wexpert` `>= (e_start +
+    /// e_count)·nrow` f32, `h` `>= (e_start + e_count)·nrow·inter` f32, `acc` `nrow·hidden`
+    /// u64.
+    launch_moe_expert_range_f4_batch => rivoli_moe_expert_range_f4_batch(MoeF4 { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: hidden as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, limit: swiglu_limit }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_f4_batch" (
         x: *const f32,
         hidden: usize as i32,
         inter: usize as i32,

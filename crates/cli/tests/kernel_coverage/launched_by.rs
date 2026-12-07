@@ -85,6 +85,16 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
         "moe_down_f4_weighted_f32_r4",
         "moe_expert_range_f4_situ_f32",
     ),
+    // V4's k-row speculative verify (2026-12-07): `nrow` 2..=4 picks the pair through the
+    // batch launcher. No C twin above R = 1 — `launch_moe_expert_range_f4` refuses `nrow = 2`
+    // (1003, the bit-identity row's own guard) — so `kernel_rows_moe_f4.rs` scores these
+    // row-for-row against the R = 1 launch, held there by `ROW_SUITES`.
+    ("moe_gateup_f4_r2", "moe_expert_range_f4_batch"),
+    ("moe_down_f4_r2", "moe_expert_range_f4_batch"),
+    ("moe_gateup_f4_r3", "moe_expert_range_f4_batch"),
+    ("moe_down_f4_r3", "moe_expert_range_f4_batch"),
+    ("moe_gateup_f4_r4", "moe_expert_range_f4_batch"),
+    ("moe_down_f4_r4", "moe_expert_range_f4_batch"),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

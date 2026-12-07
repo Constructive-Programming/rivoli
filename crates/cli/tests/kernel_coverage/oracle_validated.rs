@@ -41,6 +41,12 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
         "moe_expert_range_f4_situ_f32",
         "kernel_inkling_moe_f4_f32.rs",
     ),
+    // V4's k-row speculative verify (2026-12-07): the six `_r{2,3,4}` instantiations have no C
+    // twin — the tag's `moe_expert_range_f4` refuses `nrow > 1` — so the launcher's rowed name
+    // is waived here and `kernel_rows_moe_f4.rs` scores every row against the C-twinned R = 1
+    // launch. (`moe_gateup_f4`/`moe_down_f4` themselves stay under `moe_expert_range_f4`'s
+    // bit-identity row.)
+    ("moe_expert_range_f4_batch", "kernel_rows_moe_f4.rs"),
     // Inkling 2 Mini's native NVFP4 pair, scored at `NVFP4_EXPERT_REL_TOL` against N0's oracle on
     // real Mini expert bytes (`docs/investigations/inkling-nvfp4.md`).
     ("moe_expert_range_nvfp4_situ", "kernel_inkling_moe_nvfp4.rs"),
@@ -123,6 +129,14 @@ const ROW_SUITES: &[(&str, &str)] = &[
     ("moe_down_f4_weighted_f32_r3", "kernel_rows_moe_f4.rs"),
     ("moe_gateup_f4_situ_f32_r4", "kernel_rows_moe_f4.rs"),
     ("moe_down_f4_weighted_f32_r4", "kernel_rows_moe_f4.rs"),
+    // V4's pair, the same shape (2026-12-07): `nrow` 2..=4 through
+    // `launch_moe_expert_range_f4_batch`, scored against the C-twinned `nrow = 1` launch.
+    ("moe_gateup_f4_r2", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_r2", "kernel_rows_moe_f4.rs"),
+    ("moe_gateup_f4_r3", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_r3", "kernel_rows_moe_f4.rs"),
+    ("moe_gateup_f4_r4", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_r4", "kernel_rows_moe_f4.rs"),
 ];
 
 /// The `R` a kernel's `_r<R>` suffix names, if it has one.

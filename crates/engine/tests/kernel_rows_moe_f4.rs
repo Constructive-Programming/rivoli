@@ -1,5 +1,11 @@
-//! **Inkling's fp32-latent MXFP4 expert range at `k` token rows against `k` single-token
-//! launches, BIT-FOR-BIT** — `launch_moe_expert_range_f4_situ_f32` at `nrow` 2..=4.
+//! **The fp4 routed-expert ranges at `k` token rows against `k` single-token launches,
+//! BIT-FOR-BIT** — `launch_moe_expert_range_f4_situ_f32` (Inkling's fp32-latent SiTU pair) and
+//! `launch_moe_expert_range_f4_batch` (DeepSeek-V4's clamped-SwiGLU pair) at `nrow` 2..=4,
+//! each against its own `nrow = 1` launch.
+//!
+//! The two differ only in the activation and in where the routing weight lands — V4 folds it
+//! into pass 1 and fp8-quantizes `h` between the passes, Inkling keeps `h` f32 and weights pass
+//! 2 — and both keep the row contract below, which is what lets one case body score both.
 //!
 //! The speculative verify runs the UNION of the `k` tokens' routed experts as one range, each
 //! token's routing weight `0` on the experts it did not pick. Serial decode runs each token
@@ -14,15 +20,17 @@
 //! (through `launch_moe_acc_drain_to` with the documented `k`-token form, `n = k·hidden`,
 //! `rows = lanes`, the union split across TWO lanes so the lane stride `k·hidden` is exercised);
 //! and the f32 `h` latent of every routed expert. Why exactness holds is at
-//! `moe_mxfp8.rs::down_f4_f32`: per-row dots in `R = 1`'s order, and an integer add.
+//! `moe_mxfp8.rs::down_f4_f32` and at `moe_f4.rs`'s V4 pair: per-row dots in `R = 1`'s order,
+//! and an integer add.
 //!
 //! **Vacuity refusals:** every single-token drained value finite, at least one non-zero per
 //! token, and the tokens' drained outputs pairwise different (a row leak cannot hide behind
 //! equal rows). Each case counts the values it actually compared and fails at zero.
 //!
 //! **Shapes are Mini's:** `hidden` 2304, `inter` 1152, 8 experts per token, from a pool of 12
-//! so the tokens' sets overlap and the union is 9..=12 wide. Token rows are `common::rows`'
-//! adversarial kinds.
+//! so the tokens' sets overlap and the union is 9..=12 wide — V4's launcher is scored at them
+//! too, since the row contract is shape-independent and both widths are whole `ACT_QUANT_BLOCK`
+//! multiples (18 and 9). Token rows are `common::rows`' adversarial kinds.
 //!
 //! Device tests: `-- --test-threads=1` under `flock /var/run/sys-gpu.lock`.
 #![cfg(feature = "rocm")]
@@ -31,7 +39,8 @@
 #![allow(clippy::expect_used)]
 
 use rivoli_backend::hip::{
-    ExpertDescF4, device_sync, launch_moe_acc_drain_to, launch_moe_expert_range_f4_situ_f32,
+    ExpertDescF4, device_sync, launch_moe_acc_drain_to, launch_moe_expert_range_f4,
+    launch_moe_expert_range_f4_batch, launch_moe_expert_range_f4_situ_f32,
 };
 
 mod common;
@@ -46,6 +55,8 @@ const POOL: usize = 12;
 const TOP_K: usize = 8;
 /// Inkling's SiTU-GLU softcaps (`mlp_gate_softcap`, `mlp_up_softcap` in Mini's config).
 const BETAS: (f32, f32) = (4.0, 25.0);
+/// V4's `swiglu_limit` from the config.
+const LIMIT: f32 = 10.0;
 
 /// One fp4 matrix, `rows × cols`: packed nibbles (every byte value is a valid pair) and one
 /// e8m0 scale per 32 columns over `2^-15..2^-5`.
@@ -104,6 +115,38 @@ fn routes(m: &mut Mix) -> Vec<(usize, f32)> {
         .collect()
 }
 
+/// The two fp4 ranges this file scores. Their argument lists differ in exactly one place —
+/// SiTU-GLU's two betas against V4's SwiGLU clamp — and the row contract is otherwise the same
+/// (`launch_moe_expert_range_f4_situ_f32`'s and `launch_moe_expert_range_f4`'s docs).
+#[derive(Clone, Copy)]
+enum Range {
+    /// Inkling-2's fp32-latent pair: `bf16(situ_glu(g, u))`, no routing weight in pass 1, `h`
+    /// f32 between the passes.
+    SituF32,
+    /// DeepSeek-V4's pair: `bf16(swiglu_clamped(g, u) · w)`, the weight folded into pass 1, `h`
+    /// fp8-quantized between the passes.
+    V4 { limit: f32 },
+}
+
+impl Range {
+    /// The name a case prints, so a failure says which range's rows disagreed.
+    fn name(self) -> &'static str {
+        match self {
+            Self::SituF32 => "moe_f4_situ_f32",
+            Self::V4 { .. } => "moe_f4_v4",
+        }
+    }
+}
+
+/// One case's fixed device state: the weight pool, the stream the launches run on, and the
+/// range under test. `nrow = 1` goes through each range's C-twin/`R = 1` launcher; `nrow >= 2`
+/// through the row-generic one.
+struct Case<'a> {
+    pool: &'a Pool,
+    st: *mut std::ffi::c_void,
+    range: Range,
+}
+
 /// A range's read-only inputs on the device: the token rows, the descriptor table and the
 /// routing weights.
 struct Inputs {
@@ -122,9 +165,10 @@ impl Inputs {
     }
 }
 
-/// One range launch: `io`, into `h` and the accumulator lane at `acc`, over `span` =
-/// `[e_start, e_count, n_desc, nrow]`.
-fn launch(
+/// One SiTU range launch: `io`, into `h` and the accumulator lane at `acc`, over `span` =
+/// `[e_start, e_count, n_desc, nrow]`. The fp32-latent pair is row-generic, so `nrow` goes
+/// straight through — one launcher covers both the reference and the `k`-row run.
+fn launch_situ(
     io: &Inputs,
     (h, acc): (&mut DeviceBuf, *mut u64),
     span: [usize; 4],
@@ -198,27 +242,42 @@ fn finish(
 }
 
 /// Token `t` alone, the serial way: its own `TOP_K` descriptors in its routing order, `nrow = 1`.
-fn single(p: &Pool, x: &[f32], route: &[(usize, f32)], st: *mut std::ffi::c_void) -> Out {
-    let descs: Vec<ExpertDescF4> = route.iter().map(|&(e, _)| p.descs[e]).collect();
+fn single(c: &Case<'_>, x: &[f32], route: &[(usize, f32)]) -> Out {
+    let descs: Vec<ExpertDescF4> = route.iter().map(|&(e, _)| c.pool.descs[e]).collect();
     let w: Vec<f32> = route.iter().map(|&(_, w)| w).collect();
     let io = Inputs::new(x, &descs, &w);
     let (mut h, mut acc) = (zeros(TOP_K * INTER * 4), zeros(HIDDEN * 8));
     let accp = acc.ptr_mut() as *mut u64;
-    common::ok(
-        launch(&io, (&mut h, accp), [0, TOP_K, TOP_K, 1], st),
-        "single-token range",
-    );
-    finish(&mut acc, &h, (HIDDEN, 1), st)
+    // `nrow = 1` over the token's own `TOP_K` descriptors, in its routing order: the V4 twin's
+    // only accepted row count (1003 above it), and the row the batch must reproduce.
+    let rc = match c.range {
+        Range::SituF32 => launch_situ(&io, (&mut h, accp), [0, TOP_K, TOP_K, 1], c.st),
+        // SAFETY: as in `launch_situ` — the buffers are sized above and outlive `finish`'s sync.
+        Range::V4 { limit } => unsafe {
+            launch_moe_expert_range_f4(
+                io.x.ptr() as *const f32,
+                HIDDEN,
+                INTER,
+                0,
+                TOP_K,
+                TOP_K,
+                io.descs.ptr() as *const ExpertDescF4,
+                io.w.ptr() as *const f32,
+                limit,
+                h.ptr_mut() as *mut f32,
+                accp,
+                1,
+                c.st,
+            )
+        },
+    };
+    common::ok(rc, "single-token range");
+    finish(&mut acc, &h, (HIDDEN, 1), c.st)
 }
 
 /// All `k` tokens in one range over the union, split into two accumulator lanes (`[0, u/2)`
 /// and `[u/2, u)`), each lane `k·HIDDEN` words. Returns the run and the union's expert order.
-fn batched(
-    p: &Pool,
-    x: &[f32],
-    routes: &[Vec<(usize, f32)>],
-    st: *mut std::ffi::c_void,
-) -> (Out, Vec<usize>) {
+fn batched(c: &Case<'_>, x: &[f32], routes: &[Vec<(usize, f32)>]) -> (Out, Vec<usize>) {
     let k = routes.len();
     let mut union: Vec<usize> = routes.iter().flatten().map(|&(e, _)| e).collect();
     union.sort_unstable();
@@ -233,30 +292,48 @@ fn batched(
                 .map(move |r| r.iter().find(|(x, _)| x == e).map_or(0.0, |&(_, w)| w))
         })
         .collect();
-    let descs: Vec<ExpertDescF4> = union.iter().map(|&e| p.descs[e]).collect();
+    let descs: Vec<ExpertDescF4> = union.iter().map(|&e| c.pool.descs[e]).collect();
     let io = Inputs::new(x, &descs, &w);
     let (mut h, mut acc) = (zeros(u * k * INTER * 4), zeros(2 * k * HIDDEN * 8));
     let base = acc.ptr_mut() as *mut u64;
-    for (lane, (e_start, e_count)) in [(0, u / 2), (u / 2, u - u / 2)].into_iter().enumerate() {
+    // The launcher is the case's, not the lane's: one pick, two lane splits.
+    let pass = |(h, acc): (&mut DeviceBuf, *mut u64), (start, count): (usize, usize)| match c.range
+    {
+        Range::SituF32 => launch_situ(&io, (h, acc), [start, count, u, k], c.st),
+        // SAFETY: `x` is `k·HIDDEN`, `w` `u·k`, `h` `u·k·INTER` and the lane `k·HIDDEN` u64 —
+        // all sized above, all outliving the sync in `finish`.
+        Range::V4 { limit } => {
+            let (x_ptr, d_ptr, w_ptr, h_ptr) = (
+                io.x.ptr() as *const f32,
+                io.descs.ptr() as *const ExpertDescF4,
+                io.w.ptr() as *const f32,
+                h.ptr_mut() as *mut f32,
+            );
+            unsafe {
+                launch_moe_expert_range_f4_batch(
+                    x_ptr, HIDDEN, INTER, start, count, u, d_ptr, w_ptr, limit, h_ptr, acc, k, c.st,
+                )
+            }
+        }
+    };
+    for (lane, split) in [(0, u / 2), (u / 2, u - u / 2)].into_iter().enumerate() {
         // SAFETY: lane 1 starts `k·HIDDEN` words in, inside the two-lane buffer.
         let lane_acc = unsafe { base.add(lane * k * HIDDEN) };
-        let rc = launch(&io, (&mut h, lane_acc), [e_start, e_count, u, k], st);
-        common::ok(rc, "k-token range");
+        common::ok(pass((&mut h, lane_acc), split), "k-token range");
     }
-    (finish(&mut acc, &h, (k * HIDDEN, 2), st), union)
+    (finish(&mut acc, &h, (k * HIDDEN, 2), c.st), union)
 }
 
 /// One case: `k` tokens, one weight draw. Returns the elements compared.
-fn case(p: &Pool, k: usize, seed: u64) -> usize {
-    let st = stream();
+fn case(c: &Case<'_>, k: usize, seed: u64) -> usize {
     let mut m = Mix(seed);
     let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m)).collect();
     let x = token_rows(k, HIDDEN, seed);
-    let (got, union) = batched(p, &x, &routes, st.raw());
+    let (got, union) = batched(c, &x, &routes);
     let singles: Vec<Out> = (0..k)
-        .map(|t| single(p, &x[t * HIDDEN..(t + 1) * HIDDEN], &routes[t], st.raw()))
+        .map(|t| single(c, &x[t * HIDDEN..(t + 1) * HIDDEN], &routes[t]))
         .collect();
-    let label = format!("k={k} seed={seed:#x}");
+    let label = format!("{} k={k} seed={seed:#x}", c.range.name());
     let drained: Vec<f32> = singles.iter().flat_map(|o| o.drained.clone()).collect();
     assert!(
         drained.iter().all(|v| v.is_finite()),
@@ -295,20 +372,35 @@ fn case(p: &Pool, k: usize, seed: u64) -> usize {
     }
     assert!(examined > 0, "{label}: examined nothing");
     let u = union.len();
-    println!("moe_f4_situ_f32 {label}: union {u} experts, {examined} values, bit-identical");
+    println!("{label}: union {u} experts, {examined} values, bit-identical");
     examined
+}
+
+fn run_range_suite(label: &str, seeds: [u64; 2], range: Range) {
+    let mut examined = 0;
+    for seed in seeds {
+        let p = pool(seed);
+        let st = stream();
+        let c = Case {
+            pool: &p,
+            st: st.raw(),
+            range,
+        };
+        for nrow in NROWS {
+            examined += case(&c, nrow, seed + nrow as u64);
+        }
+    }
+    println!("{label}: {examined} values examined in all");
 }
 
 #[test]
 fn moe_f4_situ_f32_k_tokens_are_bit_identical_to_single_tokens() {
-    let mut examined = 0;
-    for seed in [0x4d01u64, 0x4d02] {
-        let p = pool(seed);
-        for k in NROWS {
-            examined += case(&p, k, seed + k as u64);
-        }
-    }
-    println!("moe_f4_situ_f32: {examined} values examined in all");
+    run_range_suite("moe_f4_situ_f32", [0x4d01, 0x4d02], Range::SituF32);
+}
+
+#[test]
+fn moe_f4_v4_k_tokens_are_bit_identical_to_single_tokens() {
+    run_range_suite("moe_f4_v4", [0x4e01, 0x4e02], Range::V4 { limit: LIMIT });
 }
 
 /// `nrow` 1..=4 accepted (each really runs: a one-expert range at Mini's widths, every buffer
@@ -329,7 +421,7 @@ fn moe_f4_situ_f32_guards_nrow() {
         (5, Some(1003)),
     ];
     for (nrow, want) in rows {
-        let rc = launch(&io, (&mut h, accp), [0, 1, 1, nrow], st.raw());
+        let rc = launch_situ(&io, (&mut h, accp), [0, 1, 1, nrow], st.raw());
         assert_guard(rc, want, &format!("f4_situ_f32 nrow {nrow}"));
     }
     common::ok(device_sync(), "sync");

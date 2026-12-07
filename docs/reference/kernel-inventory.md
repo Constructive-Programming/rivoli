@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 88 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 88/88/0 (88 launchers, 88 with oracles, 0 deferred; its liveness census reads 74 with production callers, 14 classified uncalled, 22 oracle-validated) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 14 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, implemented ahead of the arm that will call it (qwen S3 vs S6), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: V4 is the most-shared kernel consumer (22 launchers) and `gemv_fp8`, `argmax`, `vadd` and `sigmoid_gate` each serve three or four architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — 89 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 89/89/0 (89 launchers, 89 with oracles, 0 deferred; its liveness census reads 75 with production callers, 14 classified uncalled, 23 oracle-validated) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 14 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, implemented ahead of the arm that will call it (qwen S3 vs S6), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: V4 is the most-shared kernel consumer (23 launchers) and `gemv_fp8`, `argmax`, `vadd` and `sigmoid_gate` each serve three or four architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
 ---
 
 # The kernel inventory
@@ -19,15 +19,17 @@ column is a query, and a query can be wrong.
   four were, until `hash_rows` (L1), the two block scorers (L3) and `gdn_recurrent_f32` (L2)
   became `launchers!` rows when their kernels moved to Rust — the scorers' rows live in
   `hip.rs`. The TU column names the Rust file for every launcher, every kernel being Rust after
-  the Phase 1 integration.) **88** in total, which is the same population
-  `kernel_coverage.rs` prints (`88 launchers: 88 with oracles, 0 deferred`, measured by
+  the Phase 1 integration.) **89** in total, which is the same population
+  `kernel_coverage.rs` prints (`89 launchers: 89 with oracles, 0 deferred`, measured by
   `--nocapture` on a deviceless run) — two independent derivations agreeing is the only reason
   the count is stated rather than counted. (CORRECTED 2026-11-25: the sentence read 66, the
   population before the inkling rows and S6's MXFP8 expert range landed — the census figure is
   the one to trust when the two disagree, which is what it is for. CORRECTED 2026-12-05: it
   read 81 until the DFlash2 arm added six rows (`gemv_{bf16,fp8}_r{4,8}`, `grouped_dyn_conv_f32`,
   `row_topk16_f32`) and the inkling branch added `moe_expert_range_nvfp4_situ`; the merged
-  census re-derives at 88 from the DSL rows and this table's own 88 rows.)
+  census re-derives at 88 from the DSL rows and this table's own 88 rows. CORRECTED
+  2026-12-07: it read 88 until `moe_expert_range_f4_batch` (V4's k-row verify) added its row;
+  the census re-derives at 89.)
 * **Model columns.** A cell is lit only by a **production** reference: an import from or a call
   through the ABI wall inside `crates/engine/src/**` or `crates/cli/src/**`. Test files never
   light a cell. That distinction is the table's whole point: `kernel_coverage.rs` asks *"does an
@@ -71,6 +73,15 @@ column is a query, and a query can be wrong.
 > `R = 2/3` instantiations plus the f4 `_r2..r4` pairs. The split-K phases ride the dedicated
 > launchers (`LAUNCHED_BY`), and the `ROW_SUITES` population excludes them because the
 > launcher's own suite already scores every row it runs.
+
+> **2026-12-07 (V4 k-row speculative verify):** `moe_expert_range_f4_batch` (row above) is
+> `launch_moe_expert_range_f4`'s ABI with `nrow` 1..=4, launching six new `_r{2,3,4}` kernels
+> in `crates/kernels/src/moe_f4.rs` — no C twin above R = 1. `launch_moe_expert_range_f4` itself
+> is unchanged and still refuses `nrow = 2` (1003, the bit-identity gate's row for it). The
+> batch's per-token identity against that R = 1 launch is scored bit-for-bit by
+> `crates/engine/tests/kernel_rows_moe_f4.rs` and held by `kernel_coverage`'s `ROW_SUITES`;
+> `LAUNCHED_BY` rows the six kernels under the batch launcher and `ORACLE_VALIDATED` waives
+> their missing C-twin rows.
 
 > **2026-11-19 (Rust-kernel Phase 1 L4):** the five rows whose TU read `attn.hip` are Rust now,
 > in `crates/kernels/src/attn/` (`mla.rs`, `dense.rs`, `gqa.rs`), launched through `=>` rows and
@@ -179,6 +190,7 @@ column is a query, and a query can be wrong.
 | `moe_expert_range_i4` | `moe_expert_range_i4` | moe.rs | **✓** | · | · | · | · | glm/mlp :: expert_range |
 | `act_quant_f8` | `act_quant_f8` | activation.rs | · | **✓** | · | · | · | v4/moe :: shared_expert |
 | `moe_expert_range_f4` | `moe_expert_range_f4` | moe_f4.rs | **✓** | **✓** | · | · | · | glm/mlp; v4/moe :: expert_range |
+| `moe_expert_range_f4_batch` | *(no C twin)* | moe_f4.rs | · | **✓** | · | · | · | moe_shared :: batch_launch |
 | `moe_expert_range_f4_situ` | `moe_expert_range_f4_situ` | moe_f4.rs | · | · | **✓** | · | · | k3/forward :: expert_range |
 | `moe_expert_range_f4_situ_f32` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |
@@ -240,7 +252,7 @@ error that gets kernels deleted. Both are live.
 
 | | launchers with a production caller |
 |---|---|
-| V4 | **22** |
+| V4 | **23** |
 | GLM | 19 |
 | K3 | 14 |
 | Glimmer | 15 |

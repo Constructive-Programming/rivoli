@@ -20,7 +20,8 @@ use anyhow::{Result, ensure};
 use rivoli_backend::gpustream::HipStream;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, device_sync, launch_act_quant_f8, launch_act_quant_f8_prefix,
-    launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4, launch_swiglu_clamped_bf16,
+    launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4,
+    launch_moe_expert_range_f4_batch, launch_swiglu_clamped_bf16,
 };
 use rivoli_core::num::Scoring;
 use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
@@ -28,6 +29,18 @@ use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
 /// The routed-expert accumulator's rows: one per producer stream (compute, miss) plus the
 /// optional second device's.
 pub(crate) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
+
+/// The widest token-row batch one routed-expert launch takes:
+/// [`launch_moe_expert_range_f4_batch`]'s `nrow` ceiling. It is also the multiplier the
+/// per-launch scratch (`moe_h`, `wexpert`, `descs`, and each producer block of `moe_acc`)
+/// is sized by, so a full chunk never reallocates.
+const MOE_BATCH_ROWS: usize = 4;
+
+/// The widest expert union one batched dispatch carries: `top_k` picks on each of
+/// [`MOE_BATCH_ROWS`] rows, capped by the table (a deduplicated union cannot exceed it).
+fn max_experts(d: &MoeDims) -> usize {
+    (d.top_k * MOE_BATCH_ROWS).min(d.n_experts)
+}
 
 /// The numbers one arm's MoE loop needs that are not per-call.
 #[derive(Clone, Copy)]
@@ -127,11 +140,13 @@ impl<'a> MoeIo<'a> {
     }
 }
 
-/// The `(row, resident count)` a range launch needs, bundled for the arity gate.
+/// The `(first row, resident count, row count)` a range launch needs, bundled for the
+/// arity gate.
 #[derive(Clone, Copy)]
 struct RangeArgs {
-    t: usize,
+    t0: usize,
     n_res: usize,
+    nrow: usize,
 }
 
 /// One descriptor range's operands.
@@ -141,6 +156,8 @@ struct RangeCall<'a> {
     x: *const f32,
     e_start: usize,
     e_count: usize,
+    n_desc: usize,
+    nrow: usize,
     acc: *mut u64,
     stream: *mut std::ffi::c_void,
 }
@@ -161,6 +178,15 @@ struct RowScope<'a, 'b> {
     d: &'b MoeDims,
 }
 
+/// One batched chunk of the per-layer row loop: its first row, its row count, and the
+/// rows the shared expert takes when it rides along (only the first chunk's).
+#[derive(Clone, Copy)]
+struct BatchChunk {
+    t0: usize,
+    r: usize,
+    shared_rows: Option<usize>,
+}
+
 /// Everything the routed path owns between tokens.
 pub(crate) struct MoeState {
     /// The arm's numbers, resolved once at construction.
@@ -173,7 +199,14 @@ pub(crate) struct MoeState {
     pub zero_bias: Vec<f32>,
     pub sel: Vec<usize>,
     pub pri_sel: Vec<usize>,
-    pub wexpert_host: Vec<f32>,
+    /// The batched path's deduplicated union of a chunk's picks, in first-seen order — and
+    /// the single-row path's copy of `pri_sel`, so one stage reads one list.
+    pub union_sel: Vec<usize>,
+    /// Membership test for [`Self::union_sel`], one flag per expert id.
+    pub seen: Vec<bool>,
+    /// Per-row routing weights over ABSOLUTE expert ids: row `t`'s weight for expert `e` is
+    /// `wexpert_rows[t * n_experts + e]`. Row 0 is also the single-row path's.
+    pub wexpert_rows: Vec<f32>,
     pub wexpert_launch: Vec<f32>,
     pub wexpert: DeviceBuf,
     pub descs_host: Vec<ExpertDescF4>,
@@ -191,6 +224,7 @@ pub(crate) struct MoeState {
 impl MoeState {
     pub(crate) fn new(d: MoeDims) -> Result<Self> {
         let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
+        let max_experts = max_experts(&d);
         Ok(Self {
             dims: d,
             gate_logits: f32s(d.max_m * d.n_experts)?,
@@ -200,14 +234,16 @@ impl MoeState {
             zero_bias: vec![0.0; d.n_experts],
             sel: Vec::with_capacity(d.top_k),
             pri_sel: Vec::with_capacity(d.top_k),
-            wexpert_host: vec![0.0; d.n_experts],
-            wexpert_launch: vec![0.0; d.n_experts],
-            wexpert: f32s(d.n_experts)?,
-            descs_host: vec![ExpertDescF4::null(); d.n_experts],
-            descs: DeviceBuf::new(d.n_experts * size_of::<ExpertDescF4>())?,
+            union_sel: Vec::with_capacity(max_experts),
+            seen: vec![false; d.n_experts],
+            wexpert_rows: vec![0.0; MOE_BATCH_ROWS * d.n_experts],
+            wexpert_launch: vec![0.0; max_experts * MOE_BATCH_ROWS],
+            wexpert: f32s(max_experts * MOE_BATCH_ROWS)?,
+            descs_host: vec![ExpertDescF4::null(); max_experts],
+            descs: DeviceBuf::new(max_experts * size_of::<ExpertDescF4>())?,
             resolved: ResolvedBatch::default(),
-            moe_acc: DeviceBuf::new(MOE_ACC_ROWS * d.dim * size_of::<u64>())?,
-            moe_h: f32s(d.n_experts * d.inter)?,
+            moe_acc: DeviceBuf::new(MOE_ACC_ROWS * MOE_BATCH_ROWS * d.dim * size_of::<u64>())?,
+            moe_h: f32s(max_experts * MOE_BATCH_ROWS * d.inter)?,
             sh_g: f32s(d.max_m * d.inter)?,
             sh_u: f32s(d.max_m * d.inter)?,
             compute_stream: HipStream::compute()?,
@@ -219,8 +255,9 @@ impl MoeState {
     /// Clear the accumulator. `hipMalloc` does not zero it, and the drain resets it only as
     /// it converts — so the FIRST use's garbage would add to layer 0's first token.
     pub(crate) fn reset(&mut self, dim: usize) -> Result<()> {
-        // SAFETY: `moe_acc` is `MOE_ACC_ROWS * dim` u64, allocated in `new`; nothing is in
-        // flight between sequences.
+        // SAFETY: the first `MOE_ACC_ROWS * dim` u64 of `moe_acc` were allocated in `new`;
+        // nothing is in flight between sequences. The batched path zeroes its own blocks
+        // before every launch, so only the single-row path's lanes need this.
         unsafe {
             rivoli_backend::fill_u32(
                 self.moe_acc.ptr_mut(),
@@ -231,6 +268,11 @@ impl MoeState {
     }
 
     /// `MoE.forward` over `io.m` rows.
+    ///
+    /// The router and the shared expert run ONCE over all `io.m` rows. The routed experts
+    /// run either per row — decode, or any call with a second-device tier — or in chunks of
+    /// up to [`MOE_BATCH_ROWS`] rows that share one read of each expert's weights, which is
+    /// the speculative verify's shape. A one-row tail takes the single-row launch unchanged.
     pub(crate) fn forward(
         &mut self,
         pool: &mut RoutedPool,
@@ -240,20 +282,47 @@ impl MoeState {
         let d = self.dims;
         self.gate(&d, io)?;
         let mut sec = sec;
-        for t in 0..io.m {
+        if io.m == 1 || sec.is_some() {
+            for t in 0..io.m {
+                let mut scope = RowScope {
+                    pool: &mut *pool,
+                    io,
+                    d: &d,
+                };
+                self.route_row(&mut scope, t)?;
+                let shared_rows = (t == 0).then_some(io.m);
+                let row = RowCall {
+                    t,
+                    shared_rows,
+                    sec: sec.as_deref_mut(),
+                };
+                self.routed_experts(&mut scope, row)?;
+            }
+            return Ok(());
+        }
+        for t0 in (0..io.m).step_by(MOE_BATCH_ROWS) {
+            let r = (io.m - t0).min(MOE_BATCH_ROWS);
             let mut scope = RowScope {
-                pool: &mut *pool,
-                io,
                 d: &d,
+                io,
+                pool: &mut *pool,
             };
-            self.route_row(&mut scope, t)?;
-            let shared_rows = (t == 0).then_some(io.m);
-            let row = RowCall {
-                t,
-                shared_rows,
-                sec: sec.as_deref_mut(),
-            };
-            self.routed_experts(&mut scope, row)?;
+            if r == 1 {
+                self.route_row(&mut scope, t0)?;
+                let row = RowCall {
+                    t: t0,
+                    shared_rows: None,
+                    sec: None,
+                };
+                self.routed_experts(&mut scope, row)?;
+            } else {
+                let chunk = BatchChunk {
+                    t0,
+                    r,
+                    shared_rows: (t0 == 0).then_some(io.m),
+                };
+                self.routed_batch(&mut scope, chunk)?;
+            }
         }
         Ok(())
     }
@@ -279,10 +348,16 @@ impl MoeState {
             .copy_out_prefix(&mut self.gl_host, io.m * n_experts * size_of::<f32>())
     }
 
-    /// `Gate.forward` for one row, on the host.
+    /// One row's router step: the gate, then its weights in `wexpert_rows` row 0.
     fn route_row(&mut self, scope: &mut RowScope<'_, '_>, t: usize) -> Result<()> {
-        let (d, io) = (scope.d, scope.io);
-        let (k, n) = (d.top_k, d.n_experts);
+        self.select_row(scope.io, t)?;
+        scope.pool.record_candidates(&self.choice);
+        self.weigh_row(scope.d, scope.io.layer, 0)
+    }
+
+    /// `Gate.forward` for one row, on the host: fills [`Self::sel`].
+    fn select_row(&mut self, io: &MoeIo<'_>, t: usize) -> Result<()> {
+        let (k, n) = (self.dims.top_k, self.dims.n_experts);
         let logits = &self.gl_host[t * n * 4..(t + 1) * n * 4];
         // SAFETY: the caller's `bias` is `n_experts` f32 and `hash`, when non-null, is the
         // `top_k` row its pin range-checked at load.
@@ -306,21 +381,21 @@ impl MoeState {
             self.sel.clear();
             self.sel.extend(picks.iter().map(|&e| e as usize));
         }
-        scope.pool.record_candidates(&self.choice);
-        self.weigh_row(d, io.layer)
+        Ok(())
     }
 
-    /// Renormalise the picked scores, then scale.
-    fn weigh_row(&mut self, d: &MoeDims, layer: usize) -> Result<()> {
+    /// Renormalise the picked scores into `wexpert_rows` row `slot`, then scale.
+    fn weigh_row(&mut self, d: &MoeDims, layer: usize, slot: usize) -> Result<()> {
         let sum: f32 = self.sel.iter().map(|&e| self.scores[e]).sum();
         ensure!(
             sum > 0.0 && sum.is_finite(),
             "layer {layer}: routing weights sum to {sum}"
         );
         let scale = d.route_scale / sum;
-        self.wexpert_host.fill(0.0);
+        let base = slot * d.n_experts;
+        self.wexpert_rows[base..base + d.n_experts].fill(0.0);
         for &e in &self.sel {
-            self.wexpert_host[e] = self.scores[e] * scale;
+            self.wexpert_rows[base + e] = self.scores[e] * scale;
         }
         Ok(())
     }
@@ -338,35 +413,28 @@ impl MoeState {
         if let Some(sec) = sec.as_deref_mut() {
             self.split_secondary(scope, t, sec)?;
         }
-        {
-            let (out, choice, sel) = (&mut self.resolved, &self.choice, &self.pri_sel);
-            scope.pool.submit(
-                Selection {
-                    layer: io.layer,
-                    experts: sel,
-                    fold: crate::fetch::asyncfetch::FetchFolds::OFF,
-                },
-                choice,
-                out,
-            )?;
-        }
-        let n_res = self.stage_launch_order();
-        self.descs.copy_in_at(0, as_le_bytes(&self.descs_host))?;
-        self.wexpert
-            .copy_in_at(0, as_le_bytes(&self.wexpert_launch))?;
-        // JOIN 1: the `xq` the experts read was produced on the null stream, and the expert
-        // streams are non-blocking.
+        self.union_sel.clear();
+        self.union_sel.extend_from_slice(&self.pri_sel);
+        let n_res = self.dispatch(scope.pool, io.layer, d.rows)?;
+        // JOIN 1: the `xq` the experts read, and the descriptor/weight tables, landed on the
+        // null stream; the expert streams are non-blocking.
         device_sync()?;
         if let Some(rows) = shared_rows {
             self.shared_expert(d, io, rows)?;
         }
-        self.launch_ranges(scope, RangeArgs { t, n_res })?;
+        let args = RangeArgs {
+            t0: t,
+            n_res,
+            nrow: d.rows,
+        };
+        self.launch_ranges(scope, args)?;
         if let Some(sec) = sec {
-            // SAFETY: `moe_acc` is `MOE_ACC_ROWS * dim` u64 on the primary.
+            // SAFETY: `moe_acc` holds `MOE_ACC_ROWS * MOE_BATCH_ROWS * dim` u64 on the
+            // primary, so the secondary's row 2 is inside it.
             unsafe { sec.merge_into(self.moe_acc.ptr_mut().cast::<u64>())? };
         }
-        // SAFETY: `sub` row `t` is `dim` f32; `moe_acc` is `MOE_ACC_ROWS * dim` u64 and every
-        // contributing stream drained in `launch_ranges`.
+        // SAFETY: `sub` row `t` is `dim` f32; `moe_acc` holds at least `MOE_ACC_ROWS * dim`
+        // u64 and every contributing stream drained in `launch_ranges`.
         unsafe {
             launch_moe_acc_drain(
                 io.sub.add(t * d.dim),
@@ -377,6 +445,95 @@ impl MoeState {
                 NULL_STREAM,
             )
         }
+    }
+
+    /// One batched chunk of rows: route them all, then dispatch their deduplicated union in
+    /// sub-batches of `<= d.top_k` experts so `pool.submit` never exceeds the pool's batch
+    /// slots or staging arena, while still running every expert at `nrow = chunk.r`.
+    fn routed_batch(&mut self, scope: &mut RowScope<'_, '_>, chunk: BatchChunk) -> Result<()> {
+        self.batch_route(scope, chunk)?;
+        let cap = scope.d.top_k.max(1);
+        let all = std::mem::take(&mut self.union_sel);
+        let mut first = true;
+        for sub in all.chunks(cap) {
+            self.union_sel.clear();
+            self.union_sel.extend_from_slice(sub);
+            let n_res = self.dispatch(scope.pool, scope.io.layer, chunk.r)?;
+            let sub_chunk = BatchChunk {
+                shared_rows: if first { chunk.shared_rows } else { None },
+                ..chunk
+            };
+            first = false;
+            self.batch_launch(scope, sub_chunk, n_res)?;
+        }
+        self.union_sel = all;
+        Ok(())
+    }
+    /// Route every row of a chunk, unioning the picks and keeping each row's weights.
+    fn batch_route(&mut self, scope: &mut RowScope<'_, '_>, chunk: BatchChunk) -> Result<()> {
+        self.union_sel.clear();
+        self.seen.fill(false);
+        for row in 0..chunk.r {
+            self.select_row(scope.io, chunk.t0 + row)?;
+            scope.pool.record_candidates(&self.choice);
+            self.weigh_row(scope.d, scope.io.layer, row)?;
+            for &e in &self.sel {
+                if !self.seen[e] {
+                    self.seen[e] = true;
+                    self.union_sel.push(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One chunk's expert dispatch: zero both producer blocks, join the router's
+    /// quantization, launch the union's ranges at `nrow = r`, then drain each row.
+    fn batch_launch(
+        &mut self,
+        scope: &mut RowScope<'_, '_>,
+        chunk: BatchChunk,
+        n_res: usize,
+    ) -> Result<()> {
+        let (d, io) = (scope.d, scope.io);
+        let acc = self.moe_acc.ptr_mut().cast::<u64>();
+        // SAFETY: `moe_acc` holds `MOE_ACC_ROWS * MOE_BATCH_ROWS * dim` u64, and the two
+        // producer blocks this chunk uses are `2 * r` of them (`2 * 4 <= 3 * 4`).
+        unsafe {
+            rivoli_backend::fill_u32(acc.cast(), 0, 2 * chunk.r * d.dim * size_of::<u64>())?;
+        }
+        // JOIN 1: the `xq` the experts read, and the tables above, landed on the null stream.
+        device_sync()?;
+        if let Some(rows) = chunk.shared_rows {
+            self.shared_expert(d, io, rows)?;
+        }
+        let args = RangeArgs {
+            t0: chunk.t0,
+            n_res,
+            nrow: chunk.r,
+        };
+        self.launch_ranges(scope, args)?;
+        self.drain_rows(io, chunk)
+    }
+
+    /// Drain each row's compute and miss blocks onto `io.sub`'s row — two `nrow = 1` drains
+    /// per row, because the blocks are `r` rows apart rather than `MOE_ACC_ROWS` lanes.
+    fn drain_rows(&mut self, io: &MoeIo<'_>, chunk: BatchChunk) -> Result<()> {
+        let d = self.dims;
+        let acc = self.moe_acc.ptr_mut().cast::<u64>();
+        // SAFETY: the miss block starts `r` rows into `moe_acc`, which holds
+        // `MOE_ACC_ROWS * MOE_BATCH_ROWS` of them.
+        let acc_miss = unsafe { acc.add(chunk.r * d.dim) };
+        for t in 0..chunk.r {
+            // SAFETY: `sub` row `t0 + t` is `dim` f32; both blocks hold `r * dim` u64 and
+            // every contributing stream drained in `launch_ranges`.
+            unsafe {
+                let out = io.sub.add((chunk.t0 + t) * d.dim);
+                launch_moe_acc_drain(out, acc.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
+                launch_moe_acc_drain(out, acc_miss.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
+            }
+        }
+        Ok(())
     }
 
     /// Hand the second device's experts to its tier and keep the rest for the pool.
@@ -399,7 +556,7 @@ impl MoeState {
             TierDispatch::new(
                 io.layer,
                 &self.sel,
-                TierWeights::Absolute(&self.wexpert_host),
+                TierWeights::Absolute(&self.wexpert_rows[..d.n_experts]),
                 x,
             ),
             TierKernel::F4Swiglu { limit: d.limit },
@@ -407,16 +564,57 @@ impl MoeState {
         Ok(())
     }
 
-    /// Descriptors and weights in LAUNCH order — residents first, misses after.
-    fn stage_launch_order(&mut self) -> usize {
-        self.descs_host.fill(ExpertDescF4::null());
-        let (res, miss): (Vec<usize>, Vec<usize>) =
-            (0..self.pri_sel.len()).partition(|&i| self.resolved.tickets[i].is_resident());
-        for (c, i) in res.iter().chain(miss.iter()).enumerate() {
-            self.descs_host[c] = crate::secondary_moe::desc_of(&self.resolved.slots[*i]);
-            self.wexpert_launch[c] = self.wexpert_host[self.pri_sel[*i]];
+    /// Submit the staged union, then pack its descriptors and per-row weights in LAUNCH
+    /// order — residents first, misses after. Returns the resident count.
+    fn dispatch(&mut self, pool: &mut RoutedPool, layer: usize, rows: usize) -> Result<usize> {
+        {
+            let (out, choice, sel) = (&mut self.resolved, &self.choice, &self.union_sel);
+            pool.submit(
+                Selection {
+                    layer,
+                    experts: sel,
+                    fold: crate::fetch::asyncfetch::FetchFolds::OFF,
+                },
+                choice,
+                out,
+            )?;
         }
-        res.len()
+        let n_res = self.stage(rows);
+        let n = self.union_sel.len();
+        self.descs
+            .copy_in_at(0, as_le_bytes(&self.descs_host[..n]))?;
+        self.wexpert
+            .copy_in_at(0, as_le_bytes(&self.wexpert_launch[..n * rows]))?;
+        Ok(n_res)
+    }
+
+    /// Descriptors and weights in LAUNCH order — residents first, misses after.
+    ///
+    /// Descriptor `c`'s weight for row `t` lands at `wexpert_launch[c * rows + t]`, the
+    /// `nrow`-major layout both `.f4` range launchers read (`0.0` where the row did not pick
+    /// that expert, which is how the union passes with no mask).
+    fn stage(&mut self, rows: usize) -> usize {
+        let n = self.union_sel.len();
+        let ne = self.dims.n_experts;
+        self.descs_host.fill(ExpertDescF4::null());
+        let (mut c, mut n_res) = (0, 0);
+        for resident in [true, false] {
+            for i in 0..n {
+                if self.resolved.tickets[i].is_resident() != resident {
+                    continue;
+                }
+                self.descs_host[c] = crate::secondary_moe::desc_of(&self.resolved.slots[i]);
+                for t in 0..rows {
+                    self.wexpert_launch[c * rows + t] =
+                        self.wexpert_rows[t * ne + self.union_sel[i]];
+                }
+                c += 1;
+                if resident {
+                    n_res += 1;
+                }
+            }
+        }
+        n_res
     }
 
     /// Residents as one range, each miss alone on the miss stream.
@@ -424,15 +622,17 @@ impl MoeState {
         let (d, io) = (scope.d, scope.io);
         let (cs, ms) = (self.compute_stream.raw(), self.miss_stream.raw());
         let acc = self.moe_acc.ptr_mut().cast::<u64>();
-        // SAFETY: row 1 of the accumulator is in bounds.
-        let acc_miss = unsafe { acc.add(d.dim) };
-        for i in 0..self.pri_sel.len() {
+        // SAFETY: the miss block starts `nrow` rows into `moe_acc`, which holds
+        // `MOE_ACC_ROWS * MOE_BATCH_ROWS` of them.
+        let acc_miss = unsafe { acc.add(args.nrow * d.dim) };
+        let n = self.union_sel.len();
+        for i in 0..n {
             if self.resolved.tickets[i].is_resident() {
                 scope.pool.wait_on(self.resolved.tickets[i], cs)?;
             }
         }
-        // SAFETY: `xq` holds `max_m * dim` f32 and `args.t < m <= max_m`.
-        let x = unsafe { io.xq.add(args.t * d.dim) };
+        // SAFETY: `xq` holds `max_m * dim` f32 and `args.t0 + args.nrow <= m <= max_m`.
+        let x = unsafe { io.xq.add(args.t0 * d.dim) };
         if args.n_res > 0 {
             // SAFETY: every descriptor in `[0, n_res)` had its wait enqueued above.
             unsafe {
@@ -441,23 +641,27 @@ impl MoeState {
                     x,
                     e_start: 0,
                     e_count: args.n_res,
+                    n_desc: n,
+                    nrow: args.nrow,
                     acc,
                     stream: cs,
                 })?;
             }
         }
-        for (j, i) in (0..self.pri_sel.len())
+        for (j, i) in (0..n)
             .filter(|&i| !self.resolved.tickets[i].is_resident())
             .enumerate()
         {
             scope.pool.wait_on(self.resolved.tickets[i], ms)?;
-            // SAFETY: as above; row 1 belongs to the miss stream.
+            // SAFETY: as above; the miss block belongs to the miss stream.
             unsafe {
                 self.expert_range(RangeCall {
                     d,
                     x,
                     e_start: args.n_res + j,
                     e_count: 1,
+                    n_desc: n,
+                    nrow: args.nrow,
                     acc: acc_miss,
                     stream: ms,
                 })?;
@@ -468,12 +672,26 @@ impl MoeState {
         Ok(())
     }
 
-    /// Enqueue one descriptor range.
+    /// Enqueue one descriptor range; the row count picks the launcher.
     ///
     /// # Safety
     /// Every pointer must outlive `call.stream`'s completion, and every expert in the range
     /// must already have its wait enqueued on that stream.
     unsafe fn expert_range(&self, call: RangeCall<'_>) -> Result<()> {
+        if call.nrow > call.d.rows {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { self.range_batch(call) }
+        } else {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { self.range_single(call) }
+        }
+    }
+
+    /// The single-row range launch the decode path has always run.
+    ///
+    /// # Safety
+    /// [`Self::expert_range`]'s contract, at `nrow = d.rows`.
+    unsafe fn range_single(&self, call: RangeCall<'_>) -> Result<()> {
         let d = call.d;
         // SAFETY: forwarded from this function's contract.
         unsafe {
@@ -483,14 +701,37 @@ impl MoeState {
                 d.inter,
                 call.e_start,
                 call.e_count,
-                d.n_experts,
+                call.n_desc,
                 self.descs.ptr().cast::<ExpertDescF4>(),
                 self.wexpert.ptr().cast::<f32>(),
                 d.limit,
                 self.moe_h.ptr() as *mut f32,
                 call.acc,
-                d.rows,
+                call.nrow,
                 call.stream,
+            )
+        }
+    }
+
+    /// The R = 2..=4 range launch: one read of each expert's weights for `nrow` rows.
+    ///
+    /// # Safety
+    /// [`Self::expert_range`]'s contract, with `x` `nrow * dim`, `h` `n_desc * nrow * inter`,
+    /// `wexpert` `n_desc * nrow`, and `acc` `nrow * dim` u64.
+    unsafe fn range_batch(&self, call: RangeCall<'_>) -> Result<()> {
+        let (dim, inter, limit) = (call.d.dim, call.d.inter, call.d.limit);
+        let (e_start, e_count, n_desc, nrow) = (call.e_start, call.e_count, call.n_desc, call.nrow);
+        let (x, acc, stream) = (call.x, call.acc, call.stream);
+        let (descs, wexpert, h) = (
+            self.descs.ptr().cast::<ExpertDescF4>(),
+            self.wexpert.ptr().cast::<f32>(),
+            self.moe_h.ptr() as *mut f32,
+        );
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            launch_moe_expert_range_f4_batch(
+                x, dim, inter, e_start, e_count, n_desc, descs, wexpert, limit, h, acc, nrow,
+                stream,
             )
         }
     }
