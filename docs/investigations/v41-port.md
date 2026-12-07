@@ -1,14 +1,27 @@
 ---
 status: live
 scope: v4
-verdict: PLAN AND CENSUS (2026-12-05, deviceless; read from the pinned config, index and the vendor's inference/ source, nothing run on the device). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. The 96,085-tensor checkpoint censuses to 1,246 trunk, 92,160 routed-expert, 12 Engram, 2,401 MTP and 266 vision tensors, with vision and the DSpark head excluded from v1 by name. Eight stages are planned with anchors before code; nothing is built.
+verdict: BUILT AND DECODING ON HOT NVME (updated 2026-12-07; original census 2026-12-05). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. Converter (`convert_v41`), `[32,32]` FP8 kernel tiles, Engram oracle (12/12 + defect matrix), and `V41Engine` decode/serve arm landed in PRs #13-#18; full 468 GiB artifact converted and promoted to `/var/db/rivoli/v41-f4-full`, decoding coherent English at witnessed 4.40 tok/s (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, 227.20 ms/tok, clean KFD witness). Open: device-side HC `pre_mix` blend (currently host round-trip), compressed Engram vocab map (S5), secondary-GPU expert dispatch, and first-party parity/PPL gates.
 ---
 
 # DeepSeek-V4.1-Flash-1017: census and port plan
 
-**LIVE, 2026-12-05, branch `kryptt/v41-flash-1017`. Deviceless: nothing ran on the GPU, no
-checkpoint was converted, and no artifact exists.** Everything below is read from four kinds
-of evidence, each named where it is used:
+**LIVE, updated 2026-12-07 (originally 2026-12-05, deviceless census).**
+**2026-12-07 update (PRs #13–#18 merged to `main`):** `Arch::V41`, `V41Config`, `engram.rs`,
+`v41_schedule.rs`, `[32,32]` FP8 kernel tiles, `engram_oracle.rs`, `convert_v41`, `V41Engine`
+(`crates/engine/src/v41/` + shared `moe_shared.rs`), CLI/serve wiring, and `tests/smoke-v41.sh`
+are all landed. The full 48-shard checkpoint converted to `/var/db/rivoli/v41-f4-full` (47 files,
+468 GiB on local NVMe: 9.37 GiB resident, 268.95 GiB routed FP4, 188.8 GiB Engram). Witnessed
+hot-NVMe release decode (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, flocked, clean
+KFD witness, `card0` GTT 18.7 MB, `card1` VRAM 11.7 MB): **4.40 tok/s** (227.20 ms/tok = attend
+50.33 + ffn 158.85 + fetch-wait 0.00 + head 6.43 + other 11.58 ms; 12,148 hits / 2,972 misses;
+1.5 s prefill; coherent English output). Open items: move the shift-by-one HC `pre_mix` blend
+onto device (currently a per-sublayer host round-trip costing ~30–40 ms/tok), wire the compressed
+Engram vocab map (S5), add secondary-GPU expert dispatch for V4.1, and run first-party parity/PPL
+gates.
+
+The census below is preserved verbatim from 2026-12-05 (read from four kinds of evidence, each
+named where it is used):
 
 - the HuggingFace repo at revision `08c8657f02291e11b6f6b63e0e16014f8e748518`
   (`/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1017`, a PARTIAL 26 GB copy: 4 of 48 shards);
