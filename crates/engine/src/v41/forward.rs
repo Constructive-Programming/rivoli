@@ -29,7 +29,10 @@ use crate::v4::select::Extent;
 use anyhow::{Context, Result};
 use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE, PAD_TOKEN_ID};
 use rivoli_artifact::quant::read_f32;
-use rivoli_backend::{NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_fp8_bf16};
+use rivoli_backend::{
+    NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_fp8_bf16, launch_hc_head_collapse,
+    launch_rmsnorm_batch,
+};
 use rivoli_core::v41_schedule::{LayerId, engram_slot};
 
 hc_scratch!(
@@ -44,6 +47,9 @@ hc_scratch!(
 impl V41Engine<'_> {
     /// One block: attention, then the FFN, each between its hyper-connection halves.
     fn layer(&mut self, layer: usize, at: Extent) -> Result<()> {
+        if layer == self.range.start {
+            self.init_pre_mix(at.query_rows())?;
+        }
         self.sublayer(layer, at, false)?;
         self.sublayer(layer, at, true)?;
         // ONE join per layer, so layer `L+1`'s first atomic into the accumulator cannot race
@@ -51,18 +57,103 @@ impl V41Engine<'_> {
         join_layer(&mut self.prof)
     }
 
+    /// `make_identity_pre_mix`: `[1.0, 0.0, ..., 0.0]` per token for layer 0's attention.
+    fn init_pre_mix(&mut self, m: usize) -> Result<()> {
+        let hc = self.geom.hc;
+        let mut init = vec![0.0f32; m * hc];
+        for t in 0..m {
+            init[t * hc] = 1.0;
+        }
+        self.hc_pre_mix.copy_in_at(0, as_le_bytes(&init))
+    }
+
+    /// Shift-by-one `pre_mix` discipline from `inference/model.py::Block.forward`:
+    /// 1. `hc_pre` computes `(post, comb)` on `h[cur]` with this sublayer's `hc_{attn,ffn}`
+    ///    weights (its `y` is ignored because it used *this* sublayer's `pre`).
+    /// 2. `hc_head_collapse_gate` computes *this* sublayer's `next_pre` into `head_pre`.
+    /// 3. Collapse `h[cur]` with the *incoming* `hc_pre_mix` into `xw`, then `RMSNorm`.
+    /// 4. Run sublayer, `hc_post` expand, and swap `hc_pre_mix <-> head_pre` for the next.
     fn sublayer(&mut self, layer: usize, at: Extent, ffn: bool) -> Result<()> {
         let t = std::time::Instant::now();
         let m = at.query_rows();
         let lp = self.pin.layer(layer)?;
         let sn = sub_norm((lp.hc_attn, lp.attn_norm), (lp.hc_ffn, lp.ffn_norm), ffn);
-        self.hc().pre_norm(&self.h[self.cur], sn, m)?;
+        let g = self.hc_geom();
+        let out = HcOut::of(
+            self.xw.ptr_mut().cast(),
+            self.post.ptr_mut().cast(),
+            self.comb.ptr_mut().cast(),
+        );
+        // SAFETY: `h[cur]` is `m * hc * dim`; `xw`/`post`/`comb`/`head_pre` are distinct scratch.
+        unsafe {
+            hc_pre(g.mix(self.h[self.cur].ptr().cast(), sn.w, (m, out)))?;
+            let (h_ptr, pre_ptr, y_ptr) = (
+                self.h[self.cur].ptr().cast(),
+                self.head_pre.ptr_mut().cast(),
+                self.xw.ptr_mut().cast(),
+            );
+            let (hc, dim, eps, hc_eps) = (g.hc, g.dim, g.eps, g.hc_eps);
+            launch_hc_head_collapse(
+                h_ptr,
+                sn.w.func,
+                sn.w.base,
+                sn.w.scale,
+                pre_ptr,
+                y_ptr,
+                m,
+                hc,
+                dim,
+                eps,
+                hc_eps,
+                NULL_STREAM,
+            )?;
+        }
+        self.collapse_with_pre_mix(m, sn.norm)?;
         match ffn {
             true => self.moe_sublayer(layer, m)?,
             false => self.attention_block(layer, at)?,
         }
         self.cur = self.hc().expand(&mut self.h, self.cur, m)?;
+        std::mem::swap(&mut self.hc_pre_mix, &mut self.head_pre);
         self.prof.lap_sublayer(ffn, t);
+        Ok(())
+    }
+
+    /// Collapse `h[cur]` (`[m, hc, dim]`) with `hc_pre_mix` (`[m, hc]`) into `xw` (`[m, dim]`),
+    /// bf16-rounded, then apply `RMSNorm(xw, norm)`.
+    fn collapse_with_pre_mix(&mut self, m: usize, norm: *const f32) -> Result<()> {
+        self.blend_rows(0..m)?;
+        self.xw.copy_in_at(0, as_le_bytes(&self.hc_y_host))?;
+        // SAFETY: `xw` is `m * dim` live f32; `norm` is `[dim]` resident f32.
+        unsafe {
+            launch_rmsnorm_batch(
+                self.xw.ptr_mut().cast(),
+                norm,
+                m,
+                self.geom.dim,
+                self.geom.norm_eps,
+                NULL_STREAM,
+            )
+        }
+    }
+
+    /// Blend `h[cur]` rows in `rows` with `hc_pre_mix` into `hc_y_host` (bf16-rounded).
+    fn blend_rows(&mut self, rows: std::ops::Range<usize>) -> Result<()> {
+        let (hc, dim, n) = (self.geom.hc, self.geom.dim, rows.end);
+        self.h[self.cur].copy_out_prefix(&mut self.hc_h_host, n * hc * dim * size_of::<f32>())?;
+        self.hc_pre_mix
+            .copy_out_prefix(&mut self.hc_pre_host, n * hc * size_of::<f32>())?;
+        let (h, pre) = (read_f32(&self.hc_h_host), read_f32(&self.hc_pre_host));
+        self.hc_y_host.resize(rows.len() * dim, 0.0);
+        for (out_t, t) in rows.enumerate() {
+            for d in 0..dim {
+                let acc = (0..hc)
+                    .map(|c| pre[t * hc + c] * h[(t * hc + c) * dim + d])
+                    .sum();
+                self.hc_y_host[out_t * dim + d] =
+                    rivoli_core::num::bf16_to_f32(rivoli_core::num::f32_to_bf16(acc));
+            }
+        }
         Ok(())
     }
 
@@ -74,30 +165,12 @@ impl V41Engine<'_> {
         }
     }
 
-    /// The final collapse, the model norm, and the head projection.
-    ///
-    /// The collapse is `hc_pre` over the stream row that is still resident, against the LAST
-    /// layer's `hc_ffn` tables — see this module's header for why there is no `hc_head` here.
+    /// The final collapse (`layer.hc_pre(h, pre_mix)` using the last layer's `ffn_pre`),
+    /// the model norm, and the head projection.
     fn head_tail(&mut self, m: usize) -> Result<()> {
         let t = std::time::Instant::now();
-        let g = self.hc_geom();
-        let last = m - 1;
-        let last_layer = self
-            .range
-            .end
-            .checked_sub(1)
-            .context("a decode holds at least one layer")?;
-        let w = self.pin.layer(last_layer)?.hc_ffn;
-        let h = self.h[self.cur]
-            .ptr()
-            .cast::<f32>()
-            .wrapping_add(last * g.hc * g.dim);
-        let y = self.head_x.ptr_mut().cast();
-        let post = self.head_pre.ptr_mut().cast();
-        let comb = self.comb.ptr_mut().cast();
-        // SAFETY: row `last` of `h[cur]` is `hc * dim` within an `m * hc * dim` allocation;
-        // `y` is `dim`, `post` is `hc`, `comb` is `hc * hc`, all distinct.
-        unsafe { hc_pre(g.mix(h, w, (1, HcOut::of(y, post, comb))))? };
+        self.blend_rows(m - 1..m)?;
+        self.head_x.copy_in_at(0, as_le_bytes(&self.hc_y_host))?;
         self.head_finish(t)
     }
 

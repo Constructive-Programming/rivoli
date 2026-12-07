@@ -146,7 +146,13 @@ pub struct V41Engine<'a> {
     pub(super) eng_weight: Vec<Vec<f32>>,
 
     /// The head's collapse output (`hc` values) and the row the model norm and the head read.
+    /// `hc_pre_mix` carries `pre_mix` (`[max_m, hc]`) across sublayers: `make_identity_pre_mix`
+    /// at layer 0, then each sublayer's `hc_mixes` produces `pre_mix` for the *next* sublayer.
     pub(super) head_pre: DeviceBuf,
+    pub(super) hc_pre_mix: DeviceBuf,
+    pub(super) hc_h_host: Vec<u8>,
+    pub(super) hc_pre_host: Vec<u8>,
+    pub(super) hc_y_host: Vec<f32>,
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
     /// The routed path's whole state — router scratch, pool result, streams. Shared with
@@ -176,11 +182,8 @@ impl<'a> V41Engine<'a> {
     /// [`Ceiling::max_m`] is the whole-prompt row bound it implies — one author for
     /// `max_ctx - 1` on both arms.
     pub fn new(dir: &str, pin: V41Pin, cfg: &'a V41TextConfig, max_ctx: usize) -> Result<Self> {
-        let (range, geom, ceil) = (
-            check_pin_range(&pin, cfg)?,
-            Geom::from_config(cfg)?,
-            Ceiling::new(max_ctx)?,
-        );
+        let range = check_pin_range(&pin, cfg)?;
+        let (geom, ceil) = (Geom::from_config(cfg)?, Ceiling::new(max_ctx)?);
         let (max_m, pf_rows, nh, hd) =
             (ceil.max_m(), ceil.max_m() * 2, geom.n_heads, geom.head_dim);
         let f32s = |n: usize| DeviceBuf::new(n * std::mem::size_of::<f32>());
@@ -198,7 +201,11 @@ impl<'a> V41Engine<'a> {
             post: f32s(max_m * geom.hc)?,
             comb: f32s(max_m * geom.hc * geom.hc)?,
             sub: f32s(max_m * geom.dim)?,
-            head_pre: f32s(geom.hc)?,
+            head_pre: f32s(max_m * geom.hc)?,
+            hc_pre_mix: f32s(max_m * geom.hc)?,
+            hc_h_host: Vec::new(),
+            hc_pre_host: Vec::new(),
+            hc_y_host: Vec::new(),
             a_qr: f32s(max_m * geom.q_lora_rank)?,
             a_qrq: f32s(max_m * geom.q_lora_rank)?,
             a_q: f32s(max_m * nh * hd)?,

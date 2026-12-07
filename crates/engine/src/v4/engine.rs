@@ -651,6 +651,7 @@ pub(crate) struct Fp8Bf16Gemv {
     pub(crate) x: *const f32,
     pub(crate) m: usize,
     pub(crate) k: usize,
+    pub(crate) block: usize,
     pub(crate) stream: *mut std::ffi::c_void,
 }
 
@@ -670,7 +671,7 @@ impl Fp8Bf16Gemv {
                 self.m,
                 n_out,
                 self.k,
-                super::geometry::FP8_BLOCK,
+                self.block,
                 1,
                 out,
                 self.stream,

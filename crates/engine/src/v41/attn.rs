@@ -73,10 +73,11 @@ impl V41Engine<'_> {
         unsafe {
             launch_act_quant_f8_prefix(x, xq, m, dim, dim, FP8_BLOCK, NULL_STREAM)?;
             let from_x = Fp8Bf16Gemv {
+                block: FP8_BLOCK,
+                stream: NULL_STREAM,
                 x: xq,
                 m,
                 k: dim,
-                stream: NULL_STREAM,
             };
             from_x.proj(wq_a, q_lora, qr)?;
             launch_rmsnorm_batch(qr, q_norm, m, q_lora, eps, NULL_STREAM)?;
@@ -405,6 +406,7 @@ impl V41Engine<'_> {
                 x: qrq,
                 m: rows,
                 k: q_lora,
+                block: FP8_BLOCK,
                 stream: NULL_STREAM,
             }
             .proj(wq_b, h * ihd, iq)?;
