@@ -150,6 +150,10 @@ pub struct V41Engine<'a> {
     /// at layer 0, then each sublayer's `hc_mixes` produces `pre_mix` for the *next* sublayer.
     pub(super) head_pre: DeviceBuf,
     pub(super) hc_pre_mix: DeviceBuf,
+    /// Captured `h.mean(dim=2)` at target layers `[37, 38, 39]` (`[3 * dim]` f32) for DSpark.
+    /// Only populated when `dspark_capture` is true (zero overhead on stock decode).
+    pub(super) dspark_capture: bool,
+    pub(super) dspark_hidden: Vec<f32>,
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
     /// The routed path's whole state — router scratch, pool result, streams. Shared with
@@ -200,6 +204,8 @@ impl<'a> V41Engine<'a> {
             sub: f32s(max_m * geom.dim)?,
             head_pre: f32s(max_m * geom.hc)?,
             hc_pre_mix: f32s(max_m * geom.hc)?,
+            dspark_capture: false,
+            dspark_hidden: Vec::new(),
             a_qr: f32s(max_m * geom.q_lora_rank)?,
             a_qrq: f32s(max_m * geom.q_lora_rank)?,
             a_q: f32s(max_m * nh * hd)?,

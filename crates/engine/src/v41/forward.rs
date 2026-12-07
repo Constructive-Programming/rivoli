@@ -154,13 +154,51 @@ impl V41Engine<'_> {
     }
 
     /// V4.1's Engram block runs at the START of its layer, before attention (layers 1 and 14).
+    /// When DSpark hidden capture is enabled, also captures `h.mean(dim=2)` of the last token
+    /// at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) before attention runs.
     fn pre_layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        match LayerId::new(layer).and_then(engram_slot) {
-            Some(slot) => self.apply_engram(layer, at, slot as usize),
-            None => Ok(()),
+        if let Some(slot) = LayerId::new(layer).and_then(engram_slot) {
+            self.apply_engram(layer, at, slot as usize)?;
+        }
+        if self.dspark_capture
+            && let Some(idx) = self
+                .cfg
+                .dspark_target_layer_ids
+                .iter()
+                .position(|&l| l == layer)
+        {
+            self.capture_dspark_hidden(idx, at.query_rows() - 1)?;
+        }
+        Ok(())
+    }
+
+    /// Copy row `row` of `h[cur]` (`[hc, dim]` f32) into `eng_h_host`.
+    fn read_hc_row(&mut self, row: usize) -> Result<()> {
+        let width = self.geom.hc * self.geom.dim;
+        // SAFETY: `row` is within `m`; `h[cur]` holds `m * hc * dim` f32 on primary.
+        unsafe {
+            DeviceBuf::copy_out_raw(
+                self.h[self.cur].ptr().cast::<f32>().add(row * width).cast(),
+                width * size_of::<f32>(),
+                &mut self.eng_h_host,
+            )
         }
     }
 
+    /// Capture `h[cur][row].mean(dim=hc)` into slot `idx` of `dspark_hidden` (`[3, dim]`).
+    fn capture_dspark_hidden(&mut self, idx: usize, row: usize) -> Result<()> {
+        self.read_hc_row(row)?;
+        let (hc, dim) = (self.geom.hc, self.geom.dim);
+        let h = read_f32(&self.eng_h_host);
+        let n_slots = self.cfg.dspark_target_layer_ids.len();
+        self.dspark_hidden.resize(n_slots * dim, 0.0);
+        let inv = (hc as f32).recip();
+        let dst = &mut self.dspark_hidden[idx * dim..(idx + 1) * dim];
+        for (d, out) in dst.iter_mut().enumerate() {
+            *out = (0..hc).map(|c| h[c * dim + d]).sum::<f32>() * inv;
+        }
+        Ok(())
+    }
     /// The final collapse (`layer.hc_pre(h, pre_mix)` using the last layer's `ffn_pre`),
     /// the model norm, and the head projection.
     fn head_tail(&mut self, m: usize) -> Result<()> {
@@ -187,10 +225,10 @@ impl V41Engine<'_> {
             .as_ref()
             .context("an Engram layer without its resident block")?
             .wkv;
-        let weight = self
-            .eng_weight
-            .get(slot)
-            .context("an Engram slot without its gate weight")?;
+        anyhow::ensure!(
+            slot < self.eng_weight.len(),
+            "an Engram slot without its gate weight"
+        );
         for t in 0..at.query_rows() {
             let pos = at.start_pos + t;
             let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
@@ -234,17 +272,9 @@ impl V41Engine<'_> {
             self.eng_kv
                 .copy_out_prefix(&mut self.eng_kv_host, out_len * size_of::<f32>())?;
             let kv = read_f32(&self.eng_kv_host);
-            // SAFETY: row `t` of `h[cur]` is `hc * dim` inside an `m * hc * dim` allocation;
-            // no kernel is in flight after the blocking D2H above.
-            unsafe {
-                DeviceBuf::copy_out_raw(
-                    self.h[self.cur].ptr().cast::<f32>().add(t * width).cast(),
-                    width * size_of::<f32>(),
-                    &mut self.eng_h_host,
-                )?;
-            }
+            self.read_hc_row(t)?;
             let mut h = read_f32(&self.eng_h_host);
-            eng_gate(&mut h, &kv, weight, (hc, dim, eps));
+            eng_gate(&mut h, &kv, &self.eng_weight[slot], (hc, dim, eps));
             self.h[self.cur].copy_in_at(t * width * size_of::<f32>(), as_le_bytes(&h))?;
         }
         Ok(())

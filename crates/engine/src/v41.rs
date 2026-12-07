@@ -40,6 +40,7 @@
 pub mod attn;
 pub mod compress;
 pub mod decode;
+pub mod dspark;
 pub mod engine;
 pub mod engram;
 pub mod forward;
