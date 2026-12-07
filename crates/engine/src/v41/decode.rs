@@ -242,6 +242,9 @@ pub(crate) fn dspark_decode(
         if !emit_drafts(&mut emit, &draft[..hit], sink) {
             break;
         }
+        if hit > 0 {
+            drafter.commit_window(&eng.dspark_hidden()[..hit * row_w], pos, hit)?;
+        }
         pos += hit + 1;
         cur = next;
         hidden_row = hit;

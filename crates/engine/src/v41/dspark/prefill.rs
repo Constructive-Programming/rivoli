@@ -24,20 +24,64 @@ impl DsparkDrafter {
     /// `main_hidden`. The stage-0 projection and norm are the reference's `forward_embed`; the
     /// window write is `DSparkAttention.forward`'s `start_pos == 0` branch.
     pub fn prefill(&mut self, main_hidden: &[f32], seqlen: usize) -> Result<()> {
-        let g = self.geom;
         ensure!(seqlen > 0, "DSpark prefill needs at least one row");
+        self.commit_window(main_hidden, 0, seqlen)
+    }
+
+    /// Commit `rows` accepted target hiddens starting at `start_pos` into the 3 window KV rings.
+    ///
+    /// Used both for prompt prefill (`start_pos == 0`) and after a verify step accepts `hit > 0`
+    /// draft tokens so intermediate positions `[start_pos .. start_pos + hit)` leave no holes.
+    pub fn commit_window(
+        &mut self,
+        main_hidden: &[f32],
+        start_pos: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let g = self.geom;
         ensure!(
-            main_hidden.len() == seqlen * 3 * g.dim,
-            "DSpark prefill: {} values for {seqlen} rows of {}",
+            main_hidden.len() == rows * 3 * g.dim,
+            "DSpark commit_window: {} values for {rows} rows of {}",
             main_hidden.len(),
             3 * g.dim
         );
         let _guard = DeviceGuard::enter(self.pin.dev)?;
-        self.ensure_freqs(seqlen)?;
-        self.ensure_prefill_rows(seqlen)?;
-        self.prefill_main(main_hidden, seqlen)?;
+        self.ensure_freqs(start_pos + rows)?;
+        self.ensure_prefill_rows(rows)?;
+        self.prefill_main(main_hidden, rows)?;
         for layer in 0..self.layers.len() {
-            self.prefill_layer(layer, seqlen)?;
+            self.commit_layer(layer, start_pos, rows)?;
+        }
+        Ok(())
+    }
+
+    fn commit_layer(&mut self, layer: usize, start_pos: usize, rows: usize) -> Result<()> {
+        let g = self.geom;
+        let (x, kv) = {
+            let pf = self.prefill_scratch()?;
+            (pf.x.ptr().cast::<f32>(), pf.kv.ptr_mut().cast::<f32>())
+        };
+        self.kv_rows(layer, (x, kv), (rows, start_pos))?;
+        let cache = self.layers[layer].window_kv.ptr_mut().cast::<f32>();
+        if start_pos == 0 {
+            // SAFETY: `cache` is `window · head_dim` and `kv` is `rows · head_dim`, distinct.
+            return unsafe { seed_window(cache, kv, rows, (g.window, g.head_dim)) };
+        }
+        let row_bytes = g.head_dim * size_of::<f32>();
+        for t in 0..rows {
+            let slot = (start_pos + t) % g.window;
+            // SAFETY: `kv + t*hd` and `cache + slot*hd` are distinct in-bounds device rows.
+            unsafe {
+                memcpy_dtod_async(
+                    cache.add(slot * g.head_dim).cast(),
+                    kv.add(t * g.head_dim).cast(),
+                    row_bytes,
+                    NULL_STREAM,
+                )?;
+            }
         }
         Ok(())
     }
@@ -112,20 +156,6 @@ impl DsparkDrafter {
             )
         };
         self.main_embed_chain(hidden, x, rows)
-    }
-
-    /// One stage's `start_pos == 0` branch: `main_kv` for the prompt, then the ring write.
-    fn prefill_layer(&mut self, layer: usize, rows: usize) -> Result<()> {
-        let g = self.geom;
-        let (x, kv) = {
-            let pf = self.prefill_scratch()?;
-            (pf.x.ptr().cast::<f32>(), pf.kv.ptr_mut().cast::<f32>())
-        };
-        self.kv_rows(layer, (x, kv), (rows, 0))?;
-        let cache = self.layers[layer].window_kv.ptr_mut().cast::<f32>();
-        // SAFETY: `cache` is `window · head_dim` and `kv` is `rows · head_dim`; both are on
-        // `self.pin.dev` and distinct, and `seed_window` keeps every ring offset in bounds.
-        unsafe { seed_window(cache, kv, rows, (g.window, g.head_dim)) }
     }
 }
 
