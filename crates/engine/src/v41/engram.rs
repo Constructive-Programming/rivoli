@@ -21,7 +21,8 @@ use std::{fs::File, os::unix::fs::FileExt};
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::engram::{
-    ENGRAM_LAYERS, HASH_COLS, HEAD_DIM, HashLayout, LAYER_IDS, NUM_EMBEDDINGS, ROW_BYTES,
+    ENGRAM_LAYERS, HASH_COLS, HEAD_DIM, HashLayout, LAYER_IDS, NUM_EMBEDDINGS, PAD_TOKEN_ID,
+    ROW_BYTES, build_compressed_token_map,
 };
 use rivoli_artifact::quant::f4::e8m0;
 use rivoli_artifact::v41_config::QUANT_BLOCK;
@@ -37,6 +38,9 @@ pub struct EngramTables {
     /// `ENGRAM_LAYERS` open files, in [`LAYER_IDS`] order.
     files: Vec<File>,
     layout: HashLayout,
+    /// S5 compressed token map (`[vocab_size] -> compressed_id`), built once from `tokenizer.json`.
+    token_map: Vec<u32>,
+    pad_id: u32,
 }
 
 impl EngramTables {
@@ -61,17 +65,39 @@ impl EngramTables {
             );
             files.push(file);
         }
+        let tok_path = std::path::Path::new(dir).join("tokenizer.json");
+        let token_map = build_compressed_token_map(&tok_path)?;
+        let pad_id = token_map
+            .get(PAD_TOKEN_ID as usize)
+            .copied()
+            .with_context(|| format!("pad id {PAD_TOKEN_ID} outside token_map"))?;
         Ok(Self {
             files,
             layout: HashLayout::reference(),
+            token_map,
+            pad_id,
         })
+    }
+
+    /// Map a raw token id through the S5 compressed vocabulary (falls back to `pad_id`).
+    pub fn compress_id(&self, raw: u32) -> u64 {
+        u64::from(
+            self.token_map
+                .get(raw as usize)
+                .copied()
+                .unwrap_or(self.pad_id),
+        )
+    }
+
+    /// Compressed pad id (`token_map[PAD_TOKEN_ID]`).
+    pub fn compressed_pad_id(&self) -> u64 {
+        u64::from(self.pad_id)
     }
 
     /// The derived bucket tables every id in this run is addressed through.
     pub fn layout(&self) -> &HashLayout {
         &self.layout
     }
-
     /// Fetch and dequantize the 24 rows one position hashed to, one column per hash id.
     ///
     /// `out_f32` is `HASH_COLS · HEAD_DIM = 6,144` f32 (24 KiB), column-major by hash column —
@@ -200,6 +226,8 @@ mod tests {
         let tables = EngramTables {
             files: Vec::new(),
             layout: HashLayout::reference(),
+            token_map: Vec::new(),
+            pad_id: PAD_TOKEN_ID,
         };
         let ids = [0u64; HASH_COLS];
         let mut short = [0.0f32; HASH_COLS * HEAD_DIM - 1];

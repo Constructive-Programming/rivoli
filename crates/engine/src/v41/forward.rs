@@ -27,7 +27,7 @@ use crate::device::{DeviceBuf, as_le_bytes};
 use crate::v4::forward::{HcOut, hc_pre, hc_scratch, join_layer, sub_norm};
 use crate::v4::select::Extent;
 use anyhow::{Context, Result};
-use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE, PAD_TOKEN_ID};
+use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_fp8_bf16, launch_hc_head_collapse,
@@ -121,10 +121,26 @@ impl V41Engine<'_> {
 
     /// Collapse `h[cur]` (`[m, hc, dim]`) with `hc_pre_mix` (`[m, hc]`) into `xw` (`[m, dim]`),
     /// bf16-rounded, then apply `RMSNorm(xw, norm)`.
+    fn hc_blend(&self, row0: usize, rows: usize, dst: *mut f32) -> Result<()> {
+        let (hc, dim) = (self.geom.hc, self.geom.dim);
+        // SAFETY: `h[cur]` is `(row0+rows) * hc * dim`, `hc_pre_mix` is `(row0+rows) * hc`,
+        // `dst` is `rows * dim`, all distinct device buffers on `NULL_STREAM`.
+        unsafe {
+            let h = self.h[self.cur]
+                .ptr()
+                .cast::<f32>()
+                .wrapping_add(row0 * hc * dim);
+            let pre = self.hc_pre_mix.ptr().cast::<f32>().wrapping_add(row0 * hc);
+            let rc =
+                rivoli_backend::rivoli_hc_blend_only((h, pre, dst), (rows, hc, dim), NULL_STREAM);
+            anyhow::ensure!(rc == 0, "hc_blend_only failed with status {rc}");
+        }
+        Ok(())
+    }
+
     fn collapse_with_pre_mix(&mut self, m: usize, norm: *const f32) -> Result<()> {
-        self.blend_rows(0..m)?;
-        self.xw.copy_in_at(0, as_le_bytes(&self.hc_y_host))?;
-        // SAFETY: `xw` is `m * dim` live f32; `norm` is `[dim]` resident f32.
+        let dst = self.xw.ptr_mut().cast();
+        self.hc_blend(0, m, dst)?;
         unsafe {
             launch_rmsnorm_batch(
                 self.xw.ptr_mut().cast(),
@@ -135,26 +151,6 @@ impl V41Engine<'_> {
                 NULL_STREAM,
             )
         }
-    }
-
-    /// Blend `h[cur]` rows in `rows` with `hc_pre_mix` into `hc_y_host` (bf16-rounded).
-    fn blend_rows(&mut self, rows: std::ops::Range<usize>) -> Result<()> {
-        let (hc, dim, n) = (self.geom.hc, self.geom.dim, rows.end);
-        self.h[self.cur].copy_out_prefix(&mut self.hc_h_host, n * hc * dim * size_of::<f32>())?;
-        self.hc_pre_mix
-            .copy_out_prefix(&mut self.hc_pre_host, n * hc * size_of::<f32>())?;
-        let (h, pre) = (read_f32(&self.hc_h_host), read_f32(&self.hc_pre_host));
-        self.hc_y_host.resize(rows.len() * dim, 0.0);
-        for (out_t, t) in rows.enumerate() {
-            for d in 0..dim {
-                let acc = (0..hc)
-                    .map(|c| pre[t * hc + c] * h[(t * hc + c) * dim + d])
-                    .sum();
-                self.hc_y_host[out_t * dim + d] =
-                    rivoli_core::num::bf16_to_f32(rivoli_core::num::f32_to_bf16(acc));
-            }
-        }
-        Ok(())
     }
 
     /// V4.1's Engram block runs at the START of its layer, before attention (layers 1 and 14).
@@ -169,8 +165,8 @@ impl V41Engine<'_> {
     /// the model norm, and the head projection.
     fn head_tail(&mut self, m: usize) -> Result<()> {
         let t = std::time::Instant::now();
-        self.blend_rows(m - 1..m)?;
-        self.head_x.copy_in_at(0, as_le_bytes(&self.hc_y_host))?;
+        let dst = self.head_x.ptr_mut().cast();
+        self.hc_blend(m - 1, 1, dst)?;
         self.head_finish(t)
     }
 
@@ -197,10 +193,10 @@ impl V41Engine<'_> {
             .context("an Engram slot without its gate weight")?;
         for t in 0..at.query_rows() {
             let pos = at.start_pos + t;
-            let mut toks = [PAD_TOKEN_ID as u64; MAX_NGRAM_SIZE];
+            let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
             for (back, slot_tok) in toks.iter_mut().enumerate() {
                 if pos >= back {
-                    *slot_tok = self.history[pos - back] as u64;
+                    *slot_tok = self.engram.compress_id(self.history[pos - back]);
                 }
             }
             let ids = self.engram.layout().hash_position(slot, &toks);

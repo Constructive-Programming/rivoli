@@ -23,6 +23,7 @@ impl V41Engine<'_> {
         };
         let bufs = MoeBufs::of(&self.xw, &mut self.xq, &mut self.sub);
         let io = MoeIo::new(layer, &self.step_ids[..m], bufs, arm);
-        self.moe.forward(&mut self.pin.routed, &io, None)
+        self.moe
+            .forward(&mut self.pin.routed, &io, self.pin.secondary_moe.as_mut())
     }
 }
