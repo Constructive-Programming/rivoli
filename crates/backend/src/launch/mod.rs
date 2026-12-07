@@ -30,6 +30,7 @@ pub(crate) use dflash2::*;
 mod fwd;
 pub(crate) use fwd::*;
 mod headtail;
+pub use headtail::rivoli_hc_blend_only;
 pub(crate) use headtail::*;
 mod indexer;
 pub(crate) use indexer::*;

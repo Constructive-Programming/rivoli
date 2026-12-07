@@ -183,6 +183,76 @@ pub fn next_prime_above(start: u64, seen: &[u64]) -> u64 {
     candidate
 }
 
+/// Build the S5 compressed token lookup map (`[vocab_size] -> compressed_id`) directly from
+/// `<dir>/tokenizer.json`, reproducing `inference/engram.py::build_compressed_token_map`.
+///
+/// Asserts `compressed_vocab_size == COMPRESSED_VOCAB_SIZE` (99,092) — because every hash
+/// multiplier in [`MULTIPLIERS`] is derived from that exact size, a mismatch would silently
+/// hash into the wrong rows.
+pub fn build_compressed_token_map(tokenizer_json: &std::path::Path) -> anyhow::Result<Vec<u32>> {
+    use anyhow::{Context, ensure};
+    use std::collections::HashMap;
+    use tokenizers::normalizers::{
+        Lowercase, NFD, NFKC, NormalizerWrapper, Replace, Sequence, Strip, StripAccents,
+    };
+    use tokenizers::{NormalizedString, Normalizer, Tokenizer};
+
+    let tok = Tokenizer::from_file(tokenizer_json)
+        .map_err(|e| anyhow::anyhow!("load {}: {e}", tokenizer_json.display()))?;
+    let vocab_size = tok.get_vocab_size(true);
+    let sentinel = "\u{e000}";
+    let norm = Sequence::new(vec![
+        NormalizerWrapper::NFKC(NFKC),
+        NormalizerWrapper::NFD(NFD),
+        NormalizerWrapper::StripAccents(StripAccents),
+        NormalizerWrapper::Lowercase(Lowercase),
+        NormalizerWrapper::Replace(
+            Replace::new(
+                tokenizers::normalizers::replace::ReplacePattern::Regex(r"[ \t\r\n]+".into()),
+                " ",
+            )
+            .map_err(|e| anyhow::anyhow!("regex: {e}"))?,
+        ),
+        NormalizerWrapper::Replace(
+            Replace::new(
+                tokenizers::normalizers::replace::ReplacePattern::Regex(r"^ $".into()),
+                sentinel,
+            )
+            .map_err(|e| anyhow::anyhow!("regex: {e}"))?,
+        ),
+        NormalizerWrapper::StripNormalizer(Strip::new(true, true)),
+        NormalizerWrapper::Replace(
+            Replace::new(sentinel, " ").map_err(|e| anyhow::anyhow!("replace: {e}"))?,
+        ),
+    ]);
+    let mut key_to_new: HashMap<String, u32> = HashMap::with_capacity(COMPRESSED_VOCAB_SIZE);
+    let mut lookup = Vec::with_capacity(vocab_size);
+    for id in 0..vocab_size {
+        let text = tok
+            .decode(&[id as u32], false)
+            .map_err(|e| anyhow::anyhow!("decode id {id}: {e}"))?;
+        let key = if text.contains('\u{fffd}') {
+            tok.id_to_token(id as u32)
+                .with_context(|| format!("missing token string for id {id}"))?
+        } else {
+            let mut ns = NormalizedString::from(text.as_str());
+            norm.normalize(&mut ns)
+                .map_err(|e| anyhow::anyhow!("normalize id {id}: {e}"))?;
+            let s = ns.get();
+            if s.is_empty() { text } else { s.to_owned() }
+        };
+        let next_id = key_to_new.len() as u32;
+        let cid = *key_to_new.entry(key).or_insert(next_id);
+        lookup.push(cid);
+    }
+    ensure!(
+        key_to_new.len() == COMPRESSED_VOCAB_SIZE,
+        "compressed Engram vocab size is {}, expected {COMPRESSED_VOCAB_SIZE}",
+        key_to_new.len()
+    );
+    Ok(lookup)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom

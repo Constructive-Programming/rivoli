@@ -57,3 +57,30 @@ pub(crate) unsafe fn rivoli_hc_head_collapse(
     let n = i64::from(g.s) * i64::from(g.dim);
     unsafe { run(&HC_HEAD_COLLAPSE_BLEND, elementwise(n), stream, &b) }
 }
+
+/// Blend `h` (`[s, hc, dim]`) with a pre-computed `pre` (`[s, hc]`) into `y` (`[s, dim]`),
+/// bf16-rounded — the second half of [`rivoli_hc_head_collapse`] on its own, for V4.1's
+/// shift-by-one `pre_mix` discipline where `pre` came from the previous sublayer.
+///
+/// # Safety
+/// `h` is `s * hc * dim` f32, `pre` is `s * hc` f32, `y` is `s * dim` writable f32,
+/// non-overlapping and live until `stream` completes.
+pub unsafe fn rivoli_hc_blend_only(
+    (h, pre, y): (*const f32, *const f32, *mut f32),
+    (s, hc, dim): (usize, usize, usize),
+    stream: *mut c_void,
+) -> i32 {
+    if [s, hc, dim].contains(&0) {
+        return 1001;
+    }
+    let b = HcHeadBlend {
+        h,
+        pre,
+        y,
+        hc: hc as i32,
+        dim: dim as i32,
+        s: s as i32,
+    };
+    let n = (s as i64) * (dim as i64);
+    unsafe { run(&HC_HEAD_COLLAPSE_BLEND, elementwise(n), stream, &b) }
+}

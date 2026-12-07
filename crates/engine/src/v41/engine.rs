@@ -150,9 +150,6 @@ pub struct V41Engine<'a> {
     /// at layer 0, then each sublayer's `hc_mixes` produces `pre_mix` for the *next* sublayer.
     pub(super) head_pre: DeviceBuf,
     pub(super) hc_pre_mix: DeviceBuf,
-    pub(super) hc_h_host: Vec<u8>,
-    pub(super) hc_pre_host: Vec<u8>,
-    pub(super) hc_y_host: Vec<f32>,
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
     /// The routed path's whole state — router scratch, pool result, streams. Shared with
@@ -203,9 +200,6 @@ impl<'a> V41Engine<'a> {
             sub: f32s(max_m * geom.dim)?,
             head_pre: f32s(max_m * geom.hc)?,
             hc_pre_mix: f32s(max_m * geom.hc)?,
-            hc_h_host: Vec::new(),
-            hc_pre_host: Vec::new(),
-            hc_y_host: Vec::new(),
             a_qr: f32s(max_m * geom.q_lora_rank)?,
             a_qrq: f32s(max_m * geom.q_lora_rank)?,
             a_q: f32s(max_m * nh * hd)?,
@@ -272,11 +266,6 @@ fn check_pin_range(pin: &V41Pin, cfg: &V41TextConfig) -> Result<std::ops::Range<
             cfg.num_hidden_layers
         );
     }
-    ensure!(
-        pin.secondary_moe.is_none(),
-        "the V4.1 arm does not yet dispatch experts to a secondary device; run with \
-         --no-secondary-gpu (the experts the tier would own would otherwise never run)"
-    );
     Ok(range)
 }
 
