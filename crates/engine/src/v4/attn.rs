@@ -249,6 +249,7 @@ impl V4Engine<'_> {
             x: p.xq,
             m,
             k: dim,
+            block: FP8_BLOCK,
             stream: NULL_STREAM,
         };
         // SAFETY: every pointer is live device scratch or a resident weight for its dims; each
@@ -438,6 +439,7 @@ impl V4Engine<'_> {
                 x: p.y,
                 m,
                 k: gr,
+                block: FP8_BLOCK,
                 stream: NULL_STREAM,
             };
             from_y.proj(w.wo_b, d.dim, p.out)?;

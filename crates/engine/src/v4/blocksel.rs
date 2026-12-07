@@ -207,6 +207,7 @@ impl IndexerBank {
                 x: q.qrq,
                 m,
                 k: q_lora,
+                block: super::geometry::FP8_BLOCK,
                 stream: NULL_STREAM,
             };
             from_qrq.proj(q.wq_b, h * hd, iq)?;

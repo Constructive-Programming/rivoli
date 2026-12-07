@@ -507,6 +507,7 @@ impl MoeState {
             x: io.xq,
             m,
             k: d.dim,
+            block: d.fp8_block,
             stream,
         };
         // SAFETY: `xq` holds `m * dim` fp8-quantized f32; both weights are resident; `g`/`u`
@@ -525,6 +526,7 @@ impl MoeState {
                 x: g,
                 m,
                 k: d.inter,
+                block: d.fp8_block,
                 stream,
             }
             .proj(io.shared.down, d.dim, io.sub)?;
