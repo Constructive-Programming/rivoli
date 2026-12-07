@@ -17,7 +17,9 @@ use crate::resident::Bf16Weight;
 use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
 use crate::v4::decode::{GreedyArm, greedy_arm_impl};
 use anyhow::{Result, ensure};
-use rivoli_backend::{NULL_STREAM, launch_gemm_bf16, launch_row_topk16_f32, launch_vadd};
+use rivoli_backend::{
+    NULL_STREAM, launch_gemv_bf16, launch_gemv_bf16_r4, launch_row_topk16_f32, launch_vadd,
+};
 use std::mem::size_of;
 
 /// Candidate width of `launch_row_topk16_f32` (`rivoli_abi::geom::TOPK16`).
@@ -106,20 +108,14 @@ impl DsparkProbe {
         })
     }
 
-    /// Select one draft row on GPU: add its Markov bias, reduce to top-16, and return
+    /// Add a pre-fetched Markov bias to `row_ptr`, reduce to top-16 on GPU, and return
     /// `(winner_id, top1_confidence)`.
-    fn pick_row(
-        &mut self,
-        (row_ptr, vocab): (*mut f32, usize),
-        drafter: &mut DsparkDrafter,
-        prev: u32,
-    ) -> Result<(u32, f32)> {
-        drafter.markov_bias_into(prev, &mut self.bias_host)?;
+    fn score_row(&mut self, row_ptr: *mut f32, vocab: usize) -> Result<(u32, f32)> {
         self.bias_dev.copy_in_at(0, &self.bias_host)?;
         let bias_ptr = self.bias_dev.ptr().cast::<f32>();
         let vals_ptr = self.topk_vals.ptr_mut().cast::<f32>();
         let idx_ptr = self.topk_idx.ptr_mut().cast::<i32>();
-        // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `topk_vals`/`topk_idx` hold `TOPK16` words.
+        // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `topk_vals`/`topk_idx` hold `TOP_K` words.
         unsafe {
             launch_vadd(row_ptr, bias_ptr, vocab)?;
             launch_row_topk16_f32(row_ptr, vals_ptr, idx_ptr, 1, vocab, NULL_STREAM)?;
@@ -142,8 +138,39 @@ impl DsparkProbe {
         Ok((idx as u32, topk_confidence(&vals)))
     }
 
+    /// Project `rows` hidden vectors through the primary `lm_head` using vectorized `r4` batches
+    /// (one weight read per 4 rows instead of scalar `gemm_bf16`'s one read per row).
+    fn project_head(
+        &mut self,
+        head: *const u16,
+        (rows, vocab, dim): (usize, usize, usize),
+    ) -> Result<()> {
+        let (x0, y0) = (
+            self.hidden.ptr().cast::<f32>(),
+            self.logits.ptr_mut().cast::<f32>(),
+        );
+        let mut done = 0usize;
+        // SAFETY: `hidden` holds `block · dim` f32, `logits` holds `block · vocab` f32, and
+        // `rows <= block`; `head` is resident `[vocab, dim]` bf16; `dim % 4 == 0`.
+        unsafe {
+            while done + 4 <= rows {
+                let (x, y) = (x0.add(done * dim), y0.add(done * vocab));
+                launch_gemv_bf16_r4(x, head, vocab, dim, y, NULL_STREAM)?;
+                done += 4;
+            }
+            if done < rows {
+                let (x, y) = (x0.add(done * dim), y0.add(done * vocab));
+                launch_gemv_bf16(x, head, vocab, dim, rows - done, y, NULL_STREAM)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One block's draft tokens, truncated at the first row whose top-1 confidence falls below
     /// `step.min_conf` so low-confidence drafts never enter `verify_block` or trigger NVMe misses.
+    ///
+    /// Overlaps row 0's `markov_bias` on the secondary GPU with the primary GPU's `lm_head`
+    /// projection (launched asynchronously on the primary null stream first).
     fn draft(
         &mut self,
         eng: &V41Engine<'_>,
@@ -155,34 +182,28 @@ impl DsparkProbe {
             eng.cfg.vocab_size,
             drafter.block_size(),
         );
+        let limit = block.min(step.max_rows);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let seed_embed = embed_row(&eng.pin.embed, step.seed)?;
         let hidden =
             drafter.draft_hidden(step.main_hidden, (&seed_embed, step.noise_embed), step.pos)?;
-        self.hidden.copy_in_at(0, as_le_bytes(&hidden))?;
-        let (x, logits) = (
-            self.hidden.ptr().cast::<f32>(),
-            self.logits.ptr_mut().cast::<f32>(),
-        );
-        // SAFETY: `hidden` is `block · dim` f32, `logits` is `block · vocab` f32, `head` is
-        // resident `[vocab, dim]` bf16; one null stream orders H2D and GEMM.
-        unsafe {
-            launch_gemm_bf16(
-                x,
-                eng.pin.head.packed,
-                logits,
-                block,
-                vocab,
-                dim,
-                NULL_STREAM,
-            )?;
-        }
-        let limit = block.min(step.max_rows);
+        self.hidden
+            .copy_in_at(0, as_le_bytes(&hidden[..limit * dim]))?;
+        // Enqueue `lm_head` on primary GPU asynchronously, then immediately run row 0's
+        // `markov_bias` on the secondary GPU so the two cards overlap.
+        self.project_head(eng.pin.head.packed, (limit, vocab, dim))?;
+        drafter.markov_bias_into(step.seed, &mut self.bias_host)?;
+        let logits = self.logits.ptr_mut().cast::<f32>();
         let mut out = Vec::with_capacity(limit);
         for row in 0..limit {
-            let prev = out.last().copied().unwrap_or(step.seed);
+            if row > 0 {
+                drafter.markov_bias_into(out[row - 1], &mut self.bias_host)?;
+            }
             // SAFETY: `row < limit <= block`, so `row * vocab` is inside `self.logits`.
             let row_ptr = unsafe { logits.add(row * vocab) };
-            let (tok, conf) = self.pick_row((row_ptr, vocab), drafter, prev)?;
+            let (tok, conf) = self.score_row(row_ptr, vocab)?;
             if step.min_conf > 0.0 && conf < step.min_conf {
                 break;
             }
