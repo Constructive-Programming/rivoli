@@ -137,10 +137,9 @@ pub struct V41LayerPin {
     /// The always-resident fp8 e4m3 shared expert — NOT in the `.f4`, which names the routed
     /// experts only. [`V4_PROJ`]'s `[w1, w3, w2]` order is gate/up/down.
     pub shared: Fp8Mlp,
-    /// `ffn.gate.weight`, `[n_routed_experts, hidden]` bf16. The router's projection — the
-    /// reference calls `linear(x.float(), self.weight.float())`, so the checkpoint's bf16 is
-    /// widened on the fly; this arm hands the bf16 to the GEMV and lets the kernel read it.
-    pub gate_w: Bf16Weight,
+    /// `ffn.gate.weight`, `[n_routed_experts, hidden]` f32 (`convert_v41` widens the bf16
+    /// source to f32, matching V4's router projection `linear(x.float(), weight.float())`).
+    pub gate_w: *const f32,
     pub bias: RouterBias,
     pub hc_attn: HyperConn,
     pub hc_ffn: HyperConn,
@@ -312,14 +311,14 @@ fn place_layer(from: Fp8Source<'_>, cfg: &V41TextConfig, l: usize) -> Result<V41
         wo_a,
         wo_b,
         shared: place_shared(Fp8Source::new(tier, st, block), l)?,
-        gate_w: place_bf16(tier, st, &format!("{gate}.weight"))?,
+        gate_w: place_f32(tier, st, &format!("{gate}.weight"))?,
         bias: RouterBias {
             text: read_bias(st, &format!("{gate}.bias"), cfg.n_routed_experts)?,
             vision: read_bias(st, &format!("{gate}.bias_vl"), cfg.n_routed_experts)?,
         },
         hc_attn: place_hc(tier, st, &format!("{lb}.hc_attn"))?,
         hc_ffn: place_hc(tier, st, &format!("{lb}.hc_ffn"))?,
-        compressor: (ratio > 0)
+        compressor: kv_source
             .then(|| place_compressor(tier, st, &a, ratio > 1))
             .transpose()?,
         indexer: INDEX_SOURCES
@@ -360,7 +359,7 @@ struct Globals {
 
 impl Globals {
     fn place(tier: &mut DeviceTier, st: &Safetensors, offload_head: bool) -> Result<Self> {
-        let head = offload_head
+        let head = (!offload_head)
             .then(|| place_bf16(tier, st, "head.weight"))
             .transpose()?
             .unwrap_or_else(no_bf16_weight);

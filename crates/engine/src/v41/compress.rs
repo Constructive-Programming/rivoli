@@ -27,7 +27,8 @@ use rivoli_artifact::v41_config::V41TextConfig;
 use rivoli_backend::abi::{CompFinish, CompGeom};
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f8_prefix, launch_gemm_bf16, launch_kv_compress_decode,
-    launch_kv_compress_deposit, launch_kv_compress_prefill,
+    launch_kv_compress_deposit, launch_kv_compress_prefill, launch_rmsnorm_batch,
+    launch_rope_adjacent,
 };
 
 use super::geometry::KV_QUANT_BLOCK;
@@ -148,6 +149,10 @@ impl Compressor {
             "v4.1 compressor: {rows} rows into scratch sized for {}",
             self.rows
         );
+        if self.geom.ratio == 1 {
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.run_ratio_one(call, rows, at.start_pos) };
+        }
         // SAFETY: forwarded from this function's contract.
         unsafe { self.deposit(call.x, rows, at)? };
         let ratio = self.geom.ratio as usize;
@@ -162,6 +167,35 @@ impl Compressor {
         // reads in place.
         unsafe { self.finish(call, at, emitted)? };
         Ok(emitted)
+    }
+
+    /// Ratio-1 plain projection: `quant(rope(norm(wkv(x))))` directly into `blocks`.
+    ///
+    /// `kv_compress_deposit` rejects `ratio <= 1` (`compress_guard` code 1001) because at
+    /// ratio 1 there is no pooling window to carry; every input row emits one compressed row.
+    ///
+    /// # Safety
+    /// `call` is as in [`Self::run`]; `rows <= self.rows`.
+    unsafe fn run_ratio_one(&mut self, call: CompCall, rows: usize, pos0: usize) -> Result<usize> {
+        let (d, rd) = (self.geom.d as usize, self.geom.rd as usize);
+        let out = self.blocks.ptr_mut().cast::<f32>();
+        // SAFETY: `blocks` is sized `max_m.div_ceil(1) * d = max_m * d`; `call` pointers
+        // are the caller's contract; all launches serialize on `NULL_STREAM`.
+        unsafe {
+            launch_gemm_bf16(
+                call.x,
+                self.w_kv.ptr().cast(),
+                out,
+                rows,
+                d,
+                self.dim,
+                NULL_STREAM,
+            )?;
+            launch_rmsnorm_batch(out, call.norm, rows, d, self.geom.eps, NULL_STREAM)?;
+            launch_rope_adjacent(out, call.freqs, rows, d, rd, pos0, 1, false, NULL_STREAM)?;
+            launch_act_quant_f8_prefix(out, out, rows, d, d, KV_QUANT_BLOCK, NULL_STREAM)?;
+        }
+        Ok(rows)
     }
 
     /// Both projections and the pooling deposit — everything before the emit decision.
