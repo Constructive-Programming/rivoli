@@ -147,9 +147,9 @@ struct DsparkScratch {
     /// `[block, hc]` — the incoming collapse mix, and a constant `[1, 0, 0, 0]` template on device.
     pre_mix: SecondaryBuf,
     init_pre_dev: SecondaryBuf,
-    /// `[dim]` each — resident noise embedding (uploaded once) and per-step seed embedding (20 KB).
-    seed_embed: SecondaryBuf,
-    noise_embed: SecondaryBuf,
+    /// `[block - 1, hc, dim]` — rows 1.. of the draft input (the noise embedding, `hc` times
+    /// each), step-invariant, so built once and placed by ONE device copy per draft.
+    noise_rows: SecondaryBuf,
     /// `[block, hc]` — the next sublayer's mix, swapped with `pre_mix` after every half.
     head_pre: SecondaryBuf,
     /// `[block, q_lora]` — the q bottleneck.
@@ -170,13 +170,13 @@ struct DsparkScratch {
     gate_logits: SecondaryBuf,
     /// `[block, dim]` — the fp8-quantized MoE input.
     xq: SecondaryBuf,
-    /// `[4 · top_k]` — one batched chunk's deduplicated MXFP4 descriptors.
+    /// `[block · top_k]` — the draft rows' deduplicated MXFP4 descriptors.
     descs: SecondaryBuf,
-    /// `[4 · 4 · top_k]` — row-major `[r, n_desc]` routing weights for up to `r = 4` rows.
+    /// `[block · block · top_k]` — expert-major `[n_desc, block]` routing weights.
     wexpert: SecondaryBuf,
-    /// `[4 · 4 · top_k, inter]` — batched routed experts' gate/up scratch (`r · n_desc · inter`).
+    /// `[block · block · top_k, inter]` — routed gate/up scratch (`block · n_desc · inter`).
     moe_h: SecondaryBuf,
-    /// `[4, dim]` u64 — fixed-point routed accumulators for up to `r = 4` rows.
+    /// `[block, dim]` u64 — fixed-point routed accumulators, one row per draft row.
     acc: SecondaryBuf,
     shared_g: SecondaryBuf,
     shared_u: SecondaryBuf,
@@ -203,8 +203,7 @@ impl DsparkScratch {
             comb: f32_buf(dev, m * g.hc * g.hc)?,
             pre_mix: f32_buf(dev, m * g.hc)?,
             init_pre_dev: f32_buf(dev, m * g.hc)?,
-            seed_embed: f32_buf(dev, g.dim)?,
-            noise_embed: f32_buf(dev, g.dim)?,
+            noise_rows: f32_buf(dev, m.saturating_sub(1) * g.hc * g.dim)?,
             head_pre: f32_buf(dev, m * g.hc)?,
             qr: f32_buf(dev, m * g.q_lora)?,
             q: f32_buf(dev, m * g.nhd())?,
@@ -215,10 +214,10 @@ impl DsparkScratch {
             idxs: SecondaryBuf::new(dev, m * (g.window + m) * size_of::<i32>())?,
             gate_logits: f32_buf(dev, m * g.n_experts)?,
             xq: f32_buf(dev, m * g.dim)?,
-            descs: SecondaryBuf::new(dev, (4 * g.top_k + g.top_k) * size_of::<ExpertDescF4>())?,
-            wexpert: f32_buf(dev, (4 * 4 + 1) * g.top_k)?,
-            moe_h: f32_buf(dev, 4 * 4 * g.top_k * g.inter)?,
-            acc: SecondaryBuf::new(dev, 4 * g.dim * size_of::<u64>())?,
+            descs: SecondaryBuf::new(dev, m * g.top_k * size_of::<ExpertDescF4>())?,
+            wexpert: f32_buf(dev, m * m * g.top_k)?,
+            moe_h: f32_buf(dev, m * m * g.top_k * g.inter)?,
+            acc: SecondaryBuf::new(dev, m * g.dim * size_of::<u64>())?,
             shared_g: f32_buf(dev, m * g.inter)?,
             shared_u: f32_buf(dev, m * g.inter)?,
             markov_x: {
@@ -261,8 +260,10 @@ pub struct DsparkDrafter {
     noise_token_id: u32,
     /// Router logits, D2H'd once per draft: routing is host math.
     gl_host: Vec<u8>,
-    /// True once `noise_embed` has been uploaded to `scratch.noise_embed` on `pin.dev`.
+    /// True once `scratch.noise_rows` holds the replicated noise embedding.
     noise_uploaded: bool,
+    /// `[hc, dim]` host staging: the seed embedding replicated `hc` times, uploaded in one copy.
+    seed_rep: Vec<f32>,
     /// Reusable D2H byte buffer for `draft_hidden`.
     hidden_bytes: Vec<u8>,
     scores: Vec<f32>,
@@ -307,12 +308,13 @@ impl DsparkDrafter {
             noise_token_id: cfg.dspark_noise_token_id,
             gl_host: Vec::new(),
             noise_uploaded: false,
+            seed_rep: Vec::with_capacity(geom.hc * geom.dim),
             hidden_bytes: Vec::with_capacity(geom.block * geom.dim * size_of::<f32>()),
             scores: vec![0.0; geom.n_experts],
             choice: vec![0.0; geom.n_experts],
             sel: Vec::with_capacity(geom.top_k),
-            wexpert_host: vec![0.0; (4 * 4 + 1) * geom.top_k],
-            descs_host: vec![ExpertDescF4::null(); (4 + 1) * geom.top_k],
+            wexpert_host: vec![0.0; geom.block * geom.block * geom.top_k],
+            descs_host: vec![ExpertDescF4::null(); geom.block * geom.top_k],
             idx_host: vec![0; geom.block * (geom.window + geom.block)],
             idx_uploaded_visible: None,
         };
@@ -359,7 +361,7 @@ impl DsparkDrafter {
     }
 
     fn zero_routed_acc(&mut self) -> Result<()> {
-        let bytes = 4 * self.geom.dim * size_of::<u64>();
+        let bytes = self.geom.block * self.geom.dim * size_of::<u64>();
         // SAFETY: `acc` is `bytes` long on `self.pin.dev`; nothing in flight.
         unsafe { rivoli_backend::fill_u32(self.scratch.acc.ptr_mut(), 0, bytes) }
     }

@@ -376,7 +376,11 @@ fn case(c: &Case<'_>, k: usize, seed: u64) -> usize {
     examined
 }
 
-fn run_range_suite(label: &str, seeds: [u64; 2], range: Range) {
+/// Row counts past `common::NROWS` that only V4's pair instantiates: `R = 5`, the DSpark draft
+/// block in one dispatch. `kernel_coverage`'s census reads this literal for the `_r5` rows.
+const NROWS_WIDE: [usize; 1] = [5];
+
+fn run_range_suite(label: &str, seeds: [u64; 2], range: Range, wide: bool) {
     let mut examined = 0;
     for seed in seeds {
         let p = pool(seed);
@@ -389,18 +393,28 @@ fn run_range_suite(label: &str, seeds: [u64; 2], range: Range) {
         for nrow in NROWS {
             examined += case(&c, nrow, seed + nrow as u64);
         }
+        if wide {
+            for nrow in NROWS_WIDE {
+                examined += case(&c, nrow, seed + nrow as u64);
+            }
+        }
     }
     println!("{label}: {examined} values examined in all");
 }
 
 #[test]
 fn moe_f4_situ_f32_k_tokens_are_bit_identical_to_single_tokens() {
-    run_range_suite("moe_f4_situ_f32", [0x4d01, 0x4d02], Range::SituF32);
+    run_range_suite("moe_f4_situ_f32", [0x4d01, 0x4d02], Range::SituF32, false);
 }
 
 #[test]
 fn moe_f4_v4_k_tokens_are_bit_identical_to_single_tokens() {
-    run_range_suite("moe_f4_v4", [0x4e01, 0x4e02], Range::V4 { limit: LIMIT });
+    run_range_suite(
+        "moe_f4_v4",
+        [0x4e01, 0x4e02],
+        Range::V4 { limit: LIMIT },
+        true,
+    );
 }
 
 /// `nrow` 1..=4 accepted (each really runs: a one-expert range at Mini's widths, every buffer

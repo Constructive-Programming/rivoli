@@ -144,6 +144,8 @@ const ROW_SUITES: &[(&str, &str)] = &[
     ("moe_down_f4_r3", "kernel_rows_moe_f4.rs"),
     ("moe_gateup_f4_r4", "kernel_rows_moe_f4.rs"),
     ("moe_down_f4_r4", "kernel_rows_moe_f4.rs"),
+    ("moe_gateup_f4_r5", "kernel_rows_moe_f4.rs"),
+    ("moe_down_f4_r5", "kernel_rows_moe_f4.rs"),
 ];
 
 /// The `R` a kernel's `_r<R>` suffix names, if it has one.
@@ -154,7 +156,9 @@ fn rows_of(kernel: &str) -> Option<u32> {
 /// Why `(kernel, suite)` cannot stand, or `None`. The suite must exist, cite the kernel's
 /// `LAUNCHED_BY` launcher (`launch_<l>(`) and loop over `NROWS` (`in NROWS`), and the row
 /// suites' shared `common::NROWS` literal (`common/rows.rs`) must hold `R` — the literal is the
-/// declared population and the loop is what makes it the launched one. Residual, stated: a
+/// declared population and the loop is what makes it the launched one. An `R` past the shared
+/// literal stands only in the suite's own `NROWS_WIDE` literal, looped `in NROWS_WIDE {`
+/// (2026-12-08, V4's `_r5`). Residual, stated: a
 /// suite that loops `NROWS` over a different launcher than the cited one would pass; both live
 /// row suites launch every launcher they cite inside their `NROWS` loop.
 fn refusal(kernel: &str, suite: &str) -> Option<String> {
@@ -177,24 +181,35 @@ fn refusal(kernel: &str, suite: &str) -> Option<String> {
     let rows_rs = common::repo_root().join("crates/engine/tests/common/rows.rs");
     let shared = std::fs::read_to_string(&rows_rs).unwrap_or_else(|e| panic!("{rows_rs:?}: {e}"));
     let shared: String = shared.chars().filter(|c| !c.is_whitespace()).collect();
-    let nrows: Vec<u32> = shared
-        .split_once("constNROWS:[usize;")
-        .and_then(|(_, rest)| rest.split_once("]=[")?.1.split_once(']'))
-        .map(|(list, _)| list.split(',').filter_map(|n| n.parse().ok()).collect())
-        .unwrap_or_default();
+    // A suite may also declare its own `NROWS_WIDE` for row counts only its kernels reach (V4's
+    // `R = 5`); such an R must be in that literal AND looped by `in NROWS_WIDE {`.
+    let wide = row_list(&dense, "NROWS_WIDE");
+    let in_wide = wide.contains(&r) && dense.contains("inNROWS_WIDE{");
     let checks = [
         (
             text.contains(&format!("{LAUNCH_STEM}{l}(")),
             "never calls launch_<launcher>(",
         ),
         (
-            nrows.contains(&r),
-            "runs a `common::NROWS` that lacks this R",
+            in_wide || row_list(&shared, "NROWS").contains(&r),
+            "runs a `common::NROWS` (or its own `NROWS_WIDE`) that lacks this R",
         ),
-        (dense.contains("inNROWS"), "never loops over `NROWS`"),
+        (
+            in_wide || dense.contains("inNROWS{"),
+            "never loops over `NROWS`",
+        ),
     ];
     let (_, why) = checks.iter().find(|(ok, _)| !ok)?;
     Some(format!("{suite} {why} (launcher `{l}`, R = {r})"))
+}
+
+/// The `const <name>: [usize; N] = [..]` literal in whitespace-stripped `dense`, or empty.
+fn row_list(dense: &str, name: &str) -> Vec<u32> {
+    dense
+        .split_once(&format!("const{name}:[usize;"))
+        .and_then(|(_, rest)| rest.split_once("]=[")?.1.split_once(']'))
+        .map(|(list, _)| list.split(',').filter_map(|n| n.parse().ok()).collect())
+        .unwrap_or_default()
 }
 
 /// [`ROW_SUITES`] at both ends: every row stands ([`refusal`]) and is listed once, and every

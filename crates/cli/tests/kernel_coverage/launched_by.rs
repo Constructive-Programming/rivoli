@@ -101,6 +101,8 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("moe_down_f4_r3", "moe_expert_range_f4_batch"),
     ("moe_gateup_f4_r4", "moe_expert_range_f4_batch"),
     ("moe_down_f4_r4", "moe_expert_range_f4_batch"),
+    ("moe_gateup_f4_r5", "moe_expert_range_f4_batch"),
+    ("moe_down_f4_r5", "moe_expert_range_f4_batch"),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

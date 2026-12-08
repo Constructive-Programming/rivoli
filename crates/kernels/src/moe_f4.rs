@@ -14,7 +14,8 @@
 
 use crate::moe::{down, gate_up, nib_row, routed};
 // `U` as in `moe.rs`. K3's kernels instantiate R = 1 only; V4's pair and Inkling's f32 pair
-// (`moe_mxfp8.rs`) instantiate R = 1..=4 for the k-row speculative verify. V4's reach their
+// (`moe_mxfp8.rs`) instantiate R = 1..=4 (V4's pair also 5, the DSpark draft block) for the k-row
+// speculative verify. V4's reach their
 // `R > 1` rows through `launch_moe_expert_range_f4_batch` alone: its C twin
 // `launch_moe_expert_range_f4` stays R = 1, held there by the tag's 1003 and the bit-identity
 // gate's row for it.
@@ -106,6 +107,13 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r4(a: MoeF4) {
     moe_gateup_f4_impl::<4>(a);
 }
 
+/// `R = 5`: the DSpark drafter's whole `block = 5` in one dispatch (was `r = 4` + a tail
+/// `r = 1`, re-reading every tail expert's weights). V4.1-only, like `r2..=r4`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r5(a: MoeF4) {
+    moe_gateup_f4_impl::<5>(a);
+}
+
 /// K3's pass 1: `bf16(situ_glu(g, u))`, every expert in the range, no routing weight.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ(a: MoeF4Situ) {
@@ -132,6 +140,11 @@ pub unsafe extern "gpu-kernel" fn moe_down_f4_r3(a: MoeF4) {
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_down_f4_r4(a: MoeF4) {
     moe_down_f4_impl::<4>(a);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_f4_r5(a: MoeF4) {
+    moe_down_f4_impl::<5>(a);
 }
 
 /// K3's pass 2: `fixed(bf16(dv) · w)`, skipped where `w == 0` (`moe_f4.hip` argues why the

@@ -159,6 +159,8 @@ static MOE_GATEUP_F4_R3: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r3");
 static MOE_DOWN_F4_R3: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r3");
 static MOE_GATEUP_F4_R4: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r4");
 static MOE_DOWN_F4_R4: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r4");
+static MOE_GATEUP_F4_R5: Kernel<MoeF4> = Kernel::new(c"moe_gateup_f4_r5");
+static MOE_DOWN_F4_R5: Kernel<MoeF4> = Kernel::new(c"moe_down_f4_r5");
 static MOE_GATEUP_F4_SITU: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_f4_situ");
 static MOE_DOWN_F4_WEIGHTED: Kernel<MoeF4Situ> = Kernel::new(c"moe_down_f4_weighted");
 
@@ -258,12 +260,13 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_batch(
     c: DescRows,
     stream: *mut c_void,
 ) -> i32 {
-    // `R = nrow` token rows, 1..=4 (the k-row speculative verify), at index `R - 1`.
+    // `R = nrow` token rows, 1..=5 (the k-row verify; 5 is the DSpark draft block), at `R - 1`.
     let f4_pairs = [
         (&MOE_GATEUP_F4, &MOE_DOWN_F4),
         (&MOE_GATEUP_F4_R2, &MOE_DOWN_F4_R2),
         (&MOE_GATEUP_F4_R3, &MOE_DOWN_F4_R3),
         (&MOE_GATEUP_F4_R4, &MOE_DOWN_F4_R4),
+        (&MOE_GATEUP_F4_R5, &MOE_DOWN_F4_R5),
     ];
     // SAFETY: forwarded from this function's contract.
     unsafe { f4_v4_range((&a, c, stream), &f4_pairs, |k, g| k.launch(g, stream, &a)) }
@@ -327,7 +330,7 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_situ_f32(
     dr: DescRows,
     st: *mut c_void,
 ) -> i32 {
-    // `R = nrow` token rows, 1..=4 (the k-row speculative verify), at index `R - 1`.
+    // `R = nrow` token rows, 1..=5 (the k-row verify; 5 is the DSpark draft block), at `R - 1`.
     let f32_pairs = [
         (&MOE_GATEUP_F4_SITU_F32, &MOE_DOWN_F4_WEIGHTED_F32),
         (&MOE_GATEUP_F4_SITU_F32_R2, &MOE_DOWN_F4_WEIGHTED_F32_R2),

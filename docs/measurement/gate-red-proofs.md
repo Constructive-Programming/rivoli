@@ -2547,3 +2547,24 @@ saturation — the Cancelling row's `±2^30` spikes meet unpaired MoE weights, s
 hypothesis, not measured. Across the six cases the emulation has every Cancelling token near-inert
 (0, 1 or 13 dots of 18,432) and every other token heavily moved (8,851–13,791), so a case whose
 only non-Cancelling token sits after a Cancelling one reddens on that later token, as here.
+
+## 25. V4's `R = 5` rows and the suite-local `NROWS_WIDE` literal (added 2026-12-08)
+
+`moe_gateup_f4_r5`/`moe_down_f4_r5` (the DSpark draft block in one dispatch) are rows no C twin
+reaches, so §23's ROW_SUITES census must tie them to `kernel_rows_moe_f4.rs`. The census read
+only `common::NROWS` (`[2, 3, 4]`, shared by every row suite, whose other launchers refuse 5), so
+it now also accepts an `R` held in the suite's OWN `const NROWS_WIDE` literal AND looped by
+`in NROWS_WIDE {`; the shared-loop check was tightened from `inNROWS` to `inNROWS{` in the same
+edit, since the looser substring also matches the wide loop. Logs:
+`/var/cache/rivoli/scratch/resume-ab/`.
+
+| # | plant | expected | observed |
+|---|---|---|---|
+| 1 | `NROWS_WIDE = [6]` (deviceless) | both `_r5` rows stale | red, exit 101: `stale ROW_SUITES row (moe_gateup_f4_r5 …)` and `(moe_down_f4_r5 …)`, `kc-red1.log` |
+| 2 | wide loop rewritten `in [5usize] {` (deviceless) | both `_r5` rows stale | red, exit 101, same two rows, `kc-red2.log` |
+| 3 | `moe_gateup_f4_r5` → `impl::<4>` (device) | k = 5 values red | **FAILED proof, kept**: red at `HIP error 500` (launch refused, the kernel symbol not resolvable), i.e. the LAUNCH reddened, not the value assertion, `oracle-plant.log` |
+| 4 | `moe_gateup_f4_r5` reads `x + 1` (device) | k = 5 values red | red: `moe_f4_v4 k=5 seed=0x4e06 token 0: accumulator words: 2304 of 2304 elements differ`, `oracle-plant2.log` |
+
+Each plant was restored (`git diff --stat` of the planted file back to the intended edit only).
+Green after restore: census 6/6 (`kc.log`); device suite 3 passed, 102 `k=5` comparisons printed
+bit-identical, witness clean, GTT 31 MiB pre-arm (`oracle-green.out`).

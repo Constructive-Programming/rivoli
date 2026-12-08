@@ -247,35 +247,33 @@ impl DsparkDrafter {
         self.main_embed_chain(hidden, x, 1)
     }
 
-    /// Broadcast `seed_embed` (20 KB USB4 H2D) to row 0 and resident `noise_embed` (uploaded
-    /// once) to rows 1.., `hc` times each on RX 5700 — avoiding a 400 KB USB4 upload per step.
+    /// Fill `h[0]` (`[block, hc, dim]`): row 0 is the seed embedding, rows 1.. the noise
+    /// embedding, each `hc` times. Two operations per draft instead of `block · hc` (20) device
+    /// copies: one USB4 H2D of the seed replicated on host (`hc · dim` f32, 80 KB), and one
+    /// device copy of the step-invariant noise rows built once on first use.
     fn load_draft_inputs(&mut self, seed_embed: &[f32], noise_embed: &[f32]) -> Result<()> {
         let g = self.geom;
         if !self.noise_uploaded {
-            self.scratch
-                .noise_embed
-                .copy_in_at(0, as_le_bytes(noise_embed))?;
+            let rows: Vec<f32> = noise_embed.repeat((g.block - 1) * g.hc);
+            self.scratch.noise_rows.copy_in_at(0, as_le_bytes(&rows))?;
             self.noise_uploaded = true;
         }
-        self.scratch
-            .seed_embed
-            .copy_in_at(0, as_le_bytes(seed_embed))?;
-        let row_bytes = g.dim * size_of::<f32>();
-        let h0 = self.scratch.h[0].ptr_mut().cast::<f32>();
-        let seed_ptr = self.scratch.seed_embed.ptr();
-        let noise_ptr = self.scratch.noise_embed.ptr();
-        // SAFETY: `h[0]` holds `block · hc · dim` f32; `seed_embed`/`noise_embed` hold `dim` f32;
-        // all live on `self.pin.dev` and distinct.
-        unsafe {
-            for t in 0..g.block {
-                let src = if t == 0 { seed_ptr } else { noise_ptr };
-                for c in 0..g.hc {
-                    let dst = h0.add((t * g.hc + c) * g.dim).cast();
-                    memcpy_dtod_async(dst, src, row_bytes, NULL_STREAM)?;
-                }
-            }
+        self.seed_rep.clear();
+        for _ in 0..g.hc {
+            self.seed_rep.extend_from_slice(seed_embed);
         }
-        Ok(())
+        self.scratch.h[0].copy_in_at(0, as_le_bytes(&self.seed_rep))?;
+        let row0 = g.hc * g.dim;
+        // SAFETY: `h[0]` holds `block · hc · dim` f32 and `noise_rows` the `(block - 1) · hc · dim`
+        // written after row 0's `hc · dim`; both live on `self.pin.dev` and are distinct.
+        unsafe {
+            memcpy_dtod_async(
+                self.scratch.h[0].ptr_mut().cast::<f32>().add(row0).cast(),
+                self.scratch.noise_rows.ptr(),
+                (g.block - 1) * row0 * size_of::<f32>(),
+                NULL_STREAM,
+            )
+        }
     }
 
     /// `make_identity_pre_mix`: copy the constant `[1, 0, 0, 0]` template on device (zero USB4).
@@ -615,7 +613,7 @@ impl DsparkDrafter {
     }
 
     /// `MoE.forward`: the router (batched in pairs via `gemv_f32` r2), shared expert, then
-    /// deduplicated `R = 2..=4` batched MXFP4 experts across the 5 draft rows.
+    /// deduplicated MXFP4 experts across all draft rows in one `R = block` batch.
     fn moe(&mut self, layer: usize) -> Result<()> {
         let g = self.geom;
         let (gate_w, shared) = {
@@ -695,19 +693,12 @@ impl DsparkDrafter {
         Ok(())
     }
 
-    /// Route all `g.block` draft rows on host, pack BOTH chunks' (`r=4` + tail `r=1`) descriptors
-    /// and weights into one contiguous USB4 upload each (halving USB4 H2D syncs per layer), and
-    /// launch both MXFP4 chunks back-to-back without an intervening host stall.
+    /// Route all `g.block` draft rows on host, upload the union's descriptors and weights in
+    /// one pair of USB4 copies, and launch ONE `R = block` MXFP4 dispatch (`moe_*_f4_r5`): each
+    /// union expert's weights are read once for every draft row.
     fn routed_batched(&mut self, layer: usize) -> Result<()> {
-        let g = self.geom;
-        let r0 = g.block.min(4);
-        let r1 = g.block.saturating_sub(r0);
-        let (n0, n1) = self.pack_all_chunks(layer, r0, r1)?;
-        self.launch_routed_chunk((0, r0), (0, n0), 0)?;
-        if r1 > 0 {
-            self.launch_routed_chunk((r0, r1), (n0, n1), n0 * r0)?;
-        }
-        Ok(())
+        let n_desc = self.pack_routed(layer)?;
+        self.launch_routed(n_desc)
     }
 
     /// Route one row `t` on host and return its `(expert_id, normalized_weight)` pairs.
@@ -744,28 +735,20 @@ impl DsparkDrafter {
             .collect())
     }
 
-    /// Pack chunk 0 (`[0..r0)`) and optional tail chunk 1 (`[r0..r0+r1)`) into `descs_host` /
-    /// `wexpert_host` and upload both in ONE pair of USB4 copies per layer (instead of two).
-    fn pack_all_chunks(&mut self, layer: usize, r0: usize, r1: usize) -> Result<(usize, usize)> {
-        let r0_routes = self.collect_chunk_routes(layer, 0, r0)?;
-        let n0 = r0_routes.0.len();
-        self.fill_chunk_tables(layer, &r0_routes, (0, 0));
-        let (n1, w_total) = if r1 > 0 {
-            let r1_routes = self.collect_chunk_routes(layer, r0, r1)?;
-            let n1 = r1_routes.0.len();
-            self.fill_chunk_tables(layer, &r1_routes, (n0, n0 * r0));
-            (n1, n0 * r0 + n1 * r1)
-        } else {
-            (0, n0 * r0)
-        };
-        let n_total = n0 + n1;
+    /// Deduplicate every draft row's experts into `descs_host` / expert-major `wexpert_host`
+    /// (`[n_desc, block]`) and upload both; returns `n_desc`.
+    fn pack_routed(&mut self, layer: usize) -> Result<usize> {
+        let block = self.geom.block;
+        let routes = self.collect_chunk_routes(layer, 0, block)?;
+        let n_desc = routes.0.len();
+        self.fill_chunk_tables(layer, &routes);
         self.scratch
             .descs
-            .copy_in_at(0, as_le_bytes(&self.descs_host[..n_total]))?;
+            .copy_in_at(0, as_le_bytes(&self.descs_host[..n_desc]))?;
         self.scratch
             .wexpert
-            .copy_in_at(0, as_le_bytes(&self.wexpert_host[..w_total]))?;
-        Ok((n0, n1))
+            .copy_in_at(0, as_le_bytes(&self.wexpert_host[..n_desc * block]))?;
+        Ok(n_desc)
     }
 
     /// Route `r` rows `[t0 .. t0 + r)` and collect their deduplicated expert union.
@@ -784,13 +767,9 @@ impl DsparkDrafter {
         Ok((union, rows_sel))
     }
 
-    /// Populate `descs_host[d_off..]` and expert-major `wexpert_host[w_off..]` from one chunk.
-    fn fill_chunk_tables(
-        &mut self,
-        layer: usize,
-        (union, rows_sel): &ChunkRoutes,
-        (d_off, w_off): (usize, usize),
-    ) {
+    /// Populate `descs_host` and expert-major `wexpert_host[u * r + row]` (`moe_gateup_f4_impl`'s
+    /// `wexpert[e * R + t]` indexing) from the union.
+    fn fill_chunk_tables(&mut self, layer: usize, (union, rows_sel): &ChunkRoutes) {
         let (off, slot, base) = {
             let lp = &self.pin.layers[layer];
             (lp.expert_off, lp.expert_slot, lp.experts.ptr())
@@ -799,25 +778,20 @@ impl DsparkDrafter {
         for (u, &e) in union.iter().enumerate() {
             // SAFETY: `e < n_experts` and the slab holds `n_experts · slot` bytes.
             let picked = unsafe { crate::routed::slot_at(base.add(e * slot), &off) };
-            self.descs_host[d_off + u] = crate::secondary_moe::desc_of(&picked);
+            self.descs_host[u] = crate::secondary_moe::desc_of(&picked);
         }
-        self.wexpert_host[w_off..w_off + n_desc * r].fill(0.0);
+        self.wexpert_host[..n_desc * r].fill(0.0);
         for (row, picks) in rows_sel.iter().enumerate() {
             for &(e, w) in picks {
                 if let Some(u) = union.iter().position(|&id| id == e) {
-                    self.wexpert_host[w_off + u * r + row] = w;
+                    self.wexpert_host[u * r + row] = w;
                 }
             }
         }
     }
 
-    /// Dispatch one `r`-row MXFP4 chunk (`1..=4`) at descriptor/weight offsets `(d_off, w_off)`.
-    fn launch_routed_chunk(
-        &mut self,
-        (t0, r): (usize, usize),
-        (d_off, n_desc): (usize, usize),
-        w_off: usize,
-    ) -> Result<()> {
+    /// Dispatch the `block`-row MXFP4 batch and drain its fixed-point accumulators onto `sub`.
+    fn launch_routed(&mut self, n_desc: usize) -> Result<()> {
         let g = self.geom;
         let xq = self.scratch.xq.ptr().cast::<f32>();
         let descs = self.scratch.descs.ptr().cast::<ExpertDescF4>();
@@ -825,26 +799,28 @@ impl DsparkDrafter {
         let h = self.scratch.moe_h.ptr_mut().cast::<f32>();
         let acc = self.scratch.acc.ptr_mut().cast::<u64>();
         let sub = self.scratch.sub.ptr_mut().cast::<f32>();
-        // SAFETY: `descs + d_off` holds `n_desc`; `wexpert + w_off` holds `r * n_desc`.
+        // SAFETY: `xq` holds `block` rows; `descs` `n_desc`; `wexpert` `block · n_desc`; `h`
+        // `block · n_desc · inter`; `acc` `block · dim` u64 (zeroed by the previous drain);
+        // `sub` `block · dim` f32 — all sized by `DsparkScratch::new` for `block · top_k`.
         unsafe {
             launch_moe_expert_range_f4_batch(
-                xq.add(t0 * g.dim),
+                xq,
                 g.dim,
                 g.inter,
                 0,
                 n_desc,
                 n_desc,
-                descs.add(d_off),
-                wexpert.add(w_off),
+                descs,
+                wexpert,
                 g.swiglu_limit,
                 h,
                 acc,
-                r,
+                g.block,
                 NULL_STREAM,
             )?;
-            for row in 0..r {
+            for row in 0..g.block {
                 launch_moe_acc_drain(
-                    sub.add((t0 + row) * g.dim),
+                    sub.add(row * g.dim),
                     acc.add(row * g.dim),
                     g.dim,
                     1,
