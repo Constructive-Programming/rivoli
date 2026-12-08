@@ -45,7 +45,7 @@ pub(crate) unsafe fn gateup_f4<const R: usize>(
         // gate/up R = 4 at 99 -> 126 GB/s, R = 3 132 -> 138, R = 2 neutral (153 -> 149), and
         // R = 1 162 -> 149 (151 VGPRs against 130). Both forms are bit-identical. gfx10 keeps
         // its tuned single-row prefetch pair (`dot_nib_wave_r`'s gfx1010 note).
-        if R >= 3 && !cfg!(feature = "gfx10") {
+        if R >= 3 {
             let [g, u] = dot_nib_wave_rows::<R, 2, U, F4>(x, [g, u], lane);
             (g, u)
         } else {
