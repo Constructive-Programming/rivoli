@@ -164,54 +164,167 @@ pub unsafe fn dot_nib_wave_r<const R: usize, const U: usize, F: NibFormat>(
     w: NibRow<F>,
     lane: usize,
 ) -> [f32; R] {
-    let (mut a0, mut a1) = ([0.0f32; R], [0.0f32; R]);
-    // Where the dword pass stops and the tail resumes: the two are a PARTITION of the columns.
-    let base = aligned_base(w.w, w.dim, DWORD_STEP);
+    // SAFETY: the caller's obligation, forwarded.
+    #[cfg(not(feature = "gfx10"))]
+    return unsafe {
+        nib_rows::<R, 1, U, F>(x, [w], aligned_base(w.w, w.dim, DWORD_STEP), lane)[0]
+    };
+    // gfx1010's single-row dword pass: the RX 5700 (the DSpark drafter) waited `vmcnt(0)` on each
+    // weight dword right after issuing it (ISA read 2026-12-08). Here step k+1's dword and scale
+    // are issued before step k folds, and the software pipeline REPLACES the unroll: kept at
+    // `U = 4` the scheduler serialised the activation loads instead (2110 → 2228 µs/call), while at
+    // depth 1 `moe_gateup_f4_r5` is 1561 µs and `moe_down_f4_r5` 813 → 779 (rocprofv3, witnessed,
+    // code prompt; U = 2 alone measured 1803). The fold order is unchanged, so the sums are
+    // bit-identical: 256-token DSpark ids and acceptance counts equal HEAD's on both prompts. The
+    // last step re-reads its own dword (clamped) instead of branching.
+    #[cfg(feature = "gfx10")]
+    {
+        let mut acc = [[(0.0f32, 0.0f32); 1]; R];
+        let base = aligned_base(w.w, w.dim, DWORD_STEP);
+        // SAFETY (both passes): the caller's obligation; the dword pass reads columns
+        // `col..col+8 <= base <= dim`, the tail `i < dim`.
+        unsafe {
+            if base > 0 {
+                let last = base - DWORD_STEP + lane * 8;
+                let mut cur = nib_raw(w, lane * 8);
+                for_strided::<1>(0, base, DWORD_STEP, |step| {
+                    let col = step + lane * 8;
+                    let next = nib_raw(w, (col + DWORD_STEP).min(last));
+                    let (lo, hi, s) = nib_decode::<F>(cur);
+                    for (r, [c]) in acc.iter_mut().enumerate() {
+                        let xr = x.at(r, col);
+                        c.0 = fmuladd(s, quad(F32x4::load(xr).0, lo), c.0);
+                        c.1 = fmuladd(s, quad(F32x4::load(xr.add(4)).0, hi), c.1);
+                    }
+                    cur = next;
+                });
+            }
+            nib_tail(x, [w], (base, lane), &mut acc);
+        }
+        core::array::from_fn(|r| wave_sum(acc[r][0].0 + acc[r][0].1))
+    }
+}
+
+/// [`dot_nib_wave_r`] over `O` weight rows through ONE read of `x`: `acc[o][r]` is that
+/// function's result for row `w[o]`, bit for bit — every `(o, r)` keeps its own two chains,
+/// folded in the same column order, and `O` only shares the activation quads between them.
+///
+/// **Why (gfx1151 ISA + rocprofv3, 2026-12-08).** The dword pass reads `8·R` bytes of fp32
+/// activation per weight byte, from L2 (four 5120-wide rows are 80 KB): at `R = 4` that is
+/// 32 `global_load_b128` against 4 weight dwords per unrolled step, and the verify kernels sat
+/// at ~100 GB/s of weight against ~155 at `R = 1`. A gate/up pair (`O = 2`) halves that
+/// traffic.
+///
+/// The rows must share `dim` and their dword/tail partition (`aligned_base`); a pair that does
+/// not — or any pair on gfx10, whose single-row schedule is tuned on its own — takes the
+/// per-row path, so the result never depends on which branch ran.
+///
+/// # Safety
+/// As [`dot_nib_wave_r`], for every row of `w`.
+#[inline(always)]
+pub unsafe fn dot_nib_wave_rows<const R: usize, const O: usize, const U: usize, F: NibFormat>(
+    x: RowsView,
+    w: [NibRow<F>; O],
+    lane: usize,
+) -> [[f32; R]; O] {
+    let (dim, base) = (w[0].dim, aligned_base(w[0].w, w[0].dim, DWORD_STEP));
+    let shared = w
+        .iter()
+        .all(|r| r.dim == dim && aligned_base(r.w, r.dim, DWORD_STEP) == base);
+    if cfg!(feature = "gfx10") || !shared {
+        // SAFETY: the caller's obligation, row by row.
+        return core::array::from_fn(|o| unsafe { dot_nib_wave_r::<R, U, F>(x, w[o], lane) });
+    }
+    // SAFETY: the caller's obligation; every row shares `dim` and `base`.
+    unsafe { nib_rows::<R, O, U, F>(x, w, base, lane) }
+}
+
+/// The shared-`x` dword pass and tail behind both entry points, over rows that share `dim`
+/// and `base` (the caller checked). Not recursive by construction: [`dot_nib_wave_rows`]'
+/// per-row fallback reaches it through [`dot_nib_wave_r`], never through itself.
+///
+/// # Safety
+/// As [`dot_nib_wave_r`], for every row of `w`; `base` is `aligned_base` of each.
+#[inline(always)]
+unsafe fn nib_rows<const R: usize, const O: usize, const U: usize, F: NibFormat>(
+    x: RowsView,
+    w: [NibRow<F>; O],
+    base: usize,
+    lane: usize,
+) -> [[f32; R]; O] {
+    // `acc[r][o]` holds row `r`'s two chains against weight row `o` — `r` outermost so each
+    // activation quad is loaded once and spent on every `o`, the original loop's shape.
+    let mut acc = [[(0.0f32, 0.0f32); O]; R];
     // SAFETY (both passes): the caller's obligation; the dword pass reads columns
     // `col..col+8 <= base <= dim`, the tail `i < dim`.
     unsafe {
-        let scale = |col: usize| F::scale(*w.scale.add(col >> F::GROUP_SHIFT));
-        let load = |col: usize| (*w.w.cast::<u32>().add(col >> 3), scale(col));
-        let mut fold = |col: usize, (p, s): (u32, f32)| {
-            let n_lo: [f32; 4] = core::array::from_fn(|k| F::decode(p >> (4 * k)));
-            let n_hi: [f32; 4] = core::array::from_fn(|k| F::decode(p >> (4 * k + 16)));
-            for (r, (lo, hi)) in a0.iter_mut().zip(a1.iter_mut()).enumerate() {
-                let xr = x.at(r, col);
-                *lo = fmuladd(s, quad(F32x4::load(xr).0, n_lo), *lo);
-                *hi = fmuladd(s, quad(F32x4::load(xr.add(4)).0, n_hi), *hi);
-            }
-        };
-        #[cfg(not(feature = "gfx10"))]
         for_strided::<U>(0, base, DWORD_STEP, |step| {
-            fold(step + lane * 8, load(step + lane * 8))
-        });
-        // gfx1010 (RX 5700, the DSpark drafter): the loop above waits `vmcnt(0)` on each
-        // weight dword right after issuing it (ISA read 2026-12-08). Here step k+1's dword and
-        // scale are issued before step k folds, and the software pipeline REPLACES the unroll:
-        // kept at `U = 4` the scheduler serialised the activation loads instead (2110 → 2228
-        // µs/call), while at depth 1 `moe_gateup_f4_r5` is 1561 µs and `moe_down_f4_r5` 813 →
-        // 779 (rocprofv3, witnessed, code prompt; U = 2 alone measured 1803). The fold order is
-        // unchanged, so the sums are bit-identical: 256-token DSpark ids and acceptance counts
-        // equal HEAD's on both prompts. The last step re-reads its own dword (clamped) instead
-        // of branching.
-        #[cfg(feature = "gfx10")]
-        if base > 0 {
-            let last = base - DWORD_STEP + lane * 8;
-            let mut cur = load(lane * 8);
-            for_strided::<1>(0, base, DWORD_STEP, |step| {
-                let col = step + lane * 8;
-                let next = load((col + DWORD_STEP).min(last));
-                fold(col, cur);
-                cur = next;
-            });
-        }
-        for_strided::<1>(base + lane, w.dim, WAVE, |i| {
-            let n = F::decode(u32::from(*w.w.add(i >> 1)) >> (4 * (i & 1)));
-            let s = scale(i);
-            for (r, a) in a0.iter_mut().enumerate() {
-                *a = fmuladd(*x.at(r, i) * n, s, *a);
+            let col = step + lane * 8;
+            let n: [_; O] = core::array::from_fn(|o| nib_decode::<F>(nib_raw(w[o], col)));
+            for (r, ar) in acc.iter_mut().enumerate() {
+                let xr = x.at(r, col);
+                let (xl, xh) = (F32x4::load(xr).0, F32x4::load(xr.add(4)).0);
+                for (c, &(lo, hi, s)) in ar.iter_mut().zip(n.iter()) {
+                    c.0 = fmuladd(s, quad(xl, lo), c.0);
+                    c.1 = fmuladd(s, quad(xh, hi), c.1);
+                }
             }
         });
+        nib_tail(x, w, (base, lane), &mut acc);
     }
-    core::array::from_fn(|r| wave_sum(a0[r] + a1[r]))
+    core::array::from_fn(|o| core::array::from_fn(|r| wave_sum(acc[r][o].0 + acc[r][o].1)))
+}
+
+/// One lane's dword at `col` and its raw group scale — what gfx10's pipeline carries across
+/// a step (decoding it early held nine more live floats and cost `moe_gateup_f4_r5` 1713 ->
+/// 2604 µs median, rocprofv3 2026-12-08).
+///
+/// # Safety
+/// `col..col + 8` lies in `w`'s dword pass (4-byte aligned, `< dim`).
+#[inline(always)]
+unsafe fn nib_raw<F: NibFormat>(w: NibRow<F>, col: usize) -> (u32, F::Scale) {
+    // SAFETY: the caller's obligation.
+    unsafe {
+        (
+            *w.w.cast::<u32>().add(col >> 3),
+            *w.scale.add(col >> F::GROUP_SHIFT),
+        )
+    }
+}
+
+/// A dword's eight columns decoded as two quads, with its group scale.
+#[inline(always)]
+fn nib_decode<F: NibFormat>((p, s): (u32, F::Scale)) -> ([f32; 4], [f32; 4], f32) {
+    (
+        core::array::from_fn(|k| F::decode(p >> (4 * k))),
+        core::array::from_fn(|k| F::decode(p >> (4 * k + 16))),
+        F::scale(s),
+    )
+}
+
+/// The per-column tail from `base`, folded into each pair's first chain only.
+///
+/// # Safety
+/// Every row of `w` and the `R` rows of `x` are readable over `w[o].dim` columns.
+#[inline(always)]
+unsafe fn nib_tail<const R: usize, const O: usize, F: NibFormat>(
+    x: RowsView,
+    w: [NibRow<F>; O],
+    (base, lane): (usize, usize),
+    acc: &mut [[(f32, f32); O]; R],
+) {
+    // SAFETY: the caller's obligation; `i < dim`.
+    for_strided::<1>(base + lane, w[0].dim, WAVE, |i| unsafe {
+        let n: [_; O] = core::array::from_fn(|o| {
+            let wo = w[o];
+            let v = F::decode(u32::from(*wo.w.add(i >> 1)) >> (4 * (i & 1)));
+            (v, F::scale(*wo.scale.add(i >> F::GROUP_SHIFT)))
+        });
+        for (r, ar) in acc.iter_mut().enumerate() {
+            let xi = *x.at(r, i);
+            for (c, &(v, s)) in ar.iter_mut().zip(n.iter()) {
+                c.0 = fmuladd(xi * v, s, c.0);
+            }
+        }
+    });
 }

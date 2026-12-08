@@ -1,11 +1,11 @@
 --- a/src/prelude/dot_nib.rs
 +++ b/src/prelude/dot_nib.rs
-@@ -164,7 +164,7 @@
-             let n = F::decode(u32::from(*w.w.add(i >> 1)) >> (4 * (i & 1)));
-             let s = scale(i);
-             for (r, a) in a0.iter_mut().enumerate() {
--                *a = fmuladd(*x.at(r, i) * n, s, *a);
-+                *a = fmuladd(*x.at(r, i), n * s, *a); // PLANT: tail as x·(n·s)
+@@ -323,7 +323,7 @@
+         for (r, ar) in acc.iter_mut().enumerate() {
+             let xi = *x.at(r, i);
+             for (c, &(v, s)) in ar.iter_mut().zip(n.iter()) {
+-                c.0 = fmuladd(xi * v, s, c.0);
++                c.0 = fmuladd(xi, v * s, c.0); // PLANT: tail as x·(n·s)
              }
-         });
-     }
+         }
+     });

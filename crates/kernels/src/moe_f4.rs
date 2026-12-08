@@ -19,6 +19,7 @@ use crate::moe::{down, gate_up, nib_row, routed};
 // `R > 1` rows through `launch_moe_expert_range_f4_batch` alone: its C twin
 // `launch_moe_expert_range_f4` stays R = 1, held there by the tag's 1003 and the bit-identity
 // gate's row for it.
+use crate::prelude::dot_nib::dot_nib_wave_rows;
 use crate::prelude::dot_nib::{F4, F4_GROUP, NIBBLE_BATCHED_UNROLL as U, dot_nib_wave_r};
 use crate::prelude::formats::rbf16;
 use crate::prelude::{situ_glu, swiglu_clamped};
@@ -39,10 +40,20 @@ pub(crate) unsafe fn gateup_f4<const R: usize>(
     let dots = |d: &ExpertDescF4, j, x, lane| {
         let g = nib_row::<F4>(d.gate_packed, d.gate_scale, (j, hidden));
         let u = nib_row::<F4>(d.up_packed, d.up_scale, (j, hidden));
-        (
-            dot_nib_wave_r::<R, U, F4>(x, g, lane),
-            dot_nib_wave_r::<R, U, F4>(x, u, lane),
-        )
+        // One read of `x` for both rows (`dot_nib_wave_rows`' argument) from R = 3 up, where
+        // the activation re-read is the bound: rocprofv3 on gfx1151, code prompt, 2026-12-08,
+        // gate/up R = 4 at 99 -> 126 GB/s, R = 3 132 -> 138, R = 2 neutral (153 -> 149), and
+        // R = 1 162 -> 149 (151 VGPRs against 130). Both forms are bit-identical. gfx10 keeps
+        // its tuned single-row prefetch pair (`dot_nib_wave_r`'s gfx1010 note).
+        if R >= 3 && !cfg!(feature = "gfx10") {
+            let [g, u] = dot_nib_wave_rows::<R, 2, U, F4>(x, [g, u], lane);
+            (g, u)
+        } else {
+            (
+                dot_nib_wave_r::<R, U, F4>(x, g, lane),
+                dot_nib_wave_r::<R, U, F4>(x, u, lane),
+            )
+        }
     };
     gate_up(r, dots, store);
 }
