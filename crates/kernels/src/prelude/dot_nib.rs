@@ -171,10 +171,8 @@ pub unsafe fn dot_nib_wave_r<const R: usize, const U: usize, F: NibFormat>(
     // `col..col+8 <= base <= dim`, the tail `i < dim`.
     unsafe {
         let scale = |col: usize| F::scale(*w.scale.add(col >> F::GROUP_SHIFT));
-        for_strided::<U>(0, base, DWORD_STEP, |step| {
-            let col = step + lane * 8;
-            let p = *w.w.cast::<u32>().add(col >> 3);
-            let s = scale(col);
+        let load = |col: usize| (*w.w.cast::<u32>().add(col >> 3), scale(col));
+        let mut fold = |col: usize, (p, s): (u32, f32)| {
             let n_lo: [f32; 4] = core::array::from_fn(|k| F::decode(p >> (4 * k)));
             let n_hi: [f32; 4] = core::array::from_fn(|k| F::decode(p >> (4 * k + 16)));
             for (r, (lo, hi)) in a0.iter_mut().zip(a1.iter_mut()).enumerate() {
@@ -182,7 +180,31 @@ pub unsafe fn dot_nib_wave_r<const R: usize, const U: usize, F: NibFormat>(
                 *lo = fmuladd(s, quad(F32x4::load(xr).0, n_lo), *lo);
                 *hi = fmuladd(s, quad(F32x4::load(xr.add(4)).0, n_hi), *hi);
             }
+        };
+        #[cfg(not(feature = "gfx10"))]
+        for_strided::<U>(0, base, DWORD_STEP, |step| {
+            fold(step + lane * 8, load(step + lane * 8))
         });
+        // gfx1010 (RX 5700, the DSpark drafter): the loop above waits `vmcnt(0)` on each
+        // weight dword right after issuing it (ISA read 2026-12-08). Here step k+1's dword and
+        // scale are issued before step k folds, and the software pipeline REPLACES the unroll:
+        // kept at `U = 4` the scheduler serialised the activation loads instead (2110 → 2228
+        // µs/call), while at depth 1 `moe_gateup_f4_r5` is 1561 µs and `moe_down_f4_r5` 813 →
+        // 779 (rocprofv3, witnessed, code prompt; U = 2 alone measured 1803). The fold order is
+        // unchanged, so the sums are bit-identical: 256-token DSpark ids and acceptance counts
+        // equal HEAD's on both prompts. The last step re-reads its own dword (clamped) instead
+        // of branching.
+        #[cfg(feature = "gfx10")]
+        if base > 0 {
+            let last = base - DWORD_STEP + lane * 8;
+            let mut cur = load(lane * 8);
+            for_strided::<1>(0, base, DWORD_STEP, |step| {
+                let col = step + lane * 8;
+                let next = load((col + DWORD_STEP).min(last));
+                fold(col, cur);
+                cur = next;
+            });
+        }
         for_strided::<1>(base + lane, w.dim, WAVE, |i| {
             let n = F::decode(u32::from(*w.w.add(i >> 1)) >> (4 * (i & 1)));
             let s = scale(i);
