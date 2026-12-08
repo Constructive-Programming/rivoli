@@ -153,6 +153,7 @@ const ROW_SUITES: &[(&str, &str)] = &[
     ("gemv_fp8_bf16_r2", "kernel_rows_gemv.rs"),
     ("gemv_fp8_bf16_r3", "kernel_rows_gemv.rs"),
     ("gemv_fp8_bf16_r4", "kernel_rows_gemv.rs"),
+    ("gemv_fp8_bf16_r5", "kernel_rows_gemv.rs"),
     ("moe_gateup_f4_situ_f32_r2", "kernel_rows_moe_f4.rs"),
     ("moe_down_f4_weighted_f32_r2", "kernel_rows_moe_f4.rs"),
     ("moe_gateup_f4_situ_f32_r3", "kernel_rows_moe_f4.rs"),

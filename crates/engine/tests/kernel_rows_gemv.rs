@@ -154,7 +154,11 @@ fn gemv_fp8_k_rows_are_bit_identical_to_single_rows() {
     println!("gemv_fp8: {examined} outputs examined in all");
 }
 
-/// V4.1 / DSpark `gemv_fp8_bf16` multi-row chunks (`R = 2..=4` + `m = 5` chunk+tail + `groups > 1`)
+/// Row counts past `common::NROWS` only `gemv_fp8_bf16` instantiates: `R = 5`, the DSpark
+/// draft block (the census reads this literal, `kernel_coverage`'s `ROW_SUITES`).
+const NROWS_WIDE: [usize; 1] = [5];
+
+/// V4.1 / DSpark `gemv_fp8_bf16` multi-row chunks (`R = 2..=5`, `m = 9` chunk + R = 5 tail, `groups > 1`)
 /// compared bit-for-bit against single-row `m = 1` launches.
 #[test]
 fn gemv_fp8_bf16_k_rows_are_bit_identical_to_single_rows() {
@@ -188,8 +192,11 @@ fn gemv_fp8_bf16_k_rows_are_bit_identical_to_single_rows() {
         for nrow in NROWS {
             examined += run_case(nrow, 0x41);
         }
-        // Also exercise `m = 5` (one R = 4 chunk plus an R = 1 tail, DSpark's exact block size).
-        examined += run_case(5, 0x45);
+        // `m = 5` (one R = 5 launch, DSpark's block) and `m = 9` (R = 4 then R = 5).
+        for nrow in NROWS_WIDE {
+            examined += run_case(nrow, 0x45);
+        }
+        examined += run_case(9, 0x49);
     }
     println!("gemv_fp8_bf16: {examined} outputs examined in all");
 }

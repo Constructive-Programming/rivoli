@@ -24,6 +24,7 @@ static GEMV_FP8_BF16: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16");
 static GEMV_FP8_BF16_R2: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r2");
 static GEMV_FP8_BF16_R3: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r3");
 static GEMV_FP8_BF16_R4: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r4");
+static GEMV_FP8_BF16_R5: Kernel<GemvFp8Bf16> = Kernel::new(c"gemv_fp8_bf16_r5");
 
 /// The two MLA launchers' shared refusals after their extents: a power-of-two tile (1003, the
 /// kernels shift rather than divide) and an instantiated row count (1004), in the C's order.
@@ -177,9 +178,11 @@ pub(crate) unsafe fn rivoli_gemv_fp8_bf16(a: GemvFp8Bf16, stream: *mut c_void) -
     }
     // Dispatch `m` in R = 4 chunks (then exact tail R ∈ {1, 2, 3}) so every multi-row
     // caller (DSpark 5-row draft, V4.1 verify, prefill) reads weights once per 4 rows while
-    // keeping bit-identity with `R = 1`.
-    let chunks = a.m / 4;
-    let rem = a.m % 4;
+    // keeping bit-identity with `R = 1`. A 1-row tail after a chunk folds into it as R = 5,
+    // so the 5-row draft reads its weights once instead of twice.
+    let r5 = a.m >= 5 && a.m % 4 == 1;
+    let chunks = a.m / 4 - i32::from(r5);
+    let rem = a.m - chunks * 4;
     let x_row_stride = a.groups as usize * a.k as usize;
     let y_row_stride = a.n_out as usize;
     if chunks > 0 {
@@ -198,7 +201,14 @@ pub(crate) unsafe fn rivoli_gemv_fp8_bf16(a: GemvFp8Bf16, stream: *mut c_void) -
         }
     }
     if rem > 0 {
-        let table = [&GEMV_FP8_BF16, &GEMV_FP8_BF16_R2, &GEMV_FP8_BF16_R3];
+        // Indexed by `rem - 1`; `rem` is 1..=3 or 5, so the R = 4 slot only keeps the index.
+        let table = [
+            &GEMV_FP8_BF16,
+            &GEMV_FP8_BF16_R2,
+            &GEMV_FP8_BF16_R3,
+            &GEMV_FP8_BF16_R4,
+            &GEMV_FP8_BF16_R5,
+        ];
         let r0 = (chunks * 4) as usize;
         let mut tail = a;
         tail.m = rem;

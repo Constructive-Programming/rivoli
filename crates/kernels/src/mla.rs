@@ -367,3 +367,11 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r3(a: GemvFp8Bf16) {
 pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r4(a: GemvFp8Bf16) {
     gemv_fp8_bf16_impl::<4, 1>(a);
 }
+
+/// `R = 5`: the DSpark draft block in one weight read, where `r4` + an `r1` tail read every
+/// weight twice (the tail alone was ~0.64 ms of each 5-6 ms drafter layer on gfx1010,
+/// rocprofv3 2026-12-08).
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r5(a: GemvFp8Bf16) {
+    gemv_fp8_bf16_impl::<5, 1>(a);
+}
