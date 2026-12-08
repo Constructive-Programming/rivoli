@@ -34,6 +34,15 @@ pub(crate) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 /// [`launch_moe_expert_range_f4_batch`]'s `nrow` ceiling. It is also the multiplier the
 /// per-launch scratch (`moe_h`, `wexpert`, `descs`, and each producer block of `moe_acc`)
 /// is sized by, so a full chunk never reallocates.
+///
+/// **6 was measured and lost (2026-12-08).** A DSpark verify is `cur` + up to 5 drafts, so at 4
+/// its rows 4..6 run as a second chunk with its own miss wave. An `R = 6` pair
+/// (`/var/cache/rivoli/scratch/resume-ab/r6-one-wave.patch`, oracle bit-identical, red-proofed)
+/// made that one wave, and decode got 1-2% SLOWER at 256 tokens, ids unchanged (code
+/// 7.77/7.82 vs 7.88/7.88 tok/s, default 10.01/9.86 vs 10.04/10.25): an m = 6 layer averages
+/// ~1 miss, so the second wave seldom waited on a read, and the 6-row forward cost 7.65 ms
+/// against 7.12 for 4 + 2. Do not size the POOL batch from this either: see `RoutedPool::new`'s
+/// ring.
 pub(crate) const MOE_BATCH_ROWS: usize = 4;
 
 /// The widest expert union one batched dispatch carries: `top_k` picks on each of

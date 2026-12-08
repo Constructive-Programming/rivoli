@@ -257,6 +257,10 @@ impl RoutedPool {
         // 2026-08-06.
         let host_base = buf.host_mut();
         // Ring sized for one layer's worst case: one demand read per expert in a batch.
+        // The ring IS the bounce arena's slot count, and that is pinned host RAM taken from
+        // the same LPDDR as the pool: V4.1 at max_batch 36 (ring 64, a 1148 MiB arena instead
+        // of 574) decoded the default prompt at 4.86-8.74 tok/s against 10.0 at max_batch 24,
+        // with every phase slower, the gate's sync included (2026-12-08, --max-mem 108).
         let ring = (cfg.max_batch + 4).next_power_of_two();
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,
