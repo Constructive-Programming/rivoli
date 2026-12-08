@@ -40,6 +40,18 @@
 //!    and was deleted again 2026-08-20 with the rest of the diagnostic arms;
 //!    `docs/investigations/glm-nondeterminism-closeout.md` keeps the record.
 //!
+//!    **Re-measured 2026-12-08 (kernel 7.2.15, HIP 7.15 / dev-util/hip-10.0.0): still worse,
+//!    and not direct.** `arena_repro` with a direct arm (O_DIRECT into a `VmmBuf` slot, no
+//!    arena, no copy) on V4.1's `L05.f4` at 18,800,640 B/read, page cache dropped before every
+//!    batch: bounce 728 reads/s (13.7 GB/s end to end), direct 561 reads/s (10.5 GB/s). After a
+//!    direct run the file's cycled blocks sit in the PAGE CACHE (`fincore`: 312 MiB) while a
+//!    bounce run leaves 0 B: btrfs cannot pin the device pages for DMA, so the "direct" read is
+//!    a silent buffered fallback (NVMe -> page cache -> CPU copy into VMM). That would also put
+//!    every miss's bytes in host RAM, which competes with the pool on this unified-memory box.
+//!    0 mismatches in 4096 cold + 16,384 warm direct reads, but this repro never caught the
+//!    GLM defect either, so that is no clearance. The probe patch was not kept:
+//!    `/var/cache/rivoli/scratch/resume-ab/direct-read-probe.patch`, logs `rc-*.out`/`rq-*.out`.
+//!
 //! Repro of (1): `git show 3e1bd96:docs/probes/iouring_vmm.cpp` (faults into VMM) vs the
 //! iou_host probe (pinned host) — both predate the empty-slate rebuild, neither is in the
 //! tree.
