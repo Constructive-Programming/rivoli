@@ -30,35 +30,38 @@ pub unsafe extern "gpu-kernel" fn embed_bf16_row_bcast(a: EmbedBf16) {
 
 /// `Σ a[i]·b[i]` over this lane's `WAVE`-strided columns of `0..n` — the C's `size_t` loop,
 /// fused per term.
+///
+/// Unrolled 8 deep: `for_strided` calls the body in the SAME index order, so the FMA chain and
+/// its bits are the C's; only the loads are hoisted ahead of it. At depth 1 the kernel issued
+/// one load per dependent FMA and measured 300 µs a call on gfx1151 (2026-12-08, rocprofv3).
 #[inline(always)]
 unsafe fn lane_dot(a: *const f32, b: *const f32, n: usize) -> f32 {
     let mut acc = 0.0f32;
-    for_strided::<1>(tid() as usize, n, WAVE, |i| {
+    for_strided::<8>(tid() as usize, n, WAVE, |i| {
         acc = fma(*a.add(i), *b.add(i), acc)
     });
     acc
 }
 
-/// One wave per token. `wave_sum` leaves its total on lane 0 only, so `rs` is broadcast from
-/// there (`__shfl(rs, 0)`) before every lane uses it.
+/// One wave per `(token, mix j)` — the C runs one wave per token and loops `j`. Every `j` is an
+/// independent dot, and each wave recomputes the row's `rs` dot in the identical lane order, so
+/// the bits are the C's while `hc` times as many waves are in flight (the C's `s` waves left
+/// gfx1151 and the RX 5700 latency-bound: 300 and 492 µs a call, 2026-12-08). `wave_sum` leaves
+/// its total on lane 0 only, which is the only lane that uses `rs`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn hc_head_collapse_gate(a: HcHeadGate) {
-    let t = bid() as i32;
-    if t >= a.s {
+    let hc = a.hc as usize;
+    let (t, j) = (bid() as usize / hc, bid() as usize % hc);
+    if t >= a.s as usize {
         return;
     }
-    let lane = tid();
-    let hc = a.hc as usize;
     let hcd = hc * a.dim as usize;
-    let flat = a.h.add(t as usize * hcd);
+    let flat = a.h.add(t * hcd);
     let rs = 1.0 / sqrt(wave_sum(lane_dot(flat, flat, hcd)) / hcd as f32 + a.eps);
-    let rs = wave_shuffle(rs, 0);
-    for j in 0..hc {
-        let m = wave_sum(lane_dot(flat, a.fnw.add(j * hcd), hcd)) * rs;
-        if lane == 0 {
-            let z = fma(m, *a.scale, *a.base.add(j));
-            *a.pre.add(t as usize * hc + j) = 1.0 / (1.0 + exp(-z)) + a.hc_eps;
-        }
+    let m = wave_sum(lane_dot(flat, a.fnw.add(j * hcd), hcd)) * rs;
+    if tid() == 0 {
+        let z = fma(m, *a.scale, *a.base.add(j));
+        *a.pre.add(t * hc + j) = 1.0 / (1.0 + exp(-z)) + a.hc_eps;
     }
 }
 

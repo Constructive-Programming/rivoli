@@ -38,8 +38,8 @@ pub(crate) unsafe fn rivoli_hc_head_collapse(
         return 1001;
     }
     let gate = Geometry {
-        blocks: g.s as u32,
-        // One full wave per token: `wave_sum` needs every lane.
+        // One full wave per `(token, mix)`: `wave_sum` needs every lane.
+        blocks: (g.s as u32).saturating_mul(g.hc as u32),
         threads: WAVE,
         lds: LdsBytes(0),
     };
