@@ -468,6 +468,11 @@ const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this architecture 
      fixtures. There is no draft head loaded either, but the kernels are what would have to \
      arrive first";
 
+const QWEN_FORMAT_IS_FP8: &str = "--mode names how ROUTED EXPERTS are stored, and on \
+     Qwen3.8-Flash-Next the checkpoint decides: all 512 experts per layer ship as fine-grained \
+     block-128 FP8 (F8_E4M3 + widened F32 weight_scale_inv) and there is no second container to \
+     choose between. The flag is ignored, and nothing in the run is stored in the format you \
+     named. What moves residency here is --max-mem, which decides how many FP8 experts stay pinned";
 /// The V4.1 door's wording, shared by `main`'s dispatch and the CLI's two prompt-framing
 /// matches so the three cannot drift. **It is not a legality cell**: V4.1's row is V4's, so
 /// a bare `--bench` invocation is accepted by the table and this is the first refusal the
@@ -477,35 +482,25 @@ const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this architecture 
 pub const V41_ARM_NOT_BUILT: &str = "DeepSeek-V4.1 engine arm not yet wired — the artifact is recognised and its config \
      schema exists, but no kernel, converter or decode loop targets it yet";
 
-/// **Pub, and the exception is argued rather than convenient**: most wording here is consumed
-/// only by [`decide`], so publishing it would invent API nobody imports. This one has three
-/// consumers OUTSIDE the table — `main`'s dispatch bail, `bench::frame_prompt` and `serve`'s two
-/// arch matches — and one hand-written wording per door is precisely the "two authorities that
-/// can independently judge one configuration" hazard the header opens with. It stops being
-/// `pub` at S6, when the arm lands and the doors close.
-///
-/// > Inkling's arm-not-built const was the second `pub` one until S6 deleted it (2026-11-25).
-pub const QWEN_ARM_NOT_BUILT: &str = "there is no decode path for this architecture yet, so \
-     there is nothing for a flag to be legal ABOUT: the sniff recognises the artifact and \
-     everything behind it is owed — no config type, no converter, no kernel, no arm. This was \
-     the only row here that refuses every cell until Inkling 2's two members landed armless the \
-     same way (2026-11-23), and it refuses them for ONE reason rather than twelve: a knob cannot \
-     be honoured, degraded, or even honestly ignored by a run that \
-     cannot start, and a loud fallback would promise a run that main then bails on a few \
-     lines later. The stages are docs/investigations/qwen-flash-next-port.md — S2 anchors, \
-     S3 kernels, S4 artifact and converter, S5 chat encoding, S6 the arm, where this row \
-     flips in one commit together with tests/smoke-qwen.sh";
+const QWEN_ATTN_IS_GDN_PLUS_QSA: &str = "--attn names how attention SELECTS the rows it reads, \
+     and Qwen3.8-Flash-Next does not offer the choice: 36 of its 48 layers are GatedDeltaNet \
+     recurrences with no KV rows, and the 12 QSA layers run their trained-in lightning indexer \
+     natively (provably dense at or below 2051 tokens, top-512 blocks above it). The flag toggles \
+     nothing; the run proceeds with the checkpoint's native selection";
 
-/// Qwen's `--mtp` wording. **Not reachable from the CLI yet, and that is a property of the
-/// dispatch rather than of this row**: `main`'s `requested_flags` puts [`Flag::Mode`] first and
-/// `check_legality` bails on the FIRST `Refuse`, so `rivoli DIR --mtp …` prints
-/// [`QWEN_ARM_NOT_BUILT`] and stops before this cell. Until the row flips at S6 this const is
-/// reachable only from a unit test, and `tests/smoke-qwen.sh`'s `--mtp` cell must expect the
-/// ARM_NOT_BUILT fragment; afterwards `--mode` becomes `Support` and this is what a user sees.
-/// Collecting every refusal and reporting the most specific one was CONSIDERED and declined:
-/// it changes the refusal contract for four shipped architectures to improve a message on a
-/// fifth that cannot start, and the ordering is honest — the run is blocked by the missing arm
-/// first, which is what it says.
+const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binary routed-expert pool stream, \
+     and Qwen3.8-Flash-Next streams its FP8 experts directly from safetensors shards rather than \
+     through the v2 binary pool. Accepting it would write an empty file whose emptiness reads as \
+     a measurement";
+
+/// Qwen's `--mtp` wording — the FIRST refusal a `--mtp` run prints since S6.
+///
+/// `main`'s `requested_flags` puts [`Flag::Mode`] first, and Qwen's `--mode` cell falls back
+/// loudly rather than refusing, so `check_legality` reaches this cell: `rivoli DIR --mtp …`
+/// prints this text, and `tests/smoke-qwen.sh`'s `--mtp` cell quotes its fragment. Collecting
+/// every refusal and reporting the most specific one was CONSIDERED and declined — it would
+/// change the refusal contract for four shipped architectures to improve one message, and the
+/// ordering is honest: the draft layer's absence is what blocks the run.
 const QWEN_MTP_NOT_LOADED: &str = "speculative decode on this architecture is blocked THREE \
      deep, and which blocker arrives first is the useful half: the DRAFT LAYER IS NOT IN THE \
      ARTIFACT at all — the `mtp.*` tensors (a draft layer carrying its own full 512-expert MoE \
@@ -740,38 +735,21 @@ fn deepseek_v4(flag: Flag) -> Outcome {
     }
 }
 
-/// Qwen3.8-Flash-Next's row — **the interim row, and the whole of stage S1**: every cell
-/// refuses, because the arm behind them does not exist.
-///
-/// One const answers eleven of the twelve cells because exactly one fact sits upstream of every
-/// cell: **nothing decodes.** The other rows argue cell by cell only because each cell has its
-/// own architectural answer; eleven distinct refusals here would invent distinctions this
-/// architecture does not have, each owed a re-argument when the arm lands. `--mtp` is the
-/// exception on merit: it stays refused AFTER the arm lands (the draft layer is excluded from
-/// the artifact by name — not a decode-loop increment), so it is true now and stays true.
-///
-/// `Refuse` and never `FallbackLoudly`: no run proceeds here, so a fallback would promise what
-/// `main`'s dispatch then bails on, and the refusal at the door keeps that bail unreachable.
-/// Refusing `--mode` and `--attn` is also what makes this architecture ARMLESS in the sense
-/// `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` checks — the pre-M9
-/// shape restored deliberately, and its no-arm branch had never once been exercised. The row
-/// flips at S6 (`docs/investigations/qwen-flash-next-port.md`), in one commit with the arm and
-/// `tests/smoke-qwen.sh`.
-///
-/// > **FACTORED 2026-11-23 (inkling S1), UNFACTORED AT S6 (2026-11-25).** The by-value match
-/// > moved to an `armless_row` helper when inkling became the second armless architecture; S6
-/// > landed Inkling's arm, so the helper had one caller and its body lives here again. Every
-/// > cell is still spelled BY VALUE, so a new `Mode`, `AttnKind` or valueless flag is a compile
-/// > error here, not a wildcard.
+/// Qwen3.8-Flash-Next's row — S6: the arm is live. `--mode` and `--attn` fall back loudly because
+/// the checkpoint owns both the FP8 block-128 expert format and the 36-GDN / 12-QSA attention
+/// schedule; `--cache-policy`, `--max-mem`, and `--ctx` (up to 1M with YaRN) are supported;
+/// `--trace` refuses (no v2 binary pool trace); `--mtp` stays refused with `QWEN_MTP_NOT_LOADED`.
 fn qwen_flash_next(flag: Flag) -> Outcome {
     match flag {
+        Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid) => {
+            Outcome::FallbackLoudly(QWEN_FORMAT_IS_FP8)
+        }
+        Flag::Attn(AttnKind::Dense | AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
+            Outcome::FallbackLoudly(QWEN_ATTN_IS_GDN_PLUS_QSA)
+        }
+        Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
+        Flag::Trace => Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE),
         Flag::Mtp => Outcome::Refuse(QWEN_MTP_NOT_LOADED),
-        Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid)
-        | Flag::Attn(AttnKind::Dense | AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa)
-        | Flag::CachePolicy
-        | Flag::MaxMem
-        | Flag::Ctx
-        | Flag::Trace => Outcome::Refuse(QWEN_ARM_NOT_BUILT),
     }
 }
 

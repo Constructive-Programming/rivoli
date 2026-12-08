@@ -106,16 +106,19 @@ impl GlmEngine<'_> {
     /// decode stats, so without this line the phase doing 6.4x the reads would never
     /// report one of them; `reads/token` is the comparable figure across prompt
     /// lengths.
-    async fn prefill(&mut self, prompt: &[u32]) -> Result<usize> {
+    async fn prefill(&mut self, prompt: &[u32], enabled: bool) -> Result<usize> {
         let wall = std::time::Instant::now();
         let mut pos = 0;
         if self.layer_major_prefill {
-            self.prefill_layer_major(prompt).await?;
+            self.prefill_layer_major(prompt, enabled).await?;
             pos = prompt.len();
         } else {
+            let progress =
+                crate::seam::PrefillProgress::new("glm token-major", prompt.len(), 1, enabled);
             for &tok in prompt {
                 self.forward(tok, pos).await?;
                 pos += 1;
+                progress.done(pos);
             }
         }
         let crate::seam::Fetched { hits: h, misses: m } = self.fetched();
@@ -152,7 +155,7 @@ impl GlmEngine<'_> {
         // stream inline and a per-layer `block_on` is what that avoids.
         let mut emit = Emit::new(&spec);
         let (f0, prof0, decode_wall) = rivoli_backend::block_on(async {
-            let mut pos = self.prefill(spec.prompt).await?;
+            let mut pos = self.prefill(spec.prompt, spec.progress).await?;
             // Stats describe steady-state DECODE, not the cold prefill — the phase
             // counters rebase here for exactly the reason the fetch counters do.
             let (f0, prof0) = (self.fetched(), self.prof);

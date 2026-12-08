@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use rivoli_abi::geom::{ELEMENTWISE_BLOCK, LAYERNORM_BLOCK, MISA_BLOCK, TOPK_BINS, TOPK_BLOCK};
 use rivoli_abi::kernarg::{
     Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, PoolNorm, PoolPush, ScoreBlocks,
-    ScoreBufs, TopK,
+    ScoreBufs, TopK, TopKRows,
 };
 
 /// `p[i]` for a C `int` offset `i * w + j`, computed in `usize` as `(size_t)` arithmetic would
@@ -225,8 +225,8 @@ unsafe fn topk_pivot(a: &TopK, hist: *mut u32, sh: *mut u32) -> (u32, u32) {
     (pivot, need)
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn index_topk(a: TopK) {
+#[inline(always)]
+unsafe fn index_topk_one(a: TopK) {
     let hist = lds::<u32>();
     let scan = hist.add(TOPK_BINS as usize);
     let (pivot, need) = topk_pivot(&a, hist, scan.add(TOPK_BLOCK as usize));
@@ -258,6 +258,32 @@ pub unsafe extern "gpu-kernel" fn index_topk(a: TopK) {
         base_eq += total >> 16;
         base += TOPK_BLOCK as i32;
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn index_topk(a: TopK) {
+    index_topk_one(a);
+}
+
+/// One block per query row, with the visible-block count derived from the row's position.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn index_topk_rows(a: TopKRows) {
+    let row = bid() as usize;
+    if row >= a.rows as usize {
+        return;
+    }
+    let nt = (a.first_visible + row as i32) / a.ratio;
+    let k = a.k.min(nt);
+    if k <= 0 {
+        return;
+    }
+    let one = TopK {
+        s: a.s.add(row * a.stride as usize),
+        rows: a.out.add(row * a.k as usize),
+        nt,
+        k,
+    };
+    index_topk_one(one);
 }
 
 /// One block row per HIP block, `b.block` threads (`next_pow2(hd)`), threads past `hd` masked on

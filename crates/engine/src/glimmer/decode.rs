@@ -72,7 +72,7 @@ impl GlimmerEngine<'_> {
         // exist precisely to EXCLUDE the prefill, so without this line the phase that pays
         // every streamed layer's first fill would never report one of them.
         let wall = std::time::Instant::now();
-        let mut cur = self.prefill_and_sample(spec.prompt)?;
+        let mut cur = self.prefill_and_sample(spec.prompt, spec.progress)?;
         let (pinned, streamed) = self.residency();
         let f0 = self.fetched();
         tracing::info!(
@@ -149,7 +149,7 @@ impl GlimmerEngine<'_> {
         // comparison, and `prefill_and_sample` is also where its slot placement happens,
         // so bypassing it for one token would be the larger change. If a Glimmer
         // reference pairing ever lands, move this to `hidden_state`/`sample_x` first.
-        let mut own = self.prefill_and_sample(&ids[..1])?;
+        let mut own = self.prefill_and_sample(&ids[..1], false)?;
         // Counters rebase AFTER position 0, matching `decode_inner` and the other three
         // arms — and it matters more here than anywhere: on this arm the first forward is
         // where every streamed layer pays its 967.942 MB slot fill, so reading them before

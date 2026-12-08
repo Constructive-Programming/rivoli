@@ -119,6 +119,67 @@ pub fn place_bf16(tier: &mut DeviceTier, st: &Safetensors, name: &str) -> Result
     })
 }
 
+/// One bf16 projection over one row (`out = w · x`), dims from the placed [`Bf16Weight`].
+///
+/// Shared by arms that run single-row bf16 projections on the null stream (`k3`, `qwen`).
+///
+/// A GEMM at `m = 1`, which is the reference's kernel for every LAYER projection and stays
+/// theirs; K3's `lm_head` alone moved to `launch_gemv_bf16` (its `head_tail` carries the
+/// measurement). A blanket swap here would move every layer's rounding against the anchors
+/// for a bandwidth gain the projections were never measured to need.
+///
+/// # Safety
+/// `x` holds `w.i_dim` live f32 on device, `out` holds `w.o_dim` writable f32, non-aliasing.
+pub(crate) unsafe fn bproj(x: *const u8, w: Bf16Weight, out: *mut u8) -> Result<()> {
+    unsafe {
+        rivoli_backend::launch_gemm_bf16(
+            x.cast(),
+            w.packed,
+            out.cast(),
+            1,
+            w.o_dim,
+            w.i_dim,
+            rivoli_backend::NULL_STREAM,
+        )
+    }
+}
+
+/// Zero-centred RMSNorm over `rows` contiguous `dim`-f32 rows, as `rows` single-row
+/// `launch_rmsnorm_centered_single` launches on the null stream, in row order.
+///
+/// `w_stride` is how far the weight advances per row: `0` shares one weight across the rows
+/// (Glimmer's batched sandwich PRE norm), `dim` gives each row its own (Qwen's per-branch
+/// group norm). One author for the loop both arms had spelled — the duplication gate paired
+/// the two when the V4.1 branch merged with the Qwen arm (2026-12-08).
+#[derive(Clone, Copy)]
+pub(crate) struct CenteredRows {
+    pub(crate) rows: usize,
+    pub(crate) dim: usize,
+    pub(crate) w_stride: usize,
+    pub(crate) eps: f32,
+}
+
+impl CenteredRows {
+    /// # Safety
+    /// `src` and `dst` each hold `rows * dim` f32 on device (they may be one buffer: the
+    /// kernel's in-place form is supported), and `w` holds `(rows - 1) * w_stride + dim` f32.
+    pub(crate) unsafe fn run(self, src: *const f32, w: *const f32, dst: *mut f32) -> Result<()> {
+        (0..self.rows).try_for_each(|r| {
+            // SAFETY: row `r` of `src`/`dst` and its weight row lie inside the extents above.
+            unsafe {
+                rivoli_backend::launch_rmsnorm_centered_single(
+                    src.add(r * self.dim),
+                    w.add(r * self.w_stride),
+                    self.dim,
+                    self.eps,
+                    dst.add(r * self.dim),
+                    rivoli_backend::NULL_STREAM,
+                )
+            }
+        })
+    }
+}
+
 /// Place an fp8-e4m3 block-scaled weight (`<name>.weight` F8E4M3 + `.weight_scale_inv` F32)
 /// into the tier. Dims come from the weight's `[o_dim, i_dim]` shape.
 ///

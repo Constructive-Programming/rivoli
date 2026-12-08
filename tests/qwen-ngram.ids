@@ -1,0 +1,33 @@
+# rivoli-ids v1 backend=transformers-cpu model=Qwen/Qwen3.8-Flash-Next-FP8 rev=236dfdf285828023ca3bcd3f37366c58a3469b13 mode=ngram8 tokens=8
+# PROVENANCE. Independent first-party 8-token greedy decode produced on 2026-11-30 by
+# transformers 5.16.1 Qwen4ExpForCausalLM (CPU bf16 with on-demand FP8 shard streaming
+# via transformers.integrations.finegrained_fp8.Fp8Dequantize._dequantize_one; no GPU,
+# no transliteration, attn_implementation=eager, experts_implementation=eager).
+# Stack: python=3.14.4 torch=2.13.0+cpu transformers=5.16.1
+#   modeling_qwen4_exp.py sha256/16=77fec77d87f2a0eb
+#   configuration_qwen4_exp.py sha256/16=26b47995740e3bc5
+#   config.json sha256/16=c22eb0a053eed62e forbidden_absent=fla,kernels,causal_conv1d
+# Command:
+#   PYTHONDONTWRITEBYTECODE=1 /var/cache/rivoli/scratch/qwen-reference/venv/bin/python \
+#     /var/cache/rivoli/scratch/qwen-reference/qwen_ref_runner.py \
+#     --ckpt /var/db/rivoli/qwen38-flash-next-art --mode bench32 \
+#     --bench-prompt 'Explain why hashed bigram and trigram tables placed at layer one overlap host memory prefetching with layer zero compute, and verify all four dilated convolution taps.' \
+#     --bench-ngen 8 --bench-repeat 2 \
+#     --out-json /var/cache/rivoli/scratch/qwen-reference/ngram8.json
+# Prompt: NGRAM_PROMPT from tests/smoke-qwen.sh ('Explain why hashed bigram and trigram
+#   tables placed at layer one overlap host memory prefetching with layer zero compute,
+#   and verify all four dilated convolution taps.') framed via Qwen's own
+#   chat_template.jinja with add_generation_prompt=True, enable_thinking=False (45 tokens).
+# prompt_ids (45): 248045 846 198 814 20139 3069 48971 2330 2319 321 479 47478 12269 8826 506 6000 799 26370 3357 4779 87363 286 440 6000 6942 12204 11 321 9845 660 2943 18270 639 53843 59883 13 248046 198 248045 74455 198 248068 271 248069 271
+# A-vs-A determinism: 2 identical runs, 8/8 ids BIT-IDENTICAL (a_vs_a_identical=True).
+# Runtime: run1=153.2s (maxRSS 42.42 GiB), run2=46.2s (maxRSS 42.51 GiB).
+# Decoded text: 'This explanation addresses a specific architectural optimization found'
+# Body: 8 greedy generated token ids.
+1919
+15673
+13822
+264
+3050
+41052
+24460
+1669

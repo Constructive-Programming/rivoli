@@ -20,6 +20,29 @@
 //! before a tokenizer is loaded or a prompt is encoded. Consumers therefore carry no
 //! `#[cfg]` of their own: `main.rs` is the same source in both builds.
 
+mod budget;
+#[cfg(feature = "rocm")]
+mod helpers;
+#[cfg(feature = "rocm")]
+mod sync_decode;
+#[cfg(all(feature = "rocm", feature = "teacher-forcing"))]
+mod sync_score;
+
+pub(crate) use budget::check_context_bounds;
+#[cfg(feature = "rocm")]
+use budget::{device_budget, pin_cfg};
+#[cfg(feature = "rocm")]
+pub(crate) use helpers::{
+    ArgmaxScratch, PrefillProgress, SeqPrefill, device_argmax, finite_top, prefill_sequential,
+    sync_ffn_phase,
+};
+#[cfg(feature = "rocm")]
+pub(crate) use sync_decode::{
+    Emit, SyncArm, decode_sync, impl_decode_score, impl_seq_sync_arm, impl_sync_arm,
+};
+#[cfg(all(feature = "rocm", feature = "teacher-forcing"))]
+pub(crate) use sync_score::score_sync;
+
 use anyhow::Result;
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::glimmer_config::GlimmerConfig;
@@ -28,10 +51,9 @@ use rivoli_artifact::inkling_config::{Inkling2Config, Inkling2LoopConfig};
 // `rocm`-gated with its only user, `open_inkling`: a deviceless build has no arm that opens an
 // Inkling pin, and `warnings = deny` makes an unused import a build error.
 #[cfg(feature = "rocm")]
-use crate::resident::PinCfg;
-#[cfg(feature = "rocm")]
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::k3_config::K3Config;
+use rivoli_artifact::qwen_config::QwenConfig;
 use rivoli_artifact::v4_config::V4Config;
 use rivoli_artifact::v41_config::V41Config;
 use rivoli_core::cache::TwoQSplit;
@@ -45,6 +67,8 @@ pub struct GenSpec<'a> {
     pub ngen: usize,
     /// Any of these ends the run (and is not emitted).
     pub eos: &'a [u32],
+    /// Emit shared per-step prefill progress and ETA (`--progress`, `trace` feature).
+    pub progress: bool,
 }
 
 /// What a decode measured about itself — the two numbers that make its cost citeable.
@@ -78,6 +102,15 @@ pub struct Decoded {
     pub profile: crate::telemetry::ProfileSummary,
 }
 
+/// The two highest-scoring ids in one teacher-forced row, in the device argmax's tie order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoredTop2 {
+    pub first: u32,
+    pub first_logit: f32,
+    pub second: u32,
+    pub second_logit: f32,
+}
+
 /// What a teacher-forced scoring run produced (`Engine::score`) — one NLL per forced
 /// position, plus what the run verified and spent along the way.
 ///
@@ -89,6 +122,12 @@ pub struct Scored {
     /// entries. f32 because that is what the `.nll` v1 format has always carried; the
     /// softmax itself accumulates in f64 (see `score::nll_of`).
     pub nlls: Vec<f32>,
+    /// The device argmax at every scored position, in the same order as `nlls`. Kept separate
+    /// from the NLL file so the historical byte format stays unchanged; `--ppl-ids-out` emits it.
+    pub ids: Vec<u32>,
+    /// The top two ids and logits at each scored position, in the same order as `ids`.
+    /// Optional `--ppl-top2-out` emits them; the historical NLL and id files are unchanged.
+    pub top2: Vec<ScoredTop2>,
     /// Positions where the engine's OWN argmax equalled the forced target. Reported, not
     /// gated: on ordinary text this is just next-token accuracy. The per-position check
     /// that IS load-bearing — host argmax over the D2H'd row must equal the device
@@ -119,6 +158,10 @@ pub struct Fetched {
 }
 
 impl Fetched {
+    pub fn new(hits: u64, misses: u64) -> Fetched {
+        Fetched { hits, misses }
+    }
+
     /// The counters this run added on top of `start` — the arm's closing rebase, mirroring
     /// [`crate::telemetry::Phases::since`]. Totals are read at the arm's own starting
     /// instant and subtracted ONCE, here: four arms each writing the two subtractions out
@@ -147,105 +190,6 @@ pub const TF_SCORING_NOT_BUILT: &str = "teacher-forced scoring (--ppl) is not in
      feature AND a flag, and the stock binary carries neither the extra logits D2H nor \
      the code that spends it.";
 
-/// The token-emission protocol every decode loop shares — **one author for "is this token
-/// output?", "may the run continue?" and "what did the run measure?".**
-///
-/// The arms' LOOPS stay separate — GLM's async flow around a streamed pool, Glimmer's
-/// synchronous host memcpy — but the protocol around them must not be reimplemented per arm.
-///
-/// **`old:` has the receipt.** Its Glimmer driver pushed the stop token and then tested for
-/// it, so an EOS-terminated run rendered the marker into the printed completion and reported
-/// one token more than it produced — two decode drivers in one binary disagreeing about
-/// whether the terminator is output, which a golden comparison inherits silently. That is a
-/// second-authority bug, and the fix is one authority rather than a second careful copy.
-/// `build.rs`'s duplication gate reported the second copy the moment this arm landed, which
-/// is the gate arriving at the same conclusion.
-///
-/// `#[cfg(feature = "rocm")]` because its only consumers are the arms, which are — exactly
-/// like [`OS_RESERVE`] below. A backendless build has no loop to run this protocol for.
-#[cfg(feature = "rocm")]
-pub(crate) struct Emit<'a> {
-    eos: &'a [u32],
-    ngen: usize,
-    ids: Vec<u32>,
-}
-
-#[cfg(feature = "rocm")]
-impl<'a> Emit<'a> {
-    pub(crate) fn new(spec: &GenSpec<'a>) -> Self {
-        Self {
-            eos: spec.eos,
-            ngen: spec.ngen,
-            ids: Vec::with_capacity(spec.ngen),
-        }
-    }
-
-    /// Offer the token decided at the current position. **False means stop.**
-    ///
-    /// A stop token ends the run WITHOUT being pushed or handed to `sink` — it is not part of
-    /// the output. `sink` sees every emitted token before the next forward starts: `serve`
-    /// streams from it and returns false when the client hangs up, otherwise a closed
-    /// connection would keep the sole-tenant GPU busy for the rest of the budget.
-    pub(crate) fn offer(&mut self, tok: u32, sink: &mut dyn FnMut(u32) -> bool) -> bool {
-        // The zero-budget check lives HERE, at the protocol's one author: the push-then-check
-        // shape below emits one token at ngen 0, and a library caller can land on it.
-        if self.ngen == 0 || self.eos.contains(&tok) {
-            return false;
-        }
-        self.ids.push(tok);
-        // `sink` is called before the budget is consulted, exactly as the two hand-written
-        // loops did: the caller is told about the token it just got even when it is the last.
-        sink(tok) && self.ids.len() < self.ngen
-    }
-
-    /// The budget a speculative step clamps its verify block against.
-    pub(crate) fn remaining(&self) -> usize {
-        self.ngen.saturating_sub(self.ids.len())
-    }
-
-    /// Close the run: the ids, the stats over `decode`, and the phase profile — built and
-    /// REPORTED here, at the protocol's one author, so no arm can ship a decode whose
-    /// buckets were silently never printed.
-    ///
-    /// The elapsed time is the ARM's, not a clock this owns, and that is deliberate: stats
-    /// describe steady-state decode and must EXCLUDE the cold prefill, so the instant they
-    /// start from is a point inside the arm's own flow (GLM's is inside its `block_on`).
-    /// `phases` is rebased by the arm for the same reason, with `Phases::since`, exactly
-    /// as `hits`/`misses` arrive as deltas.
-    pub(crate) fn finish(
-        self,
-        decode: std::time::Duration,
-        fetched: Fetched,
-        phases: &crate::telemetry::Phases,
-    ) -> Decoded {
-        let Fetched { hits, misses } = fetched;
-        let decode_s = decode.as_secs_f64();
-        let stats = DecodeStats {
-            decode_s,
-            tok_s: self.ids.len() as f64 / decode_s.max(1e-9),
-            hits,
-            misses,
-        };
-        tracing::info!(
-            "DECODE: {} tokens in {:.1} s = {:.2} tok/s | {} hits / {} misses",
-            self.ids.len(),
-            stats.decode_s,
-            stats.tok_s,
-            stats.hits,
-            stats.misses,
-        );
-        let hit_pct = 100.0 * hits as f64 / (hits + misses).max(1) as f64;
-        let profile =
-            crate::telemetry::ProfileSummary::from_decode(phases, decode, self.ids.len(), hit_pct);
-        profile.report();
-        Decoded {
-            ids: self.ids,
-            stats,
-            profile,
-        }
-    }
-}
-
 /// What [`Engine::open`] needs REGARDLESS of architecture: the run's device budget and the
 /// context it will allocate KV for. Bundled for the same reason as [`GenSpec`].
 ///
@@ -253,7 +197,7 @@ impl<'a> Emit<'a> {
 /// them in would be filling fields nothing spends (`rivoli_core::legality`'s exact lie).
 pub struct OpenSpec {
     /// `--max-mem` in GiB, taken LITERALLY when present. `None` auto-sizes; see
-    /// [`OS_RESERVE`].
+    /// `budget::OS_RESERVE`.
     pub max_mem_gib: Option<u64>,
     /// KV-slab capacity in tokens — a hard per-run ceiling, allocated once at startup.
     pub max_ctx: usize,
@@ -382,6 +326,9 @@ pub enum ArchCfg<'a> {
     /// MXFP8 and the converter repacks it byte for byte — which is why this arm carries no
     /// [`RoutedFmt`] and `--mode` falls back loudly.
     Inkling(&'a Inkling2Config, PoolKnobs<'a>),
+    /// Qwen3.8-Flash-Next (`qwen4_exp`): 36 GDN + 12 QSA layers, FP8 block-128 MoE every layer,
+    /// 4-wide Gated Residual, hashed n-gram PLE at layer 1.
+    Qwen(&'a QwenConfig, PoolKnobs<'a>),
     /// DeepSeek-V4.1-Flash-1017 — routed like V4 (a `.f4` pool and no format choice), so the
     /// same [`PoolKnobs`], and the text config is the borrowed authority: its Engram tables
     /// and shared-attention schedule are read by the engine, never re-derived here.
@@ -413,6 +360,7 @@ impl ArchCfg<'_> {
             Self::K3(..) => Arch::KimiK3,
             Self::InklingLoop(..) => Arch::Inkling2Loop,
             Self::Inkling(..) => Arch::Inkling2,
+            Self::Qwen(..) => Arch::QwenFlashNext,
             Self::V41(..) => Arch::V41,
         }
     }
@@ -473,6 +421,7 @@ pub enum Engine<'a> {
     V4(crate::v4::engine::V4Engine<'a>),
     K3(crate::k3::engine::K3Engine<'a>),
     Inkling(crate::inkling::engine::InklingEngine<'a>),
+    Qwen(crate::qwen::engine::QwenEngine<'a>),
     /// Boxed although the enum already allows large variants: this arm's state is the largest
     /// of the seven (forty window caches plus four shared compressed regions), and the box
     /// costs one allocation at startup against a per-request-sized value on `main`'s stack.
@@ -487,15 +436,6 @@ pub enum Engine<'a> {
 pub enum Engine<'a> {
     Never(std::convert::Infallible, std::marker::PhantomData<&'a ()>),
 }
-
-/// What the auto budget leaves for everyone else when `--max-mem` is absent.
-///
-/// Memory here is unified LPDDR5 through GTT, so device bytes are host bytes: the
-/// compositor, the page cache the expert stream reads through, and the process itself all
-/// come out of the same pool. `--max-mem` is honoured literally — the user asked for that
-/// size and is allowed to OOM at pin build — and the auto path just leaves this much free.
-#[cfg(feature = "rocm")]
-pub(crate) const OS_RESERVE: u64 = 16 << 30;
 
 impl<'a> Engine<'a> {
     /// Open `dir` as a decode engine, on the arm `cfg` names.
@@ -575,6 +515,17 @@ impl<'a> Engine<'a> {
                 (capacity, knobs, spec.secondary_gpu),
                 spec.max_ctx,
             )?)),
+            ArchCfg::Qwen(cfg, knobs) => {
+                crate::qwen::geometry::check_context(spec.max_ctx)?;
+                let pin = crate::qwen::pin::QwenPin::build(
+                    dir,
+                    &cfg.text,
+                    pin_cfg(capacity, knobs, spec.secondary_gpu),
+                    spec.max_ctx,
+                )?;
+                let e = crate::qwen::engine::QwenEngine::new(pin, &cfg.text, spec.max_ctx)?;
+                Ok(Engine::Qwen(e))
+            }
             ArchCfg::V41(cfg, knobs) => open_v41(dir, cfg.text(), (capacity, knobs), &spec),
         }
     }
@@ -624,6 +575,8 @@ impl<'a> Engine<'a> {
             Engine::K3(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
             Engine::Inkling(e) => e.max_ctx(),
+            #[cfg(feature = "rocm")]
+            Engine::Qwen(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
             Engine::V41(e) => e.eng.max_ctx(),
             #[cfg(not(feature = "rocm"))]
@@ -721,6 +674,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.decode(req, sink),
                 Engine::K3(e) => e.decode(req, sink),
                 Engine::Inkling(e) => e.decode(req, sink),
+                Engine::Qwen(e) => e.decode(req, sink),
                 Engine::V41(e) => e.generate(req, sink),
             }
         }
@@ -762,6 +716,7 @@ impl<'a> Engine<'a> {
                 Engine::V4(e) => e.score(ids),
                 Engine::K3(e) => e.score(ids),
                 Engine::Inkling(e) => e.score(ids),
+                Engine::Qwen(e) => e.score(ids),
                 Engine::V41(e) => e.eng.score(ids),
             }
         }
@@ -856,48 +811,4 @@ fn open_inkling<'a>(
     } else {
         InklingEngine::open_bf16(dir, text, (capacity, secondary_gpu), n_ctx)
     }
-}
-
-/// The run's budget joined to the pool knobs and the secondary-device gate — what a routed pin
-/// takes. One function because every routed arm builds the identical value out of the same
-/// inputs, and a second literal is what `build.rs`'s duplication gate reports.
-#[cfg(feature = "rocm")]
-fn pin_cfg(capacity: usize, knobs: PoolKnobs<'_>, secondary_gpu: bool) -> PinCfg<'_> {
-    PinCfg {
-        arena_refresh: knobs.arena_refresh,
-        copy_via_cpu: knobs.copy_via_cpu,
-        capacity,
-        cache_policy: knobs.cache_policy,
-        two_q: knobs.two_q,
-        trace_path: knobs.trace_path,
-        secondary_gpu,
-        batch_rows: knobs.batch_rows,
-    }
-}
-
-/// The device bytes a pin may use.
-///
-/// Lives here rather than in the CLI so that every consumer of the seam — `main` today,
-/// `serve` next — spends the same budget: a budget that differed between two entry points
-/// would look like a residency difference in every log line it produced.
-#[cfg(feature = "rocm")]
-fn device_budget(max_mem_gib: Option<u64>) -> Result<usize> {
-    const GIB: f64 = (1u64 << 30) as f64;
-    let (free, _total) = crate::device::mem_info()?;
-    let Some(gib) = max_mem_gib else {
-        let cap = free.saturating_sub(OS_RESERVE as usize);
-        tracing::info!(
-            "device pool budget {:.1} GiB (auto: free {:.1} GiB − {:.0} GiB OS reserve)",
-            cap as f64 / GIB,
-            free as f64 / GIB,
-            OS_RESERVE as f64 / GIB,
-        );
-        return Ok(cap);
-    };
-    let bytes = (gib as usize) << 30;
-    tracing::info!(
-        "device pool budget {:.1} GiB (--max-mem, literal — no reserve; may OOM)",
-        bytes as f64 / GIB
-    );
-    Ok(bytes)
 }

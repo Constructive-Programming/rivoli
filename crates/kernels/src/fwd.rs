@@ -203,10 +203,7 @@ pub unsafe extern "gpu-kernel" fn flag_nonfinite(a: FlagNonfinite) {
 /// splitmix64's finalizer over `(i_base + i) << 32 ^ bits`.
 #[inline(always)]
 fn mix(i_base: u64, i: i64, bits: u32) -> u64 {
-    let z = (i_base.wrapping_add(i as u64) << 32) ^ u64::from(bits);
-    let z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+    rivoli_abi::splitmix_finalize((i_base.wrapping_add(i as u64) << 32) ^ u64::from(bits))
 }
 
 /// Grid-stride over SAMPLES, XOR-tree in LDS, ONE atomic per block (the C's notes).

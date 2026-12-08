@@ -1,0 +1,4 @@
+The transformer architecture processes a sentence by first converting each token into a
+dense vector, then repeatedly mixing those vectors with attention and reshaping them with
+feed-forward layers. Attention lets every position look at every other position and decide,
+per head, which ones matter. Because the mixing is a weighted sum rather than a

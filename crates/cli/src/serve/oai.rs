@@ -8,10 +8,11 @@
 //!
 //! Tool calling is the checkpoint's own, hand-ported from its `chat_template.jinja`
 //! alongside the rest of the framing: declarations go out as the template's `# Tools`
-//! system turn, calls come back as `<tool_call>name<arg_key>k</arg_key>…` and are parsed
-//! into OpenAI `tool_calls`, and results return as `<|observation|><tool_response>`. The
-//! renderer (`rivoli_artifact::tokenizer::tool_call_markup`) and the parser here are
-//! deliberate mirrors — see [`parse_tool_calls`].
+//! system turn, calls come back as `<tool_call>…` markup and are parsed into OpenAI
+//! `tool_calls`, and results return as `<|observation|><tool_response>`. The parsing half
+//! lives in [`super::tool_calls`], which carries both syntaxes (GLM's `arg_key` pairs and
+//! Qwen's `<function=…>` blocks); the renderer
+//! (`rivoli_artifact::tokenizer::tool_call_markup`) and that parser are deliberate mirrors.
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -130,110 +131,6 @@ fn rendered_calls(m: &Value, i: usize) -> Result<String> {
         out.push_str(&rivoli_artifact::tokenizer::tool_call_markup(name, &args));
     }
     Ok(out)
-}
-
-const TOOL_OPEN: &str = "<tool_call>";
-const TOOL_CLOSE: &str = "</tool_call>";
-
-/// One of the template's paired markup delimiters.
-///
-/// A named pair rather than two loose `&str` parameters: `take(s, open, close)` is one
-/// transposed argument away from silently scanning backwards, and the two are never useful
-/// apart.
-#[derive(Clone, Copy)]
-struct Tag {
-    open: &'static str,
-    close: &'static str,
-}
-
-const ARG_KEY: Tag = Tag {
-    open: "<arg_key>",
-    close: "</arg_key>",
-};
-const ARG_VALUE: Tag = Tag {
-    open: "<arg_value>",
-    close: "</arg_value>",
-};
-
-/// `(inner, rest)` for the first `open`…`close` pair, or `None`.
-fn take(s: &str, t: Tag) -> Option<(&str, &str)> {
-    let i = s.find(t.open)? + t.open.len();
-    let j = s[i..].find(t.close)?;
-    Some((&s[i..i + j], &s[i + j + t.close.len()..]))
-}
-
-/// Pull the model's `<tool_call>` blocks out of a reply, returning the prose that was left
-/// and the calls in OpenAI shape.
-///
-/// The inverse of `tokenizer::tool_call_markup`, and deliberately its mirror: an argument is
-/// parsed as JSON and falls back to the raw string, because that is exactly how the renderer
-/// decides between the two. `id` is derived from the completion id rather than random, so a
-/// greedy engine stays reproducible request to request.
-///
-/// A block left unterminated by the token budget is still reported, with whatever arguments
-/// completed — a truncated call the client can see beats a silent drop.
-pub fn parse_tool_calls(text: &str, id: &str) -> (String, Vec<Value>) {
-    let (mut prose, mut calls, mut rest) = (String::new(), Vec::new(), text);
-    while let Some(i) = rest.find(TOOL_OPEN) {
-        prose.push_str(&rest[..i]);
-        let after = &rest[i + TOOL_OPEN.len()..];
-        let (inner, tail) = match after.find(TOOL_CLOSE) {
-            Some(j) => (&after[..j], &after[j + TOOL_CLOSE.len()..]),
-            None => (after, ""),
-        };
-        let name_end = inner.find(ARG_KEY.open).unwrap_or(inner.len());
-        calls.push(json!({
-            "id": format!("call_{id}_{}", calls.len()),
-            "type": "function",
-            "function": {
-                "name": inner[..name_end].trim(),
-                // OpenAI's `arguments` is a JSON string, not an object.
-                "arguments": Value::Object(parse_args(&inner[name_end..])).to_string(),
-            }
-        }));
-        rest = tail;
-    }
-    prose.push_str(rest);
-    (prose.trim().to_string(), calls)
-}
-
-/// The `<arg_key>k</arg_key><arg_value>v</arg_value>` run inside one call block.
-///
-/// A value is parsed as JSON and falls back to the raw string, mirroring the renderer's
-/// `v | tojson if v is not string else v`: that fallback is what makes the pair round-trip
-/// rather than turning `Paris` into a parse error.
-fn parse_args(mut cursor: &str) -> serde_json::Map<String, Value> {
-    let mut args = serde_json::Map::new();
-    while let Some((key, r)) = take(cursor, ARG_KEY) {
-        let Some((raw, r2)) = take(r, ARG_VALUE) else {
-            break;
-        };
-        let v = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
-        args.insert(key.to_string(), v);
-        cursor = r2;
-    }
-    args
-}
-
-/// The part of `text` that is safe to stream as `content` right now.
-///
-/// Everything before the first `<tool_call>` and not a byte more — a tool call is a protocol
-/// message, not prose, and it goes out as a structured delta at the end instead. A trailing
-/// PARTIAL marker is held back too: mid-generation the text can end `…<tool_ca`, and emitting
-/// that would leak a fragment which the next token turns into a marker, after which `content`
-/// would have to shrink. A delta stream cannot express shrinking.
-pub fn streamable(text: &str) -> &str {
-    if let Some(i) = text.find(TOOL_OPEN) {
-        return &text[..i];
-    }
-    // Longest suffix that is a proper prefix of the marker. ASCII, so a match can never
-    // land mid-codepoint.
-    for k in (1..TOOL_OPEN.len().min(text.len() + 1)).rev() {
-        if text.ends_with(&TOOL_OPEN[..k]) {
-            return &text[..text.len() - k];
-        }
-    }
-    text
 }
 
 /// Split a GLM-FRAMED generation into `(reasoning, content)` — and DeepSeek-V4's and K3's,
@@ -408,69 +305,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn parse_tool_calls_mirrors_the_renderer() {
-        // A string argument is rendered RAW and everything else as JSON, so the parse has to
-        // try JSON first and fall back — that is what makes the two round-trip.
-        let (prose, calls) = parse_tool_calls(
-            "Let me look.<tool_call>wx<arg_key>city</arg_key><arg_value>Paris</arg_value>\
-             <arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
-            "X",
-        );
-        assert_eq!(prose, "Let me look.");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "wx");
-        assert_eq!(calls[0]["id"], "call_X_0");
-        // `arguments` is a JSON STRING in the OpenAI shape, not an object.
-        let args: Value =
-            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
-        assert_eq!(args, json!({"city": "Paris", "days": 3}));
-
-        // Two calls, no prose.
-        let (prose, calls) = parse_tool_calls(
-            "<tool_call>a</tool_call><tool_call>b<arg_key>k</arg_key><arg_value>v</arg_value>\
-             </tool_call>",
-            "X",
-        );
-        assert!(prose.is_empty());
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1]["id"], "call_X_1");
-        assert_eq!(calls[0]["function"]["arguments"], "{}");
-
-        // Budget ran out mid-call: report the truncated call rather than dropping it.
-        let (_, calls) = parse_tool_calls("<tool_call>wx<arg_key>city</arg_key>", "X");
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0]["function"]["name"], "wx");
-    }
-
-    /// The mirror claim stated as a round trip rather than as two hand-written literals:
-    /// the renderer is the tokenizer's, so a change on either side that broke the pairing
-    /// would pass both files' own tests and fail here.
-    #[test]
-    fn the_renderer_and_the_parser_round_trip() {
-        let args = json!({"city": "Paris", "days": 3, "exact": false});
-        let markup = rivoli_artifact::tokenizer::tool_call_markup("wx", &args);
-        let (prose, calls) = parse_tool_calls(&markup, "R");
-        assert!(prose.is_empty(), "{prose:?}");
-        assert_eq!(calls.len(), 1);
-        let back: Value =
-            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
-        assert_eq!(back, args);
-    }
-
-    #[test]
-    fn streamable_holds_back_anything_that_could_become_a_tool_call() {
-        assert_eq!(streamable("plain prose"), "plain prose");
-        assert_eq!(streamable("before<tool_call>wx"), "before");
-        // A partial marker must not leak: the next token completes it, and `content` cannot
-        // shrink once sent.
-        assert_eq!(streamable("ok <tool_c"), "ok ");
-        assert_eq!(streamable("ok <"), "ok ");
-        // A lone `<` in prose is held one step and emitted as soon as it cannot be a marker.
-        assert_eq!(streamable("a <b"), "a <b");
-        assert_eq!(streamable(""), "");
     }
 
     #[test]

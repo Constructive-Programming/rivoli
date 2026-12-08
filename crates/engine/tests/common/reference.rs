@@ -274,3 +274,18 @@ pub fn want_i8(x: &[f32], packed: &[u8], scale: &[f32], dims: [usize; 2]) -> Vec
     rivoli_artifact::quant::matvec_i8(&mut want, x, RowScaledW::new(packed, scale), dims);
     want
 }
+
+/// Dense row-major matrix-vector product `y[o] = sum_i w[o, i] * x[i]` accumulated in `f64`
+/// and narrowed to `f32`. Shared by host/device oracle suites (`kernel_moe_artifact.rs`,
+/// `qwen_qsa.rs`).
+pub fn matvec_f64(w: &[f32], x: &[f32], o_dim: usize, i_dim: usize) -> Vec<f32> {
+    (0..o_dim)
+        .map(|o| {
+            w[o * i_dim..(o + 1) * i_dim]
+                .iter()
+                .zip(x)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum::<f64>() as f32
+        })
+        .collect()
+}

@@ -405,7 +405,7 @@ impl V41Engine<'_> {
             .copy_out_prefix(&mut self.argmax_host, crate::v4::engine::ARGMAX_BYTES)?;
         let idx = i32::from_le_bytes(self.argmax_host[0..4].try_into()?);
         let val = f32::from_le_bytes(self.argmax_host[4..8].try_into()?);
-        crate::v4::decode::finite_top(val)?;
+        crate::seam::finite_top(val)?;
         anyhow::ensure!(idx >= 0, "argmax returned negative index {idx}");
         Ok(idx as u32)
     }
@@ -420,7 +420,7 @@ impl V41Engine<'_> {
     fn row_argmax(&mut self) -> Result<u32> {
         if let Some(head) = self.pin.secondary_head.as_mut() {
             let (idx, val) = head.argmax()?;
-            crate::v4::decode::finite_top(val)?;
+            crate::seam::finite_top(val)?;
             return Ok(idx);
         }
         let vocab = self.cfg.vocab_size;

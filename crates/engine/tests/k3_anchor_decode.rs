@@ -544,6 +544,7 @@ fn run(e: &mut K3Engine<'_>, prompt: &[u32], ngen: usize) -> (Vec<u32>, Vec<f32>
         prompt,
         ngen,
         eos: &[],
+        progress: false,
     };
     let out = ok(e.decode(spec, &mut |_| true), "a tiny decode");
     let logits = ok(e.logits(), "the last logits");

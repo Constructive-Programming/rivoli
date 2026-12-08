@@ -18,6 +18,7 @@
 
 use super::geometry::{qk_scales, window_of};
 use super::pin::{GlimmerLayerPin, ProjPin};
+use crate::resident::CenteredRows;
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::glimmer_config::{GlimmerTextConfig, LayerKind};
 use rivoli_backend::{
@@ -666,21 +667,14 @@ impl LayerWork {
 
     /// The sandwich norm's PRE half on every row: `xn[r] = centered_norm(x[r], w, eps_pre)`.
     fn pre_norm_rows(&self, b: &Batch, w: *const f32) -> Result<()> {
-        let (rows, hidden) = (b.rows, self.hidden);
-        for r in 0..rows {
-            // SAFETY: `xs`/`xn` are `rows · hidden` f32 owned by the caller; row `r` is inside.
-            unsafe {
-                launch_rmsnorm_centered_single(
-                    b.xs.add(r * hidden),
-                    w,
-                    hidden,
-                    self.eps_pre,
-                    b.xn.add(r * hidden),
-                    NULL_STREAM,
-                )?;
-            }
-        }
-        Ok(())
+        let norm = CenteredRows {
+            rows: b.rows,
+            dim: self.hidden,
+            w_stride: 0,
+            eps: self.eps_pre,
+        };
+        // SAFETY: `xs`/`xn` are `rows · hidden` f32 owned by the caller; `w` is `hidden` f32.
+        unsafe { norm.run(b.xs, w, b.xn) }
     }
 
     /// The attention block over `b.rows` rows: batched Q/K/V/gate/o projections, per-row

@@ -192,10 +192,13 @@ impl GlimmerEngine<'_> {
     /// per-row position on the rope, and it changes the arithmetic — so it belongs to whoever
     /// can re-measure the gates.
     // ponytail: reorder only; batch the math when someone can price the kernel changes.
-    fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
+    fn prefill(&mut self, tokens: &[u32], enabled: bool) -> Result<()> {
         ensure!(!tokens.is_empty(), "an empty prompt has nothing to prefill");
+        let progress =
+            crate::seam::PrefillProgress::new("glimmer", tokens.len(), PREFILL_CHUNK, enabled);
         for (c, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
             self.prefill_chunk(chunk, c * PREFILL_CHUNK)?;
+            progress.done(c * PREFILL_CHUNK + chunk.len());
         }
         Ok(())
     }
@@ -261,8 +264,8 @@ impl GlimmerEngine<'_> {
     }
 
     /// Prefill `prompt` and sample the token that follows it.
-    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32]) -> Result<u32> {
-        self.prefill(prompt)?;
+    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32], enabled: bool) -> Result<u32> {
+        self.prefill(prompt, enabled)?;
         // The head reads the last position, which is the last row of the last chunk.
         let last = (prompt.len() - 1) % PREFILL_CHUNK;
         if let Some(tail) = &mut self.tail {

@@ -89,8 +89,15 @@ impl GlmEngine<'_> {
     /// L−1 for all tokens — row `r` attends over `pos + r + 1` KV rows, and every row
     /// below it appended its KV in an earlier (or the same) rows. The differing row
     /// count IS the causal mask.
-    pub(super) async fn prefill_layer_major(&mut self, ids: &[u32]) -> Result<()> {
+    pub(super) async fn prefill_layer_major(&mut self, ids: &[u32], enabled: bool) -> Result<()> {
         let n_layers = self.cfg.n_layers;
+        let progress = crate::seam::PrefillProgress::new(
+            "glm layer-major",
+            ids.len() * n_layers,
+            MAXROW,
+            enabled,
+        );
+        let mut done = 0;
         for (l, lo, rows, tail) in layer_major_schedule(ids.len(), n_layers, MAXROW) {
             let span = Span {
                 layers: l..l + 1,
@@ -98,6 +105,8 @@ impl GlmEngine<'_> {
                 tail,
             };
             self.forward_inner(&ids[lo..lo + rows], lo, span).await?;
+            done += rows;
+            progress.done(done);
         }
         // Normalise the residual stream back to the shape every other caller assumes:
         // row 0 holds the LIVE hidden state (a layer-major prefill left it in row n-1).

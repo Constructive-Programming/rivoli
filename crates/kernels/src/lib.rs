@@ -54,6 +54,10 @@ mod indexer;
 mod kvcompress;
 mod linalg;
 mod mla;
+mod prefill_gemm;
+mod prefill_gr;
+mod prefill_ops;
+mod prefill_qsa;
 // The `common.hpp` port (Phase 0b, merged 2026-11-18). `pub` because in a cdylib with
 // `warnings = deny` a private module's not-yet-called helpers (`dot_fp8`, the probes-only
 // paths) are denied dead code; it can go private when Phase 1 calls them all. (The nibble and

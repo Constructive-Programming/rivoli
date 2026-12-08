@@ -577,10 +577,6 @@ impl QwenTextConfig {
             self.linear_num_value_heads,
             self.linear_num_key_heads
         );
-        ensure!(
-            self.gdn_qkv_width() == 2 * self.gdn_key_width() + self.gdn_value_width(),
-            "the GDN qkv width does not decompose into q + k + v"
-        );
         Ok(())
     }
 
@@ -615,8 +611,9 @@ impl QwenTextConfig {
         ensure!(
             self.shared_expert_intermediate_size == self.moe_inter,
             "shared_expert_intermediate_size {} != moe_intermediate_size {} — they are equal in \
-             this checkpoint (`qwen-architecture.md` §6) and the shared MLP's tensors are sized \
-             from the second; a difference changes one tensor set and no count",
+             this checkpoint (`qwen-architecture.md` §6); shared-expert tensors derive from \
+             `shared_expert_intermediate_size`, and a difference changes one tensor set and no \
+             count",
             self.shared_expert_intermediate_size,
             self.moe_inter
         );

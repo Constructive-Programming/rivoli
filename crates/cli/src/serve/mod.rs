@@ -60,10 +60,11 @@ mod glimmer;
 mod http;
 mod inkling;
 mod oai;
+mod tool_calls;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
-use rivoli_core::legality::{Arch, QWEN_ARM_NOT_BUILT};
+use rivoli_core::legality::Arch;
 use rivoli_engine::{Decoded, Engine, GenSpec};
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
@@ -200,6 +201,7 @@ impl Ask {
             prompt: &self.prompt_ids,
             ngen: self.ngen,
             eos: &tok.eos,
+            progress: false,
         }
     }
 }
@@ -296,14 +298,31 @@ fn frame_prompt(
                 tools,
             },
         ),
-        // The fifth architecture refuses PER REQUEST (a 400 carrying the table's own const),
-        // not by falling into the GLM group. `main` never opens a server on it — its dispatch
-        // bails first — so this is the second of two doors, and it is the one that would have
-        // to hold if the first ever moved. Deliberately NOT grouped with the arm above: that
-        // group is "GLM's template is right, or is a KNOWN GAP", and neither is true of a
-        // checkpoint whose own template ships with a `reasoning_effort` axis nothing here
-        // renders yet (S5 owns it).
-        Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
+        // Qwen renders its OWN template (`qwen_encoding::render`) rather than falling into the
+        // GLM group above: its `chat_template.jinja` carries a `reasoning_effort` axis and its
+        // own tool-call markup, so the GLM renderer would frame the wrong turns.
+        Arch::QwenFlashNext => {
+            use rivoli_artifact::qwen_encoding::{JinjaFlag, QwenChatOpts};
+            let messages = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .context("a Qwen request needs a `messages` array")?;
+            let effort_val = effort.map(|s| Value::String(s.to_owned()));
+            tok.encode(&rivoli_artifact::qwen_encoding::render(
+                messages,
+                &QwenChatOpts {
+                    add_generation_prompt: true,
+                    enable_thinking: if think {
+                        JinjaFlag::True
+                    } else {
+                        JinjaFlag::False
+                    },
+                    reasoning_effort: effort_val.as_ref(),
+                    tools,
+                    ..QwenChatOpts::default()
+                },
+            )?)
+        }
         // Inkling 2 Mini (S5, 2026-11-24): its own OpenAI-body renderer, which quotes the
         // checkpoint's `reasoning_effort` axis rather than collapsing it into a boolean — the
         // provider field `reasoning_effort` is passed through verbatim by `thinking_mode`.
@@ -340,30 +359,10 @@ fn frame_prompt(
 fn split_channels(text: &str, ask: &Ask, complete: bool) -> Result<(String, String)> {
     match ask.arch {
         Arch::MuseGlimmer => Ok(glimmer::split_glimmer(text, complete)),
-        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::V41 => {
+        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::QwenFlashNext | Arch::V41 => {
             let (r, c) = oai::split_think(text, ask.think);
             Ok((r.to_string(), c.to_string()))
         }
-        // **A refusal and not a panic**, quoting the same const the three doors in front of
-        // this one quote. There is still no third possibility to be honest about — the
-        // alternative to refusing is SILENTLY reading a reply back with some other model's
-        // channel markers, the exact M11b failure this pair of matches exists to stop, and
-        // returning the refusal as `content` would be worse still: it would reach a client as
-        // if the model had said it. What changed is only what happens when the impossible
-        // happens.
-        //
-        // > **WAS `unreachable!` UNTIL 2026-08-31 (S1 review).** Its proof lived in a
-        // > DIFFERENT function — [`frame_prompt`] refuses this architecture, and `main`
-        // > refuses before that — where `seam.rs:445`'s cited precedent proves itself on the
-        // > `?` one line above it. `Ask` is a plain record with an in-module `arch` field and a
-        // > test helper that builds one for any architecture, so the panic was one line of
-        // > future test away from printing a 708-character refusal as a panic payload in a
-        // > running server. An `Err` here is refused by the request that asked, which is what
-        // > every other impossible-but-reachable state in this file does. The typestate that
-        // > would make it uncompilable — `frame_prompt` returning the splitter it paired with —
-        // > is S6's, in the commit that gives this architecture a real arm and rewrites both
-        // > matches anyway.
-        Arch::QwenFlashNext => bail!("{QWEN_ARM_NOT_BUILT}"),
         // Inkling 2 Mini (S5, 2026-11-24): the OTHER half of the framing pair, landed with it
         // — `inkling_prompt` renders `<|message_model|><|content_thinking|>…` and
         // `split_inkling` reads exactly those markers back. Wiring one without the other is
@@ -492,7 +491,7 @@ fn stream_decode(w: &mut impl Write, cx: &mut Ctx<'_, '_>, ask: &Ask) -> Result<
             // Prose only. Tool calls leave as one structured delta once the whole
             // reply is parseable — streaming their markup would hand the client
             // `<tool_call>` to render as text.
-            ("content", &mut sent_c, oai::streamable(&content)),
+            ("content", &mut sent_c, tool_calls::streamable(&content)),
         ] {
             let Some(d) = oai::delta(sent, target) else {
                 continue;
@@ -528,13 +527,12 @@ struct ReadBack {
 
 fn read_back(text: &str, ask: &Ask) -> Result<ReadBack> {
     let (reasoning, content) = split_channels(text, ask, true)?;
-    // **`parse_tool_calls` reads GLM's `<tool_call>` markup and runs on every arm, which is
-    // sound only because no arm is TAUGHT another syntax.** `oai::glimmer_prompt` deliberately
-    // withholds `tools` from Glimmer's template for exactly this reason — see its doc. On a
-    // Glimmer reply this therefore finds nothing and passes the prose through, which is the
-    // honest outcome; the day ATEM is advertised, this line is the thing that must change with
-    // it.
-    let (prose, calls) = oai::parse_tool_calls(&content, &ask.who.id);
+    let (prose, calls) = match ask.arch {
+        Arch::QwenFlashNext => tool_calls::parse_qwen_tool_calls(&content, &ask.who.id),
+        // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer withholds `tools` from its
+        // template (`oai::glimmer_prompt`), so this finds nothing and passes prose through there.
+        _ => tool_calls::parse_tool_calls(&content, &ask.who.id),
+    };
     Ok(ReadBack {
         reasoning,
         prose,
@@ -646,6 +644,21 @@ mod tests {
 
     use super::*;
 
+    fn ask_for(arch: Arch, think: bool, id: &str) -> Ask {
+        Ask {
+            prompt_ids: vec![],
+            ngen: 1,
+            stream: false,
+            think,
+            arch,
+            who: oai::Completion {
+                id: id.to_string(),
+                created: 0,
+                model: String::new(),
+            },
+        }
+    }
+
     /// **The arch DISPATCH, which is the pairing the M11b revert was about.**
     ///
     /// Both leaves are gated in `oai` — `split_glimmer` by six cases plus a prefix-monotonicity
@@ -659,81 +672,76 @@ mod tests {
     /// `content` — exactly what a user would have seen.
     #[test]
     fn the_reply_is_read_back_with_the_same_template_that_framed_it() {
-        let ask = |arch| Ask {
-            prompt_ids: vec![],
-            ngen: 1,
-            stream: false,
-            think: true,
-            arch,
-            who: oai::Completion {
-                id: String::new(),
-                created: 0,
-                model: String::new(),
-            },
-        };
         let reply = " to=user<|message|>hi<|eot|>";
-        let split = |arch| split_channels(reply, &ask(arch), true);
-        assert_eq!(
-            split(Arch::MuseGlimmer).ok(),
-            Some((String::new(), "hi".to_string())),
-            "the Glimmer arm must strip the turn markers"
-        );
-        // GLM's reader is told `thinking: true` and finds no `</think>`, so it calls the whole
-        // thing reasoning and leaves content EMPTY — the visible signature of a mis-wired
-        // dispatch, and the reason this pairing needs its own gate.
-        assert_eq!(
-            split(Arch::GlmMoeDsa).ok(),
-            Some((reply.to_string(), String::new())),
-            "the GLM arm must be left alone; if this ever equals the Glimmer answer, the \
-             dispatch has collapsed and nothing else here would notice"
-        );
-        // The fifth arm, which used to be an `unreachable!` and is now a refusal — asserted
-        // here because `Ask` is a plain record and this helper reaches the state the panic
-        // said was impossible. It quotes the legality table's own const, so a server never
-        // prints a 708-character refusal as a panic payload.
-        let e = format!(
-            "{:#}",
-            split(Arch::QwenFlashNext).expect_err("the armless architecture must refuse")
-        );
-        assert!(
-            e.contains("no decode path for this architecture yet"),
-            "the refusal must be the table's own wording, not a second one invented here: {e}"
-        );
-        // **The Inkling round trip (S5 for Mini, S6 for Small).** A reply in Inkling's own channel markers —
-        // the pair `inkling_prompt` frames and `split_inkling` reads — must come back as
-        // (thinking, content), with no marker text in either. A dispatch wired to GLM's
-        // `</think>` reader would put the whole string in `reasoning` and leave `content`
-        // empty, which is the same visible signature the Glimmer half above pins; a MIXED pair
-        // (Mini's frames, GLM's reader) must therefore redden here.
+        let split = |arch| split_channels(reply, &ask_for(arch, true, ""), true);
+        for (arch, want, why) in [
+            (
+                Arch::MuseGlimmer,
+                (String::new(), "hi".to_string()),
+                "the Glimmer arm must strip the turn markers",
+            ),
+            (
+                Arch::GlmMoeDsa,
+                (reply.to_string(), String::new()),
+                "the GLM arm must be left alone; if this ever equals the Glimmer answer, the \
+                 dispatch has collapsed and nothing else here would notice",
+            ),
+            (
+                Arch::QwenFlashNext,
+                (reply.to_string(), String::new()),
+                "the Qwen arm must split `<think>` channels identically to GLM",
+            ),
+        ] {
+            assert_eq!(split(arch).ok(), Some(want), "{why}");
+        }
+    }
+
+    /// **The Inkling round trip (S5 for Mini, S6 for Small).** A reply in Inkling's own channel
+    /// markers — the pair `inkling_prompt` frames and `split_inkling` reads — must come back as
+    /// (thinking, content), with no marker text in either. A dispatch wired to GLM's `</think>`
+    /// reader would put the whole string in `reasoning` and leave `content` empty.
+    #[test]
+    fn inkling_mini_and_small_share_the_same_channel_splitter() {
         let mini_reply = "<|message_model|><|content_thinking|>plan<|end_message|>\
                           <|message_model|><|content_text|>hi<|end_message|>";
         let (reasoning, content) =
-            split_channels(mini_reply, &ask(Arch::Inkling2Loop), true).expect("mini split");
-        // Trimmed: which channel a span lands in is the dispatch claim; the renderer's own
-        // whitespace around the markers is `inkling_encoding`'s business and is pinned there.
+            split_channels(mini_reply, &ask_for(Arch::Inkling2Loop, true, ""), true)
+                .expect("mini split");
         assert_eq!(
-            content.trim(),
-            "hi",
-            "the Mini arm must read its content channel"
+            (reasoning.trim(), content.trim()),
+            ("plan", "hi"),
+            "the Mini arm must read its thinking and content channels without leaking markers"
         );
         assert_eq!(
-            reasoning.trim(),
-            "plan",
-            "the Mini arm must read its thinking channel"
-        );
-        for part in [&reasoning, &content] {
-            assert!(
-                !part.contains("<|"),
-                "a marker leaked into a channel: {part:?} — the reader is not Inkling's"
-            );
-        }
-        // Small reads back IDENTICALLY (S6): both members ship the same `chat_template.jinja`
-        // and therefore the same channel markers, and the dispatch above sends both to the
-        // same splitter. A Small arm wired to any other reader reddens on this one line.
-        assert_eq!(
-            split_channels(mini_reply, &ask(Arch::Inkling2), true).ok(),
+            split_channels(mini_reply, &ask_for(Arch::Inkling2, true, ""), true).ok(),
             Some((reasoning, content)),
             "Small must read its channels exactly as Mini does — one template, one splitter"
+        );
+    }
+
+    #[test]
+    fn read_back_dispatches_qwen_tool_calls_to_the_qwen_parser() {
+        let qwen_ask = ask_for(Arch::QwenFlashNext, false, "D");
+        let qwen_reply = "<tool_call>\n<function=wx>\n<parameter=city>\nParis\n</parameter>\n\
+                          </function>\n</tool_call>";
+        let rb = read_back(qwen_reply, &qwen_ask).expect("qwen read_back");
+        assert_eq!(
+            (
+                rb.prose.as_str(),
+                rb.calls.len(),
+                rb.calls[0]["function"]["name"].as_str(),
+                rb.calls[0]["function"]["arguments"].as_str(),
+            ),
+            ("", 1, Some("wx"), Some(r#"{"city":"Paris"}"#)),
+        );
+
+        // GLM `<arg_key>` markup is refused on the Qwen arm rather than returning XML as the name.
+        let glm_reply =
+            "<tool_call>wx<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
+        let rb_bad = read_back(glm_reply, &qwen_ask).expect("qwen refuses glm");
+        assert_eq!(
+            (rb_bad.calls.is_empty(), rb_bad.prose.as_str()),
+            (true, glm_reply)
         );
     }
 
@@ -745,9 +753,12 @@ mod tests {
     fn room_leaves_one_slot_for_the_last_forward() {
         assert_eq!(room_for(10, 100).ok(), Some(89));
         // Exactly one slot short of the ceiling: no room to generate anything.
-        assert!(room_for(99, 100).is_err());
-        assert!(room_for(100, 100).is_err());
-        assert!(room_for(4096, 100).is_err());
+        for prompt in [99, 100, 4096] {
+            assert!(
+                room_for(prompt, 100).is_err(),
+                "prompt {prompt} must not fit in 100"
+            );
+        }
     }
 
     /// The refusal names both numbers, because "restart with a larger --ctx" is only
@@ -768,30 +779,45 @@ mod tests {
         let none = json!({"tools": [{"type": "function"}], "tool_choice": "none"});
         assert!(tool_declarations(&none).ok().flatten().is_none());
         // Refused, not faked: nothing here can force the model's hand.
-        assert!(tool_declarations(&json!({"tool_choice": "required"})).is_err());
-        assert!(tool_declarations(&json!({"tool_choice": {"function": {"name": "wx"}}})).is_err());
+        for bad in [
+            json!({"tool_choice": "required"}),
+            json!({"tool_choice": {"function": {"name": "wx"}}}),
+        ] {
+            assert!(tool_declarations(&bad).is_err(), "{bad} must be refused");
+        }
     }
 
     /// The request outranks `--think` in BOTH directions, and `reasoning_effort` is the
     /// fallback channel for clients that do not know the vendor field.
     #[test]
     fn the_request_overrides_the_servers_think_default() {
-        assert!(thinking_mode(&json!({}), true).0);
-        assert!(!thinking_mode(&json!({}), false).0);
-        assert!(!thinking_mode(&json!({"enable_thinking": false}), true).0);
-        assert!(thinking_mode(&json!({"enable_thinking": true}), false).0);
-        // `reasoning_effort` only decides when `enable_thinking` is absent.
-        assert!(!thinking_mode(&json!({"reasoning_effort": "none"}), true).0);
-        assert_eq!(
-            thinking_mode(&json!({"reasoning_effort": "high"}), false),
-            (true, Some("high"))
-        );
-        assert!(
-            !thinking_mode(
-                &json!({"enable_thinking": false, "reasoning_effort": "high"}),
-                true
-            )
-            .0
-        );
+        for (body, default, want) in [
+            (json!({}), true, (true, None)),
+            (json!({}), false, (false, None)),
+            (json!({"enable_thinking": false}), true, (false, None)),
+            (json!({"enable_thinking": true}), false, (true, None)),
+            // `reasoning_effort` only decides when `enable_thinking` is absent.
+            (
+                json!({"reasoning_effort": "none"}),
+                true,
+                (false, Some("none")),
+            ),
+            (
+                json!({"reasoning_effort": "high"}),
+                false,
+                (true, Some("high")),
+            ),
+            (
+                json!({"enable_thinking": false, "reasoning_effort": "high"}),
+                true,
+                (false, Some("high")),
+            ),
+        ] {
+            assert_eq!(
+                thinking_mode(&body, default),
+                want,
+                "body={body} default={default}"
+            );
+        }
     }
 }

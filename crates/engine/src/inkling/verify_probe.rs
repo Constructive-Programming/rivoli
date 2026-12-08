@@ -39,7 +39,7 @@ impl InklingEngine<'_> {
     /// fold and argmax of the logits it produced.
     fn serial_record(&mut self, prompt: &[u32], n: usize) -> Result<(Vec<u32>, Vec<Rec>)> {
         self.reset_state()?;
-        let mut cur = self.prefill_and_sample(prompt)?;
+        let mut cur = self.prefill_and_sample(prompt, false)?;
         let (mut ids, mut recs) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for j in 0..n {
             ids.push(cur);
@@ -66,7 +66,7 @@ impl InklingEngine<'_> {
             snap: None,
         };
         self.reset_state()?;
-        let first = self.prefill_and_sample(prompt)?;
+        let first = self.prefill_and_sample(prompt, false)?;
         ensure!(
             first == ids[0],
             "the second prefill decided {first}, the first {}",

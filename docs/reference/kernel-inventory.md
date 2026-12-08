@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 91 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 91/91/0 (91 launchers, 91 with oracles, 0 deferred; its liveness census reads 77 with production callers, 14 classified uncalled, 25 oracle-validated) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 14 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, implemented ahead of the arm that will call it (qwen S3 vs S6), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: V4 is the most-shared kernel consumer (23 launchers) and `gemv_fp8`, `argmax`, `vadd` and `sigmoid_gate` each serve three or four architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — 107 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 107/107/0 (107 launchers, 107 with oracles, 0 deferred; its liveness census reads 96 with production callers and 11 classified uncalled, while the kernel census reads 149 Rust kernels, 66 C-twin rows, 41 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 11 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
 ---
 
 # The kernel inventory
@@ -19,36 +19,46 @@ column is a query, and a query can be wrong.
   four were, until `hash_rows` (L1), the two block scorers (L3) and `gdn_recurrent_f32` (L2)
   became `launchers!` rows when their kernels moved to Rust — the scorers' rows live in
   `hip.rs`. The TU column names the Rust file for every launcher, every kernel being Rust after
-  the Phase 1 integration.) **89** in total, which is the same population
-  `kernel_coverage.rs` prints (`89 launchers: 89 with oracles, 0 deferred`, measured by
+  the Phase 1 integration.) **107** in total, which is the same population
+  `kernel_coverage.rs` prints (`107 launchers: 107 with oracles, 0 deferred`, measured by
   `--nocapture` on a deviceless run) — two independent derivations agreeing is the only reason
   the count is stated rather than counted. (CORRECTED 2026-11-25: the sentence read 66, the
   population before the inkling rows and S6's MXFP8 expert range landed — the census figure is
-  the one to trust when the two disagree, which is what it is for. CORRECTED 2026-12-05: it
-  read 81 until the DFlash2 arm added six rows (`gemv_{bf16,fp8}_r{4,8}`, `grouped_dyn_conv_f32`,
-  `row_topk16_f32`) and the inkling branch added `moe_expert_range_nvfp4_situ`; the merged
-  census re-derives at 88 from the DSL rows and this table's own 88 rows. CORRECTED
-  2026-12-07: it read 88 until `moe_expert_range_f4_batch` (V4's k-row verify) added its row;
-  the census re-derives at 89.)
+  is the one to trust when the two disagree, which is what it is for. CORRECTED 2026-12-01:
+  97 — S7's fourteen layer-major prefill launchers, the batched QSA top-k, and indexed attention landed with differential oracles.
+  CORRECTED 2026-12-08: 107 — merge of main's Qwen S6/S7 rows with the V4.1/DSpark branch,
+  whose ten rows main's table lacked: `engram_gate_f32`, `bf16_scale_inplace_f32`,
+  `row_topk16_f32`, `grouped_dyn_conv_f32`, `gemv_bf16_r4`/`_r8`, `gemv_fp8_r4`/`_r8`,
+  `moe_expert_range_f4_batch` and `moe_expert_range_nvfp4_situ`. The union was taken row by row;
+  the census re-derived the count, `--nocapture`, deviceless.)
 * **Model columns.** A cell is lit only by a **production** reference: an import from or a call
   through the ABI wall inside `crates/engine/src/**` or `crates/cli/src/**`. Test files never
   light a cell. That distinction is the table's whole point: `kernel_coverage.rs` asks *"does an
-  oracle exercise this launcher?"* and answers yes for all 88, while 14 of them have no caller in
+  oracle exercise this launcher?"* and answers yes for all 107, while 11 of them have no caller in
   any binary anyone ships. Coverage and liveness are different questions, and only this table
   asks the second one. (CORRECTED 2026-11-25: 66/13, from the same stale pair the Rows bullet
-  records; the uncalled heading below is derived from its own table, so its count is checked.
-  CORRECTED 2026-12-05: this sentence read 15 beside a 14-row table — a prose count is exactly
-  what the derived heading exists to replace.)
+  records. CORRECTED 2026-11-30: 70/11 — S6's Qwen engine shipped, its forward pass calls 18
+  launchers, and the four rows still classified "qwen S3 ahead of S6" moved to the Qwen column;
+  the uncalled heading below is derived from its own table, so 12 there is checked. CORRECTED
+  2026-12-01: 85/12 — S7's fourteen prefill launchers have production callers, and QSA's tile
+  selection moved `index_topk`/`index_topk_rows` to Qwen. CORRECTED 2026-12-08: 96/11 — merge of
+  main's Qwen S6/S7 rows with the V4.1/DSpark branch: the branch's ten launchers all have
+  production callers, and the merged uncalled table holds eleven rows, which the heading had
+  stated as 12 until the liveness census refused the disagreement.)
 * **`Activated at`.** The module and the enclosing function of the production reference, so a row
   can be re-checked by opening one file. Where the mode is decided by a dispatch rather than a
   location, the dispatch is named (e.g. `RoutedFmt::{I4,Vq3}` in `glm/mlp.rs`).
-* **The `Qwen` column is empty, and that is a result.** `Arch::QwenFlashNext` refuses at every
-  door and `crates/engine/src/qwen/` does not exist (S6), so no qwen kernel can have a production
-  caller yet. Four of the 14 uncalled launchers are exactly the qwen S3 set named in
-  `kernel_coverage.rs`'s FOURTH TURN.
+* **The `Qwen` column is lit by the S6 engine.** `crates/engine/src/qwen/` builds and runs
+  (`QwenEngine` through the shared synchronous arm driver), so 33 launchers have a
+  production Qwen caller: S7's fourteen row-batched prefill kernels, `index_topk`/`index_topk_rows` from QSA tile
+  selection, and the eighteen S6 callers — the four kernels that landed with their oracles ahead of the engine
+  (`gdn_recurrent_f32`, `gated_residual_collapse_f32`, `index_pool_norm_f32`,
+  `index_score_blocks_f32`) plus fourteen shared kernels the GDN/QSA/MoE forward pass reaches.
+  `argmax` is reached through `seam/helpers::device_argmax` from that shared decode arm, which
+  is why its cell names `qwen/decode` rather than a call inside `qwen/`.
 * **What would make it lie.** A launcher reached only through a `dyn`/fn-pointer table or a macro
   that synthesises the name would read as uncalled; a `#[cfg]`-compiled-out call site would read
-  as live. Both were checked by hand for the 14 (each is cited below), and neither was found —
+  as live. Both were checked by hand for the 11 (each is cited below), and neither was found —
   every one of them is referenced by a test file and by nothing that ships.
 
 ## The table
@@ -117,7 +127,7 @@ column is a query, and a query can be wrong.
 
 | kernel (`launch_…`) | C entry | TU | GLM | V4 | K3 | Glimmer | Qwen | activated at (module :: fn) |
 |---|---|---|---|---|---|---|---|
-| `rmsnorm_centered_single` | `rmsnorm_centered_single` | activation.rs | · | · | · | **✓** | · | glimmer/forward :: branch_add, pre_norm |
+| `rmsnorm_centered_single` | `rmsnorm_centered_single` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: branch_add, pre_norm; qwen/forward :: hc_collapse; qwen/qsa/device :: rmsnorm_device_heads |
 | `rmsnorm_single` | `rmsnorm_single` | activation.rs | **✓** | · | **✓** | **✓** | · | glimmer/forward; glm/attn; glm/forward; k3/forward :: cache_and_absorb, embed_rows, qkv_project, rms_vec |
 | `rmsnorm_weightless_batch` | `rmsnorm_weightless_batch` | activation.rs | · | · | · | **✓** | · | glimmer/forward :: attention, embed |
 | `l2_clip` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: k_norm |
@@ -129,44 +139,60 @@ column is a query, and a query can be wrong.
 | `sconv_dynamic` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `sink_attend` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: attend_gqa, block_res_attend |
 | `message_gate` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: message_gate |
-| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/decode :: moe |
+| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | inkling/decode :: moe; qwen/forward :: hc_write, moe_routed_experts, moe_shared_and_router |
 | `kv_scatter` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `rel_bias_gather` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: rel_bias_path |
 | `grouped_dyn_conv_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: conv_prepare, conv_finish |
 | `row_topk16_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: select |
 | `rope_interleave` | `rope_interleave` | activation.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
-| `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | · | glimmer/forward :: attention |
+| `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/indexer :: apply_device_heads_at |
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
-| `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | · | glimmer/forward; glm/mlp :: desc_of, mlp |
+| `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/forward :: moe_routed_experts, moe_shared_and_router |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | v4/moe :: shared_expert |
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v4/attn :: attend_rows |
-| `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | · | glimmer/forward :: attention |
+| `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/qsa/device :: attend_and_project_out |
+| `gqa_selected_attend` | *(no C twin)* | attn/gqa.rs | · | · | · | · | **✓** | qwen/qsa/device :: attend_tile |
 | `gqa_block_attend` | `gqa_block_attend` | attn/gqa.rs | · | · | · | **✓** | · | glimmer/drafter/step :: attend |
 | `mha_attend` | `mha_attend` | attn/dense.rs | · | · | **✓** | · | · | k3/forward :: mla_attention |
 | `act_quant_f4_rotated` | `act_quant_f4_rotated` | blockindex.rs | · | **✓** | · | · | · | v4/blocksel; v4/kvcompress :: emit, raw_scores |
 | `append_kv` | `append_kv` | fwd.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
-| `argmax` | `argmax` | fwd.rs | **✓** | **✓** | **✓** | **✓** | · | glimmer/forward; glm/decode; k3/decode; v4/decode :: argmax, argmax_rows, sample |
+| `argmax` | `argmax` | fwd.rs | **✓** | **✓** | **✓** | **✓** | **✓** | glimmer/forward; glm/decode; k3/decode; qwen/decode; v4/decode :: argmax, argmax_rows, arm_sample (seam/helpers :: device_argmax), sample |
 | `embed_i8_row` | `embed_i8_row` | fwd.rs | **✓** | · | · | · | · | glm/forward :: embed_rows |
 | `flag_nonfinite` | `flag_nonfinite` | fwd.rs | **✓** | · | · | · | · | glm/forward :: embed_rows |
 | `gather_rope` | `gather_rope` | fwd.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `logit_softcap` | `logit_softcap` | fwd.rs | · | · | · | **✓** | · | glimmer/forward :: sample |
-| `sigmoid_gate` | `sigmoid_gate` | fwd.rs | · | · | **✓** | **✓** | · | glimmer/forward; k3/forward :: attention, mla_attention |
-| `vadd` | `vadd` | fwd.rs | **✓** | · | **✓** | **✓** | · | glimmer/forward; glm/attn; glm/mlp; k3/forward :: add_sub_to_pref, branch_add, desc_of, moe_ffn |
-| `embed_bf16_row_bcast` | `embed_bf16_row_bcast` | headtail.rs | · | **✓** | **✓** | **✓** | · | glimmer/forward; k3/forward; v4/forward :: begin_step, embed, rms_vec |
+| `sigmoid_gate` | `sigmoid_gate` | fwd.rs | · | · | **✓** | **✓** | **✓** | glimmer/forward; k3/forward :: attention, mla_attention; qwen/qsa/device :: attend_and_project_out |
+| `vadd` | `vadd` | fwd.rs | **✓** | · | **✓** | **✓** | **✓** | glimmer/forward; glm/attn; glm/mlp; k3/forward :: add_sub_to_pref, branch_add, desc_of, moe_ffn; qwen/forward :: ple_inject |
+| `embed_bf16_row_bcast` | `embed_bf16_row_bcast` | headtail.rs | · | **✓** | **✓** | **✓** | **✓** | glimmer/forward; k3/forward; qwen/forward; v4/forward :: begin_step, embed, forward, rms_vec |
 | `hc_head_collapse` | `hc_head_collapse` | headtail.rs | · | **✓** | · | · | · | v4/forward :: head_tail |
 | `index_append` | `index_append` | indexer.rs | · | · | · | · | · | *(no production reference)* |
 | `index_head_route` | `index_head_route` | indexer.rs | · | · | · | · | · | *(no production reference)* |
-| `index_pool_norm_f32` | `index_pool_norm_f32` | indexer.rs | · | · | · | · | · | *(no production reference)* |
+| `index_pool_norm_f32` | `index_pool_norm_f32` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: ingest_key_row |
 | `index_pool_push` | `index_pool_push` | indexer.rs | · | · | · | · | · | *(no production reference)* |
 | `index_score` | `index_score` | indexer.rs | · | · | · | · | · | *(no production reference)* |
-| `index_topk` | `index_topk` | indexer.rs | · | · | · | · | · | *(no production reference)* |
+| `index_topk` | `index_topk` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: select_tile |
+| `index_topk_rows` | *(no C twin)* | indexer.rs | · | · | · | · | **✓** | qwen/indexer/device :: select_blocks_for_tile |
 | `layernorm` | `layernorm` | indexer.rs | · | · | · | · | · | *(no production reference)* |
-| `gemm_bf16` | `gemm_bf16` | kvcompress.rs | · | **✓** | **✓** | **✓** | · | glimmer/forward; k3/forward; v4/blocksel; v4/forward; v4/kvcompress :: bproj, deposit, head_tail, proj |
+| `gemm_bf16` | `gemm_bf16` | kvcompress.rs | · | **✓** | **✓** | **✓** | **✓** | glimmer/forward; k3/forward; v4/blocksel; v4/forward; v4/kvcompress :: bproj, deposit, head_tail, proj; qwen/forward :: bproj; qwen/qsa/device :: attend_and_project_out, project_and_split_qkv |
 | `kv_compress_decode` | `kv_compress_decode` | kvcompress.rs | · | **✓** | · | · | · | v4/kvcompress :: emit |
 | `kv_compress_deposit` | `kv_compress_deposit` | kvcompress.rs | · | **✓** | · | · | · | v4/kvcompress :: deposit |
 | `kv_compress_prefill` | `kv_compress_prefill` | kvcompress.rs | · | **✓** | · | · | · | v4/kvcompress :: emit |
 | `gemv_bf16` | *(no C twin)* | linalg.rs | · | · | · | · | · | inkling/forward :: proj |
+| `gemm_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: gr_read, gdn_tile, moe_shared_tile; qwen/decode :: ple_project; qwen/qsa/device :: project_tile |
+| `gemm_fp8_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `moe_combine_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: moe_tail |
+| `moe_gather_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `moe_scatter_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `gated_residual_collapse_rows_f32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/forward :: gr_collapse |
+| `gated_residual_write_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_write |
+| `rmsnorm_centered_cycle_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_norm; qwen/decode :: ple_norm_tile |
+| `rmsnorm_centered_rows_f32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | · | *(no production reference)* |
+| `rope_split_half_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | · | *(no production reference)* |
+| `rope_split_half_tile` | *(no C twin)* | prefill_qsa.rs | · | · | · | · | **✓** | qwen/qsa/device :: rope_tile |
+| `split_q_gate_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/qsa/device :: split_norm_tile |
+| `topk_rows_i32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: route_chunk |
+| `vaxpy_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/forward :: gr_write, moe_tail |
 | `gemv_bf16_r4` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
 | `gemv_bf16_r8` | *(no C twin)* | linalg.rs | · | · | · | **✓** | · | glimmer/layer :: proj_rows |
 | `gemv_f32` | `gemv_f32` | linalg.rs | **✓** | **✓** | · | · | · | glm/mlp; v4/moe :: gate, route_layer |
@@ -177,8 +203,8 @@ column is a query, and a query can be wrong.
 | `gemv_i8` | `gemv_i8` | linalg.rs | **✓** | · | · | · | · | glm/forward :: tail |
 | `gemv_vq` | `gemv_vq` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `vq_encode` | `vq_encode` | linalg.rs | · | · | · | · | · | *(no production reference)* |
-| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | · | v4/attn; v4/kvcompress; v4/moe :: emit, output_project, qkv_project, quantize_activation |
-| `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | · | v4/attn; v4/engine :: max_ctx, output_project |
+| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | v4/attn; v4/kvcompress; v4/moe :: emit, output_project, qkv_project, quantize_activation; qwen/forward :: act_quant_f8_inplace |
+| `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/attn; v4/engine :: max_ctx, output_project; qwen/forward :: fp8_proj |
 | `mla_absorb_fp8` | `mla_absorb_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `mla_value_fp8` | `mla_value_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: output_project |
 | `qk_norm` | `qk_norm` | mla.rs | · | **✓** | · | · | · | v4/attn :: qkv_project |
@@ -196,20 +222,20 @@ column is a query, and a query can be wrong.
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |
 | `moe_expert_range_nvfp4_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `gated_delta_recurrent_f32` | `gated_delta_recurrent_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
-| `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
-| `short_conv_silu_f32` | `short_conv_silu_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
-| `gdn_recurrent_f32` | `gdn_recurrent_f32` | recurrent.rs | · | · | · | · | · | *(no production reference)* |
+| `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/gdn :: step_token |
+| `short_conv_silu_f32` | `short_conv_silu_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/gdn :: step_token |
+| `gdn_recurrent_f32` | `gdn_recurrent_f32` | recurrent.rs | · | · | · | · | **✓** | qwen/gdn :: run_recurrence |
 | `attn_res` | `attn_res` | residual.rs | · | · | **✓** | · | · | k3/forward :: fold_into_h |
-| `gated_residual_collapse_f32` | `gated_residual_collapse_f32` | residual.rs | · | · | · | · | · | *(no production reference)* |
+| `gated_residual_collapse_f32` | `gated_residual_collapse_f32` | residual.rs | · | · | · | · | **✓** | qwen/forward :: hc_collapse |
 | `hc_post` | `hc_post` | residual.rs | · | **✓** | · | · | · | v4/forward :: layer |
 | `hc_pre` | `hc_pre` | residual.rs | · | **✓** | · | · | · | v4/forward :: pre_norm |
 | `hash_rows` | `hash_rows` | fwd.rs | · | · | · | · | · | *(no production reference)* |
 | `index_score_blocks` | `index_score_blocks` | blockindex.rs | · | **✓** | · | · | · | v4/blocksel :: raw_scores |
-| `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | · | *(no production reference)* |
+| `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: select_for_query |
 | `engram_gate_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/forward :: apply_engram |
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
 
-## The 14 that no production code calls
+## The 11 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -231,14 +257,11 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `gemv_i4` | linalg.rs | **superseded** | same shape: `RoutedFmt::I4 => launch_moe_expert_range_i4` (`glm/mlp.rs:555`) |
 | `index_score` | indexer.rs | **pending M13** | `indexer.hip`'s header (tag `archive/hip-kernels`): "device port of the old int4 tree's indexer, adapted to the fp8 checkpoint… fed straight into the sparse `mla_attend` gather" — and sparse is refused: `SPARSE_ATTN_DEFERRED` at `core/src/legality.rs:360` ("only `--attn dense` decodes today"), with M13's chain deferred wholesale (`wave/m12-glm-chain`, §4) |
 | `index_append` | indexer.rs | **pending M13** | as above |
-| `index_topk` | indexer.rs | **pending M13, and the header argues against itself** | it says "the top-`index_topk` scores are picked host-side", so even the ported flow may not need the kernel form; M13 must answer that, not inherit it |
 | `index_head_route` | indexer.rs | **pending M13** | as above |
 | `index_pool_push` | indexer.rs | **pending M13** | as above |
 | `layernorm` | indexer.rs | **pending M13** | used only by that pipeline ("`k_norm` … feeds `layernorm` below"); no other module imports it |
-| `gdn_recurrent_f32` | recurrent.rs | **qwen S3 ahead of S6** | named in `kernel_coverage.rs`'s FOURTH TURN as one of three launchers that landed with their oracles; the arm that would call them is S6 |
-| `index_pool_norm_f32` | indexer.rs | **qwen S3 ahead of S6** | same |
-| `gated_residual_collapse_f32` | residual.rs | **qwen S3 ahead of S6** | same |
-| `index_score_blocks_f32` | indexer.rs | **qwen S3 ahead of S6** | the f32 sibling of V4's live `index_score_blocks`; `v4/blocksel.rs` calls the f4 pair, not this one |
+| `rmsnorm_centered_rows_f32` | prefill_ops.rs | **superseded** | QSA's tile path now calls `rmsnorm_centered_cycle_rows` (`qwen/forward.rs::gr_norm`, `qwen/decode.rs::ple_norm_tile`, and `qwen/qsa/device.rs::norm_tile_rows`), which applies the cycle weight without materialising the repeated table |
+| `rope_split_half_rows` | prefill_ops.rs | **superseded** | QSA's tile path calls `rope_split_half_tile` (`qwen/qsa/device.rs::rope_tile`), the row-batched successor with the same split-half arithmetic and no per-row launch loop |
 | `mxfp8_dequant` | activation.rs | **inkling S4, ahead of an arm that has not chosen on-device decode** | MXFP8 expert decode (row-wise `[1,32]` raw-exponent scale, T1); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Mxfp8`. The same offline route covers it: `convert_inkling` dequantizes MXFP8 experts to bf16 with the NVFP4 ones, so a bf16 Small artifact would never call this kernel either — it stays oracle-validated for an on-device MXFP8 decode (S6) rather than being the one S6 is assumed to take |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
 
@@ -254,24 +277,30 @@ error that gets kernels deleted. Both are live.
 
 | | launchers with a production caller |
 |---|---|
-| V4 | **23** |
+| V4 | 25 |
 | GLM | 19 |
+| Qwen | **33** |
 | K3 | 14 |
-| Glimmer | 15 |
-| Qwen | 0 (S6 not built) |
+| Glimmer | 20 |
+
+(CORRECTED 2026-12-08: merge of main's Qwen S6/S7 rows with the V4.1/DSpark branch. The table
+read V4 23, Glimmer 15 — the branch's figures, beside main's Qwen 33 — and is now counted from
+the model columns above: V4 gains the V4.1 rows its column carries, Glimmer the drafter's. V4.1
+and Inkling have no column of their own, so their callers light V4's or none.)
 
 The most-shared implementations — one kernel body, several architectures, which is the reuse the
 inventory is meant to protect:
 
-- **`argmax`** — GLM+Glimmer+K3+V4
-- **`vadd`** — GLM+Glimmer+K3
+- **`argmax`** — GLM+Glimmer+K3+Qwen+V4
+- **`vadd`** — GLM+Glimmer+K3+Qwen
 - **`rmsnorm_single`** — GLM+Glimmer+K3
-- **`gemm_bf16`** — Glimmer+K3+V4
-- **`embed_bf16_row_bcast`** — Glimmer+K3+V4
-- **`swiglu`** — GLM+Glimmer
+- **`sigmoid_gate`** — Glimmer+K3+Qwen
+- **`gemm_bf16`** — Glimmer+K3+Qwen+V4
+- **`embed_bf16_row_bcast`** — Glimmer+K3+Qwen+V4
+- **`swiglu`** — GLM+Glimmer+Qwen
 
-The reading: `gemv_fp8`, `argmax`, `vadd`, `embed_bf16_row_bcast`, `sigmoid_gate` and
-`gemm_bf16` are the trunk every arch leans on, so any change to them is a four-model change and
+The reading: `argmax` (five architectures) and `gemm_bf16`, `embed_bf16_row_bcast` and `vadd`
+(four each) are the trunk every arch leans on, so any change to them is a multi-model change and
 belongs behind the parity gate, not in a drive-by refactor. `moe_expert_range_f4` serving both GLM
 and V4 while `moe_expert_range_f4_situ` serves K3 alone is the same fact at the fused-activation
 boundary — the difference is the epilogue, not the memory layout.

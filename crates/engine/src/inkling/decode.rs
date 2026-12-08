@@ -494,10 +494,12 @@ impl InklingEngine<'_> {
     }
 
     /// Feed the whole prompt, then sample the token the last position predicts.
-    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32]) -> Result<u32> {
+    pub(super) fn prefill_and_sample(&mut self, prompt: &[u32], enabled: bool) -> Result<u32> {
         ensure!(!prompt.is_empty(), "empty prompt");
+        let progress = crate::seam::PrefillProgress::new("inkling", prompt.len(), 1, enabled);
         for (pos, &tok) in prompt.iter().enumerate() {
             self.hidden_state(tok, pos)?;
+            progress.done(pos + 1);
         }
         self.sample_x()
     }
@@ -550,7 +552,7 @@ impl InklingEngine<'_> {
         );
         self.reset_state()?;
         let prefill_wall = std::time::Instant::now();
-        let mut cur = self.prefill_and_sample(spec.prompt)?;
+        let mut cur = self.prefill_and_sample(spec.prompt, spec.progress)?;
         self.flush_trace()?;
         let f0 = self.fetched();
         let (pinned, streamed) = self.residency();
@@ -602,7 +604,7 @@ impl InklingEngine<'_> {
 
     fn score_inner(&mut self, ids: &[u32]) -> Result<crate::seam::Scored> {
         self.reset_state()?;
-        let mut own = self.prefill_and_sample(&ids[..1])?;
+        let mut own = self.prefill_and_sample(&ids[..1], false)?;
         // Counters rebase AFTER position 0: its fill is warm-up, exactly as in `decode`.
         let f0 = self.fetched();
         let tally = crate::score::walk(ids, |next| {

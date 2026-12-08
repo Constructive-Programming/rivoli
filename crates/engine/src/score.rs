@@ -22,7 +22,7 @@
 //! row already on the host and turns "the TF path quietly diverged from the decode path"
 //! from a silent wrong number into a loud coordinate.
 
-use crate::seam::{Fetched, Scored};
+use crate::seam::{Fetched, Scored, ScoredTop2};
 use anyhow::{Result, ensure};
 
 /// The scoring door, called by every arm BEFORE its first forward: a corpus that cannot
@@ -86,15 +86,24 @@ pub fn walk(
 /// logits" one. With the identity seed an all-NaN row yields `-inf`, which is what the
 /// device returns for it too, and `nll_of`'s finite check then refuses with the accurate
 /// reason.
-fn host_argmax(row: &[f32]) -> Result<(usize, f32)> {
+fn host_top2(row: &[f32]) -> Result<ScoredTop2> {
     ensure!(!row.is_empty(), "argmax over an empty logit row");
-    let mut best = (0usize, f32::NEG_INFINITY);
+    let mut first = (0usize, f32::NEG_INFINITY);
+    let mut second = first;
     for (i, &v) in row.iter().enumerate() {
-        if v > best.1 {
-            best = (i, v);
+        if v > first.1 {
+            second = first;
+            first = (i, v);
+        } else if v > second.1 {
+            second = (i, v);
         }
     }
-    Ok(best)
+    Ok(ScoredTop2 {
+        first: first.0 as u32,
+        first_logit: first.1,
+        second: second.0 as u32,
+        second_logit: second.1,
+    })
 }
 
 /// `-ln softmax(row)[target]`, shifted by the row max before exponentiating.
@@ -110,7 +119,7 @@ pub fn nll_of(row: &[f32], target: usize) -> Result<f32> {
         "target {target} outside {} logits",
         row.len()
     );
-    let (_, max) = host_argmax(row)?;
+    let max = host_top2(row)?.first_logit;
     ensure!(max.is_finite(), "non-finite logits");
     let sum: f64 = row.iter().map(|&z| f64::from(z - max).exp()).sum();
     let nll = (sum.ln() - f64::from(row[target] - max)) as f32;
@@ -125,15 +134,17 @@ pub fn nll_of(row: &[f32], target: usize) -> Result<f32> {
 /// being scored is not the row the engine acted on and the whole run is refused. Exact
 /// index equality, not a tolerance: both folds use the same tie rule over the same f32
 /// bytes, so any disagreement is a defect, never noise.
-pub fn score_row(row: &[f32], own: u32, target: u32) -> Result<f32> {
-    let (hi, hv) = host_argmax(row)?;
+pub fn score_row(row: &[f32], own: u32, target: u32) -> Result<(f32, ScoredTop2)> {
+    let top = host_top2(row)?;
     ensure!(
-        hi == own as usize,
+        top.first == own,
         "TF coherence check failed: device argmax {own} but the host fold over the \
-         scored row gives {hi} (value {hv}) — the row being scored is not the row the \
+         scored row gives {} (value {}) — the row being scored is not the row the \
          decode path produced (stale buffer, wrong offset, or a desynced position)",
+        top.first,
+        top.first_logit,
     );
-    nll_of(row, target as usize)
+    Ok((nll_of(row, target as usize)?, top))
 }
 
 /// Running tally of a forced-scoring loop — the shared body of every arm's `score`, so
@@ -141,6 +152,8 @@ pub fn score_row(row: &[f32], own: u32, target: u32) -> Result<f32> {
 /// jscpd gate reported exactly that shape on the first draft of the four).
 pub struct Tally {
     nlls: Vec<f32>,
+    ids: Vec<u32>,
+    top2: Vec<ScoredTop2>,
     agree: usize,
     /// The corpus length this tally was opened for, kept only so [`Self::into_scored`]
     /// can refuse a SHORT walk. Without it a loop that exited early — a `break` added
@@ -157,6 +170,8 @@ impl Tally {
     pub fn new(n: usize) -> Self {
         Self {
             nlls: Vec::with_capacity(n.saturating_sub(1)),
+            ids: Vec::with_capacity(n.saturating_sub(1)),
+            top2: Vec::with_capacity(n.saturating_sub(1)),
             agree: 0,
             want: n.saturating_sub(1),
         }
@@ -164,7 +179,10 @@ impl Tally {
 
     /// Score `row` (device argmax `own`) against the about-to-be-forced `target`.
     pub fn push(&mut self, row: &[f32], own: u32, target: u32) -> Result<()> {
-        self.nlls.push(score_row(row, own, target)?);
+        let (nll, top2) = score_row(row, own, target)?;
+        self.nlls.push(nll);
+        self.ids.push(own);
+        self.top2.push(top2);
         self.agree += usize::from(own == target);
         Ok(())
     }
@@ -185,6 +203,8 @@ impl Tally {
         );
         Ok(Scored {
             nlls: self.nlls,
+            ids: self.ids,
+            top2: self.top2,
             agree: self.agree,
             hits,
             misses,
@@ -231,17 +251,36 @@ mod tests {
     /// `row[0]` seed gets wrong (it did, until 2026-08-16; this test is what found it).
     #[test]
     fn host_argmax_ties_keep_lowest_and_nan_never_wins() {
-        assert_eq!(host_argmax(&[1.0, 3.0, 3.0]).unwrap().0, 1, "tie -> lowest");
-        assert_eq!(host_argmax(&[f32::NAN, 2.0, 1.0]).unwrap().0, 1);
-        assert_eq!(host_argmax(&[2.0, f32::NAN]).unwrap().0, 0);
+        assert_eq!(
+            host_top2(&[1.0, 3.0, 3.0]).unwrap().first,
+            1,
+            "tie -> lowest"
+        );
+        assert_eq!(host_top2(&[f32::NAN, 2.0, 1.0]).unwrap().first, 1);
+        assert_eq!(host_top2(&[2.0, f32::NAN]).unwrap().first, 0);
         // A row with no finite element returns the IDENTITY, `-inf` at index 0 — the
         // same pair `argmax_reduce` returns for it — so the caller's finite check sees a
         // non-finite max and refuses. An all-NaN row scoring as a plausible maximum is
         // how a broken kernel once passed 9/9.
-        let (i, v) = host_argmax(&[f32::NAN, f32::NAN]).unwrap();
-        assert_eq!(i, 0);
-        assert!(!v.is_finite(), "an all-NaN row must not yield a finite max");
-        assert!(host_argmax(&[]).is_err());
+        let top = host_top2(&[f32::NAN, f32::NAN]).unwrap();
+        assert_eq!(top.first, 0);
+        assert!(
+            !top.first_logit.is_finite(),
+            "an all-NaN row must not yield a finite max"
+        );
+        assert!(host_top2(&[]).is_err());
+    }
+
+    #[test]
+    fn host_top2_preserves_the_same_tie_order() {
+        let top = host_top2(&[1.0, 3.0, 3.0, 2.0]).unwrap();
+        assert_eq!((top.first, top.second), (1, 2), "ties keep ascending ids");
+        assert_eq!((top.first_logit, top.second_logit), (3.0, 3.0));
+        let nan = host_top2(&[f32::NAN, 2.0, 1.0]).unwrap();
+        assert_eq!(
+            (nan.first_logit, nan.second, nan.second_logit),
+            (2.0, 2, 1.0)
+        );
     }
 
     /// The coherence check refuses a row whose host argmax disagrees with the device's —
@@ -265,6 +304,10 @@ mod tests {
         t.push(&row, 1, 2).unwrap(); // own != target
         let s = t.into_scored(Fetched { hits: 7, misses: 3 }).unwrap();
         assert_eq!(s.nlls.len(), 2);
+        assert_eq!(s.ids, vec![1, 1]);
+        assert_eq!(s.top2.len(), 2);
+        assert_eq!((s.top2[0].first, s.top2[0].second), (1, 2));
+        assert_eq!((s.top2[0].first_logit, s.top2[0].second_logit), (4.0, 1.0));
         assert_eq!(s.agree, 1);
         assert_eq!((s.hits, s.misses), (7, 3));
         assert!(s.nlls[0] < s.nlls[1], "the forced argmax scores lower");
@@ -296,6 +339,7 @@ mod tests {
         .unwrap();
         let out = t.into_scored(Fetched { hits: 0, misses: 0 }).unwrap();
         assert_eq!(out.nlls.len(), 3, "one NLL per position with a target");
+        assert_eq!(out.ids, vec![1, 1, 1], "device argmax stays in NLL order");
         assert_eq!(
             advanced,
             vec![(1, 1), (2, 2)],

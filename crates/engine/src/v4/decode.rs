@@ -21,9 +21,12 @@ use super::engine::{ARGMAX_BYTES, V4Engine};
 use crate::device::DeviceBuf;
 #[cfg(feature = "teacher-forcing")]
 use crate::seam::Scored;
-use crate::seam::{Decoded, Emit, Fetched, GenSpec, TokenSink};
+use crate::seam::{
+    ArgmaxScratch, Decoded, Emit, Fetched, GenSpec, TokenSink, device_argmax, finite_top,
+};
+#[cfg(feature = "teacher-forcing")]
 use crate::secondary::SecondaryHead;
-use crate::telemetry::{Phase, Phases};
+use crate::telemetry::Phases;
 use anyhow::{Context, Result, ensure};
 use rivoli_backend::{device_sync, launch_argmax};
 
@@ -35,9 +38,11 @@ pub(crate) trait GreedyArm {
     #[cfg(feature = "teacher-forcing")]
     fn logits(&self) -> &DeviceBuf;
     fn vocab(&self) -> usize;
-    fn argmax_buffers(&mut self) -> (&DeviceBuf, &mut DeviceBuf, &mut Vec<u8>);
+    /// The logit buffer and the scratch [`crate::seam::device_argmax`] reads it through —
+    /// the offloaded head included, which is why this is one accessor and not four.
+    fn argmax_scratch(&mut self) -> (&DeviceBuf, ArgmaxScratch<'_>);
+    #[cfg(feature = "teacher-forcing")]
     fn head(&mut self) -> Option<&mut SecondaryHead>;
-    fn prof(&mut self) -> &mut Phases;
     fn reset(&mut self) -> Result<()>;
     fn forward(&mut self, ids: &[u32], pos: usize) -> Result<()>;
     fn fetched(&self) -> Fetched;
@@ -47,25 +52,13 @@ pub(crate) trait GreedyArm {
     fn flush_trace(&mut self) -> Result<()>;
     fn phases(&self) -> Phases;
 
-    /// Greedy argmax over this arm's logit buffer, with the finiteness check that turns a
-    /// NaN blow-up into a message instead of a plausible token.
-    ///
-    /// The `device_sync` inside [`argmax_primary`] is the join that drains the head chain.
+    /// Greedy argmax over this arm's logit buffer — the seam's [`device_argmax`], which owns
+    /// the offloaded-head path, the `device_sync` that drains the head chain, the `Head` lap
+    /// and the finiteness check, shared with every synchronous arm.
     fn argmax(&mut self) -> Result<u32> {
-        let t = std::time::Instant::now();
         let vocab = self.vocab();
-        if let Some(head) = self.head() {
-            // The offloaded head's own blocking D2H is the join; the projection it reduced
-            // was launched by `head_tail` on the secondary device.
-            let (idx, val) = head.argmax()?;
-            finite_top(val)?;
-            self.prof().lap(Phase::Head, t);
-            return Ok(idx);
-        }
-        let (logits, dev, host) = self.argmax_buffers();
-        let idx = argmax_primary(logits, vocab, dev, host)?;
-        self.prof().lap(Phase::Head, t);
-        Ok(idx)
+        let (logits, scratch) = self.argmax_scratch();
+        device_argmax(logits, vocab, scratch)
     }
 
     /// One read-only D2H of the logit row — the offloaded head's own buffer, or the primary's
@@ -157,22 +150,13 @@ pub(crate) fn score_pass<A: GreedyArm + ?Sized>(arm: &mut A, ids: &[u32]) -> Res
 
 macro_rules! greedy_arm_impl {
     ($t:ty, $vocab:ident) => {
-        impl $t {
-            /// Prefill, then greedy-decode — [`greedy_decode`] over this arm's buffers.
-            pub fn decode(
-                &mut self,
-                spec: crate::seam::GenSpec<'_>,
-                sink: crate::seam::TokenSink<'_>,
-            ) -> anyhow::Result<crate::seam::Decoded> {
-                crate::v4::decode::greedy_decode(self, spec, sink)
-            }
-
-            /// Teacher-forced scoring — [`score_pass`] over this arm's buffers.
-            #[cfg(feature = "teacher-forcing")]
-            pub fn score(&mut self, ids: &[u32]) -> anyhow::Result<crate::seam::Scored> {
-                crate::v4::decode::score_pass(self, ids)
-            }
-        }
+        // Prefill, then greedy-decode / teacher-force — [`greedy_decode`] / [`score_pass`]
+        // over this arm's buffers.
+        crate::seam::impl_decode_score!(
+            $t,
+            crate::v4::decode::greedy_decode,
+            crate::v4::decode::score_pass
+        );
 
         impl crate::v4::decode::GreedyArm for $t {
             #[cfg(feature = "teacher-forcing")]
@@ -182,20 +166,20 @@ macro_rules! greedy_arm_impl {
             fn vocab(&self) -> usize {
                 self.cfg.$vocab
             }
-            fn argmax_buffers(
+            fn argmax_scratch(
                 &mut self,
-            ) -> (
-                &crate::device::DeviceBuf,
-                &mut crate::device::DeviceBuf,
-                &mut Vec<u8>,
-            ) {
-                (&self.logits, &mut self.argmax_dev, &mut self.argmax_host)
+            ) -> (&crate::device::DeviceBuf, crate::seam::ArgmaxScratch<'_>) {
+                let scratch = crate::seam::ArgmaxScratch {
+                    out_dev: &mut self.argmax_dev,
+                    out_host: &mut self.argmax_host,
+                    prof: &mut self.prof,
+                    head: self.pin.secondary_head.as_mut(),
+                };
+                (&self.logits, scratch)
             }
+            #[cfg(feature = "teacher-forcing")]
             fn head(&mut self) -> Option<&mut crate::secondary::SecondaryHead> {
                 self.pin.secondary_head.as_mut()
-            }
-            fn prof(&mut self) -> &mut crate::telemetry::Phases {
-                &mut self.prof
             }
             fn reset(&mut self) -> anyhow::Result<()> {
                 self.reset()
@@ -227,7 +211,9 @@ pub(crate) use greedy_arm_impl;
 greedy_arm_impl!(V4Engine<'_>, vocab);
 
 /// Device argmax over the primary's logit buffer, with the `ARGMAX_BYTES` readback and its
-/// finiteness check. Shared with the V4.1 arm, whose head tail ends in the same two kernels.
+/// finiteness check, and NO `Head` lap: V4.1's speculative verify rows call it inside
+/// `match_draft_heads`, which laps `Head` once around the whole match. The per-token decode
+/// path is [`device_argmax`], which laps.
 pub(crate) fn argmax_primary(
     logits: &DeviceBuf,
     vocab: usize,
@@ -259,14 +245,4 @@ pub(crate) fn argmax_primary(
     let val = f32::from_le_bytes(word(4));
     finite_top(val)?;
     u32::try_from(idx).context("argmax returned a negative index")
-}
-
-/// The refusal for a NaN/inf top logit — one authority, so the offloaded path and the
-/// primary path cannot drift apart.
-pub(crate) fn finite_top(val: f32) -> Result<()> {
-    ensure!(
-        val.is_finite(),
-        "argmax read a non-finite logit ({val}): the forward pass produced NaN or inf"
-    );
-    Ok(())
 }

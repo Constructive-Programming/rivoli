@@ -18,8 +18,18 @@
 mod expert;
 pub mod geom;
 pub mod kernarg;
+pub mod prefill_gemm;
+pub mod prefill_gr;
+pub mod prefill_ops;
+pub mod prefill_qsa;
 
 pub use expert::{ExpertDesc, ExpertDescF4};
+
+// The one definition is included, not linked: `rivoli-core` may not depend on a backend crate,
+// and the device crate must stay `no_std`. Including this file from both sides keeps jscpd from
+// seeing two copies while preserving the DAG.
+mod splitmix;
+pub use splitmix::splitmix_finalize;
 
 /// The compressor's geometry as it crosses the ABI wall: the only part of it that does.
 ///

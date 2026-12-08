@@ -679,3 +679,49 @@ fn the_fixture_records_the_stack_that_produced_it() {
     );
     assert!(TEMPLATE.ends_with("{%- endif %}"));
 }
+
+/// **Non-string `text` content parts stringify via Jinja's `{{ item.text }}` rather than dropping
+/// content.**
+///
+/// `chat_template.jinja` renders `{{- item.text }}` whenever `'text' in item`. Previously,
+/// `Render::parts` used `and_then(Value::as_str).unwrap_or("")`, silently dropping numbers,
+/// booleans, nulls, and objects inside `{"type": "text", "text": ...}` parts.
+///
+/// RED PROOF: restoring `and_then(Value::as_str).unwrap_or("")` makes every non-string case below
+/// emit an empty user body (`<|im_start|>user\n<|im_end|>`) instead of its stringified payload.
+#[test]
+fn non_string_text_content_parts_stringify_without_dropping_content() {
+    use serde_json::json;
+    let opts = QwenChatOpts {
+        enable_thinking: JinjaFlag::False,
+        ..QwenChatOpts::default()
+    };
+    let cases: [(&str, Value, &str); 5] = [
+        ("integer", json!(42), "42"),
+        ("float", json!(3.5), "3.5"),
+        ("bool_true", json!(true), "True"),
+        ("bool_false", json!(false), "False"),
+        ("null", json!(null), "None"),
+    ];
+    for (label, text_val, want_body) in cases {
+        let msgs = vec![json!({
+            "role": "user",
+            "content": [{"type": "text", "text": text_val}],
+        })];
+        let got = render(&msgs, &opts)
+            .unwrap_or_else(|e| panic!("non-string text part `{label}` must render: {e}"));
+        let want = format!("{IM_START}user\n{want_body}{IM_END}\n");
+        assert_eq!(got, want, "non-string text part `{label}`");
+    }
+    // Object payload: must stringify non-empty without dropping keys/values.
+    let obj_msgs = vec![json!({
+        "role": "user",
+        "content": [{"type": "text", "text": {"k": 1}}],
+    })];
+    let got_obj = render(&obj_msgs, &opts).expect("object text part must render");
+    assert_eq!(
+        got_obj,
+        format!("{IM_START}user\n{{'k': 1}}{IM_END}\n"),
+        "object text part must not be dropped"
+    );
+}
