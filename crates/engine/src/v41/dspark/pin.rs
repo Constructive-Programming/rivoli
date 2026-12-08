@@ -4,6 +4,7 @@
 //! 6.72 GiB, 128 native MXFP4 routed experts per layer) 100% resident onto a single device
 //! (the RX 5700 `gfx1010` when present, leaving 100% of primary Strix Halo RAM for the target).
 
+use crate::device::DeviceBuf;
 use crate::resident::{Bf16Weight, Fp8Mlp, Fp8Weight, HyperConn};
 use crate::secondary::{SecondaryBuf, SecondaryTier, probe_secondary};
 use anyhow::{Context, Result, ensure};
@@ -46,6 +47,10 @@ pub struct DsparkPin {
     pub dev: DeviceId,
     #[allow(dead_code)]
     tier: SecondaryTier,
+    /// Primary-GPU backing buffers for `markov_embed` + `markov_head` (~132 MiB) so
+    /// Markov bias addition runs on card0 with zero USB4 D2H/H2D round-trips.
+    #[allow(dead_code)]
+    markov_bufs: [DeviceBuf; 2],
     pub main_proj: Fp8Weight,
     pub main_norm: *const f32,
     pub layers: Vec<DsparkLayerPin>,
@@ -161,6 +166,10 @@ impl DsparkPin {
             layers.push(place_layer(&mut tier, &st, (dir, &f4, l))?);
         }
         let last = cfg.num_nextn_predict_layers - 1;
+        let (markov_embed, embed_buf) =
+            place_primary_bf16(&st, &format!("mtp.{last}.markov_head.embed.weight"))?;
+        let (markov_head, head_buf) =
+            place_primary_bf16(&st, &format!("mtp.{last}.markov_head.head.weight"))?;
         Ok(Self {
             dev,
             main_proj,
@@ -168,10 +177,27 @@ impl DsparkPin {
             norm: tier.place_f32(&st, &format!("mtp.{last}.norm.weight"))?,
             confidence_w: tier
                 .place_f32(&st, &format!("mtp.{last}.confidence_head.proj.weight"))?,
-            markov_embed: tier.place_bf16(&st, &format!("mtp.{last}.markov_head.embed.weight"))?,
-            markov_head: tier.place_bf16(&st, &format!("mtp.{last}.markov_head.head.weight"))?,
+            markov_embed,
+            markov_head,
             layers,
             tier,
+            markov_bufs: [embed_buf, head_buf],
         })
     }
+}
+
+/// Upload one bf16 tensor directly into a primary-GPU `DeviceBuf` (no `DeviceTier` sole-tenant
+/// check, since the target engine's own tier is already live on card0).
+fn place_primary_bf16(st: &Safetensors, name: &str) -> Result<(Bf16Weight, DeviceBuf)> {
+    let (bytes, shape) = st.typed(name, Dtype::Bf16)?;
+    ensure!(shape.len() == 2, "{name}: expected 2D bf16, got {shape:?}");
+    let _guard = rivoli_backend::DeviceGuard::enter(rivoli_backend::DeviceId::PRIMARY)?;
+    let mut buf = DeviceBuf::new(bytes.len())?;
+    buf.copy_in_at(0, bytes)?;
+    let w = Bf16Weight {
+        packed: buf.ptr().cast(),
+        o_dim: shape[0],
+        i_dim: shape[1],
+    };
+    Ok((w, buf))
 }

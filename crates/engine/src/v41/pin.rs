@@ -36,7 +36,6 @@
 //!   block's `q_weight`/`k_weight`/`wkv` (157.7 MB), which is the part that is actually
 //!   multiplied every token.
 
-use super::ROWS;
 use crate::{
     device::DeviceTier,
     resident::{
@@ -436,7 +435,12 @@ impl V41Pin {
         let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         let unit = art.f4.expert_slot();
         let units = stream_units(art.range.len() * cfg.n_routed_experts, unit);
-        let batch = Batch::union(cfg.num_experts_per_tok, ROWS, 0, unit)?;
+        let batch = Batch::union(
+            cfg.num_experts_per_tok,
+            crate::moe_shared::MOE_BATCH_ROWS,
+            0,
+            unit,
+        )?;
         let (placement, pool) = PoolPlan::new("V4.1", &units, tier_cap, batch).decide(pin)?;
         let routed_total = (art.range.len() * cfg.n_routed_experts) as u64
             * f4_expert_stride(cfg.hidden_size, cfg.moe_intermediate_size) as u64;

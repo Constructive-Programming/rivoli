@@ -378,30 +378,15 @@ impl V41Engine<'_> {
         Ok(cols)
     }
 
-    /// One row's compressed-block selection: its own indexer ranking on a source, the
-    /// latest source's published rectangle everywhere else.
+    /// One row's compressed-block selection from the published rectangle.
     fn row_comp(&mut self, layer: usize, row: RowSel) -> Result<Vec<i32>> {
         let w = self.topk_width;
         let start = row.slot * w;
-        if !INDEX_SOURCES.contains(&layer) {
-            ensure!(
-                self.topk_valid,
-                "layer {layer} reads a selection no index source published"
-            );
-            return Ok(self.topk_host[start..start + w].to_vec());
-        }
-        let at = Extent {
-            seqlen: 1,
-            start_pos: row.pos,
-        };
-        let mut out = self
-            .index_selection(layer, at, row.slot)?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        out.resize(w, -1);
-        self.topk_host[start..start + w].copy_from_slice(&out);
-        Ok(out)
+        ensure!(
+            self.topk_valid,
+            "layer {layer} reads a selection no index source published"
+        );
+        Ok(self.topk_host[start..start + w].to_vec())
     }
 
     /// The selection rectangle for `at` on a layer of class `kind`.
@@ -414,17 +399,11 @@ impl V41Engine<'_> {
         }
     }
 
-    /// A decode block: one row at a time, each written into the ring and attended before
-    /// the next lands.
+    /// A decode block: batch `index_scores` (one GPU query + score + D2H) across all `m` rows
+    /// on index-source layers, then run per-row candidate/top-k selection, window write, and attend.
     fn attention_rows(&mut self, layer: usize, at: Extent) -> Result<()> {
         if INDEX_SOURCES.contains(&layer) {
-            let ratio = self.layers[layer - self.range.start].ratio;
-            // The last row is the widest; every row is padded to it so the layers between
-            // sources read one rectangle.
-            let w = ((at.start_pos + at.seqlen) / ratio).min(self.geom.index_topk);
-            self.topk_width = w;
-            self.topk_host.resize(at.seqlen * w, -1);
-            self.topk_valid = true;
+            self.batch_index_selection(layer, at)?;
         }
         for t in 0..at.seqlen {
             let pos = at.start_pos + t;
@@ -435,31 +414,62 @@ impl V41Engine<'_> {
         Ok(())
     }
 
-    /// The indexer's q/weights/scores and the host top-k — the layer's own selection.
-    ///
-    /// `slot` is the row of the published selection and candidate mask this call fills; it
-    /// is 0 for a whole-prompt call and the row index inside a decode block.
-    fn index_selection(&mut self, layer: usize, at: Extent, slot: usize) -> Result<Vec<Vec<i32>>> {
-        let li = layer - self.range.start;
-        let kind = self.layers[li].kind;
-        let ratio = self.layers[li].ratio;
-        let n_comp = at.end_pos() / ratio;
-        let rows = at.query_rows();
-        if n_comp == 0 {
-            return Ok(vec![Vec::new(); rows]);
+    /// Run `index_scores` ONCE across all `at.seqlen` rows (1 GPU D2H instead of `m`), then
+    /// apply per-row candidate masks and `scored_rows` on host into `topk_host`.
+    fn batch_index_selection(&mut self, layer: usize, at: Extent) -> Result<()> {
+        let ratio = self.layers[layer - self.range.start].ratio;
+        let w = ((at.start_pos + at.seqlen) / ratio).min(self.geom.index_topk);
+        self.topk_width = w;
+        self.topk_host.clear();
+        self.topk_host.resize(at.seqlen * w, -1);
+        self.topk_valid = true;
+        // `at.end_pos()` is the FIRST row's end at decode (`query_rows() == 1`); the block
+        // spans `seqlen` rows, so the last row's horizon bounds the scored width.
+        let n_comp_all = (at.start_pos + at.seqlen) / ratio;
+        if n_comp_all == 0 {
+            return Ok(());
         }
-        let mut scores = self.index_scores(layer, at)?;
+        let scores_all = self.index_scores(layer, at, at.seqlen)?;
+        for slot in 0..at.seqlen {
+            let row_at = Extent {
+                seqlen: 1,
+                start_pos: at.start_pos + slot,
+            };
+            let n_comp = row_at.end_pos() / ratio;
+            if n_comp == 0 {
+                continue;
+            }
+            let base = slot * n_comp_all;
+            let mut row_scores = scores_all[base..base + n_comp].to_vec();
+            let sel = self
+                .score_to_selection((layer, (row_at, slot, n_comp)), &mut row_scores)?
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            self.topk_host[slot * w..slot * w + sel.len()].copy_from_slice(&sel);
+        }
+        Ok(())
+    }
+
+    /// Apply candidate masking (if applicable) and top-k selection to raw indexer scores.
+    fn score_to_selection(
+        &mut self,
+        (layer, (at, slot, n_comp)): (usize, (Extent, usize, usize)),
+        scores: &mut [f32],
+    ) -> Result<Vec<Vec<i32>>> {
+        let li = layer - self.range.start;
+        let (kind, ratio) = (self.layers[li].kind, self.layers[li].ratio);
         let spec = CandSpec {
-            rows,
+            rows: at.query_rows(),
             n_comp,
             at,
             ratio,
             slot,
         };
         if layer == self.cfg.candidate_source_layer_id {
-            self.publish_candidates(&scores, spec)?;
+            self.publish_candidates(scores, spec)?;
         } else if layer > self.cfg.candidate_source_layer_id {
-            self.apply_candidates(&mut scores, spec)?;
+            self.apply_candidates(scores, spec)?;
         }
         let rule = SelRule {
             kind,
@@ -467,15 +477,31 @@ impl V41Engine<'_> {
             at,
             offset: compress_offset(self.geom.window, at),
         };
-        scored_rows(&scores, n_comp, rule)
+        scored_rows(scores, n_comp, rule)
+    }
+
+    /// The indexer's q/weights/scores and the host top-k — the layer's own selection.
+    ///
+    /// `slot` is the row of the published selection and candidate mask this call fills; it
+    /// is 0 for a whole-prompt call and the row index inside a decode block.
+    fn index_selection(&mut self, layer: usize, at: Extent, slot: usize) -> Result<Vec<Vec<i32>>> {
+        let ratio = self.layers[layer - self.range.start].ratio;
+        let n_comp = at.end_pos() / ratio;
+        if n_comp == 0 {
+            return Ok(vec![Vec::new(); at.query_rows()]);
+        }
+        let mut scores = self.index_scores(layer, at, at.query_rows())?;
+        self.score_to_selection((layer, (at, slot, n_comp)), &mut scores)
     }
 
     /// The indexer's q rows, its scaled per-head weights, and the raw `[rows, n_comp]` score
     /// matrix copied back to the host.
-    fn index_scores(&mut self, layer: usize, at: Extent) -> Result<Vec<f32>> {
-        let rows = at.query_rows();
-        let n_comp = at.end_pos() / self.layers[layer - self.range.start].ratio;
-        self.index_query(layer, at)?;
+    ///
+    /// `rows` is passed rather than read off `at`: a decode block scores all `seqlen` rows
+    /// against the last row's horizon while `at.query_rows()` is 1 there.
+    fn index_scores(&mut self, layer: usize, at: Extent, rows: usize) -> Result<Vec<f32>> {
+        let n_comp = (at.start_pos + rows) / self.layers[layer - self.range.start].ratio;
+        self.index_query(layer, at, rows)?;
         let bufs = ScoreBufs {
             q: self.ix_q.ptr_mut().cast(),
             kv: self.k_cache_ptr(layer)?,
@@ -497,13 +523,12 @@ impl V41Engine<'_> {
 
     /// The indexer's q chain and its `weights_proj(x)` row, both finished for the score
     /// kernel: `iq` quantized fp4, `ix_w` scaled and bf16-rounded.
-    fn index_query(&mut self, layer: usize, at: Extent) -> Result<()> {
+    fn index_query(&mut self, layer: usize, at: Extent, rows: usize) -> Result<()> {
         let li = layer - self.range.start;
         let kind = self.layers[li].kind;
         let g = self.geom;
         let (h, ihd) = (g.index_n_heads, g.index_head_dim);
         let (q_lora, dim) = (g.q_lora_rank, g.dim);
-        let rows = at.query_rows();
         let freqs = self.rope.for_layer(kind)?;
         let wq_b = self.index_pin(layer)?.wq_b;
         let wproj = self.layers[li]

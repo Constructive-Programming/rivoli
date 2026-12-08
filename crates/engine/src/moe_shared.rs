@@ -34,7 +34,7 @@ pub(crate) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 /// [`launch_moe_expert_range_f4_batch`]'s `nrow` ceiling. It is also the multiplier the
 /// per-launch scratch (`moe_h`, `wexpert`, `descs`, and each producer block of `moe_acc`)
 /// is sized by, so a full chunk never reallocates.
-const MOE_BATCH_ROWS: usize = 4;
+pub(crate) const MOE_BATCH_ROWS: usize = 4;
 
 /// The widest expert union one batched dispatch carries: `top_k` picks on each of
 /// [`MOE_BATCH_ROWS`] rows, capped by the table (a deduplicated union cannot exceed it).
@@ -456,7 +456,7 @@ impl MoeState {
     /// slots or staging arena, while still running every expert at `nrow = chunk.r`.
     fn routed_batch(&mut self, scope: &mut RowScope<'_, '_>, chunk: BatchChunk) -> Result<()> {
         self.batch_route(scope, chunk)?;
-        let cap = scope.d.top_k.max(1);
+        let cap = scope.pool.max_batch().max(1);
         let all = std::mem::take(&mut self.union_sel);
         let mut first = true;
         for sub in all.chunks(cap) {

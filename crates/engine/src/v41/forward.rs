@@ -30,8 +30,8 @@ use anyhow::{Context, Result};
 use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
-    NULL_STREAM, launch_act_quant_f8_prefix, launch_engram_gate_f32, launch_gemv_fp8_bf16,
-    launch_hc_head_collapse, launch_rmsnorm_batch,
+    NULL_STREAM, launch_act_quant_f8_prefix, launch_argmax, launch_engram_gate_f32,
+    launch_gemv_bf16_r4, launch_gemv_fp8_bf16, launch_hc_head_collapse, launch_rmsnorm_batch,
 };
 use rivoli_core::v41_schedule::{LayerId, engram_slot};
 
@@ -159,6 +159,7 @@ impl V41Engine<'_> {
     /// `h.mean(dim=2)` at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) in ONE contiguous D2H.
     fn pre_layer(&mut self, layer: usize, at: Extent) -> Result<()> {
         if layer == self.range.start {
+            self.start_engram_prefetch(at, 0)?;
             self.start_engram_prefetch(at, 1)?;
         }
         if let Some(slot) = LayerId::new(layer).and_then(engram_slot) {
@@ -192,10 +193,10 @@ impl V41Engine<'_> {
             .collect()
     }
 
-    /// Launch background prefetch of `slot`'s Engram rows (`slot == 1` = layer 14) at layer 0.
+    /// Launch background prefetch of `slot`'s Engram rows (`0` = layer 1, `1` = layer 14) at layer 0.
     fn start_engram_prefetch(&mut self, at: Extent, slot: usize) -> Result<()> {
         let ids = self.engram_hash_ids(at, slot);
-        self.eng_prefetch = Some(self.engram.prefetch_batch(slot, ids)?);
+        self.eng_prefetch[slot] = Some(self.engram.prefetch_batch(slot, ids)?);
         Ok(())
     }
 
@@ -233,11 +234,9 @@ impl V41Engine<'_> {
         Ok(())
     }
 
-    /// Gather `m` Engram rows for `slot`, reusing the layer-0 background prefetch for layer 14.
+    /// Gather `m` Engram rows for `slot`, reusing the layer-0 background prefetch for both slots.
     fn take_engram_rows(&mut self, at: Extent, slot: usize) -> Result<Vec<f32>> {
-        if slot == 1
-            && let Some(handle) = self.eng_prefetch.take()
-        {
+        if let Some(handle) = self.eng_prefetch.get_mut(slot).and_then(Option::take) {
             return handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("Engram prefetch thread panicked"))?;
@@ -316,8 +315,20 @@ impl V41Engine<'_> {
         Ok(())
     }
 
-    /// Project target `lm_head` row-by-row, stopping at the first mismatch against `draft`.
+    /// Project target `lm_head` in batched `r = 4` chunks (`launch_gemv_bf16_r4`) when on the
+    /// primary GPU — one 1.32 GB weight read for 2..=4 verify rows instead of `m` separate reads.
     fn match_draft_heads(&mut self, draft: &[u32]) -> Result<(usize, u32)> {
+        let t0 = std::time::Instant::now();
+        let res = if draft.is_empty() || self.pin.secondary_head.is_some() {
+            self.match_draft_heads_serial(draft)
+        } else {
+            self.match_draft_heads_batched(draft)
+        };
+        self.prof.lap(crate::telemetry::Phase::Head, t0);
+        res
+    }
+
+    fn match_draft_heads_serial(&mut self, draft: &[u32]) -> Result<(usize, u32)> {
         for (t, &d) in draft.iter().enumerate() {
             let tok = self.head_row(t)?;
             if tok != d {
@@ -327,6 +338,78 @@ impl V41Engine<'_> {
         Ok((draft.len(), self.head_row(draft.len())?))
     }
 
+    fn match_draft_heads_batched(&mut self, draft: &[u32]) -> Result<(usize, u32)> {
+        let m = draft.len() + 1;
+        let mut base = 0usize;
+        while base < m {
+            let chunk = (m - base).min(4);
+            if let Some(hit) = self.match_head_chunk(draft, base, chunk)? {
+                return Ok(hit);
+            }
+            base += chunk;
+        }
+        unreachable!("loop returns at idx == draft.len()")
+    }
+
+    /// Verify `chunk` (`1..=4`) rows starting at `base`; returns `Some((hit, tok))` on mismatch
+    /// or once the final bonus row (`draft.len()`) is scored.
+    fn match_head_chunk(
+        &mut self,
+        draft: &[u32],
+        base: usize,
+        chunk: usize,
+    ) -> Result<Option<(usize, u32)>> {
+        if chunk == 1 {
+            let tok = self.head_row(base)?;
+            let hit = if base < draft.len() && tok != draft[base] {
+                base
+            } else {
+                draft.len()
+            };
+            return Ok(Some((hit, tok)));
+        }
+        let (dim, vocab, eps) = (self.geom.dim, self.cfg.vocab_size, self.geom.norm_eps);
+        let hx = self.verify_head_x.ptr_mut().cast::<f32>();
+        let lg = self.verify_logits.ptr_mut().cast::<f32>();
+        self.hc_blend(base, chunk, hx)?;
+        // SAFETY: `verify_head_x` holds `4 * dim` f32, `verify_logits` holds `4 * vocab` f32,
+        // and `chunk <= 4`; padding rows `chunk..4` are unused outputs of `r4`.
+        unsafe {
+            launch_rmsnorm_batch(hx, self.pin.final_norm, chunk, dim, eps, NULL_STREAM)?;
+            launch_gemv_bf16_r4(hx, self.pin.head.packed, vocab, dim, lg, NULL_STREAM)?;
+        }
+        for j in 0..chunk {
+            let row_ptr = unsafe { lg.add(j * vocab) };
+            let tok = self.argmax_ptr(row_ptr, vocab)?;
+            let idx = base + j;
+            if idx < draft.len() && tok != draft[idx] {
+                return Ok(Some((idx, tok)));
+            }
+            if idx == draft.len() {
+                return Ok(Some((draft.len(), tok)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Argmax of one `vocab`-f32 device row at `row_ptr`.
+    fn argmax_ptr(&mut self, row_ptr: *const f32, vocab: usize) -> Result<u32> {
+        // SAFETY: `row_ptr` holds `vocab` f32; `argmax_dev` holds `ARGMAX_BYTES`.
+        unsafe {
+            let out_idx = self.argmax_dev.ptr_mut().cast::<i32>();
+            let out_val = out_idx.add(1).cast::<f32>();
+            launch_argmax(row_ptr, vocab, out_idx, out_val)?;
+        }
+        rivoli_backend::device_sync()?;
+        self.argmax_dev
+            .copy_out_prefix(&mut self.argmax_host, crate::v4::engine::ARGMAX_BYTES)?;
+        let idx = i32::from_le_bytes(self.argmax_host[0..4].try_into()?);
+        let val = f32::from_le_bytes(self.argmax_host[4..8].try_into()?);
+        crate::v4::decode::finite_top(val)?;
+        anyhow::ensure!(idx >= 0, "argmax returned negative index {idx}");
+        Ok(idx as u32)
+    }
+
     /// One row's head tail: collapse, norm, project, argmax.
     fn head_row(&mut self, t: usize) -> Result<u32> {
         let dst = self.head_x.ptr_mut().cast();
@@ -334,7 +417,6 @@ impl V41Engine<'_> {
         self.head_finish(std::time::Instant::now())?;
         self.row_argmax()
     }
-    /// This row's greedy token — the decode loop's own argmax over the same buffers.
     fn row_argmax(&mut self) -> Result<u32> {
         if let Some(head) = self.pin.secondary_head.as_mut() {
             let (idx, val) = head.argmax()?;

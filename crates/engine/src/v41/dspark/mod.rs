@@ -180,10 +180,10 @@ struct DsparkScratch {
     acc: SecondaryBuf,
     shared_g: SecondaryBuf,
     shared_u: SecondaryBuf,
-    /// `[markov_rank]` — one Markov embedding row, widened to f32.
-    markov_x: SecondaryBuf,
-    /// `[vocab]` — the Markov head's logit bias.
-    markov_out: SecondaryBuf,
+    /// `[markov_rank]` — one Markov embedding row on primary GPU, widened to f32.
+    markov_x: crate::device::DeviceBuf,
+    /// `[vocab]` — the Markov head's logit bias on primary GPU.
+    markov_out: crate::device::DeviceBuf,
 }
 
 impl DsparkScratch {
@@ -215,14 +215,20 @@ impl DsparkScratch {
             idxs: SecondaryBuf::new(dev, m * (g.window + m) * size_of::<i32>())?,
             gate_logits: f32_buf(dev, m * g.n_experts)?,
             xq: f32_buf(dev, m * g.dim)?,
-            descs: SecondaryBuf::new(dev, 4 * g.top_k * size_of::<ExpertDescF4>())?,
-            wexpert: f32_buf(dev, 4 * 4 * g.top_k)?,
+            descs: SecondaryBuf::new(dev, (4 * g.top_k + g.top_k) * size_of::<ExpertDescF4>())?,
+            wexpert: f32_buf(dev, (4 * 4 + 1) * g.top_k)?,
             moe_h: f32_buf(dev, 4 * 4 * g.top_k * g.inter)?,
             acc: SecondaryBuf::new(dev, 4 * g.dim * size_of::<u64>())?,
             shared_g: f32_buf(dev, m * g.inter)?,
             shared_u: f32_buf(dev, m * g.inter)?,
-            markov_x: f32_buf(dev, g.markov_rank)?,
-            markov_out: f32_buf(dev, g.vocab)?,
+            markov_x: {
+                let _g = rivoli_backend::DeviceGuard::enter(DeviceId::PRIMARY)?;
+                crate::device::DeviceBuf::new(g.markov_rank * size_of::<f32>())?
+            },
+            markov_out: {
+                let _g = rivoli_backend::DeviceGuard::enter(DeviceId::PRIMARY)?;
+                crate::device::DeviceBuf::new(g.vocab * size_of::<f32>())?
+            },
         })
     }
 }
@@ -305,8 +311,8 @@ impl DsparkDrafter {
             scores: vec![0.0; geom.n_experts],
             choice: vec![0.0; geom.n_experts],
             sel: Vec::with_capacity(geom.top_k),
-            wexpert_host: vec![0.0; 4 * 4 * geom.top_k],
-            descs_host: vec![ExpertDescF4::null(); 4 * geom.top_k],
+            wexpert_host: vec![0.0; (4 * 4 + 1) * geom.top_k],
+            descs_host: vec![ExpertDescF4::null(); (4 + 1) * geom.top_k],
             idx_host: vec![0; geom.block * (geom.window + geom.block)],
             idx_uploaded_visible: None,
         };

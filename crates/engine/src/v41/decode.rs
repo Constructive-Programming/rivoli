@@ -88,8 +88,6 @@ struct DsparkProbe {
     hidden: DeviceBuf,
     hidden_bytes: Vec<u8>,
     logits: DeviceBuf,
-    bias_dev: DeviceBuf,
-    bias_host: Vec<u8>,
     topk_vals: DeviceBuf,
     topk_idx: DeviceBuf,
     vals_host: Vec<u8>,
@@ -105,8 +103,6 @@ impl DsparkProbe {
             hidden: DeviceBuf::new(block * dim * size_of::<f32>())?,
             hidden_bytes: Vec::with_capacity(block * dim * size_of::<f32>()),
             logits: DeviceBuf::new(block * vocab * size_of::<f32>())?,
-            bias_dev: DeviceBuf::new(vocab * size_of::<f32>())?,
-            bias_host: Vec::with_capacity(vocab * size_of::<f32>()),
             topk_vals: DeviceBuf::new(topk_bytes)?,
             topk_idx: DeviceBuf::new(topk_bytes)?,
             vals_host: Vec::with_capacity(topk_bytes),
@@ -117,12 +113,15 @@ impl DsparkProbe {
     }
     /// Add a pre-fetched Markov bias to `row_ptr`, reduce to top-16 on GPU, and return
     /// `(winner_id, top1_confidence)`.
-    fn score_row(&mut self, row_ptr: *mut f32, vocab: usize) -> Result<(u32, f32)> {
-        self.bias_dev.copy_in_at(0, &self.bias_host)?;
-        let bias_ptr = self.bias_dev.ptr().cast::<f32>();
+    fn score_row(
+        &mut self,
+        row_ptr: *mut f32,
+        bias_ptr: *const f32,
+        vocab: usize,
+    ) -> Result<(u32, f32)> {
         let vals_ptr = self.topk_vals.ptr_mut().cast::<f32>();
         let idx_ptr = self.topk_idx.ptr_mut().cast::<i32>();
-        // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32; `topk_vals`/`topk_idx` hold `TOP_K` words.
+        // SAFETY: `row_ptr` and `bias_ptr` are `vocab` f32 on primary GPU; `topk_*` hold `TOP_K`.
         unsafe {
             launch_vadd(row_ptr, bias_ptr, vocab)?;
             launch_row_topk16_f32(row_ptr, vals_ptr, idx_ptr, 1, vocab, NULL_STREAM)?;
@@ -147,26 +146,26 @@ impl DsparkProbe {
 
     /// Project `rows` hidden vectors through the primary `lm_head` using vectorized `r4` batches
     /// (one weight read per 4 rows instead of scalar `gemm_bf16`'s one read per row).
-    fn project_head(
+    fn project_head_range(
         &mut self,
         head: *const u16,
-        (rows, vocab, dim): (usize, usize, usize),
+        (row0, rows): (usize, usize),
+        (vocab, dim): (usize, usize),
     ) -> Result<()> {
         let (x0, y0) = (
             self.hidden.ptr().cast::<f32>(),
             self.logits.ptr_mut().cast::<f32>(),
         );
         let mut done = 0usize;
-        // SAFETY: `hidden` holds `block · dim` f32, `logits` holds `block · vocab` f32, and
-        // `rows <= block`; `head` is resident `[vocab, dim]` bf16; `dim % 4 == 0`.
+        // SAFETY: `row0 + rows <= block`; `hidden`/`logits` hold `block` rows; `dim % 4 == 0`.
         unsafe {
             while done + 4 <= rows {
-                let (x, y) = (x0.add(done * dim), y0.add(done * vocab));
+                let (x, y) = (x0.add((row0 + done) * dim), y0.add((row0 + done) * vocab));
                 launch_gemv_bf16_r4(x, head, vocab, dim, y, NULL_STREAM)?;
                 done += 4;
             }
             if done < rows {
-                let (x, y) = (x0.add(done * dim), y0.add(done * vocab));
+                let (x, y) = (x0.add((row0 + done) * dim), y0.add((row0 + done) * vocab));
                 launch_gemv_bf16(x, head, vocab, dim, rows - done, y, NULL_STREAM)?;
             }
         }
@@ -206,19 +205,21 @@ impl DsparkProbe {
         )?;
         self.hidden
             .copy_in_at(0, &self.hidden_bytes[..limit * dim * size_of::<f32>()])?;
-        // Enqueue `lm_head` on primary GPU asynchronously, then immediately run row 0's
-        // `markov_bias` on the secondary GPU so the two cards overlap.
-        self.project_head(eng.pin.head.packed, (limit, vocab, dim))?;
-        drafter.markov_bias_into(step.seed, &mut self.bias_host)?;
+        // Project at most 4 rows first (one `r4` read of the 1.32 GB `lm_head`); only project
+        // row 4+ if rows 0..4 all clear `min_conf`, saving a second 1.32 GB read on >90% of steps.
+        let first = limit.min(4);
+        self.project_head_range(eng.pin.head.packed, (0, first), (vocab, dim))?;
         let logits = self.logits.ptr_mut().cast::<f32>();
         let mut out = Vec::with_capacity(limit);
         for row in 0..limit {
-            if row > 0 {
-                drafter.markov_bias_into(out[row - 1], &mut self.bias_host)?;
+            if row == first {
+                self.project_head_range(eng.pin.head.packed, (first, limit - first), (vocab, dim))?;
             }
+            let prev_tok = if row == 0 { step.seed } else { out[row - 1] };
+            let bias_ptr = drafter.launch_markov_bias_primary(prev_tok)?;
             // SAFETY: `row < limit <= block`, so `row * vocab` is inside `self.logits`.
             let row_ptr = unsafe { logits.add(row * vocab) };
-            let (tok, conf) = self.score_row(row_ptr, vocab)?;
+            let (tok, conf) = self.score_row(row_ptr, bias_ptr, vocab)?;
             if step.min_conf > 0.0 && conf < step.min_conf {
                 break;
             }

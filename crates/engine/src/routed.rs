@@ -155,6 +155,8 @@ pub struct RoutedPool {
     /// every byte of L's batch has landed. Deferring this way avoids plumbing a
     /// completion callback through the layer loop.
     pending_loaded: Vec<u32>,
+    /// Largest selection one `submit` may carry (from `PoolCfg::max_batch`).
+    max_batch: usize,
     geom: RoutedGeom,
     /// Per-expert async cold-fetch: owns the io_uring demand ring on a reaper thread
     /// and signals each miss's [`Ticket`] when its bytes land. The expert stream awaits
@@ -254,9 +256,8 @@ impl RoutedPool {
         // in; they were genuinely different numbers under the Vulkan backend, retired
         // 2026-08-06.
         let host_base = buf.host_mut();
-        // Ring sized for one layer's worst case: one demand read per expert, one
-        // aligned block each.
-        let ring = (cfg.top_k + 4).next_power_of_two();
+        // Ring sized for one layer's worst case: one demand read per expert in a batch.
+        let ring = (cfg.max_batch + 4).next_power_of_two();
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,
             slot_span(stride),
@@ -276,6 +277,7 @@ impl RoutedPool {
             loaded: std::collections::HashSet::new(),
             pending_loaded: Vec::new(),
             window: Vec::new(),
+            max_batch: cfg.max_batch,
             geom,
             fetch,
             hits: 0,
@@ -289,6 +291,10 @@ impl RoutedPool {
     /// per-expert answer: residency moves bytes, never arithmetic.
     pub fn fmt(&self) -> RoutedFmt {
         self.geom.fmt
+    }
+    /// Maximum experts one `submit` call may carry (set by `PoolCfg::max_batch`).
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
     }
 
     /// The slot's DEVICE address — the base every expert descriptor's six projection

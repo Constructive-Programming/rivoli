@@ -140,8 +140,8 @@ pub struct V41Engine<'a> {
     pub(super) eng_kv: DeviceBuf,
     pub(super) eng_rows_host: Vec<f32>,
     pub(super) eng_h_host: Vec<u8>,
-    /// In-flight background prefetch of layer 14's Engram rows (launched at layer 0).
-    pub(super) eng_prefetch: Option<std::thread::JoinHandle<Result<Vec<f32>>>>,
+    /// In-flight background prefetch of layers 1 and 14 Engram rows (launched at layer 0).
+    pub(super) eng_prefetch: [Option<std::thread::JoinHandle<Result<Vec<f32>>>>; 2],
     /// `q_weight · k_weight` resident on device (`[hc · dim]` f32 per Engram slot).
     pub(super) eng_weight: Vec<DeviceBuf>,
     /// `hc_pre_mix` carries `pre_mix` (`[max_m, hc]`) across sublayers: `make_identity_pre_mix`
@@ -154,6 +154,9 @@ pub struct V41Engine<'a> {
     pub(super) dspark_hidden: Vec<f32>,
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
+    /// 4-row batched verify head buffers (`head_x` and `logits` for `launch_gemv_bf16_r4`).
+    pub(super) verify_head_x: DeviceBuf,
+    pub(super) verify_logits: DeviceBuf,
     /// The routed path's whole state — router scratch, pool result, streams. Shared with
     /// the V4 arm, so a fix to the ticket protocol cannot land in one arm only.
     pub(super) moe: MoeState,
@@ -228,10 +231,12 @@ impl<'a> V41Engine<'a> {
             eng_kv: f32s(max_m * (geom.hc_dim() + geom.dim))?,
             eng_rows_host: vec![0.0; max_m * ENGRAM_ROW_F32],
             eng_h_host: Vec::new(),
-            eng_prefetch: None,
+            eng_prefetch: [None, None],
             eng_weight: engram_weights(&pin, geom.hc_dim())?,
             head_x: f32s(geom.dim)?,
             logits: f32s(cfg.vocab_size)?,
+            verify_head_x: f32s(4 * geom.dim)?,
+            verify_logits: f32s(4 * cfg.vocab_size)?,
             moe: build_moe(cfg, geom.dim, max_m)?,
             // Zeros, not the pool's counters: `reset` below is the one author of the
             // baseline, and a second copy of that read here is a clone of the V4
