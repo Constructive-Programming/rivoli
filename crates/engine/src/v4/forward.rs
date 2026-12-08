@@ -348,6 +348,7 @@ impl V4Engine<'_> {
             }
             self.cur = self.hc().expand(&mut self.h, self.cur, m)?;
             self.prof.lap_sublayer(ffn, t);
+            self.prof.shift_to_fetch_wait(&mut self.moe.fetch_wait);
         }
         join_layer(&mut self.prof)
     }

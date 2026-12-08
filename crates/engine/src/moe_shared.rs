@@ -17,10 +17,10 @@ use crate::routed::{ResolvedBatch, RoutedPool, Selection};
 use crate::secondary_moe::{SecondaryMoETier, TierDispatch, TierKernel, TierWeights};
 use crate::v4::engine::Fp8Bf16Gemv;
 use anyhow::{Result, ensure};
-use rivoli_backend::gpustream::HipStream;
+use rivoli_backend::gpustream::{HipStream, stream_signal};
 use rivoli_backend::{
-    ExpertDescF4, NULL_STREAM, device_sync, launch_act_quant_f8, launch_act_quant_f8_prefix,
-    launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4,
+    ExpertDescF4, NULL_STREAM, block_on, device_sync, launch_act_quant_f8,
+    launch_act_quant_f8_prefix, launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4,
     launch_moe_expert_range_f4_batch, launch_swiglu_clamped_bf16,
 };
 use rivoli_core::num::Scoring;
@@ -228,6 +228,9 @@ pub(crate) struct MoeState {
     pub compute_stream: HipStream,
     pub miss_stream: HipStream,
     pub shared_stream: HipStream,
+    /// Host time JOIN 2 spent on the miss stream after the compute stream retired, since the
+    /// last [`Phases::shift_to_fetch_wait`](crate::telemetry::Phases::shift_to_fetch_wait).
+    pub fetch_wait: std::time::Duration,
 }
 
 impl MoeState {
@@ -258,6 +261,7 @@ impl MoeState {
             compute_stream: HipStream::compute()?,
             miss_stream: HipStream::miss()?,
             shared_stream: HipStream::shared()?,
+            fetch_wait: std::time::Duration::ZERO,
         })
     }
 
@@ -680,7 +684,13 @@ impl MoeState {
                 })?;
             }
         }
-        // JOIN 2: every stream that accumulated has completed.
+        // JOIN 2: every stream that accumulated has completed — compute first, so what the
+        // miss stream still owes after it is the exposed NVMe wait (plus the misses' own
+        // kernels: 0.23 s of a 9.3 s decode, rocprofv3 2026-12-08, so an upper bound).
+        block_on(stream_signal(cs)?);
+        let t = std::time::Instant::now();
+        block_on(stream_signal(ms)?);
+        self.fetch_wait += t.elapsed();
         device_sync()?;
         Ok(())
     }

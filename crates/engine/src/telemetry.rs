@@ -172,6 +172,14 @@ impl Phases {
         self.lap(if ffn { Phase::Ffn } else { Phase::Attend }, since);
     }
 
+    /// Move `wait` (already inside an ffn span) from `ffn` to `fetch-wait`: the V4 arms'
+    /// MoE measures its miss-stream exposure inside the sublayer that `lap_sublayer` closes.
+    pub fn shift_to_fetch_wait(&mut self, wait: &mut std::time::Duration) {
+        let ns = (std::mem::take(wait).as_nanos() as u64).min(self.ffn_ns);
+        self.ffn_ns -= ns;
+        self.fetch_wait_ns += ns;
+    }
+
     /// The counters since `start` — how a decode loop rebases past the prefill, exactly
     /// as every arm already rebases its hit/miss counters (stats describe steady-state
     /// decode, and the prefill is warm-up).
@@ -209,7 +217,7 @@ impl Phases {
 /// |---|---|---|---|---|
 /// | GLM | attn launches + the gate-logits D2H (the layer's one host join, which drains attention execution; it also contains the gate GEMV's own execution, a 6144×256 f32 GEMV priced small against MLA over a growing KV) | host routing + submit/stage + the compute-stream await + drain + the end-of-layer sync | the residual wait on the MISS stream after the compute stream's await returned — fetch cost NOT hidden by resident compute, the design's own number; 0.0 means fully hidden | tail launches + the argmax D2H that drains final-norm → lm_head → argmax |
 /// | Glimmer | attn-half launches (µs — no per-layer join exists on this arm) | MLP-half launches (same) | the synchronous slot-fill memcpy of each streamed layer (967.942 MB apiece — real, and the number P6 turns on) | `sample`, whose `device_sync` drains the WHOLE layer stack's execution on this arm |
-/// | V4 / K3 | attention-half launches only (µs) — the gate D2H that drains attention execution sits inside these arms' ffn half and its span lands THERE; splitting it out the way GLM does is deferred until a V4/K3 phase number is needed (V4 decodes at the old tree's speed, so nothing is being attributed there yet) | everything else in the layer incl. the gate D2H and the `device_sync`s (expert waits are device-side, so fetch exposure drains here undistinguished) | 0.0 — no host-visible fetch wait exists to stamp | head launches + the argmax join |
+/// | V4 / K3 | attention-half launches only (µs) — the gate D2H that drains attention execution sits inside these arms' ffn half and its span lands THERE; splitting it out the way GLM does is deferred until a V4/K3 phase number is needed (V4 decodes at the old tree's speed, so nothing is being attributed there yet) | everything else in the layer incl. the gate D2H and the `device_sync`s | the residual wait on the MISS stream after the compute stream retired at the MoE's JOIN 2 (GLM's definition; added 2026-12-08, it read a structural 0.0 before) | head launches + the argmax join |
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileSummary {
     pub tok_per_s: f64,
@@ -318,6 +326,20 @@ mod phase_tests {
     /// A dropped bucket surfaces as `other`, never as a smaller wall — the structural
     /// property the whole design was chosen for (see [`Phases`]'s doc for the rejected
     /// alternative, a switching clock that summed to wall by construction).
+    #[test]
+    fn a_shifted_fetch_wait_moves_out_of_ffn_and_never_past_it() {
+        let mut p = Phases {
+            ffn_ns: 50,
+            ..Phases::default()
+        };
+        let mut w = Duration::from_nanos(30);
+        p.shift_to_fetch_wait(&mut w);
+        assert_eq!((p.ffn_ns, p.fetch_wait_ns, w), (20, 30, Duration::ZERO));
+        // More wait than ffn (a mis-nested stamp) must not underflow or grow the sum.
+        p.shift_to_fetch_wait(&mut Duration::from_nanos(99));
+        assert_eq!((p.ffn_ns, p.fetch_wait_ns, p.named_ns()), (0, 50, 50));
+    }
+
     #[test]
     fn a_missing_bucket_lands_in_other_not_in_a_shrunken_wall() {
         let full = Phases {

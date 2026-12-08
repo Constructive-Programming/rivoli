@@ -361,6 +361,11 @@ CORRECTED 2026-12-03: the heading said "fetch bound"; see Regime.
   a fetch-bound token. V4's fetch-wait bucket is structurally 0.000 (`telemetry.rs:202`: expert
   waits are device-side and drain inside ffn), so window 28's profile (wall 133.6 ms = attend 28.0
   + ffn 97.5 + head 8.1, 11.8 percent of expert reads missed) cannot settle the question either.
+  CORRECTED 2026-12-08: the bucket is no longer structural. The MoE's JOIN 2 now awaits the
+  compute stream, then the miss stream, and stamps the second wait as fetch-wait. V4.1 with DSpark
+  on the code prompt (64 tokens, 2005 misses, two witnessed arms) reads wall 129.7-130.9 ms =
+  attend 15.9 + ffn 50.3-50.6 + fetch-wait 35.6-37.3 + head 4.8: about 28 percent of the token is
+  exposed fetch.
 - **Against, derived.** `forward_head` returns `block_size + 1` ids with `[0]` the anchor, so
   block 5 is **5 drafts and a 6-row verify**. The union prices routed-expert bytes whether they come
   from NVMe or DRAM; what it misses is the trunk, which a verify reads once: with a trunk share t
