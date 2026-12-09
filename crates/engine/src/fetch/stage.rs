@@ -38,7 +38,24 @@ pub fn alloc(bytes: usize) -> *mut u8 {
             std::io::Error::last_os_error()
         );
     }
+    let sysctl = std::fs::read_to_string(UNEVICTABLE_SYSCTL);
+    if !compaction_skips_locked(sysctl.as_deref().unwrap_or("")) {
+        tracing::warn!(
+            "{UNEVICTABLE_SYSCTL} reads {sysctl:?}, not 0: compaction still migrates the \
+             mlocked bounce arena, and each migration suspends every GPU queue of this process \
+             (0.15-2.9 s measured); set vm.compact_unevictable_allowed = 0"
+        );
+    }
     p as *mut u8
+}
+
+/// The sysctl that decides whether compaction may migrate mlocked pages.
+const UNEVICTABLE_SYSCTL: &str = "/proc/sys/vm/compact_unevictable_allowed";
+
+/// Whether the sysctl's contents make [`alloc`]'s `mlock` protective: only `0` does. An
+/// unreadable or unexpected value is not trusted to.
+fn compaction_skips_locked(sysctl: &str) -> bool {
+    sysctl.trim() == "0"
 }
 
 /// HIP tracks the pinned registration's size itself, so this takes only the pointer.
@@ -104,6 +121,18 @@ pub unsafe fn touch_region(
     let rc =
         unsafe { ffi::rivoli_touch_region_async(src as *const c_void, n as u64, stream, sink) };
     check(rc)
+}
+
+#[cfg(test)]
+mod sysctl_tests {
+    /// Only an explicit `0` counts; the kernel's default `1`, an empty read and junk warn.
+    #[test]
+    fn only_zero_makes_the_lock_protective() {
+        assert!(super::compaction_skips_locked("0\n"));
+        for v in ["1\n", "", "x"] {
+            assert!(!super::compaction_skips_locked(v), "{v:?}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "rocm"))]
