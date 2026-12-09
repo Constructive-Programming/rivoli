@@ -206,6 +206,8 @@ pub struct V41Engine<'a> {
     /// Only populated when `dspark_capture` is true (zero overhead on stock decode).
     pub(super) dspark_capture: bool,
     pub(super) dspark_hidden: Vec<f32>,
+    /// Verify-row snapshots and the last prompt's resume point ([`super::resume::Resume`]).
+    pub(super) resume: super::resume::Resume,
     pub(super) head_x: DeviceBuf,
     pub(super) logits: DeviceBuf,
     /// 4-row batched verify head buffers (`head_x` and `logits` for `launch_gemv_bf16_r4`).
@@ -261,6 +263,7 @@ impl<'a> V41Engine<'a> {
             hc_pre_mix: f32s(max_m * geom.hc)?,
             dspark_capture: false,
             dspark_hidden: Vec::new(),
+            resume: Default::default(),
             a_qr: f32s(max_m * geom.q_lora_rank)?,
             a_qrq: f32s(max_m * geom.q_lora_rank)?,
             a_q: f32s(max_m * nh * hd)?,

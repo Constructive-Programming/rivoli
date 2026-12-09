@@ -351,6 +351,26 @@ impl DsparkDrafter {
         self.noise_token_id
     }
 
+    /// The 3 window KV rings, copied off the device: the drafter's half of a resumable
+    /// prompt ([`crate::v41::resume`]). The rings are its only cross-step state.
+    pub fn save_rings(&self) -> Result<Vec<Vec<u8>>> {
+        self.layers.iter().map(|l| l.window_kv.copy_out()).collect()
+    }
+
+    /// Put back rings [`Self::save_rings`] returned.
+    pub fn load_rings(&mut self, rings: &[Vec<u8>]) -> Result<()> {
+        ensure!(
+            rings.len() == self.layers.len(),
+            "{} saved rings for {} drafter layers",
+            rings.len(),
+            self.layers.len()
+        );
+        for (l, r) in self.layers.iter_mut().zip(rings) {
+            l.window_kv.copy_in_at(0, r)?;
+        }
+        Ok(())
+    }
+
     /// Zero all 3 window KV rings and the routed accumulator between sequences.
     pub fn reset(&mut self) -> Result<()> {
         let _guard = DeviceGuard::enter(self.pin.dev)?;

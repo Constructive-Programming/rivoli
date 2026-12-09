@@ -33,12 +33,6 @@ impl V41Engine<'_> {
     fn set_dspark_capture(&mut self, on: bool) {
         self.dspark_capture = on;
     }
-
-    /// The captured mean hidden of the last row of the step in flight, `[3 · dim]` in
-    /// `cfg.dspark_target_layer_ids` order.
-    fn dspark_hidden(&self) -> &[f32] {
-        &self.dspark_hidden
-    }
 }
 
 /// What one draft step needs from the loop's own state: the token the block is drafted from,
@@ -315,27 +309,46 @@ pub(crate) fn dspark_decode(
     sink: TokenSink<'_>,
 ) -> Result<Decoded> {
     eng.set_dspark_capture(true);
-    ensure!(!spec.prompt.is_empty(), "empty prompt");
-    eng.reset()?;
-    drafter.reset()?;
+    let res = dspark_run(eng, drafter, min_conf, (spec, sink));
+    if res.is_err() {
+        // A failed decode leaves rings that match no history; never resume from them.
+        eng.history.clear();
+        eng.resume.prompt = None;
+    }
+    res
+}
+
+/// [`dspark_decode`]'s body, split out so its caller can drop the reusable state on any error.
+fn dspark_run(
+    eng: &mut V41Engine<'_>,
+    drafter: &mut DsparkDrafter,
+    min_conf: f32,
+    (spec, sink): (GenSpec<'_>, TokenSink<'_>),
+) -> Result<Decoded> {
     let mut emit = Emit::new(&spec);
     let wall = std::time::Instant::now();
-    eng.forward(spec.prompt, 0)?;
-    let f0 = eng.fetched();
+    let (misses, ph0) = (eng.fetched().misses, eng.phases());
+    let (start, first) = super::resume::prefill(eng, drafter, spec.prompt)?;
+    let (f0, ph) = (eng.fetched(), eng.phases().since(&ph0));
+    let s = |ns: u64| ns as f64 * 1e-9;
     tracing::info!(
-        "PREFILL: {} tokens in {:.1} s | {} expert reads",
+        "PREFILL: {} tokens in {:.1} s | {} expert reads | start {start:?} | attend {:.1} s, \
+         ffn {:.1} s, fetch wait {:.1} s, head {:.1} s",
         spec.prompt.len(),
         wall.elapsed().as_secs_f64(),
-        f0.misses - eng.misses0(),
+        f0.misses - misses,
+        s(ph.attend_ns),
+        s(ph.ffn_ns),
+        s(ph.fetch_wait_ns),
+        s(ph.head_ns),
     );
-    drafter.prefill(eng.dspark_hidden(), spec.prompt.len())?;
     let decode_wall = std::time::Instant::now();
     let prof0 = eng.phases();
     let block = drafter.block_size();
     let mut probe = DsparkProbe::new(eng.cfg.hidden_size, eng.cfg.vocab_size, block)?;
     let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
     let mut pos = spec.prompt.len();
-    let mut cur = eng.argmax()?;
+    let mut cur = first;
     let (mut accepted, mut drafted, mut gated) = (0usize, 0usize, 0usize);
     while emit.offer(cur, sink) {
         // The budget clamps the block: a verify row past the last token is a position spent

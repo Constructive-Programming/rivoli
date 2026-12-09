@@ -10,7 +10,7 @@
 #
 #   tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]
 #
-# Per prompt (the binary's default and a code prompt): one greedy arm, then one `--dspark` arm per
+# Per prompt (a prose continuation and a code prompt): one greedy arm, then one `--dspark` arm per
 # min-conf (default: 0.85, the shipped default, and 0.7, which speculates more). Each DSpark arm's
 # ids are compared to that prompt's greedy ids; the first differing position is printed.
 # `--expect-red` inverts the verdict so a red proof is judged by this script's own comparison;
@@ -46,6 +46,10 @@ source "$(dirname "$0")/gpu-witness.sh"  # LOCK + SCRATCH are its contract
 [ -f "$ART/manifest.json" ] || { echo "FAIL: no target artifact at $ART" >&2; exit 2; }
 [ -f "$DRAFT/manifest.json" ] || { echo "FAIL: no DSpark artifact at $DRAFT" >&2; exit 2; }
 
+# Prose replaced the binary's default prompt 2026-12-09: once V4.1 bench honoured EOS (6db369b,
+# tokenizer_config's `eos_token`), "The sky is blue because" ended after 5 ids and the arm
+# refused at setup. A document continuation does not reach a natural stop inside 256 tokens.
+PROSE='Chapter One. The history of the lighthouse keepers of the northern coast is long, and most of it was never written down. What follows is'
 CODE='Write a complete Rust implementation of a lock-free ring buffer with detailed comments explaining memory ordering: #![feature(no_std)] // ... Provide the full implementation.'
 
 arm() { # $1 = name, rest = extra args; leaves $SCRATCH/$1.ids (ids only, no header)
@@ -62,8 +66,8 @@ first_diff() { # $1 $2 = id files → first differing 0-based position, or "none
 }
 
 reds=() checked=0
-for prompt in default code; do
-    pargs=()
+for prompt in prose code; do
+    pargs=(--prompt "$PROSE")
     [ "$prompt" = code ] && pargs=(--prompt "$CODE")
     arm "greedy-$prompt" "${pargs[@]}"
     n=$(wc -l < "$SCRATCH/greedy-$prompt.ids")

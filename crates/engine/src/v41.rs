@@ -47,6 +47,7 @@ pub mod forward;
 pub mod geometry;
 pub mod moe;
 pub mod pin;
+pub mod resume;
 
 /// Rows one routed-expert submit carries.
 ///

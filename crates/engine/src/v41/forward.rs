@@ -290,13 +290,14 @@ impl V41Engine<'_> {
         self.stash_ring(start_pos + 1, draft.len())?;
         self.cur = 0;
         self.embed_step(&ids)?;
-        self.run_layers_with_hook(
-            Extent {
-                seqlen: m,
-                start_pos,
-            },
-            on_hiddens,
-        )?;
+        self.resume.snap_rows = true;
+        let at = Extent {
+            seqlen: m,
+            start_pos,
+        };
+        let ran = self.run_layers_with_hook(at, on_hiddens);
+        self.resume.snap_rows = false;
+        ran?;
         self.match_draft_heads(draft)
     }
 

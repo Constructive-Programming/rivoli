@@ -160,10 +160,19 @@ impl Compressor {
     /// A zero return is the reference's own control flow and the state writes still happened:
     /// a group that has not closed yet deposits its rows and emits nothing.
     ///
+    /// `snap_rows` keeps a carry snapshot after every row of a multi-row decode block. Only a
+    /// verify block needs it (a rejection rolls back to an accepted row); a resumed prompt's
+    /// suffix is many rows and nothing rolls it back, so per-row D2H there is pure cost.
+    ///
     /// # Safety
     /// `call.x` is `at.seqlen · dim` live f32; `call.norm` is the compressor's `[d]` RMSNorm
     /// weight; `call.freqs` is this layer's rotary table; all outlive the null stream.
-    pub(super) unsafe fn run(&mut self, call: CompCall, at: Extent) -> Result<usize> {
+    pub(super) unsafe fn run(
+        &mut self,
+        call: CompCall,
+        at: Extent,
+        snap_rows: bool,
+    ) -> Result<usize> {
         let rows = at.seqlen;
         ensure!(
             rows <= self.rows,
@@ -201,7 +210,7 @@ impl Compressor {
             let x = unsafe { call.x.add(t * self.dim) };
             // SAFETY: forwarded from this function's contract; one row at a time.
             unsafe { self.deposit(x, 1, row)? };
-            if rows > 1 {
+            if snap_rows && rows > 1 {
                 self.row_snaps.push(self.snapshot()?);
             }
             if (pos + 1).is_multiple_of(ratio) {
@@ -354,6 +363,15 @@ impl Compressor {
                 self.row_snaps.len()
             )
         })?;
+        self.state_kv.copy_in_at(0, &snap.kv)?;
+        self.state_score.copy_in_at(0, &snap.score)
+    }
+
+    /// Put the carry back to `snap` (a ratio-1 compressor's empty snapshot is a no-op).
+    pub(super) fn restore(&mut self, snap: &CompSnapshot) -> Result<()> {
+        if self.geom.ratio == 1 {
+            return Ok(());
+        }
         self.state_kv.copy_in_at(0, &snap.kv)?;
         self.state_score.copy_in_at(0, &snap.score)
     }

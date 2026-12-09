@@ -192,6 +192,7 @@ impl V41Engine<'_> {
         let kind = self.layers[li].kind;
         let freqs = self.rope.for_layer(kind)?;
         let x = self.xw.ptr().cast::<f32>();
+        let snap_rows = self.resume.snap_rows;
         let Some(comp) = self.layers[li].comp.as_mut() else {
             return Ok(());
         };
@@ -202,7 +203,7 @@ impl V41Engine<'_> {
         };
         // SAFETY: `x` is this step's collapsed activation; the compressor's buffers are its
         // own and the null stream orders them against the q chain above.
-        let emitted = unsafe { comp.run(call, at) }?;
+        let emitted = unsafe { comp.run(call, at, snap_rows) }?;
         if emitted == 0 {
             return Ok(());
         }
