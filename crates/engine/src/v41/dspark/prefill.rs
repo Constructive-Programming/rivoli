@@ -9,6 +9,7 @@
 
 use super::DsparkDrafter;
 use crate::device::as_le_bytes;
+use crate::v41::engine::copy_ring_span;
 use crate::v41::geometry::FP8_BLOCK;
 use anyhow::{Context, Result, ensure};
 use rivoli_backend::{
@@ -58,6 +59,26 @@ impl DsparkDrafter {
         Ok(())
     }
 
+    /// Undo the rejected rows of the last verify commit at `pos` (`m` rows, `hit` drafts
+    /// accepted): rows `hit + 1 ..` wrote slots that held positions `window` back, which every
+    /// later draft still attends. Measured 2026-12-09 on the target's identical ring: left
+    /// unrestored, the first rejection past position 128 changed the next logit.
+    pub fn rollback_window(&mut self, (pos, m): (usize, usize), hit: usize) -> Result<()> {
+        let g = self.geom;
+        let _guard = DeviceGuard::enter(self.pin.dev)?;
+        let row = g.head_dim * size_of::<f32>();
+        self.layers.iter_mut().try_for_each(|st| {
+            // SAFETY: as in `commit_layer`, the other direction.
+            unsafe {
+                copy_ring_span(
+                    (st.window_kv.ptr_mut(), st.stash.ptr()),
+                    (pos + hit + 1, m - hit - 1),
+                    (g.window, row),
+                )
+            }
+        })
+    }
+
     fn commit_layer(&mut self, layer: usize, start_pos: usize, rows: usize) -> Result<()> {
         let g = self.geom;
         let (x, kv) = {
@@ -71,6 +92,15 @@ impl DsparkDrafter {
             return unsafe { seed_window(cache, kv, rows, (g.window, g.head_dim)) };
         }
         let row_bytes = g.head_dim * size_of::<f32>();
+        let st = &mut self.layers[layer];
+        // SAFETY: `stash` and `window_kv` are `window · head_dim` f32 on this device, distinct.
+        unsafe {
+            copy_ring_span(
+                (st.stash.ptr_mut(), st.window_kv.ptr()),
+                (start_pos, rows),
+                (g.window, row_bytes),
+            )?;
+        }
         for t in 0..rows {
             let slot = (start_pos + t) % g.window;
             // SAFETY: `kv + t*hd` and `cache + slot*hd` are distinct in-bounds device rows.

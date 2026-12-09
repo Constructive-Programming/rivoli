@@ -116,6 +116,9 @@ impl DsparkGeom {
 struct DsparkLayerState {
     /// `[window_size, head_dim]` f32 ring buffer on `dev`.
     window_kv: SecondaryBuf,
+    /// Slot for slot with `window_kv`: what the last verify block's commit overwrote, so a
+    /// rejection can put back the positions its rows evicted ([`DsparkDrafter::rollback_window`]).
+    stash: SecondaryBuf,
 }
 
 /// One f32 scratch buffer of `n` elements on `dev`.
@@ -293,6 +296,7 @@ impl DsparkDrafter {
         for _ in 0..pin.layers.len() {
             layers.push(DsparkLayerState {
                 window_kv: SecondaryBuf::new(dev, geom.window * geom.head_dim * size_of::<f32>())?,
+                stash: SecondaryBuf::new(dev, geom.window * geom.head_dim * size_of::<f32>())?,
             });
         }
         let scratch = DsparkScratch::new(dev, geom)?;

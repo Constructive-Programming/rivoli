@@ -2604,5 +2604,16 @@ back. After the fix, the probe showed 255 of 255 positions bit-identical (logit 
 ids). The gate went green: 1536 ids over six arms (min-conf 0.85, 0.7 and 0.65, both prompts),
 witness clean (`/var/cache/rivoli/scratch/dspark-lossless.9MlAq6`).
 
-**Owed.** The drafter's own window ring (`DsparkDrafter::commit_window`) has the same eviction
-on rejected rows. This costs acceptance, never emitted ids, so this gate cannot see it.
+**Drafter ring (closed the same day).** The drafter's own window ring
+(`DsparkDrafter::commit_window`) had the same eviction on rejected rows. That costs acceptance,
+never emitted ids, so this gate cannot see it. It is now stashed and restored the same way
+(`rollback_window`, sharing `copy_ring_span` with the target). A-B-B-A at 256 tokens, min-conf
+0.85, every arm witness clean (`/var/cache/rivoli/scratch/resume-ab/dr-*.sum`):
+
+| prompt | A (target fix only) | B (+ drafter fix) | acceptance A → B |
+|---|---|---|---|
+| code | 9.81, 9.87 tok/s | 10.22, 10.07 tok/s | 128/164 (78.0%) → 136/163 (83.4%) |
+| default | 12.04, 12.18 tok/s | 12.65, 12.57 tok/s | 166/179 (92.7%) → 170/179 (95.0%) |
+
+Acceptance repeated exactly within each binary. The gate stayed green on B (1024 ids, four
+arms, `dspark-lossless.V2X6tz`).

@@ -70,30 +70,52 @@ pub(super) struct LayerState {
 }
 
 impl LayerState {
-    /// Copy `(slot, count)` spans of `row` bytes from the ring to its stash, or back.
-    fn copy_ring(&mut self, spans: &[(usize, usize)], row: usize, to_stash: bool) -> Result<()> {
+    /// Copy ring slots `[first, first + n)` from the ring to its stash, or back.
+    fn copy_ring(
+        &mut self,
+        span: (usize, usize),
+        (win, row): (usize, usize),
+        to_stash: bool,
+    ) -> Result<()> {
         let (ring, stash) = (self.cache.ptr_mut(), self.ring_stash.ptr_mut());
         let (dst, src) = match to_stash {
             true => (stash, ring.cast_const()),
             false => (ring, stash.cast_const()),
         };
-        spans
-            .iter()
-            .filter(|&&(_, k)| k > 0)
-            .try_for_each(|&(at, k)| {
-                // SAFETY: the spans end at or before `window` slots of `row` bytes, inside the
-                // ring prefix of `cache` and inside `ring_stash`, distinct allocations; both
-                // outlive the null stream, which orders the copy against the ring writes.
-                unsafe {
-                    rivoli_backend::memcpy_dtod_async(
-                        dst.add(at * row),
-                        src.add(at * row),
-                        k * row,
-                        rivoli_backend::NULL_STREAM,
-                    )
-                }
-            })
+        // SAFETY: the ring prefix of `cache` and `ring_stash` each hold `win` rows of `row`
+        // bytes on the primary, distinct allocations that outlive the null stream.
+        unsafe { copy_ring_span((dst, src), span, (win, row)) }
     }
+}
+
+/// Copy ring slots `[first, first + n)` (mod `win`) of `row` bytes each between two buffers
+/// laid out like the ring — a wrap is at most two contiguous copies. Shared by the target's
+/// rollback and the DSpark drafter's, which own the same eviction (a rejected row at `q`
+/// overwrites position `q - win`).
+///
+/// # Safety
+/// `dst` and `src` each hold `win · row` bytes on the current device, do not overlap, and
+/// outlive the null stream, which orders the copies.
+pub(crate) unsafe fn copy_ring_span(
+    (dst, src): (*mut u8, *const u8),
+    (first, n): (usize, usize),
+    (win, row): (usize, usize),
+) -> Result<()> {
+    ensure!(n <= win, "{n} rows overrun the {win}-row window ring");
+    let s = first % win;
+    let head = n.min(win - s);
+    [(s, head), (0, n - head)]
+        .into_iter()
+        .filter(|&(_, k)| k > 0)
+        // SAFETY: each span ends at or before slot `win`; forwarded from this fn's contract.
+        .try_for_each(|(at, k)| unsafe {
+            rivoli_backend::memcpy_dtod_async(
+                dst.add(at * row),
+                src.add(at * row),
+                k * row,
+                rivoli_backend::NULL_STREAM,
+            )
+        })
 }
 
 /// Everything one V4.1 decode needs that does not vary between tokens.
@@ -402,18 +424,12 @@ impl<'a> V41Engine<'a> {
         self.copy_ring_slots((pos + row + 1, m - row - 1), false)
     }
 
-    /// Copy ring slots `[first, first + n)` (mod `window`) between each layer's ring and its
-    /// stash, which share a layout, so a wrap is at most two contiguous spans.
-    fn copy_ring_slots(&mut self, (first, n): (usize, usize), to_stash: bool) -> Result<()> {
-        let (win, hd) = (self.geom.window, self.geom.head_dim);
-        ensure!(n <= win, "{n} draft rows overrun the {win}-row window ring");
-        let s = first % win;
-        let head = n.min(win - s);
-        let spans = [(s, head), (0, n - head)];
-        let row = hd * size_of::<f32>();
+    /// Copy ring slots `[first, first + n)` between each layer's ring and its stash.
+    fn copy_ring_slots(&mut self, span: (usize, usize), to_stash: bool) -> Result<()> {
+        let geom = (self.geom.window, self.geom.head_dim * size_of::<f32>());
         self.layers
             .iter_mut()
-            .try_for_each(|st| st.copy_ring(&spans, row, to_stash))
+            .try_for_each(|st| st.copy_ring(span, geom, to_stash))
     }
 
     /// Drop the ids past `len` — the history half of rolling a rejected verify block back.

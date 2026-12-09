@@ -284,10 +284,9 @@ fn verify_block(
 ) -> Result<(usize, u32)> {
     let hist_len = eng.history.len();
     // Overlap committing ALL `1 + draft.len()` captured hiddens into RX 5700's window KV
-    // rings while primary GPU finishes layer 39 + target `lm_head`. NOT exact: past position
-    // `window` a rejected row's slot `(pos + t) % window` held position `pos + t - window`,
-    // which the drafter still attends. That costs draft acceptance, never emitted ids (the
-    // target's own ring is rolled back below); the drafter-side rollback is owed.
+    // rings while primary GPU finishes layer 39 + target `lm_head`. A rejected row's slot
+    // `(pos + t) % window` held position `pos + t - window`, which later drafts still attend,
+    // so both rings are rolled back below.
     let m = draft.len() + 1;
     let (hit, next) = eng.forward_verify_greedy((cur, pos), draft, |hiddens| {
         drafter.commit_window(hiddens, pos, m)
@@ -295,6 +294,7 @@ fn verify_block(
     eng.flush_trace()?;
     if hit < draft.len() {
         eng.rollback_after_row(hit, (pos, m))?;
+        drafter.rollback_window((pos, m), hit)?;
     }
     eng.truncate_history(hist_len + hit + 1);
     Ok((hit, next))
