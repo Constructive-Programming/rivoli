@@ -60,8 +60,40 @@ pub(super) struct LayerState {
     /// region. A ratio-0 layer's buffer is the ring alone.
     pub(super) cache: DeviceBuf,
     pub(super) cache_rows: usize,
+    /// `[window, head_dim]` f32, slot for slot with the ring: what a multi-row verify block's
+    /// draft rows are about to overwrite. The ring holds exactly `window` rows, so a draft row
+    /// at `q` evicts position `q - window`, which every surviving row still attends; a
+    /// rejection must put it back (see [`V41Engine::stash_ring`]).
+    pub(super) ring_stash: DeviceBuf,
     pub(super) comp: Option<Compressor>,
     pub(super) indexer: Option<IndexState>,
+}
+
+impl LayerState {
+    /// Copy `(slot, count)` spans of `row` bytes from the ring to its stash, or back.
+    fn copy_ring(&mut self, spans: &[(usize, usize)], row: usize, to_stash: bool) -> Result<()> {
+        let (ring, stash) = (self.cache.ptr_mut(), self.ring_stash.ptr_mut());
+        let (dst, src) = match to_stash {
+            true => (stash, ring.cast_const()),
+            false => (ring, stash.cast_const()),
+        };
+        spans
+            .iter()
+            .filter(|&&(_, k)| k > 0)
+            .try_for_each(|&(at, k)| {
+                // SAFETY: the spans end at or before `window` slots of `row` bytes, inside the
+                // ring prefix of `cache` and inside `ring_stash`, distinct allocations; both
+                // outlive the null stream, which orders the copy against the ring writes.
+                unsafe {
+                    rivoli_backend::memcpy_dtod_async(
+                        dst.add(at * row),
+                        src.add(at * row),
+                        k * row,
+                        rivoli_backend::NULL_STREAM,
+                    )
+                }
+            })
+    }
 }
 
 /// Everything one V4.1 decode needs that does not vary between tokens.
@@ -349,16 +381,39 @@ impl<'a> V41Engine<'a> {
         Ok(m)
     }
 
-    /// Roll every KV producer's pooling carry back to the state immediately after row `row`
-    /// of the last multi-row verify block (`row == hit`, keeping `cur` and the `hit` accepted
-    /// drafts while discarding rejected suffix rows).
-    pub fn restore_compressors_after_row(&mut self, row: usize) -> Result<()> {
+    /// Save every layer's ring slots for positions `[first, first + n)` before a verify block
+    /// writes them: the draft rows of a block at `pos` are `first = pos + 1`, `n = draft.len()`
+    /// (row 0 is `cur`, which is always kept). Measured 2026-12-09: without it the first
+    /// rejection past position `window` (128) changed the next logit's bits, and the ids left
+    /// plain greedy 24 tokens later (`tests/dspark-lossless.sh`).
+    pub(super) fn stash_ring(&mut self, first: usize, n: usize) -> Result<()> {
+        self.copy_ring_slots((first, n), true)
+    }
+
+    /// Roll the last multi-row verify block at `pos` with `m` rows back to the state
+    /// immediately after row `row` (`row == hit`, keeping `cur` and the `hit` accepted drafts):
+    /// every KV producer's pooling carry, and the ring slots the rejected rows overwrote.
+    pub fn rollback_after_row(&mut self, row: usize, (pos, m): (usize, usize)) -> Result<()> {
         for st in &mut self.layers {
             if let Some(c) = st.comp.as_mut() {
                 c.restore_after_row(row)?;
             }
         }
-        Ok(())
+        self.copy_ring_slots((pos + row + 1, m - row - 1), false)
+    }
+
+    /// Copy ring slots `[first, first + n)` (mod `window`) between each layer's ring and its
+    /// stash, which share a layout, so a wrap is at most two contiguous spans.
+    fn copy_ring_slots(&mut self, (first, n): (usize, usize), to_stash: bool) -> Result<()> {
+        let (win, hd) = (self.geom.window, self.geom.head_dim);
+        ensure!(n <= win, "{n} draft rows overrun the {win}-row window ring");
+        let s = first % win;
+        let head = n.min(win - s);
+        let spans = [(s, head), (0, n - head)];
+        let row = hd * size_of::<f32>();
+        self.layers
+            .iter_mut()
+            .try_for_each(|st| st.copy_ring(&spans, row, to_stash))
     }
 
     /// Drop the ids past `len` — the history half of rolling a rejected verify block back.
@@ -406,6 +461,7 @@ fn build_one_layer(
         ratio,
         cache: DeviceBuf::new(cache_rows * geom.head_dim * size_of::<f32>())?,
         cache_rows,
+        ring_stash: DeviceBuf::new(geom.window * geom.head_dim * size_of::<f32>())?,
         comp,
         indexer,
     })

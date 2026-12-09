@@ -287,6 +287,7 @@ impl V41Engine<'_> {
         ids.push(cur);
         ids.extend_from_slice(draft);
         let m = self.begin_step(&ids, start_pos)?;
+        self.stash_ring(start_pos + 1, draft.len())?;
         self.cur = 0;
         self.embed_step(&ids)?;
         self.run_layers_with_hook(

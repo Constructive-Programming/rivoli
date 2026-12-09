@@ -273,7 +273,9 @@ fn emit_drafts(emit: &mut Emit<'_>, draft: &[u32], sink: TokenSink<'_>) -> bool 
 /// of draft tokens the target reproduced, and the token after them.
 ///
 /// On a rejection (`hit < draft.len()`), each compressor's pooling carry is restored to its
-/// state immediately after row `hit` (`cur` plus the `hit` accepted drafts), discarding only
+/// state immediately after row `hit` (`cur` plus the `hit` accepted drafts), and the target
+/// ring slots the rejected rows overwrote get back the positions they evicted
+/// ([`V41Engine::rollback_after_row`]).
 fn verify_block(
     eng: &mut V41Engine<'_>,
     drafter: &mut DsparkDrafter,
@@ -282,16 +284,17 @@ fn verify_block(
 ) -> Result<(usize, u32)> {
     let hist_len = eng.history.len();
     // Overlap committing ALL `1 + draft.len()` captured hiddens into RX 5700's window KV
-    // rings while primary GPU finishes layer 39 + target `lm_head`. Safe because any rejected
-    // suffix slots sit at `(pos + t) % window` beyond the new `visible` bound and are
-    // overwritten before being read on future steps.
+    // rings while primary GPU finishes layer 39 + target `lm_head`. NOT exact: past position
+    // `window` a rejected row's slot `(pos + t) % window` held position `pos + t - window`,
+    // which the drafter still attends. That costs draft acceptance, never emitted ids (the
+    // target's own ring is rolled back below); the drafter-side rollback is owed.
     let m = draft.len() + 1;
     let (hit, next) = eng.forward_verify_greedy((cur, pos), draft, |hiddens| {
         drafter.commit_window(hiddens, pos, m)
     })?;
     eng.flush_trace()?;
     if hit < draft.len() {
-        eng.restore_compressors_after_row(hit)?;
+        eng.rollback_after_row(hit, (pos, m))?;
     }
     eng.truncate_history(hist_len + hit + 1);
     Ok((hit, next))

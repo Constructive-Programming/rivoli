@@ -163,6 +163,12 @@ appears that enum dispatch cannot fill.
   red proof: the classifier reddens (`RED … no scored tests`, exit 1) on a stub binary that
   exits 0 reporting `0 passed` — planted on the box, observed, removed. On-demand (GPU, ~1 min),
   not CI.
+- **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
+  every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts
+  and each min-conf (default 0.85 and 0.7); first differing position printed, a 0-id compare is
+  VACUOUS. Flock + witness via `run_arm`; never builds. Red unplanted on 3236f82 (the target
+  window ring was not rolled back after a rejection past position 128), green after the fix
+  (`docs/measurement/gate-red-proofs.md` §26). On-demand (GPU, ~8 min for six arms), not CI.
 - **bit-identity** — `tests/bit-identity.sh` + `crates/engine/tests/bit_identity/`: every Rust
   kernel with an output (all but `touch_region`, which has none to compare — the one argued
   exemption, `UNROWED` in `kernel_coverage.rs`), through its shipped `launch_*`, against the

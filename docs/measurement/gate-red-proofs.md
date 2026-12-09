@@ -2568,3 +2568,41 @@ edit, since the looser substring also matches the wide loop. Logs:
 Each plant was restored (`git diff --stat` of the planted file back to the intended edit only).
 Green after restore: census 6/6 (`kc.log`); device suite 3 passed, 102 `k=5` comparisons printed
 bit-identical, witness clean, GTT 31 MiB pre-arm (`oracle-green.out`).
+
+## 26. DSpark losslessness, `tests/dspark-lossless.sh` (added 2026-12-09, device)
+
+`v41/decode.rs` documented `--dspark` as lossless, and nothing checked it. A `--dspark-min-conf`
+sweep at 256 tokens found it false: greedy reproduced itself on both prompts, each DSpark arm
+reproduced itself, but the DSpark arms left greedy. The 64-token benches behind every earlier
+DSpark number stopped before the first divergence. The gate runs one greedy arm per prompt (the
+binary's default prompt and a code prompt), then one `--dspark` arm per min-conf, and compares
+ids position by position. Every arm goes through `run_arm` (flock + witness). An arm that compares
+0 ids prints VACUOUS and fails.
+
+**Red, unplanted, on the shipped tree (3236f82).** Scratch
+`/var/cache/rivoli/scratch/dspark-lossless.XNsc9V`: 3 of 4 arms red (code 0.85, code 0.7,
+default 0.7). Default 0.85 stayed green, because no rejection fell past position 128 within
+256 tokens. A narrower earlier run (`dspark-lossless.Fwiy9M`) printed
+`RED dspark-code-0.85: first differing id at position 132 of 256`.
+
+**Localization.** A scratch probe logged `(position, token, top-logit bits)` at every scored
+row, in greedy and in the verify head. Code prompt, 0.85: the logits were bit-identical at
+positions 34–140. That span included multi-row verifies and rejections at 111 and 122, so the
+`R > 1` kernels and the head are exonerated. The first difference was at 141, on the first step
+after a 6-row verify at 136 rejected rows 140–141. Those were the first rejected rows at a
+position at or past `window` (128).
+
+**Cause.** The target's sliding-window ring holds exactly `window` rows. `attention_rows` writes
+row `q` into slot `q % window`, which held position `q - window`. Every surviving row still
+attends that position. The rollback restored only the compressor carry (which is
+position-indexed, so a re-run overwrites it anyway), never the ring. Before position 128 the
+evicted slot is unused, which is why the defect stayed invisible at 64 tokens.
+
+**Fix.** `V41Engine::stash_ring` copies the ring slots of the draft rows (at most two contiguous
+spans per layer) before the verify forward. `rollback_after_row` copies the rejected rows' slots
+back. After the fix, the probe showed 255 of 255 positions bit-identical (logit values, not just
+ids). The gate went green: 1536 ids over six arms (min-conf 0.85, 0.7 and 0.65, both prompts),
+witness clean (`/var/cache/rivoli/scratch/dspark-lossless.9MlAq6`).
+
+**Owed.** The drafter's own window ring (`DsparkDrafter::commit_window`) has the same eviction
+on rejected rows. This costs acceptance, never emitted ids, so this gate cannot see it.
