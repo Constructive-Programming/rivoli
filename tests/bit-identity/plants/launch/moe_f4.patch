@@ -1,9 +1,11 @@
 --- a/crates/kernels/src/moe_f4.rs
 +++ b/crates/kernels/src/moe_f4.rs
-@@ -91,5 +91,5 @@
+@@ -194,7 +194,7 @@
      // `routed` multiplies `w · y` where the C wrote `y · w`: IEEE multiplication commutes, so
      // only a NaN's payload could differ, and `moe_fixed` clamps every NaN to the same bound.
      let routed = routed(a.range.wexpert);
 -    down_f4::<1>(&a.range, |k, dv| routed(k, rbf16(dv)));
 +    down_f4::<1>(&a.range, |k, dv| routed(k, dv).map(rbf16)); // PLANT: V4's fold, bf16 after the weight
  }
+ 
+ /// The routed prefill's tile height: each descriptor of a gathered range is one expert over

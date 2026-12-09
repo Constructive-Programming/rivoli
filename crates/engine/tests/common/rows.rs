@@ -127,3 +127,73 @@ pub fn assert_rows_pairwise_distinct(rows: &[f32], width: usize, label: &str) {
         }
     }
 }
+
+/// The k-row GEMV suites' case runner (`kernel_rows_gemv.rs`, `kernel_rows_gemv_f32.rs`):
+/// device-only, like `upload`'s buffers it launches through.
+#[cfg(feature = "rocm")]
+mod gemv_rows {
+    use super::super::{assert_bits, back, dev, f32b, f32v, zeros};
+    use super::{assert_rows_pairwise_distinct, token_rows};
+
+    /// One launch at a shape: `(x, nrow, y)`, returning the launcher's own result. A case runs it
+    /// once at `nrow` and `nrow` times at 1.
+    pub type RowLaunch<'a> = &'a dyn Fn(*const f32, usize, *mut f32) -> anyhow::Result<()>;
+
+    /// One case's geometry: `nrow` token rows of `i_dim` into `o_dim` outputs, `x` starting
+    /// `x_off` floats into its buffer (a non-zero offset unaligns every row).
+    #[derive(Clone, Copy, Debug)]
+    pub struct RowCase {
+        pub o_dim: usize,
+        pub i_dim: usize,
+        pub nrow: usize,
+        pub x_off: usize,
+        pub seed: u64,
+    }
+
+    /// The case end to end: the k-row launch once, each row alone through the single-row launch
+    /// over the SAME addresses (so row `r`'s alignment is what it is in the k-row buffer), then
+    /// the refusals of vacuity, then the bitwise comparison. Returns the elements compared.
+    pub fn score_rows(c: RowCase, label: &str, launch: RowLaunch<'_>) -> usize {
+        let x = token_rows(c.nrow, c.i_dim, c.seed);
+        let mut xh = vec![0f32; c.x_off];
+        xh.extend(&x);
+        let xb = dev(&f32b(&xh));
+        // SAFETY: `x_off` floats are inside the buffer, which holds `x_off + nrow·i_dim`.
+        let x0 = unsafe { (xb.ptr() as *const f32).add(c.x_off) };
+        let mut yk = zeros(c.nrow * c.o_dim * 4);
+        super::super::ok(launch(x0, c.nrow, yk.ptr_mut() as *mut f32), label);
+        let got = f32v(&back(&yk));
+        let single: Vec<f32> = (0..c.nrow)
+            .flat_map(|r| {
+                let mut y = zeros(c.o_dim * 4);
+                // SAFETY: row `r` is inside the token buffer.
+                let xr = unsafe { x0.add(r * c.i_dim) };
+                super::super::ok(launch(xr, 1, y.ptr_mut() as *mut f32), label);
+                f32v(&back(&y))
+            })
+            .collect();
+        let tag = format!("{label} {c:?}");
+        assert!(
+            single.iter().all(|v| v.is_finite()),
+            "{tag}: a single-row reference is not finite — a NaN reference would let a NaN kernel \
+             through"
+        );
+        assert_rows_pairwise_distinct(&single, c.o_dim, &tag);
+        let mut examined = 0;
+        for (r, (row, want)) in got.chunks(c.o_dim).zip(single.chunks(c.o_dim)).enumerate() {
+            assert_bits(want, row, &format!("{tag} row {r}"));
+            examined += row.len();
+        }
+        assert!(examined > 0, "{tag}: examined nothing");
+        println!(
+            "{label} {c:?}: {examined} outputs over {} rows, bit-identical",
+            c.nrow
+        );
+        examined
+    }
+}
+// `allow(unused_imports)` for the reason `mod.rs`'s header gives `dead_code`: this module is
+// compiled into every test binary, and only the two k-row GEMV suites use the runner.
+#[cfg(feature = "rocm")]
+#[allow(unused_imports)]
+pub use gemv_rows::*;

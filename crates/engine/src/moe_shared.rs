@@ -26,6 +26,8 @@ use rivoli_backend::{
 use rivoli_core::num::Scoring;
 use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
 
+mod prefill;
+
 /// The routed-expert accumulator's rows: one per producer stream (compute, miss) plus the
 /// optional second device's.
 pub(crate) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
@@ -231,6 +233,8 @@ pub(crate) struct MoeState {
     /// Host time JOIN 2 spent on the miss stream after the compute stream retired, since the
     /// last [`Phases::shift_to_fetch_wait`](crate::telemetry::Phases::shift_to_fetch_wait).
     pub fetch_wait: std::time::Duration,
+    /// The grouped prefill path's scratch, built the first time a layer takes it.
+    group: Option<prefill::GroupBufs>,
 }
 
 impl MoeState {
@@ -262,6 +266,7 @@ impl MoeState {
             miss_stream: HipStream::miss()?,
             shared_stream: HipStream::shared()?,
             fetch_wait: std::time::Duration::ZERO,
+            group: None,
         })
     }
 
@@ -292,6 +297,9 @@ impl MoeState {
         io: &MoeIo<'_>,
         sec: Option<&mut SecondaryMoETier>,
     ) -> Result<()> {
+        if io.m >= prefill::GROUPED_MIN_ROWS && sec.is_none() {
+            return self.forward_grouped(pool, io);
+        }
         let d = self.dims;
         self.gate(&d, io)?;
         let mut sec = sec;
@@ -351,7 +359,9 @@ impl MoeState {
         unsafe {
             let mut t = 0usize;
             while t < io.m {
-                let r = (io.m - t).min(2);
+                // 8 rows per weight read through a prefill; a verify's 2..=4 rows stay at
+                // `R <= 2` (`gemv_f32_r8`'s note).
+                let r = if io.m - t >= 8 { 8 } else { (io.m - t).min(2) };
                 // The router reads the UNQUANTIZED activation.
                 io.gate
                     .rows((x.add(t * dim), logits.add(t * n_experts)), d, r)?;

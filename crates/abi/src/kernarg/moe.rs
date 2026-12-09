@@ -59,6 +59,22 @@ pub struct MoeF4 {
 }
 const _: () = assert!(size_of::<MoeF4>() == 64);
 
+/// Token rows per descriptor of a gathered fp4 range ([`MoeF4Gather`]).
+pub const MOE_GATHER_ROWS: usize = 8;
+
+/// V4's fp4 range over GATHERED tiles — the routed prefill. Descriptor `e` is one expert over
+/// the [`MOE_GATHER_ROWS`] prompt rows `rows[e·G .. e·G + G]`: pass 1 reads them out of
+/// `f4.range.x` (the whole prompt's activation, `hidden` apart) and pass 2 adds each into
+/// `f4.range.acc` at that prompt row. `h` and `wexpert` keep the `e·G + t` layout of
+/// [`MoeF4`] at `R = G`; a short tile pads with weight `0` and any valid row index.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeF4Gather {
+    pub f4: MoeF4,
+    pub rows: *const u32,
+}
+const _: () = assert!(size_of::<MoeF4Gather>() == 72);
+
 /// Kimi-K3's fp4 range: pass 1 runs SiTU-GLU at `(b1, b2)` and reads no `wexpert`; pass 2
 /// applies it to the bf16 `w2` output.
 #[repr(C)]

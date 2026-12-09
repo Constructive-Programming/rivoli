@@ -29,7 +29,7 @@ use core::intrinsics::fmuladd;
 
 use super::formats::{e2m1f, e4m3_byte};
 use super::reduce::{WAVE, wave_sum};
-use super::rowview::{F32x4, RowsView, aligned_base, for_strided, quad};
+use super::rowview::{F32x4, Rows, aligned_base, for_strided, quad};
 
 /// What separates the two nibble formats: the weight decode, the scale's storage type and
 /// decode, and the group width.
@@ -160,7 +160,7 @@ pub const NIBBLE_BATCHED_UNROLL: usize = 4;
 /// Every lane of the wave must call it.
 #[inline(always)]
 pub unsafe fn dot_nib_wave_r<const R: usize, const U: usize, F: NibFormat>(
-    x: RowsView,
+    x: impl Rows,
     w: NibRow<F>,
     lane: usize,
 ) -> [f32; R] {
@@ -185,7 +185,7 @@ pub unsafe fn dot_nib_wave_r<const R: usize, const U: usize, F: NibFormat>(
 /// As [`dot_nib_wave_r`], for every row of `w`.
 #[inline(always)]
 pub unsafe fn dot_nib_wave_rows<const R: usize, const O: usize, const U: usize, F: NibFormat>(
-    x: RowsView,
+    x: impl Rows,
     w: [NibRow<F>; O],
     lane: usize,
 ) -> [[f32; R]; O] {
@@ -209,7 +209,7 @@ pub unsafe fn dot_nib_wave_rows<const R: usize, const O: usize, const U: usize, 
 /// As [`dot_nib_wave_r`], for every row of `w`; `base` is `aligned_base` of each.
 #[inline(always)]
 unsafe fn nib_rows<const R: usize, const O: usize, const U: usize, F: NibFormat>(
-    x: RowsView,
+    x: impl Rows,
     w: [NibRow<F>; O],
     base: usize,
     lane: usize,
@@ -295,7 +295,7 @@ fn nib_decode<F: NibFormat>((p, s): (u32, F::Scale)) -> ([f32; 4], [f32; 4], f32
 /// Every row of `w` and the `R` rows of `x` are readable over `w[o].dim` columns.
 #[inline(always)]
 unsafe fn nib_tail<const R: usize, const O: usize, F: NibFormat>(
-    x: RowsView,
+    x: impl Rows,
     w: [NibRow<F>; O],
     (base, lane): (usize, usize),
     acc: &mut [[(f32, f32); O]; R],

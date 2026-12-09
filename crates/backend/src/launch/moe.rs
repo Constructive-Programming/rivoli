@@ -5,7 +5,9 @@
 use super::{Checked, by_rows, elementwise, not_positive_finite, rivoli_act_quant_f8, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{ACT_QUANT_BLOCK, F4_GROUP, ROWS_PER_BLOCK, WAVE};
-use rivoli_abi::kernarg::{AccDrain, AccDrainTo, MoeF4, MoeF4Situ, MoeI4, MoeSpan, MoeVq};
+use rivoli_abi::kernarg::{
+    AccDrain, AccDrainTo, MOE_GATHER_ROWS, MoeF4, MoeF4Gather, MoeF4Situ, MoeI4, MoeSpan, MoeVq,
+};
 use std::ffi::c_void;
 
 static MOE_GATEUP_VQ: Kernel<MoeVq> = Kernel::new(c"moe_gateup_vq");
@@ -219,13 +221,18 @@ unsafe fn f4_requant(a: &MoeF4, c: DescRows, stream: *mut c_void) -> i32 {
     unsafe { rivoli_act_quant_f8(h, span.e_count * c.nrow, span.inter, stream) }
 }
 
-/// Shared V4 fp4 range body (`nrow` table lookup, `f4_checked`, `f4_requant`, `passes`).
-unsafe fn f4_v4_range(
+/// A gate-up kernel and its down pass.
+type KernelPair<'a, K> = (&'a Kernel<K>, &'a Kernel<K>);
+
+/// Shared V4 fp4 range body (`pick` table lookup, `f4_checked`, `f4_requant`, `passes`).
+/// `pick` is the table index plus one — `nrow` for the per-`R` tables, and for the gathered
+/// pair `1` exactly when `nrow` is its tile height — so a refused lookup is 1003 either way.
+unsafe fn f4_v4_range<K: Copy>(
     (a, c, stream): (&MoeF4, DescRows, *mut c_void),
-    pairs: &[(&Kernel<MoeF4>, &Kernel<MoeF4>)],
-    launch: impl Fn(&Kernel<MoeF4>, Geometry) -> i32,
+    (pairs, pick): (&[KernelPair<'_, K>], i32),
+    launch: impl Fn(&Kernel<K>, Geometry) -> i32,
 ) -> i32 {
-    let pair = by_rows(pairs, c.nrow, 1003);
+    let pair = by_rows(pairs, pick, 1003);
     let (gateup, down) = pair.unwrap_or(pairs[0]);
     let span = a.range.span;
     let checked = f4_checked(
@@ -250,7 +257,10 @@ unsafe fn f4_v4_range(
 pub(crate) unsafe fn rivoli_moe_expert_range_f4(a: MoeF4, c: DescRows, stream: *mut c_void) -> i32 {
     let f4_pair = [(&MOE_GATEUP_F4, &MOE_DOWN_F4)];
     // SAFETY: forwarded from this function's contract.
-    unsafe { f4_v4_range((&a, c, stream), &f4_pair, |k, g| k.launch(g, stream, &a)) }
+    unsafe {
+        let run = |k: &Kernel<MoeF4>, g| k.launch(g, stream, &a);
+        f4_v4_range((&a, c, stream), (&f4_pair, c.nrow), run)
+    }
 }
 
 /// # Safety
@@ -269,8 +279,31 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_batch(
         (&MOE_GATEUP_F4_R5, &MOE_DOWN_F4_R5),
     ];
     // SAFETY: forwarded from this function's contract.
-    unsafe { f4_v4_range((&a, c, stream), &f4_pairs, |k, g| k.launch(g, stream, &a)) }
+    unsafe {
+        let run = |k: &Kernel<MoeF4>, g| k.launch(g, stream, &a);
+        f4_v4_range((&a, c, stream), (&f4_pairs, c.nrow), run)
+    }
 }
+
+static MOE_GATEUP_F4_G8: Kernel<MoeF4Gather> = Kernel::new(c"moe_gateup_f4_g8");
+static MOE_DOWN_F4_G8: Kernel<MoeF4Gather> = Kernel::new(c"moe_down_f4_g8");
+
+/// # Safety
+/// The `launch_moe_expert_range_f4_gather` contract.
+pub(crate) unsafe fn rivoli_moe_expert_range_f4_gather(
+    a: MoeF4Gather,
+    c: DescRows,
+    stream: *mut c_void,
+) -> i32 {
+    let g8 = [(&MOE_GATEUP_F4_G8, &MOE_DOWN_F4_G8)];
+    let pick = i32::from(c.nrow == MOE_GATHER_ROWS as i32);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        let run = |k: &Kernel<MoeF4Gather>, g| k.launch(g, stream, &a);
+        f4_v4_range((&a.f4, c, stream), (&g8, pick), run)
+    }
+}
+
 /// The SiTU range launchers' whole body: the `f4_checked` refusals (`nrow` refused where the
 /// launcher's `(gate/up, down)` table has no entry), then pass 1 and pass 2 on grids that grant
 /// the caller's dynamic LDS. ONE body because the formats differ only in their kernels and in

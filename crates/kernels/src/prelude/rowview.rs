@@ -33,6 +33,39 @@ impl RowsView {
     }
 }
 
+/// What the nibble dots read activation rows through: column `i` of row `r`. [`RowsView`]'s
+/// rows are evenly strided; [`IndexedRows`]' are picked by index, which is how the routed
+/// prefill feeds one expert the prompt rows routed to it without first copying them out.
+pub trait Rows: Copy {
+    /// # Safety
+    /// The element must lie inside the rows' allocation.
+    unsafe fn at(self, r: usize, i: usize) -> *const f32;
+}
+
+impl Rows for RowsView {
+    #[inline(always)]
+    unsafe fn at(self, r: usize, i: usize) -> *const f32 {
+        // SAFETY: the caller's obligation.
+        unsafe { RowsView::at(self, r, i) }
+    }
+}
+
+/// `R` rows of a `stride`-wide matrix chosen by index: row `r` is `x + rows[r]·stride`.
+#[derive(Clone, Copy)]
+pub struct IndexedRows<const R: usize> {
+    pub x: *const f32,
+    pub stride: usize,
+    pub rows: [usize; R],
+}
+
+impl<const R: usize> Rows for IndexedRows<R> {
+    #[inline(always)]
+    unsafe fn at(self, r: usize, i: usize) -> *const f32 {
+        // SAFETY: the caller's obligation.
+        unsafe { self.x.add(self.rows[r] * self.stride + i) }
+    }
+}
+
 /// The columns one thread owns: `start`, then every `stride`-th.
 #[derive(Clone, Copy)]
 pub struct LaneSpan {

@@ -32,67 +32,9 @@ use rivoli_backend::hip::{launch_gemv_bf16, launch_gemv_fp8, launch_gemv_fp8_bf1
 
 mod common;
 use common::{
-    Mix, NROWS, assert_bits, assert_guard, assert_rows_pairwise_distinct, back, dev, f32b, f32v,
-    pair_weights, token_rows, zeros,
+    Mix, NROWS, RowCase as Case, assert_guard, dev, f32b, pair_weights, score_rows as score, zeros,
 };
 use rivoli_engine::device::as_le_bytes;
-
-/// One launch at a shape: `(x, nrow, y)`, returning the launcher's own result. A case runs it
-/// once at `nrow` and `nrow` times at 1.
-type Launch<'a> = &'a dyn Fn(*const f32, usize, *mut f32) -> anyhow::Result<()>;
-
-/// One case's geometry: `nrow` token rows of `i_dim` into `o_dim` outputs, `x` starting
-/// `x_off` floats into its buffer (a non-zero offset unaligns every row).
-#[derive(Clone, Copy, Debug)]
-struct Case {
-    o_dim: usize,
-    i_dim: usize,
-    nrow: usize,
-    x_off: usize,
-    seed: u64,
-}
-
-/// The case end to end: the k-row launch once, each row alone through the single-row launch
-/// over the SAME addresses (so row `r`'s alignment is what it is in the k-row buffer), then
-/// the refusals of vacuity, then the bitwise comparison. Returns the elements compared.
-fn score(c: Case, label: &str, launch: Launch<'_>) -> usize {
-    let x = token_rows(c.nrow, c.i_dim, c.seed);
-    let mut xh = vec![0f32; c.x_off];
-    xh.extend(&x);
-    let xb = dev(&f32b(&xh));
-    // SAFETY: `x_off` floats are inside the buffer, which holds `x_off + nrow·i_dim`.
-    let x0 = unsafe { (xb.ptr() as *const f32).add(c.x_off) };
-    let mut yk = zeros(c.nrow * c.o_dim * 4);
-    common::ok(launch(x0, c.nrow, yk.ptr_mut() as *mut f32), label);
-    let got = f32v(&back(&yk));
-    let single: Vec<f32> = (0..c.nrow)
-        .flat_map(|r| {
-            let mut y = zeros(c.o_dim * 4);
-            // SAFETY: row `r` is inside the token buffer.
-            let xr = unsafe { x0.add(r * c.i_dim) };
-            common::ok(launch(xr, 1, y.ptr_mut() as *mut f32), label);
-            f32v(&back(&y))
-        })
-        .collect();
-    let tag = format!("{label} {c:?}");
-    assert!(
-        single.iter().all(|v| v.is_finite()),
-        "{tag}: a single-row reference is not finite — a NaN reference would let a NaN kernel \
-         through"
-    );
-    assert_rows_pairwise_distinct(&single, c.o_dim, &tag);
-    let mut examined = 0;
-    for (r, (row, want)) in got.chunks(c.o_dim).zip(single.chunks(c.o_dim)).enumerate() {
-        assert_bits(want, row, &format!("{tag} row {r}"));
-        examined += row.len();
-    }
-    assert!(examined > 0, "{tag}: examined nothing");
-    println!(
-        "{label} {c:?}: {examined} outputs over {} rows, bit-identical",
-        c.nrow
-    );
-    examined
-}
 
 /// fp8 weights for one shape: codes with the two NaN codes stepped to their finite neighbours,
 /// paired columns, and positive tile scales over `2^-10..2^1`.

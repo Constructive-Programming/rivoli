@@ -2575,7 +2575,9 @@ bit-identical, witness clean, GTT 31 MiB pre-arm (`oracle-green.out`).
 sweep at 256 tokens found it false: greedy reproduced itself on both prompts, each DSpark arm
 reproduced itself, but the DSpark arms left greedy. The 64-token benches behind every earlier
 DSpark number stopped before the first divergence. The gate runs one greedy arm per prompt (the
-binary's default prompt and a code prompt), then one `--dspark` arm per min-conf, and compares
+binary's default prompt and a code prompt; *corrected 2026-12-09:* the default prompt is now a
+prose continuation, `PROSE` in the script, because once EOS was honored the default prompt's
+greedy arm stopped after 5 ids and the gate refused at setup), then one `--dspark` arm per min-conf, and compares
 ids position by position. Every arm goes through `run_arm` (flock + witness). An arm that compares
 0 ids prints VACUOUS and fails.
 
@@ -2617,3 +2619,45 @@ never emitted ids, so this gate cannot see it. It is now stashed and restored th
 
 Acceptance repeated exactly within each binary. The gate stayed green on B (1024 ids, four
 arms, `dspark-lossless.V2X6tz`).
+
+## 27. Grouped prefill's gathered tiles, `kernel_rows_moe_f4.rs` (added 2026-12-09, device)
+
+`launch_moe_expert_range_f4_gather` runs V4's fp4 expert pair over tiles of 8 prompt rows read
+through an index table, so the prefill fetches each expert once per layer instead of once per
+4-row chunk that touches it. It has no C twin. The census holds it through `LAUNCHED_BY`
+(`moe_gateup_f4_g8`, `moe_down_f4_g8`) and an `ORACLE_VALIDATED` row naming the suite.
+
+**Gate.** `moe_f4_gathered_tiles_are_bit_identical_to_single_rows`: k = 13 and 21 rows with random
+routes over a 12-expert pool, grouped by expert the prefill's way (short tiles padded with weight
+0), launched as two `e_start` halves into one accumulator. Each row's accumulator words, drained
+f32 and `h` rows must equal its own `nrow = 1` launch (the C-twinned launcher), and every pad row's
+`h` must be +0. Each case asserts it saw at least one pad and more tiles than experts (an expert
+split over two tiles). Green: 1,115,136 values over 4 cases (`/var/cache/rivoli/scratch/prefix/rows.log`).
+
+**Red.** Plant: the down pass adds tile row `t` into the accumulator row of `t + 1`
+(`tile_rows(a.rows, e)[(t + 1) % G]`, `crates/kernels/src/moe_f4.rs`). Observed red at the
+assertion under test: `moe_f4_gather k=13 seed=0x4f0e row 0: words: 2304 of 2304 elements differ`
+(`rows-red.log`). The file was restored and `cmp` confirmed byte-identical to the saved copy.
+
+
+## 28. The prefill router's 8-row f32 GEMV, `kernel_rows_gemv_f32.rs` (added 2026-12-09, device)
+
+`gemv_f32_r8` lets the prefill route 8 rows per read of the f32 gate weight (it ran 2 rows per
+launch). The C twin refuses `nrow > 2`, so the bit-identity gate cannot reach it. The census holds
+it through `LAUNCHED_BY` (`gemv_f32`) and a `ROW_SUITES` row whose suite declares and loops its own
+`NROWS_WIDE = [8]`.
+
+**Gate.** Every row of an `nrow = 8` launch must equal the `nrow = 1` launch over the same
+addresses, bit for bit: V4.1's `[384, 7168]` router aligned and one float off, plus `[17, 20]` and
+`[5, 2304]`, two seeds each. Green: 12,640 outputs (`/var/cache/rivoli/scratch/prefix/gemv.log`).
+The k-row GEMV runner moved to `common/rows.rs` (`score_rows`) so the two suites share it;
+`kernel_rows_gemv.rs` stayed green after the move (5 passed, `gemv2.log`).
+
+**Red.** Plant: `gemv_f32_r8` instantiates `gemv_f32_rows::<7>`, so row 7 is never written.
+Observed red at the assertion under test: `row 7: 384 of 384 elements differ; first at 0: want
+1076162627, got 0` (`gemv-red.log`). The file was restored and `cmp` confirmed byte-identical.
+
+**What it bought.** Less than its first probe promised. That probe charged 73 s to the router, but
+its bracket ended in the gate's blocking D2H, which also waits out the queued attention work. With
+a `device_sync` before the gate, the router costs about 8 s of a 283 s prefill. The expert tiles
+(about 140 s of compute) are the bound.

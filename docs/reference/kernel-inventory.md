@@ -217,6 +217,7 @@ column is a query, and a query can be wrong.
 | `act_quant_f8` | `act_quant_f8` | activation.rs | · | **✓** | · | · | · | v4/moe :: shared_expert |
 | `moe_expert_range_f4` | `moe_expert_range_f4` | moe_f4.rs | **✓** | **✓** | · | · | · | glm/mlp; v4/moe :: expert_range |
 | `moe_expert_range_f4_batch` | *(no C twin)* | moe_f4.rs | · | **✓** | · | · | · | moe_shared :: batch_launch |
+| `moe_expert_range_f4_gather` | *(no C twin)* | moe_f4.rs | · | **✓** | · | · | · | moe_shared :: grouped_layer |
 | `moe_expert_range_f4_situ` | `moe_expert_range_f4_situ` | moe_f4.rs | · | · | **✓** | · | · | k3/forward :: expert_range |
 | `moe_expert_range_f4_situ_f32` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |

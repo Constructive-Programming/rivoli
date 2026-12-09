@@ -12,7 +12,7 @@
 //!   spans' loads unclobbered and infer the same `global_load`s — census in rust-kernels.md §5
 //!   (L2).
 
-use crate::moe::{down, gate_up, nib_row, routed};
+use crate::moe::{down_to, gate_up_at, nib_row, routed, shared_rows};
 // `U` as in `moe.rs`. K3's kernels instantiate R = 1 only; V4's pair and Inkling's f32 pair
 // (`moe_mxfp8.rs`) instantiate R = 1..=4 (V4's pair also 5, the DSpark draft block) for the k-row
 // speculative verify. V4's reach their
@@ -22,9 +22,10 @@ use crate::moe::{down, gate_up, nib_row, routed};
 use crate::prelude::dot_nib::dot_nib_wave_rows;
 use crate::prelude::dot_nib::{F4, F4_GROUP, NIBBLE_BATCHED_UNROLL as U, dot_nib_wave_r};
 use crate::prelude::formats::rbf16;
+use crate::prelude::rowview::{IndexedRows, Rows};
 use crate::prelude::{situ_glu, swiglu_clamped};
 use rivoli_abi::ExpertDescF4;
-use rivoli_abi::kernarg::{MoeF4, MoeF4Situ, MoeRange};
+use rivoli_abi::kernarg::{MoeF4, MoeF4Gather, MoeF4Situ, MoeRange};
 
 // The launcher refuses by the ABI crate's group, the dot strides by the prelude's.
 const _: () = assert!(F4_GROUP == rivoli_abi::geom::F4_GROUP as usize);
@@ -36,8 +37,19 @@ pub(crate) unsafe fn gateup_f4<const R: usize>(
     r: &MoeRange<ExpertDescF4>,
     store: impl Fn(usize, f32, f32) -> f32,
 ) {
+    let x = shared_rows(r);
+    gateup_f4_at::<_, R>(r, |_| x, store);
+}
+
+/// [`gateup_f4`] with expert `e` reading the rows `x_of(e)` names.
+#[inline(always)]
+unsafe fn gateup_f4_at<X: Rows, const R: usize>(
+    r: &MoeRange<ExpertDescF4>,
+    x_of: impl FnOnce(usize) -> X,
+    store: impl Fn(usize, f32, f32) -> f32,
+) {
     let hidden = r.span.hidden;
-    let dots = |d: &ExpertDescF4, j, x, lane| {
+    let dots = |d: &ExpertDescF4, j, x: X, lane| {
         let g = nib_row::<F4>(d.gate_packed, d.gate_scale, (j, hidden));
         let u = nib_row::<F4>(d.up_packed, d.up_scale, (j, hidden));
         // One read of `x` for both rows (`dot_nib_wave_rows`' argument) from R = 3 up, where
@@ -55,7 +67,7 @@ pub(crate) unsafe fn gateup_f4<const R: usize>(
             )
         }
     };
-    gate_up(r, dots, store);
+    gate_up_at(r, x_of, dots, store);
 }
 
 /// Every fp4 pass-2 kernel at `R` token rows: the fp4 down dot, `contribution(e·R + t, dv)`
@@ -63,6 +75,16 @@ pub(crate) unsafe fn gateup_f4<const R: usize>(
 #[inline(always)]
 pub(crate) unsafe fn down_f4<const R: usize>(
     r: &MoeRange<ExpertDescF4>,
+    contribution: impl Fn(usize, f32) -> Option<f32>,
+) {
+    down_f4_to::<R>(r, |_, t| t, contribution);
+}
+
+/// [`down_f4`] landing expert `e`'s row `t` in accumulator row `acc_row(e, t)`.
+#[inline(always)]
+unsafe fn down_f4_to<const R: usize>(
+    r: &MoeRange<ExpertDescF4>,
+    acc_row: impl Fn(usize, usize) -> usize,
     contribution: impl Fn(usize, f32) -> Option<f32>,
 ) {
     let inter = r.span.inter;
@@ -73,18 +95,25 @@ pub(crate) unsafe fn down_f4<const R: usize>(
             lane,
         )
     };
-    down(r, dot, contribution);
+    down_to(r, acc_row, dot, contribution);
 }
 
-/// V4's pass 1 at `R` token rows: `bf16(swiglu_clamped(g, u) · w)` per row, and exactly `0`
-/// where `w == 0` — enforced, because the gate has no lower clamp and `NaN · 0` is not `0`.
+/// V4's pass-1 activation: `bf16(swiglu_clamped(g, u) · w)` per row, and exactly `0` where
+/// `w == 0` — enforced, because the gate has no lower clamp and `NaN · 0` is not `0`.
+#[inline(always)]
+fn v4_act(a: &MoeF4) -> impl Fn(usize, f32, f32) -> f32 + '_ {
+    move |k, g, u| {
+        let sw = swiglu_clamped(g, u, a.limit);
+        // SAFETY: `k = e·R + t` indexes the launcher's `wexpert` (`n_desc · R` f32).
+        let w = unsafe { *a.range.wexpert.add(k) };
+        if w == 0.0 { 0.0 } else { rbf16(sw * w) }
+    }
+}
+
+/// V4's pass 1 at `R` token rows.
 #[inline(always)]
 unsafe fn moe_gateup_f4_impl<const R: usize>(a: MoeF4) {
-    gateup_f4::<R>(&a.range, |k, g, u| {
-        let sw = swiglu_clamped(g, u, a.limit);
-        let w = *a.range.wexpert.add(k);
-        if w == 0.0 { 0.0 } else { rbf16(sw * w) }
-    });
+    gateup_f4::<R>(&a.range, v4_act(&a));
 }
 
 /// V4's pass 2 at `R` token rows: `fixed(bf16(dv))` for every row — the routing weight is
@@ -166,4 +195,39 @@ pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted(a: MoeF4Situ) {
     // only a NaN's payload could differ, and `moe_fixed` clamps every NaN to the same bound.
     let routed = routed(a.range.wexpert);
     down_f4::<1>(&a.range, |k, dv| routed(k, rbf16(dv)));
+}
+
+/// The routed prefill's tile height: each descriptor of a gathered range is one expert over
+/// [`G`] prompt rows picked by `MoeF4Gather::rows` (a short tile pads with routing weight 0).
+const G: usize = rivoli_abi::kernarg::MOE_GATHER_ROWS;
+
+/// Descriptor `e`'s [`G`] prompt-row indices.
+///
+/// # Safety
+/// `rows` holds `n_desc · G` entries and `e < n_desc`.
+#[inline(always)]
+unsafe fn tile_rows(rows: *const u32, e: usize) -> [usize; G] {
+    // SAFETY: the caller's obligation.
+    core::array::from_fn(|t| unsafe { *rows.add(e * G + t) } as usize)
+}
+
+/// V4's pass 1 over gathered tiles: the same activation as `moe_gateup_f4_r*`, each expert
+/// reading its own [`G`] prompt rows of `x` (the whole prompt's `xq`).
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_f4_g8(a: MoeF4Gather) {
+    let (x, stride) = (a.f4.range.x, a.f4.range.span.hidden as usize);
+    let x_of = |e| IndexedRows {
+        x,
+        stride,
+        rows: tile_rows(a.rows, e),
+    };
+    gateup_f4_at::<_, G>(&a.f4.range, x_of, v4_act(&a.f4));
+}
+
+/// V4's pass 2 over gathered tiles: `fixed(bf16(dv))` added to the prompt row the tile row
+/// came from (`acc` is `[prompt rows, hidden]`).
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_f4_g8(a: MoeF4Gather) {
+    let row = |e: usize, t: usize| tile_rows(a.rows, e)[t];
+    down_f4_to::<G>(&a.f4.range, row, |_, dv| Some(rbf16(dv)));
 }

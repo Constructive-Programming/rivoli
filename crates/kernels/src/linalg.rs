@@ -278,6 +278,14 @@ pub unsafe extern "gpu-kernel" fn gemv_f32_r2(a: Gemv<*const f32>) {
     gemv_f32_rows::<2>(a);
 }
 
+/// The prefill router's rows (2026-12-09): 8 prompt rows per read of the f32 gate weight, where
+/// `R = 2` took 3804 launches a layer and 73 s of a 287 s V4.1 prefill. Each row's FMA chain is
+/// the `R = 1` one, so its logits (and the routing they drive) are unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemv_f32_r8(a: Gemv<*const f32>) {
+    gemv_f32_rows::<8>(a);
+}
+
 /// The two bf16 weights packed in one dword, in ascending column order.
 ///
 /// `bf16f` of the low half is `p << 16` and of the high half `p & 0xffff_0000` — the shift

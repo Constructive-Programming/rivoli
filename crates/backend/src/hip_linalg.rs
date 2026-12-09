@@ -331,6 +331,9 @@ launchers! {
     /// backends: `vk::launch_gemv_f32` routes the same argument through `Q::parse`, which maps 0
     /// and 1 alike to `Q::Main` for exactly this case.
     ///
+    /// `nrow` is 1, 2 or 8 (else 1004). `8` has no C twin: it is the prefill router's batch,
+    /// row-for-row equal to `nrow = 1` (`kernel_rows_gemv_f32.rs`).
+    ///
     /// # Safety
     /// Device pointers must outlive `stream`'s completion. `stream` is a live `hipStream_t`, or
     /// null for the default stream.

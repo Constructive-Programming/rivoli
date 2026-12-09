@@ -26,14 +26,14 @@ use crate::launch::{
     DescRows, Rows, rivoli_attn_res, rivoli_gated_residual_collapse_f32, rivoli_hc_head_collapse,
     rivoli_hc_post, rivoli_hc_pre, rivoli_moe_acc_drain_s, rivoli_moe_acc_drain_to_s,
     rivoli_moe_expert_range, rivoli_moe_expert_range_f4, rivoli_moe_expert_range_f4_batch,
-    rivoli_moe_expert_range_f4_situ, rivoli_moe_expert_range_f4_situ_f32,
-    rivoli_moe_expert_range_i4, rivoli_moe_expert_range_mxfp8_situ,
-    rivoli_moe_expert_range_nvfp4_situ,
+    rivoli_moe_expert_range_f4_gather, rivoli_moe_expert_range_f4_situ,
+    rivoli_moe_expert_range_f4_situ_f32, rivoli_moe_expert_range_i4,
+    rivoli_moe_expert_range_mxfp8_situ, rivoli_moe_expert_range_nvfp4_situ,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
-    AccDrain, AccDrainTo, AttnRes, GatedResidual, HcHeadGate, HcPost, HcPre, MoeF4, MoeF4Situ,
-    MoeRange, MoeSpan, MoeVq,
+    AccDrain, AccDrainTo, AttnRes, GatedResidual, HcHeadGate, HcPost, HcPre, MOE_GATHER_ROWS,
+    MoeF4, MoeF4Gather, MoeF4Situ, MoeRange, MoeSpan, MoeVq,
 };
 use std::ffi::c_void;
 
@@ -270,6 +270,41 @@ launchers! {
         h: *mut f32,
         acc: *mut u64,
         nrow: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// **The routed PREFILL's expert range** — [`launch_moe_expert_range_f4_batch`] with each
+    /// descriptor one expert over its own tile of `MOE_GATHER_ROWS` (8) prompt rows instead of
+    /// every descriptor sharing the same `nrow` rows. Descriptor `e`'s tile is
+    /// `rows[e·8 .. e·8 + 8]`: pass 1 reads those rows of `x` (the whole prompt's fp8-quantized
+    /// activation, `hidden` apart) and pass 2 adds each tile row's output into `acc` at the
+    /// prompt row it came from. `wexpert[e·8 + t]` and `h` row `e·8 + t` keep the batch's
+    /// layout; a short tile pads with weight exactly `0` (its `h` row is then `0`, and its add
+    /// is `0` wherever its row index points).
+    ///
+    /// Each tile row's dots, between-pass quantize and fixed-point add are the batch kernel's
+    /// at `R = 8`, so a row's accumulator words equal an `nrow = 1` launch of the same experts
+    /// over that row alone (`kernel_rows_moe_f4.rs`). What it buys: one read of an expert's
+    /// weights per 8 prompt rows routed to it, where the 4-row verify chunks re-read every
+    /// expert of their union for about one row each (2026-12-09: 7608 rows, 320 s prefill).
+    ///
+    /// # Safety
+    /// [`launch_moe_expert_range_f4_batch`]'s contract at `nrow = 8`, except that `x` holds
+    /// every row `rows` names (`max(rows) + 1` rows of `hidden` f32) and `acc` holds the same
+    /// rows of `hidden` u64; `rows` holds `n_desc · 8` u32.
+    launch_moe_expert_range_f4_gather => rivoli_moe_expert_range_f4_gather(MoeF4Gather { f4: MoeF4 { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: hidden as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, limit: swiglu_limit }, rows }, DescRows { n_desc: n_desc as i32, nrow: MOE_GATHER_ROWS as i32 }, stream), "moe_expert_range_f4_gather" (
+        x: *const f32,
+        hidden: usize as i32,
+        inter: usize as i32,
+        e_start: usize as i32,
+        e_count: usize as i32,
+        n_desc: usize as i32,
+        descs: *const ExpertDescF4,
+        wexpert: *const f32,
+        swiglu_limit: f32,
+        h: *mut f32,
+        acc: *mut u64,
+        rows: *const u32,
         stream: *mut c_void,
     );
 

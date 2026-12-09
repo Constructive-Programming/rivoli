@@ -47,6 +47,8 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("gemv_bf16_r3", "gemv_bf16"),
     ("gemv_i8_r2", "gemv_i8"),
     ("gemv_f32_r2", "gemv_f32"),
+    // The prefill router's rows (2026-12-09): Rust-only, scored by `kernel_rows_gemv_f32.rs`.
+    ("gemv_f32_r8", "gemv_f32"),
     // V4 / V4.1 / DSpark fp8->bf16 GEMV multi-row chunks (`m` dispatched as R=4 chunks +
     // R∈{1,2,3,5} tail inside `rivoli_gemv_fp8_bf16`), scored row-for-row against R = 1 by
     // `kernel_rows_gemv.rs`, held there by `ROW_SUITES`.
@@ -104,6 +106,11 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("moe_down_f4_r4", "moe_expert_range_f4_batch"),
     ("moe_gateup_f4_r5", "moe_expert_range_f4_batch"),
     ("moe_down_f4_r5", "moe_expert_range_f4_batch"),
+    // The routed prefill's gathered tiles (2026-12-09): each 8-row tile reads its rows through
+    // an index table, so one expert fetch serves every prompt row routed to it. No C twin;
+    // `kernel_rows_moe_f4.rs` scores it against the same rows launched one at a time.
+    ("moe_gateup_f4_g8", "moe_expert_range_f4_gather"),
+    ("moe_down_f4_g8", "moe_expert_range_f4_gather"),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

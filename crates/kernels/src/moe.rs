@@ -17,7 +17,7 @@ use crate::gpu::{bid, fma, tid};
 use crate::prelude::dot_nib::{I4, NIBBLE_BATCHED_UNROLL as U, NibFormat, NibRow, dot_nib_wave_r};
 use crate::prelude::dot_vq::{VQ_DIM, VQ_GROUP, VQ_INDEX_BITS, VqRow, dot_vq_wave_r};
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE};
-use crate::prelude::rowview::RowsView;
+use crate::prelude::rowview::{Rows, RowsView};
 use crate::prelude::{MOE_ACC_SCALE, moe_fixed};
 use core::intrinsics::exp;
 use rivoli_abi::ExpertDesc;
@@ -54,14 +54,33 @@ pub(crate) unsafe fn gate_up<D: Copy, const R: usize>(
     dots: impl FnOnce(&D, usize, RowsView, usize) -> ([f32; R], [f32; R]),
     store: impl Fn(usize, f32, f32) -> f32,
 ) {
+    let x = shared_rows(r);
+    gate_up_at(r, |_| x, dots, store);
+}
+
+/// The `R` rows every expert of a range reads: `x`'s first `R`, `hidden` apart.
+#[inline(always)]
+pub(crate) fn shared_rows<D>(r: &MoeRange<D>) -> RowsView {
+    RowsView {
+        x: r.x,
+        stride: r.span.hidden as usize,
+    }
+}
+
+/// [`gate_up`] with expert `e`'s rows from `x_of(e)` — the routed prefill's tiles, where each
+/// descriptor is one expert over its own `R` prompt rows.
+#[inline(always)]
+pub(crate) unsafe fn gate_up_at<D: Copy, X: Rows, const R: usize>(
+    r: &MoeRange<D>,
+    x_of: impl FnOnce(usize) -> X,
+    dots: impl FnOnce(&D, usize, X, usize) -> ([f32; R], [f32; R]),
+    store: impl Fn(usize, f32, f32) -> f32,
+) {
     let s = r.span;
     let Some((lane, e, j)) = wave_row(s, s.inter) else {
         return;
     };
-    let x = RowsView {
-        x: r.x,
-        stride: s.hidden as usize,
-    };
+    let x = x_of(e);
     // By value, for the reason `down` gives.
     let d = *r.descs.add(e);
     let (g, u) = dots(&d, j, x, lane);
@@ -90,6 +109,19 @@ pub(crate) unsafe fn down<D: Copy, const R: usize>(
     dot: impl FnOnce(&D, usize, RowsView, usize) -> [f32; R],
     contribution: impl Fn(usize, f32) -> Option<f32>,
 ) {
+    down_to(r, |_, t| t, dot, contribution);
+}
+
+/// [`down`] landing row `t` of expert `e` in accumulator row `acc_row(e, t)` — the routed
+/// prefill's tiles add into the prompt row they were gathered from. The add is an integer
+/// atomic, so rows that several experts reach in one launch sum independently of order.
+#[inline(always)]
+pub(crate) unsafe fn down_to<D: Copy, const R: usize>(
+    r: &MoeRange<D>,
+    acc_row: impl Fn(usize, usize) -> usize,
+    dot: impl FnOnce(&D, usize, RowsView, usize) -> [f32; R],
+    contribution: impl Fn(usize, f32) -> Option<f32>,
+) {
     let s = r.span;
     let Some((lane, e, o)) = wave_row(s, s.hidden) else {
         return;
@@ -108,7 +140,8 @@ pub(crate) unsafe fn down<D: Copy, const R: usize>(
     if lane == 0 {
         for (t, &v) in dv.iter().enumerate() {
             if let Some(c) = contribution(e * R + t, v) {
-                acc_add(r.acc.add(t * s.hidden as usize + o), moe_fixed(c));
+                let row = acc_row(e, t);
+                acc_add(r.acc.add(row * s.hidden as usize + o), moe_fixed(c));
             }
         }
     }

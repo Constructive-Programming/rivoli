@@ -47,6 +47,9 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // launch. (`moe_gateup_f4`/`moe_down_f4` themselves stay under `moe_expert_range_f4`'s
     // bit-identity row.)
     ("moe_expert_range_f4_batch", "kernel_rows_moe_f4.rs"),
+    // The routed prefill's gathered launcher (2026-12-09): no C twin, scored row for row
+    // against `nrow = 1` launches of the same rows.
+    ("moe_expert_range_f4_gather", "kernel_rows_moe_f4.rs"),
     // Inkling 2 Mini's native NVFP4 pair, scored at `NVFP4_EXPERT_REL_TOL` against N0's oracle on
     // real Mini expert bytes (`docs/investigations/inkling-nvfp4.md`).
     ("moe_expert_range_nvfp4_situ", "kernel_inkling_moe_nvfp4.rs"),
@@ -150,6 +153,7 @@ const ROW_SUITES: &[(&str, &str)] = &[
     ("gemv_fp8_r3", "kernel_rows_gemv.rs"),
     ("gemv_bf16_r2", "kernel_rows_gemv.rs"),
     ("gemv_bf16_r3", "kernel_rows_gemv.rs"),
+    ("gemv_f32_r8", "kernel_rows_gemv_f32.rs"),
     ("gemv_fp8_bf16_r2", "kernel_rows_gemv.rs"),
     ("gemv_fp8_bf16_r3", "kernel_rows_gemv.rs"),
     ("gemv_fp8_bf16_r4", "kernel_rows_gemv.rs"),

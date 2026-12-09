@@ -40,7 +40,8 @@
 
 use rivoli_backend::hip::{
     ExpertDescF4, device_sync, launch_moe_acc_drain_to, launch_moe_expert_range_f4,
-    launch_moe_expert_range_f4_batch, launch_moe_expert_range_f4_situ_f32,
+    launch_moe_expert_range_f4_batch, launch_moe_expert_range_f4_gather,
+    launch_moe_expert_range_f4_situ_f32,
 };
 
 mod common;
@@ -57,6 +58,8 @@ const TOP_K: usize = 8;
 const BETAS: (f32, f32) = (4.0, 25.0);
 /// V4's `swiglu_limit` from the config.
 const LIMIT: f32 = 10.0;
+/// The gathered launcher's fixed tile height (`MOE_GATHER_ROWS`).
+const G: usize = 8;
 
 /// One fp4 matrix, `rows × cols`: packed nibbles (every byte value is a valid pair) and one
 /// e8m0 scale per 32 columns over `2^-15..2^-5`.
@@ -380,7 +383,14 @@ fn case(c: &Case<'_>, k: usize, seed: u64) -> usize {
 /// block in one dispatch. `kernel_coverage`'s census reads this literal for the `_r5` rows.
 const NROWS_WIDE: [usize; 1] = [5];
 
-fn run_range_suite(label: &str, seeds: [u64; 2], range: Range, wide: bool) {
+/// Every seed's weight draw on a fresh stream, `per_case(case, seed)` summing the values it
+/// examined; prints the total under `label`.
+fn over_seeds(
+    label: &str,
+    seeds: [u64; 2],
+    range: Range,
+    per_case: impl Fn(&Case<'_>, u64) -> usize,
+) {
     let mut examined = 0;
     for seed in seeds {
         let p = pool(seed);
@@ -390,16 +400,24 @@ fn run_range_suite(label: &str, seeds: [u64; 2], range: Range, wide: bool) {
             st: st.raw(),
             range,
         };
+        examined += per_case(&c, seed);
+    }
+    println!("{label}: {examined} values examined in all");
+}
+
+fn run_range_suite(label: &str, seeds: [u64; 2], range: Range, wide: bool) {
+    over_seeds(label, seeds, range, |c, seed| {
+        let mut examined = 0;
         for nrow in NROWS {
-            examined += case(&c, nrow, seed + nrow as u64);
+            examined += case(c, nrow, seed + nrow as u64);
         }
         if wide {
             for nrow in NROWS_WIDE {
-                examined += case(&c, nrow, seed + nrow as u64);
+                examined += case(c, nrow, seed + nrow as u64);
             }
         }
-    }
-    println!("{label}: {examined} values examined in all");
+        examined
+    });
 }
 
 #[test]
@@ -415,6 +433,145 @@ fn moe_f4_v4_k_tokens_are_bit_identical_to_single_tokens() {
         Range::V4 { limit: LIMIT },
         true,
     );
+}
+
+/// One tile row: the `(prompt row, expert)` it computes, or `None` for a pad.
+type TileRow = Option<(usize, usize)>;
+
+/// Prompt rows grouped by expert, the prefill's way: one descriptor per tile of up to `G` rows
+/// that routed to the same expert, a short tile padded with weight 0 at its first row. Returns
+/// the descriptors, `wexpert`, the row table, and per tile row its `(row, expert)` or `None`.
+fn tiles(
+    pool: &Pool,
+    routes: &[Vec<(usize, f32)>],
+) -> (Vec<ExpertDescF4>, Vec<f32>, Vec<u32>, Vec<TileRow>) {
+    let (mut descs, mut w, mut rows, mut who) = (vec![], vec![], vec![], vec![]);
+    for e in 0..POOL {
+        let picks: Vec<(usize, f32)> = routes
+            .iter()
+            .enumerate()
+            .filter_map(|(t, r)| r.iter().find(|p| p.0 == e).map(|p| (t, p.1)))
+            .collect();
+        for tile in picks.chunks(G) {
+            descs.push(pool.descs[e]);
+            for i in 0..G {
+                let (t, wt) = tile.get(i).copied().unwrap_or((tile[0].0, 0.0));
+                rows.push(t as u32);
+                w.push(wt);
+                who.push(tile.get(i).map(|_| (t, e)));
+            }
+        }
+    }
+    (descs, w, rows, who)
+}
+
+/// Row `t` of a gathered run against its own `nrow = 1` run: accumulator words, drained f32,
+/// and the `h` row of every tile row that is `t` (`who`). Returns the values compared.
+fn check_row(
+    got: &Out,
+    want: &Out,
+    (who, route, t): (&[TileRow], &[(usize, f32)], usize),
+    label: &str,
+) -> usize {
+    let span = t * HIDDEN..(t + 1) * HIDDEN;
+    let tag = format!("{label} row {t}");
+    assert_bitwise(&want.acc, &got.acc[span.clone()], &format!("{tag}: words"));
+    assert_bits(
+        &want.drained,
+        &got.drained[span.clone()],
+        &format!("{tag}: f32"),
+    );
+    let mut examined = 2 * span.len();
+    for (i, (_, e)) in who
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| Some((i, w.filter(|w| w.0 == t)?)))
+    {
+        let pos = route.iter().position(|p| p.0 == e).expect("routed");
+        let h_row = &got.h[i * INTER..][..INTER];
+        assert_bits(
+            &want.h[pos * INTER..][..INTER],
+            h_row,
+            &format!("{tag}: h of {e}"),
+        );
+        examined += INTER;
+    }
+    examined
+}
+
+/// `k` prompt rows through the gathered launcher, split over two launches at `e_start` 0 and
+/// `n/2` into one accumulator: every row's words, drained f32 and `h` rows must equal its
+/// `nrow = 1` launch over its own routes, and every pad row's `h` must be exactly 0.
+fn gathered_case(c: &Case<'_>, k: usize, seed: u64) -> usize {
+    let mut m = Mix(seed);
+    let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m)).collect();
+    let x = token_rows(k, HIDDEN, seed);
+    let (descs, w, rows, who) = tiles(c.pool, &routes);
+    let n = descs.len();
+    let io = Inputs::new(&x, &descs, &w);
+    let table = dev(&rows
+        .iter()
+        .flat_map(|r| r.to_le_bytes())
+        .collect::<Vec<u8>>());
+    let (mut h, mut acc) = (zeros(n * G * INTER * 4), zeros(k * HIDDEN * 8));
+    for (start, count) in [(0, n / 2), (n / 2, n - n / 2)] {
+        // SAFETY: `x` holds all `k` rows the table names, `w`/`rows` `n·G`, `h` `n·G·INTER`
+        // and `acc` `k·HIDDEN` u64 — all outliving the sync in `finish`.
+        let rc = unsafe {
+            launch_moe_expert_range_f4_gather(
+                io.x.ptr() as *const f32,
+                HIDDEN,
+                INTER,
+                start,
+                count,
+                n,
+                io.descs.ptr() as *const ExpertDescF4,
+                io.w.ptr() as *const f32,
+                LIMIT,
+                h.ptr_mut() as *mut f32,
+                acc.ptr_mut() as *mut u64,
+                table.ptr() as *const u32,
+                c.st,
+            )
+        };
+        common::ok(rc, "gathered range");
+    }
+    let got = finish(&mut acc, &h, (k * HIDDEN, 1), c.st);
+    let label = format!("moe_f4_gather k={k} seed={seed:#x}");
+    let mut examined = 0;
+    for (t, route) in routes.iter().enumerate() {
+        let want = single(c, &x[t * HIDDEN..(t + 1) * HIDDEN], route);
+        examined += check_row(&got, &want, (&who, route, t), &label);
+    }
+    let pads: Vec<usize> = (0..who.len()).filter(|&i| who[i].is_none()).collect();
+    for &i in &pads {
+        let h_row = &got.h[i * INTER..][..INTER];
+        assert!(
+            h_row.iter().all(|v| v.to_bits() == 0),
+            "{label}: pad h row {i} not +0"
+        );
+        examined += INTER;
+    }
+    assert!(
+        !pads.is_empty() && n > POOL,
+        "{label}: no pad tile or no 2-tile expert"
+    );
+    println!(
+        "{label}: {n} tiles, {} pads, {examined} values, bit-identical",
+        pads.len()
+    );
+    examined
+}
+
+#[test]
+fn moe_f4_gathered_tiles_are_bit_identical_to_single_rows() {
+    let v4 = Range::V4 { limit: LIMIT };
+    over_seeds("moe_f4_gather", [0x4f01, 0x4f02], v4, |c, seed| {
+        [13, 21]
+            .iter()
+            .map(|&k| gathered_case(c, k, seed + k as u64))
+            .sum()
+    });
 }
 
 /// `nrow` 1..=4 accepted (each really runs: a one-expert range at Mini's widths, every buffer

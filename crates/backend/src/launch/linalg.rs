@@ -28,6 +28,7 @@ static GEMV_I8: Kernel<Gemv<Scaled>> = Kernel::new(c"gemv_i8");
 static GEMV_I8_R2: Kernel<Gemv<Scaled>> = Kernel::new(c"gemv_i8_r2");
 static GEMV_F32: Kernel<Gemv<*const f32>> = Kernel::new(c"gemv_f32");
 static GEMV_F32_R2: Kernel<Gemv<*const f32>> = Kernel::new(c"gemv_f32_r2");
+static GEMV_F32_R8: Kernel<Gemv<*const f32>> = Kernel::new(c"gemv_f32_r8");
 static GEMV_BF16: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16");
 static GEMV_BF16_R2: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16_r2");
 static GEMV_BF16_R3: Kernel<Gemv<*const u16>> = Kernel::new(c"gemv_bf16_r3");
@@ -190,13 +191,20 @@ pub(crate) unsafe fn rivoli_gemv_i8(a: Gemv<Scaled>, nrow: i32) -> i32 {
 /// # Safety
 /// The `launch_gemv_f32` contract.
 pub(crate) unsafe fn rivoli_gemv_f32(a: Gemv<*const f32>, nrow: i32, stream: *mut c_void) -> i32 {
-    let checked = batched_checked(&a, nrow);
-    // `else` as in `rivoli_gemv_i8`.
-    if nrow == 2 {
-        unsafe { run(&GEMV_F32_R2, checked, stream, &a) }
+    // `R = 8` is Rust-only (the prefill router's rows; the C twin refuses it with 1004), so
+    // it is checked here rather than in the shared `{1, 2}` table the twin mirrors.
+    let checked = if nrow == 8 {
+        row_grid(&a, 0)
     } else {
-        unsafe { run(&GEMV_F32, checked, stream, &a) }
-    }
+        batched_checked(&a, nrow)
+    };
+    let k = match nrow {
+        8 => &GEMV_F32_R8,
+        2 => &GEMV_F32_R2,
+        // `else` as in `rivoli_gemv_i8`: a refused `nrow` never reaches the kernel.
+        _ => &GEMV_F32,
+    };
+    unsafe { run(k, checked, stream, &a) }
 }
 
 /// The bf16 GEMV: extents (1001), then the `R` table's `nrow` verdict, or `nrow > 1` at an
