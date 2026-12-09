@@ -12,7 +12,9 @@
 //!
 //! **The loop.** Experts go in pool batches (`pool.max_batch()` at a time, so `submit` never
 //! exceeds its slots): each batch is fetched once and then stays resident while every row
-//! chunk of [`GROUP_CHUNK_ROWS`] runs its tiles against it. The accumulator holds one chunk's
+//! chunk of [`GROUP_CHUNK_ROWS`] runs its tiles against it, and the next batch's reads run
+//! under that compute (`routed/ahead.rs`). Measured 2026-12-09 (7608-token V4.1 prefill, four
+//! witnessed arms): 163.1 s → 148.3–150.3 s, fetch wait 19.0 → 1.5 s, greedy ids identical. The accumulator holds one chunk's
 //! rows (`[chunk, dim]` u64, ~16 MB) rather than the prompt's, and its drain adds into the
 //! sublayer output and zeroes it for the next chunk. The adds are integer atomics, so a row's
 //! sum over the experts of one batch is independent of tile order.
@@ -25,7 +27,8 @@
 
 use super::{MoeIo, MoeState};
 use crate::device::{DeviceBuf, as_le_bytes};
-use crate::routed::{RoutedPool, Selection};
+use crate::fetch::asyncfetch::Ticket;
+use crate::routed::{ResolvedBatch, RoutedPool, Selection};
 use anyhow::Result;
 use rivoli_backend::abi::MOE_WMMA_ROWS as G;
 use rivoli_backend::gpustream::stream_signal;
@@ -59,6 +62,8 @@ pub(crate) struct GroupBufs {
     descs_host: Vec<ExpertDescF4>,
     w_host: Vec<f32>,
     rows_host: Vec<u32>,
+    /// The batch being fetched while the resolved one computes ([`MoeState::grouped_layer`]).
+    next: ResolvedBatch,
 }
 
 impl GroupBufs {
@@ -88,6 +93,7 @@ impl GroupBufs {
             descs_host: Vec::with_capacity(max_desc),
             w_host: Vec::with_capacity(tile_rows),
             rows_host: Vec::with_capacity(tile_rows),
+            next: ResolvedBatch::default(),
         })
     }
 
@@ -155,11 +161,30 @@ impl MoeState {
         let experts: Vec<usize> = (0..d.n_experts)
             .filter(|&e| !g.picks[e].is_empty())
             .collect();
-        for batch in experts.chunks(pool.max_batch().max(1)) {
-            self.fetch_batch(pool, io.layer, batch)?;
+        let cap = pool.max_batch().max(1);
+        let batches: Vec<&[usize]> = experts.chunks(cap).collect();
+        let (cs, ahead) = (self.compute_stream.raw(), pool.holds_two(cap));
+        // Batch `i + 1`'s reads run under batch `i`'s compute (`routed/ahead.rs`): submitted
+        // with batch `i` held, after which batch `i`'s slots are resolved again. Without room
+        // for two batches, each is submitted only once the previous one has computed.
+        for (i, batch) in batches.iter().enumerate() {
+            if i == 0 || !ahead {
+                let out = &mut self.resolved;
+                submit(pool, (io.layer, batch, &[]), &self.choice, out)?;
+                self.fetch_wait += join(pool, &self.resolved.tickets, cs)?;
+            }
+            let next = batches.get(i + 1).filter(|_| ahead);
+            if let Some(next) = next {
+                submit(pool, (io.layer, next, batch), &self.choice, &mut g.next)?;
+                pool.reslot(io.layer, batch, &mut self.resolved.slots)?;
+            }
             for c0 in (0..io.m).step_by(GROUP_CHUNK_ROWS) {
                 let rows = (c0, (c0 + GROUP_CHUNK_ROWS).min(io.m));
                 self.run_chunk(io, g, (batch, rows))?;
+            }
+            if next.is_some() {
+                std::mem::swap(&mut self.resolved, &mut g.next);
+                self.fetch_wait += join(pool, &self.resolved.tickets, cs)?;
             }
         }
         Ok(())
@@ -182,26 +207,6 @@ impl MoeState {
                 picks[e].push((t as u32, self.wexpert_rows[e]));
             }
         }
-        Ok(())
-    }
-
-    /// Fetch one batch of experts and join their reads on the host, so the stall is charged to
-    /// `fetch_wait` and not to the tiles: the compute stream holds nothing else here (the
-    /// previous chunk was joined, the shared expert runs on its own stream).
-    fn fetch_batch(&mut self, pool: &mut RoutedPool, layer: usize, batch: &[usize]) -> Result<()> {
-        let cs = self.compute_stream.raw();
-        let sel = Selection {
-            layer,
-            experts: batch,
-            fold: crate::fetch::asyncfetch::FetchFolds::OFF,
-        };
-        pool.submit(sel, &self.choice, &mut self.resolved)?;
-        for &t in &self.resolved.tickets {
-            pool.wait_on(t, cs)?;
-        }
-        let t = std::time::Instant::now();
-        block_on(stream_signal(cs)?);
-        self.fetch_wait += t.elapsed();
         Ok(())
     }
 
@@ -252,6 +257,37 @@ impl MoeState {
         device_sync()?;
         g.drain_into(io.sub, (c0, c1), d.dim)
     }
+}
+
+/// Submit `batch` of `layer` with `hold` pinned (`routed/ahead.rs`), resolved into `out`.
+fn submit(
+    pool: &mut RoutedPool,
+    (layer, batch, hold): (usize, &[usize], &[usize]),
+    choice: &[f32],
+    out: &mut ResolvedBatch,
+) -> Result<()> {
+    let sel = Selection {
+        layer,
+        experts: batch,
+        fold: crate::fetch::asyncfetch::FetchFolds::OFF,
+    };
+    pool.submit_holding((sel, hold), choice, out)
+}
+
+/// Join a batch's reads on the host and return the stall, which the caller charges to
+/// `fetch_wait` and not to the tiles: the compute stream holds nothing else here (the
+/// previous chunk was joined, the shared expert runs on its own stream).
+fn join(
+    pool: &RoutedPool,
+    tickets: &[Ticket],
+    cs: *mut std::ffi::c_void,
+) -> Result<std::time::Duration> {
+    for &t in tickets {
+        pool.wait_on(t, cs)?;
+    }
+    let t = std::time::Instant::now();
+    block_on(stream_signal(cs)?);
+    Ok(t.elapsed())
 }
 
 impl GroupBufs {

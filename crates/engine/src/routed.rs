@@ -29,6 +29,7 @@
 //! without a demand miss. What is left here is the mutable part: the arena, the policy, the
 //! fetch ring.
 
+mod ahead;
 mod geom;
 mod preload;
 mod trace;
@@ -586,9 +587,12 @@ impl RoutedPool {
     /// it. A ticket cannot disagree with anything: it IS the dependency, and the only
     /// way to launch is to enqueue its wait ([`RoutedPool::wait_on`]). Resident experts
     /// carry [`Ticket::RESIDENT`], so resident / missing / in-flight are one code path.
-    pub fn submit(
+    ///
+    /// `hold` (experts of `sel.layer` whose kernels have not run yet) stays pinned through this
+    /// batch's admissions — [`mod ahead`](ahead); [`Self::submit`] holds nothing.
+    pub fn submit_holding(
         &mut self,
-        sel: Selection<'_>,
+        (sel, hold): (Selection<'_>, &[usize]),
         choice: &[f32],
         out: &mut ResolvedBatch,
     ) -> Result<()> {
@@ -631,6 +635,9 @@ impl RoutedPool {
             }
         }
         self.policy.begin_batch();
+        for &e in hold {
+            self.policy.protect(expert_key(sel.layer, e));
+        }
         self.write_trace(sel, choice)?;
         let mut is_hit = [false; MAX_BATCH];
         self.touch_hits(sel, &mut is_hit);
