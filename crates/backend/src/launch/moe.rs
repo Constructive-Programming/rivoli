@@ -6,7 +6,8 @@ use super::{Checked, by_rows, elementwise, not_positive_finite, rivoli_act_quant
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{ACT_QUANT_BLOCK, F4_GROUP, ROWS_PER_BLOCK, WAVE};
 use rivoli_abi::kernarg::{
-    AccDrain, AccDrainTo, MOE_GATHER_ROWS, MoeF4, MoeF4Gather, MoeF4Situ, MoeI4, MoeSpan, MoeVq,
+    AccDrain, AccDrainTo, MOE_GATHER_ROWS, MOE_WMMA_COLS, MOE_WMMA_LDS_BYTES, MOE_WMMA_ROWS, MoeF4,
+    MoeF4Gather, MoeF4Situ, MoeI4, MoeSpan, MoeVq,
 };
 use std::ffi::c_void;
 
@@ -287,6 +288,8 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_batch(
 
 static MOE_GATEUP_F4_G8: Kernel<MoeF4Gather> = Kernel::new(c"moe_gateup_f4_g8");
 static MOE_DOWN_F4_G8: Kernel<MoeF4Gather> = Kernel::new(c"moe_down_f4_g8");
+static MOE_GATEUP_F4_W16: Kernel<MoeF4Gather> = Kernel::new(c"moe_gateup_f4_w16");
+static MOE_DOWN_F4_W16: Kernel<MoeF4Gather> = Kernel::new(c"moe_down_f4_w16");
 
 /// # Safety
 /// The `launch_moe_expert_range_f4_gather` contract.
@@ -295,12 +298,29 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_gather(
     c: DescRows,
     stream: *mut c_void,
 ) -> i32 {
-    let g8 = [(&MOE_GATEUP_F4_G8, &MOE_DOWN_F4_G8)];
-    let pick = i32::from(c.nrow == MOE_GATHER_ROWS as i32);
+    let pairs = [
+        (&MOE_GATEUP_F4_G8, &MOE_DOWN_F4_G8),
+        (&MOE_GATEUP_F4_W16, &MOE_DOWN_F4_W16),
+    ];
+    let pick = match c.nrow as usize {
+        MOE_GATHER_ROWS => 1,
+        MOE_WMMA_ROWS => 2,
+        _ => 0,
+    };
+    // The w16 pair runs one wave per `MOE_WMMA_COLS` outputs, not one per output, and builds
+    // its 1 KiB fp4 decode table in LDS; `passes` sizes grids for the dot kernels.
+    let grid = |g: Geometry| match pick {
+        2 => Geometry {
+            blocks: g.blocks.div_ceil(MOE_WMMA_COLS as u32),
+            lds: LdsBytes(MOE_WMMA_LDS_BYTES),
+            ..g
+        },
+        _ => g,
+    };
     // SAFETY: forwarded from this function's contract.
     unsafe {
-        let run = |k: &Kernel<MoeF4Gather>, g| k.launch(g, stream, &a);
-        f4_v4_range((&a.f4, c, stream), (&g8, pick), run)
+        let run = |k: &Kernel<MoeF4Gather>, g| k.launch(grid(g), stream, &a);
+        f4_v4_range((&a.f4, c, stream), (&pairs, pick), run)
     }
 }
 

@@ -195,3 +195,59 @@ pub fn words(raw: &[u8]) -> Vec<i64> {
     }
     out
 }
+
+/// One fp4 matrix, `rows × cols`: packed nibbles (every byte value is a valid pair) and one
+/// e8m0 scale per 32 columns over `2^-15..2^-5`. Shared by the fp4 range suites
+/// (`kernel_rows_moe_f4.rs`, `kernel_moe_f4_w16.rs`).
+pub fn f4_matrix(m: &mut super::Mix, rows: usize, cols: usize) -> [Vec<u8>; 2] {
+    let packed = (0..rows * cols / 2).map(|_| m.next() as u8).collect();
+    let scales = (0..rows * cols / 32)
+        .map(|_| 0x70 + (m.next() % 11) as u8)
+        .collect();
+    [packed, scales]
+}
+
+/// One tile row of a gathered fp4 range: the `(prompt row, expert)` it computes, or `None` for
+/// a pad.
+pub type TileRow = Option<(usize, usize)>;
+
+/// A gathered range's tables: descriptors, `wexpert`, the row table, and per tile row its
+/// `(row, expert)` or `None`.
+pub type Tiles<D> = (Vec<D>, Vec<f32>, Vec<u32>, Vec<TileRow>);
+
+/// Prompt rows grouped by expert, the prefill's way: one descriptor per tile of up to `g` rows
+/// that routed to the same expert (`pool[e]`), a short tile padded with weight 0 at its first
+/// row.
+pub fn tiles<D: Copy>(pool: &[D], routes: &[Vec<(usize, f32)>], g: usize) -> Tiles<D> {
+    let (mut descs, mut w, mut rows, mut who) = (vec![], vec![], vec![], vec![]);
+    for (e, &desc) in pool.iter().enumerate() {
+        let picks: Vec<(usize, f32)> = routes
+            .iter()
+            .enumerate()
+            .filter_map(|(t, r)| r.iter().find(|p| p.0 == e).map(|p| (t, p.1)))
+            .collect();
+        for tile in picks.chunks(g) {
+            descs.push(desc);
+            for i in 0..g {
+                let (t, wt) = tile.get(i).copied().unwrap_or((tile[0].0, 0.0));
+                rows.push(t as u32);
+                w.push(wt);
+                who.push(tile.get(i).map(|_| (t, e)));
+            }
+        }
+    }
+    (descs, w, rows, who)
+}
+
+/// One token's routing: `top_k` distinct experts of `0..pool` in a shuffled order, each with
+/// a positive weight.
+pub fn routes(m: &mut super::Mix, pool: usize, top_k: usize) -> Vec<(usize, f32)> {
+    let mut ids: Vec<usize> = (0..pool).collect();
+    for i in (1..pool).rev() {
+        ids.swap(i, (m.next() % (i as u64 + 1)) as usize);
+    }
+    ids.truncate(top_k);
+    ids.into_iter()
+        .map(|e| (e, 0.05 + m.unit().abs()))
+        .collect()
+}

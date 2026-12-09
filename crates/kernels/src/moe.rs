@@ -96,7 +96,7 @@ pub(crate) unsafe fn gate_up_at<D: Copy, X: Rows, const R: usize>(
 /// `global_atomic_add_u64` — checked in the ISA, not assumed (rust-kernels.md §5, L2). The
 /// value is an integer, so the sum is independent of the order the waves land in.
 #[inline(always)]
-unsafe fn acc_add(p: *mut u64, v: u64) {
+pub(crate) unsafe fn acc_add(p: *mut u64, v: u64) {
     core::sync::atomic::AtomicU64::from_ptr(p).fetch_add(v, core::sync::atomic::Ordering::Relaxed);
 }
 

@@ -7,7 +7,8 @@
 //! a 7608-token V4.1 prompt took 320 s, ~3.9 ms per layer per 4-row chunk, the bound being
 //! ~451 MB of expert weights read per chunk. Here each layer's rows are grouped by the expert
 //! they routed to and every expert runs over its own rows in tiles of
-//! [`MOE_GATHER_ROWS`] — one weight read per 8 rows that expert serves.
+//! [`G`] (`MOE_WMMA_ROWS`, the matrix-core pair) — one weight read per 16 rows that expert
+//! serves.
 //!
 //! **The loop.** Experts go in pool batches (`pool.max_batch()` at a time, so `submit` never
 //! exceeds its slots): each batch is fetched once and then stays resident while every row
@@ -19,13 +20,14 @@
 //! **Not bit-identical to the chunk path, and neither path is to itself across pools.** The
 //! chunk path drains residents and misses as two partial sums, so its bits already depend on
 //! which experts happened to be resident; here one batch's experts drain together. Each row's
-//! dots, between-pass quantize and fixed-point value are the batch kernel's.
+//! between-pass quantize and fixed-point add are the batch kernel's; its dots are the matrix
+//! cores', exact products in another summation order (`moe_wmma.rs`).
 
 use super::{MoeIo, MoeState};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::routed::{RoutedPool, Selection};
 use anyhow::Result;
-use rivoli_backend::abi::MOE_GATHER_ROWS as G;
+use rivoli_backend::abi::MOE_WMMA_ROWS as G;
 use rivoli_backend::gpustream::stream_signal;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, block_on, device_sync, launch_moe_acc_drain,
@@ -38,8 +40,10 @@ use rivoli_backend::{
 pub(crate) const GROUPED_MIN_ROWS: usize = 64;
 
 /// Prompt rows one accumulator pass covers: `[GROUP_CHUNK_ROWS, dim]` u64 of accumulator, and
-/// the tile tables are bounded by it (see [`GroupBufs::new`]).
-const GROUP_CHUNK_ROWS: usize = 512;
+/// the tile tables are bounded by it (see [`GroupBufs::new`]). Longer chunks fill more experts'
+/// tiles per weight read: 512 → 2048 took a 2039-token V4.1 prefill 75.7 → 58.8 s (2026-12-09,
+/// w16 pair, one witnessed arm each).
+const GROUP_CHUNK_ROWS: usize = 2048;
 
 /// The grouped path's device scratch and host staging, allocated on first use (a decode-only
 /// run never pays for it).
@@ -237,6 +241,7 @@ impl MoeState {
                 g.h.ptr_mut().cast(),
                 g.acc.ptr_mut().cast(),
                 g.rows.ptr().cast(),
+                G,
                 cs,
             )?;
         }

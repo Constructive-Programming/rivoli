@@ -2661,3 +2661,60 @@ Observed red at the assertion under test: `row 7: 384 of 384 elements differ; fi
 its bracket ended in the gate's blocking D2H, which also waits out the queued attention work. With
 a `device_sync` before the gate, the router costs about 8 s of a 283 s prefill. The expert tiles
 (about 140 s of compute) are the bound.
+
+
+## 29. The matrix-core prefill pair, `kernel_moe_f4_w16.rs` (added 2026-12-09, device)
+
+`moe_gateup_f4_w16`/`moe_down_f4_w16` (`crates/kernels/src/moe_wmma.rs`) run the gathered fp4
+range of §27 at 16 rows per tile on `v_wmma_f32_16x16x16_bf16`, selected by `nrow = 16` on the
+same launcher. The census holds them through `LAUNCHED_BY` under `moe_expert_range_f4_gather`.
+Every operand is an exact bf16, so only the summation differs from the g8 pair. It is scored
+against an f64 oracle, not bit for bit.
+
+**The tolerance came first, from the hardware.** A probe
+(`/var/cache/rivoli/scratch/wmma-probe`, 5.1M outputs) measured the WMMA accumulator on gfx1151.
+It truncates instead of rounding: an exact small-integer sum came back 11 ulp low under
+cancellation. Its worst error was `2^-22.06 · Σ|terms|` per WMMA. The gate's `WMMA_EPS = 2^-21`
+is that worst case rounded up one binade. Add one IEEE fold per 32-group (`2^-24`).
+
+**First specification, RED and re-specified.** The first gate demanded an RMS error within a
+floor measured on the g8 pair. It reddened on one outlier row. The cause was the truncating
+accumulator, not a kernel defect, so the gate became a per-element bound check:
+- Every pass-1 `h` element that differs from the oracle must be *flippable*: moving its gate or
+  up dot to a corner of the bound changes `bf16(swiglu · w)`, or changes the block's
+  requantization.
+- Every output must lie within the summed pass-2 slack, re-scored from the kernel's own `h`.
+
+A 0-flip floor on `h` was also tried and dropped. The g8 pair itself flipped one `h` element on
+a fresh draw.
+
+**Green** (2026-12-09, after the line-burst load below): seeds 0x7801/0x7802, 0 unexplained
+`h`, 0 unexplained outputs, `/var/cache/rivoli/scratch/prefix/gate.log`. The dims are 1664/896,
+which are 52 and 28 groups. Both are 128-multiples (act_quant's block) but not 8-multiples, so
+both passes run the 8-group body and the one-group tail.
+
+**Red.** Each plant ran through `plant.sh`, which refuses a sed that changed nothing and
+restores the file afterwards. All runs used the gate binary, with flock.
+
+| plant | change | result |
+|---|---|---|
+| rowmap | D row `2v + lane/16` mapped wrong | RED, 47,614 unexplained outputs (pre-burst kernel, dims 1536/768) |
+| lastgroup | the last 32-group dropped | RED, 49,003 unexplained (same) |
+| padguard | the down pass's skip of weight-0 pad rows removed | GREEN: the guard was unnecessary and is deleted (module header) |
+| tail | one-group tail reads group `g - 1` | RED, 53,182 unexplained outputs, 39,508 unexplained `h` |
+| skip7 | `unroll!` drops group 7 of each line | RED, 53,206 unexplained outputs, 55,893 unexplained `h` |
+| LINE = 7 | 7-group bursts | GREEN, correctly: a valid program, kept as the control for skip7 |
+
+**Speed, measured with plants.** A rocprofv3 microbench at 5120 × 2304, 70 tiles
+(`zz_w16_timing.rs`, flock, KFD witness empty) gave these gate/up times:
+- 17.3 ms as first written;
+- 3.5 ms with every weight load pinned to one address;
+- 15.4 ms with every activation load pinned.
+
+Each lane walks its own weight row. The per-group 8-byte loads touched 16 cache lines per
+instruction and returned to each line 8 times, with compute in between, so the lines were
+refetched. Loading the whole 128-byte line (8 groups) before the first WMMA gives gate/up
+4.97 ms and down 2.15 ms (was 3.2 ms). The g8 pair takes 46 / 10.4 ms. With that fix, a
+7608-token V4.1 prefill takes 163.1 s, against 262 s for the first w16 kernel and 287 s for the
+g8 baseline. The witness was clean, and the greedy ids are identical to the baseline arm's
+(`/var/cache/rivoli/scratch/resume-ab/w16L.*`).

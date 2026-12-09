@@ -26,6 +26,9 @@
 #![no_std]
 #![feature(abi_gpu_kernel, core_intrinsics, gpu_intrinsics, stdarch_amdgpu)]
 #![feature(asm_experimental_arch, link_llvm_intrinsics, f16)]
+// `moe_wmma.rs`: the matrix-core intrinsic takes LLVM vectors (`<16 x i16>`, `<8 x float>`),
+// which only `core::simd` types lower to, and `simd_ffi` admits them in an intrinsic signature.
+#![cfg_attr(not(feature = "gfx10"), feature(portable_simd, simd_ffi))]
 // `core_intrinsics` is how the LLVM intrinsics hipcc's builtins lower to are reached at all.
 #![allow(internal_features)]
 // Kernels are raw-pointer code by construction: every pointer is a device buffer whose
@@ -66,6 +69,9 @@ pub mod prelude;
 mod moe;
 mod moe_f4;
 mod moe_mxfp8;
+// No WMMA on GFX10: the secondary object never runs a prefill (`moe_wmma.rs`).
+#[cfg(not(feature = "gfx10"))]
+mod moe_wmma;
 #[cfg(feature = "probes")]
 mod probes;
 mod recurrent;

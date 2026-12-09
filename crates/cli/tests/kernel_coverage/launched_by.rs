@@ -111,6 +111,10 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     // `kernel_rows_moe_f4.rs` scores it against the same rows launched one at a time.
     ("moe_gateup_f4_g8", "moe_expert_range_f4_gather"),
     ("moe_down_f4_g8", "moe_expert_range_f4_gather"),
+    // The same launcher at `nrow = 16`: the matrix-core pair (bf16 WMMA, `moe_wmma.rs`), scored
+    // against an f64 oracle at the g8 pair's measured distance (`kernel_moe_f4_w16.rs`).
+    ("moe_gateup_f4_w16", "moe_expert_range_f4_gather"),
+    ("moe_down_f4_w16", "moe_expert_range_f4_gather"),
     // Inkling-2 Small's MXFP8 pair (S6, 2026-11-25): the same two-pass shape as the fp4
     // twins, and no C twin, so it is `ORACLE_VALIDATED` in `kernel_coverage.rs` rather than
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.

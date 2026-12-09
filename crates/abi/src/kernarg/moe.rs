@@ -62,8 +62,23 @@ const _: () = assert!(size_of::<MoeF4>() == 64);
 /// Token rows per descriptor of a gathered fp4 range ([`MoeF4Gather`]).
 pub const MOE_GATHER_ROWS: usize = 8;
 
+/// Token rows per descriptor of the matrix-core gathered pair (`moe_*_f4_w16`): the WMMA's M.
+pub const MOE_WMMA_ROWS: usize = 16;
+
+/// Outputs per wave of the w16 pair: one 16-wide WMMA block. Wider waves lost, measured
+/// 2026-12-09 (rocprofv3, 5120 × 2304 microbench): four blocks used 192 VGPRs with 41 spills
+/// and ran slower, and the bound was never the activation re-reads it was meant to share —
+/// pinning the activation loads to one address moved pass 1 only 17.3 → 15.4 ms, pinning the
+/// weight loads 17.3 → 3.5 ms (the fix is the line-burst load in `moe_wmma.rs`). Both passes'
+/// widths (`inter`, `hidden`) are `ACT_QUANT_BLOCK` multiples, so whole multiples of this.
+pub const MOE_WMMA_COLS: usize = 16;
+
+/// The w16 pair's dynamic LDS: its byte → two-bf16 fp4 decode table, 256 u32.
+pub const MOE_WMMA_LDS_BYTES: u32 = 256 * 4;
+
 /// V4's fp4 range over GATHERED tiles — the routed prefill. Descriptor `e` is one expert over
-/// the [`MOE_GATHER_ROWS`] prompt rows `rows[e·G .. e·G + G]`: pass 1 reads them out of
+/// the `G` prompt rows `rows[e·G .. e·G + G]` (`G` is the kernel pair's tile height,
+/// [`MOE_GATHER_ROWS`] or [`MOE_WMMA_ROWS`]): pass 1 reads them out of
 /// `f4.range.x` (the whole prompt's activation, `hidden` apart) and pass 2 adds each into
 /// `f4.range.acc` at that prompt row. `h` and `wexpert` keep the `e·G + t` layout of
 /// [`MoeF4`] at `R = G`; a short tile pads with weight `0` and any valid row index.

@@ -47,7 +47,8 @@ use rivoli_backend::hip::{
 mod common;
 use common::{
     DeviceBuf, Mix, NROWS, assert_bits, assert_bitwise, assert_guard,
-    assert_rows_pairwise_distinct, back, dev, f32b, f32v, moe::desc_buf, stream, token_rows, zeros,
+    assert_rows_pairwise_distinct, back, dev, f32b, f32v, moe::TileRow, moe::desc_buf,
+    moe::f4_matrix, moe::routes, moe::tiles, stream, token_rows, zeros,
 };
 
 const HIDDEN: usize = 2304;
@@ -60,16 +61,6 @@ const BETAS: (f32, f32) = (4.0, 25.0);
 const LIMIT: f32 = 10.0;
 /// The gathered launcher's fixed tile height (`MOE_GATHER_ROWS`).
 const G: usize = 8;
-
-/// One fp4 matrix, `rows × cols`: packed nibbles (every byte value is a valid pair) and one
-/// e8m0 scale per 32 columns over `2^-15..2^-5`.
-fn f4_matrix(m: &mut Mix, rows: usize, cols: usize) -> [Vec<u8>; 2] {
-    let packed = (0..rows * cols / 2).map(|_| m.next() as u8).collect();
-    let scales = (0..rows * cols / 32)
-        .map(|_| 0x70 + (m.next() % 11) as u8)
-        .collect();
-    [packed, scales]
-}
 
 /// The pool's weights on the device: gate, up (`[INTER, HIDDEN]`) and down (`[HIDDEN, INTER]`)
 /// per expert, and one descriptor per expert into them.
@@ -103,19 +94,6 @@ fn pool(seed: u64) -> Pool {
         })
         .collect();
     Pool { _bufs: bufs, descs }
-}
-
-/// Token `t`'s routing: `TOP_K` distinct pool experts in a shuffled order, each with a
-/// positive weight.
-fn routes(m: &mut Mix) -> Vec<(usize, f32)> {
-    let mut ids: Vec<usize> = (0..POOL).collect();
-    for i in (1..POOL).rev() {
-        ids.swap(i, (m.next() % (i as u64 + 1)) as usize);
-    }
-    ids.truncate(TOP_K);
-    ids.into_iter()
-        .map(|e| (e, 0.05 + m.unit().abs()))
-        .collect()
 }
 
 /// The two fp4 ranges this file scores. Their argument lists differ in exactly one place —
@@ -330,7 +308,7 @@ fn batched(c: &Case<'_>, x: &[f32], routes: &[Vec<(usize, f32)>]) -> (Out, Vec<u
 /// One case: `k` tokens, one weight draw. Returns the elements compared.
 fn case(c: &Case<'_>, k: usize, seed: u64) -> usize {
     let mut m = Mix(seed);
-    let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m)).collect();
+    let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m, POOL, TOP_K)).collect();
     let x = token_rows(k, HIDDEN, seed);
     let (got, union) = batched(c, &x, &routes);
     let singles: Vec<Out> = (0..k)
@@ -435,36 +413,6 @@ fn moe_f4_v4_k_tokens_are_bit_identical_to_single_tokens() {
     );
 }
 
-/// One tile row: the `(prompt row, expert)` it computes, or `None` for a pad.
-type TileRow = Option<(usize, usize)>;
-
-/// Prompt rows grouped by expert, the prefill's way: one descriptor per tile of up to `G` rows
-/// that routed to the same expert, a short tile padded with weight 0 at its first row. Returns
-/// the descriptors, `wexpert`, the row table, and per tile row its `(row, expert)` or `None`.
-fn tiles(
-    pool: &Pool,
-    routes: &[Vec<(usize, f32)>],
-) -> (Vec<ExpertDescF4>, Vec<f32>, Vec<u32>, Vec<TileRow>) {
-    let (mut descs, mut w, mut rows, mut who) = (vec![], vec![], vec![], vec![]);
-    for e in 0..POOL {
-        let picks: Vec<(usize, f32)> = routes
-            .iter()
-            .enumerate()
-            .filter_map(|(t, r)| r.iter().find(|p| p.0 == e).map(|p| (t, p.1)))
-            .collect();
-        for tile in picks.chunks(G) {
-            descs.push(pool.descs[e]);
-            for i in 0..G {
-                let (t, wt) = tile.get(i).copied().unwrap_or((tile[0].0, 0.0));
-                rows.push(t as u32);
-                w.push(wt);
-                who.push(tile.get(i).map(|_| (t, e)));
-            }
-        }
-    }
-    (descs, w, rows, who)
-}
-
 /// Row `t` of a gathered run against its own `nrow = 1` run: accumulator words, drained f32,
 /// and the `h` row of every tile row that is `t` (`who`). Returns the values compared.
 fn check_row(
@@ -504,9 +452,9 @@ fn check_row(
 /// `nrow = 1` launch over its own routes, and every pad row's `h` must be exactly 0.
 fn gathered_case(c: &Case<'_>, k: usize, seed: u64) -> usize {
     let mut m = Mix(seed);
-    let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m)).collect();
+    let routes: Vec<Vec<(usize, f32)>> = (0..k).map(|_| routes(&mut m, POOL, TOP_K)).collect();
     let x = token_rows(k, HIDDEN, seed);
-    let (descs, w, rows, who) = tiles(c.pool, &routes);
+    let (descs, w, rows, who) = tiles(&c.pool.descs, &routes, G);
     let n = descs.len();
     let io = Inputs::new(&x, &descs, &w);
     let table = dev(&rows
@@ -531,6 +479,7 @@ fn gathered_case(c: &Case<'_>, k: usize, seed: u64) -> usize {
                 h.ptr_mut() as *mut f32,
                 acc.ptr_mut() as *mut u64,
                 table.ptr() as *const u32,
+                G,
                 c.st,
             )
         };
