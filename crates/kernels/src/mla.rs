@@ -351,21 +351,34 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16(a: GemvFp8Bf16) {
     gemv_fp8_bf16_impl::<1, FP8_SINGLE_ROW_UNROLL>(a);
 }
 
-/// Multi-row `gemv_fp8_bf16` (`R = 2..=4`): reads each fp8 weight row once for `R` token rows.
-/// Unroll stays at 1 (matching `gemv_fp8_r2..4`) because `R` multiplies live accumulators.
+/// Unroll depth of the `R`-row `gemv_fp8_bf16`, indexed by `R`. Unrolling only issues more
+/// dword loads before the folds; each lane's chain stays ascending, so every depth is
+/// bit-identical. Measured 2026-12-09 at V4.1's trunk shapes with weights rotated past the
+/// MALL (cold, as in decode): on gfx1151 depth 1 held the long-`k` rows (`wo_b` k = 8192,
+/// `wo_a` k = 4096) at ~115 GB/s for every `R >= 2`, against 167 at `R = 1`; depth 4 lifts
+/// `R = 2, 3` to ~153, and `R = 4, 5` peak at depths 3 and 2 (143 / 132 GB/s; depth 4 there
+/// fell back to ~113, and 8 at `R = 2` to ~119). gfx1010 is best at depth 1 for every `R` (its
+/// `R = 5` `wo_b` falls 108 -> 89 GB/s at depth 2), so the drafter's schedule is unchanged.
+#[cfg(not(feature = "gfx10"))]
+const FP8_ROWS_UNROLL: [usize; 6] = [0, FP8_SINGLE_ROW_UNROLL, 4, 4, 3, 2];
+#[cfg(feature = "gfx10")]
+const FP8_ROWS_UNROLL: [usize; 6] = [0, FP8_SINGLE_ROW_UNROLL, 1, 1, 1, 1];
+
+/// Multi-row `gemv_fp8_bf16` (`R = 2..=4`): reads each fp8 weight row once for `R` token rows,
+/// at [`FP8_ROWS_UNROLL`]'s depth for `R`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r2(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<2, 1>(a);
+    gemv_fp8_bf16_impl::<2, { FP8_ROWS_UNROLL[2] }>(a);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r3(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<3, 1>(a);
+    gemv_fp8_bf16_impl::<3, { FP8_ROWS_UNROLL[3] }>(a);
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r4(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<4, 1>(a);
+    gemv_fp8_bf16_impl::<4, { FP8_ROWS_UNROLL[4] }>(a);
 }
 
 /// `R = 5`: the DSpark draft block in one weight read, where `r4` + an `r1` tail read every
@@ -373,5 +386,5 @@ pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r4(a: GemvFp8Bf16) {
 /// rocprofv3 2026-12-08).
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r5(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<5, 1>(a);
+    gemv_fp8_bf16_impl::<5, { FP8_ROWS_UNROLL[5] }>(a);
 }

@@ -49,8 +49,8 @@ pub struct Fp8Row {
 /// each wave held one 128-B weight request in flight and the kernel ran at 2–2.8× its bytes;
 /// depth 8 puts 1 KB in flight at VGPR 86 (= 96/wave, 16 waves/SIMD). The next granule
 /// (> 96) drops to 12 waves, so a change that grows this body must re-read the ISA's VGPR
-/// count. The R-row form stays at 1: its callers measured at budget and R multiplies the
-/// register cost.
+/// count. The R-row `gemv_fp8_bf16` picks its own depth per `R` and arch
+/// (`mla.rs::FP8_ROWS_UNROLL`), because R multiplies the register cost.
 pub const FP8_SINGLE_ROW_UNROLL: usize = 8;
 
 /// Strided fp8 dot of R activation rows against one weight row, NO cross-thread reduction:
