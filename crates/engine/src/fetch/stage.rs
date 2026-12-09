@@ -13,10 +13,32 @@ use std::ffi::c_void;
 use rivoli_backend::hiprt as ffi;
 
 /// A HIP-PINNED host arena, which is what makes the copy below a DMA rather than a
-/// staged CPU memcpy. Null on failure.
+/// staged CPU memcpy, and `mlock`ed. Null on failure.
+///
+/// **Why `mlock`:** on this APU the arena is host memory the GPU driver tracks by address
+/// without pinning it, so when kernel compaction migrates one of its pages, KFD suspends EVERY
+/// queue of the process on both GPUs and revalidates before restoring them: 0.15–2.9 s each,
+/// every one of 70 measured evictions starting inside a page-migration burst (against 19–39%
+/// of random 250 ms windows). With `vm.compact_unevictable_allowed = 0` compaction skips
+/// mlocked pages. Measured 2026-12-09, V4.1 + DSpark bench, seven arms each way, witnesses
+/// clean, ids identical: decode eviction mean ~300 → ~35 ms per run, prefill ~910 → ~110 ms
+/// (`evicted_ms` from `/sys/class/kfd/kfd/proc/<pid>/stats_*`). Without that sysctl, or past
+/// `RLIMIT_MEMLOCK`, the lock buys nothing or fails; a failure is logged, never fatal — the
+/// arena still works, it is only exposed to the stall again.
 pub fn alloc(bytes: usize) -> *mut u8 {
-    // Null on failure.
-    ffi::rivoli_pinned_alloc(bytes as u64) as *mut u8
+    unsafe extern "C" {
+        fn mlock(addr: *const c_void, len: usize) -> i32;
+    }
+    let p = ffi::rivoli_pinned_alloc(bytes as u64);
+    // SAFETY: `p` owns `bytes` bytes; `hipHostFree` (via `free`) unmaps and so unlocks them.
+    if !p.is_null() && unsafe { mlock(p, bytes) } != 0 {
+        tracing::warn!(
+            "bounce arena mlock({bytes} B) failed: {} — compaction can migrate its pages, \
+             and each migration suspends every GPU queue of this process",
+            std::io::Error::last_os_error()
+        );
+    }
+    p as *mut u8
 }
 
 /// HIP tracks the pinned registration's size itself, so this takes only the pointer.
@@ -82,4 +104,32 @@ pub unsafe fn touch_region(
     let rc =
         unsafe { ffi::rivoli_touch_region_async(src as *const c_void, n as u64, stream, sink) };
     check(rc)
+}
+
+#[cfg(all(test, feature = "rocm"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // test: a failed read is the failure.
+
+    /// `VmLck` of this process, in kB.
+    fn locked_kb() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmLck:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// The arena is locked while it lives (a device test: `hipHostMalloc` needs the runtime).
+    #[test]
+    fn the_bounce_arena_is_mlocked() {
+        const BYTES: usize = 8 << 20;
+        let before = locked_kb();
+        let p = super::alloc(BYTES);
+        assert!(!p.is_null(), "pinned alloc failed");
+        let during = locked_kb();
+        // SAFETY: `p` came from `alloc` and is freed once.
+        unsafe { super::free(p) };
+        assert!(
+            during >= before + (BYTES >> 10) as u64,
+            "VmLck {before} -> {during} kB: the arena was not locked"
+        );
+    }
 }
