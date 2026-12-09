@@ -18,8 +18,10 @@ pub struct Req {
 
 /// Read one HTTP/1.1 request. `Ok(None)` is a clean EOF — a proxy probing the port.
 ///
-/// Content-Length only: OpenAI clients always send it, and a chunked body arrives here as
-/// an empty one and fails as a 400 rather than being half-read into a truncated prompt.
+/// Content-Length or chunked. Chunked is not optional: ollama-router re-sends bodies
+/// chunked and llama-swap forwards that framing, so a length-only reader saw an empty
+/// body and answered every routed request 400 (measured 2026-12-09). Either framing
+/// fails on a short read rather than serving a truncated prompt.
 pub fn read_req<R: BufRead>(r: &mut R) -> Result<Option<Req>> {
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
@@ -39,19 +41,61 @@ pub fn read_req<R: BufRead>(r: &mut R) -> Result<Option<Req>> {
         !method.is_empty() && !path.is_empty(),
         "malformed request line {line:?}"
     );
-    let len = content_length(r)?;
-    let mut body = vec![0u8; len];
-    std::io::Read::read_exact(r, &mut body).context("short request body")?;
+    let body = match framing(r)? {
+        Framing::Length(len) => read_n(r, len)?,
+        Framing::Chunked => read_chunked(r)?,
+    };
     Ok(Some(Req { method, path, body }))
 }
 
-/// Drain the header block and return the declared body length (0 when absent).
+enum Framing {
+    Length(usize),
+    Chunked,
+}
+
+fn read_n<R: BufRead>(r: &mut R, n: usize) -> Result<Vec<u8>> {
+    let mut body = vec![0u8; n];
+    std::io::Read::read_exact(r, &mut body).context("short request body")?;
+    Ok(body)
+}
+
+/// RFC 9112 §7.1: hex size lines (extensions after `;` ignored), each chunk followed by
+/// CRLF, a zero-size chunk, then trailer lines up to a blank one (discarded).
+fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut line = String::new();
+        ensure!(r.read_line(&mut line)? > 0, "chunked body ended early");
+        let size = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).context("bad chunk size")?;
+        if size == 0 {
+            while !next_line(r)?.is_empty() {}
+            return Ok(body);
+        }
+        body.extend(read_n(r, size)?);
+        ensure!(next_line(r)?.is_empty(), "chunk not followed by CRLF");
+    }
+}
+
+/// One header-block line with its line ending stripped; EOF is an error here because
+/// every caller is inside a block that must end with a blank line.
+fn next_line<R: BufRead>(r: &mut R) -> Result<String> {
+    let mut h = String::new();
+    ensure!(
+        r.read_line(&mut h)? > 0,
+        "request ended inside a header block"
+    );
+    Ok(h.trim_end().to_string())
+}
+
+/// Drain the header block and return how the body is framed (empty when neither header).
 ///
 /// Split out from [`read_req`] so the loop's one interesting decision — which header
 /// matters and how it is spelled — is not buried between the request line and the body
 /// read. Header names are case-insensitive and clients disagree about the spelling.
-fn content_length<R: BufRead>(r: &mut R) -> Result<usize> {
-    let mut len = 0usize;
+/// Chunked wins over a Content-Length, as RFC 9112 §6.3 requires.
+fn framing<R: BufRead>(r: &mut R) -> Result<Framing> {
+    let (mut len, mut chunked) = (0usize, false);
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 {
@@ -61,13 +105,20 @@ fn content_length<R: BufRead>(r: &mut R) -> Result<usize> {
         if h.is_empty() {
             break;
         }
-        if let Some((name, v)) = h.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
+        let Some((name, v)) = h.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
             len = v.trim().parse().context("Content-Length is not a number")?;
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            chunked = v.to_ascii_lowercase().contains("chunked");
         }
     }
-    Ok(len)
+    Ok(if chunked {
+        Framing::Chunked
+    } else {
+        Framing::Length(len)
+    })
 }
 
 /// One whole JSON response: status line, `Content-Length`, `Connection: close`, body.
@@ -151,6 +202,27 @@ mod tests {
         let r = req("GET /v1/models?limit=1 HTTP/1.1\r\ncontent-length: 0\r\n\r\n").unwrap();
         assert_eq!(r.path, "/v1/models");
         assert!(r.body.is_empty());
+    }
+
+    /// ollama-router forwards a chunked body and llama-swap passes the framing through
+    /// (measured 2026-12-09: the same body 200s with Content-Length and 400s chunked).
+    /// Two chunks, a chunk extension, and a trailer: the parts a lazy reader gets wrong.
+    #[test]
+    fn reads_a_chunked_body() {
+        let r = req(
+            "POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+             3;x=y\r\n{\"a\r\n4\r\n\":1}\r\n0\r\nX-T: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.body, b"{\"a\":1}");
+    }
+
+    #[test]
+    fn a_truncated_chunk_fails_rather_than_serving_a_truncated_prompt() {
+        let r = read_req(&mut BufReader::new(
+            "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n{\"a\":1}".as_bytes(),
+        ));
+        assert!(r.is_err());
     }
 
     #[test]
