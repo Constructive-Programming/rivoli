@@ -30,10 +30,10 @@
 //! > and [`split_channels`] out. Another model's turn markers put it outside its turn structure,
 //! > where its stop ids are unreachable — the failure behind the old tree's 56-run retraction.
 //!
-//! Split by cohesion, five files:
+//! Split by cohesion:
 //! - [`http`] — the HTTP/1.1 and SSE wire format, generic over `BufRead`/`Write`.
-//! - [`glimmer`] / [`inkling`] — each model's own request framing and reply channels (the Glimmer
-//!   pair split out at M11b when it pushed `oai` past the 800-line soft cap; the cut is by MODEL).
+//! - [`glimmer`] / [`inkling`] / [`v41`] — each model's own request framing and reply channels,
+//!   cut by MODEL (Glimmer's pair left `oai` at M11b, over the 800-line soft cap).
 //! - [`oai`] — the OpenAI chat-completion semantics: `messages` → template turns, tool-call
 //!   parsing, think splitting, streaming deltas. Pure functions, and where the tests are.
 //! - this file — the socket loop and one request's lifecycle, the only part needing an engine.
@@ -61,6 +61,7 @@ mod http;
 mod inkling;
 mod oai;
 mod tool_calls;
+mod v41;
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
@@ -264,13 +265,10 @@ fn thinking_mode(body: &Value, default: bool) -> (bool, Option<&str>) {
 /// which renders a nameless call as `to=`: a 400 naming the message index beats a prompt
 /// teaching the model that nameless calls are normal.
 ///
-/// **DeepSeek-V4 and Kimi-K3 take GLM's framing, and that is a KNOWN GAP, not a decision** —
-/// the same shape `main.rs::frame_prompt` carried for Glimmer until this milestone closed it.
-/// V4 has its own encoder (`tok.encode_dsv4`, which `--bench` already uses) and no multi-turn
-/// path from an OpenAI body; K3 ships no template in any tree and `main` refuses `--port` for
-/// it before reaching here, so its arm is unreachable and kept only for the exhaustiveness
-/// that makes the V4 gap visible. Closing V4's needs its own id-pinned comparison, exactly as
-/// this one did.
+/// **DeepSeek-V4 and Kimi-K3 take GLM's framing, and that is a KNOWN GAP, not a decision.** V4
+/// has its own encoder (`tok.encode_dsv4`, `--bench`'s) but no OpenAI-body path gated here — its
+/// checkpoint is not on this machine; K3 ships no template and `main` refuses `--port` for it.
+/// V4.1 closed its gap 2026-12-09 ([`v41`], over the V4 encoder's V4.1 dialect).
 fn frame_prompt(
     body: &Value,
     tok: &Tokenizer,
@@ -284,10 +282,8 @@ fn frame_prompt(
             (think, effort),
             &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
         )?),
-        // V4.1 takes GLM's framing as a KNOWN GAP on V4's own terms: it ships a chat template
-        // (S6 owns the hand-port), and until that lands the alternative is refusing every
-        // request on an architecture whose engine now decodes.
-        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::V41 => tok.encode_chat_turns(
+        Arch::V41 => tok.encode(&v41::v41_prompt(body, tools, (think, effort))?),
+        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 => tok.encode_chat_turns(
             &turns
                 .iter()
                 .map(|(r, c)| (r.as_str(), c.as_str()))
@@ -359,7 +355,8 @@ fn frame_prompt(
 fn split_channels(text: &str, ask: &Ask, complete: bool) -> Result<(String, String)> {
     match ask.arch {
         Arch::MuseGlimmer => Ok(glimmer::split_glimmer(text, complete)),
-        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::QwenFlashNext | Arch::V41 => {
+        Arch::V41 => Ok(v41::split_v41(text, ask.think, complete)),
+        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::QwenFlashNext => {
             let (r, c) = oai::split_think(text, ask.think);
             Ok((r.to_string(), c.to_string()))
         }
@@ -529,6 +526,7 @@ fn read_back(text: &str, ask: &Ask) -> Result<ReadBack> {
     let (reasoning, content) = split_channels(text, ask, true)?;
     let (prose, calls) = match ask.arch {
         Arch::QwenFlashNext => tool_calls::parse_qwen_tool_calls(&content, &ask.who.id),
+        Arch::V41 => v41::v41_tool_calls(&content, &ask.who.id),
         // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer withholds `tools` from its
         // template (`oai::glimmer_prompt`), so this finds nothing and passes prose through there.
         _ => tool_calls::parse_tool_calls(&content, &ask.who.id),
@@ -644,7 +642,7 @@ mod tests {
 
     use super::*;
 
-    fn ask_for(arch: Arch, think: bool, id: &str) -> Ask {
+    pub(super) fn ask_for(arch: Arch, think: bool, id: &str) -> Ask {
         Ask {
             prompt_ids: vec![],
             ngen: 1,

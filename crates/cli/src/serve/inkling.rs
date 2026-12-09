@@ -59,8 +59,9 @@ pub fn inkling_prompt(body: &Value, (think, effort): (bool, Option<&str>)) -> Re
 /// One message with OpenAI's `developer` role rewritten to `system`.
 ///
 /// A `map` over the array rather than an in-place loop, so the clone-and-rewrite is one named
-/// step and the framing call below reads as a call rather than a mutation.
-fn promote_developer(message: &Value) -> Value {
+/// step and the framing call below reads as a call rather than a mutation. Shared with
+/// [`super::v41`], whose `encoding.py` has no `developer` role either.
+pub fn promote_developer(message: &Value) -> Value {
     let mut promoted = message.clone();
     if promoted.get("role").and_then(Value::as_str) == Some("developer") {
         promoted["role"] = Value::String("system".to_owned());

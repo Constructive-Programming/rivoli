@@ -18,6 +18,9 @@
 // Meta-gate: a mutation that is wrongly ACCEPTED must panic loudly and name itself.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// The encoding gold-vector plumbing (`v4_encoding_gold.rs`, `v41_encoding_gold.rs`).
+pub mod vectors;
+
 use rivoli_artifact::schema::{ArchConfig, parse_config};
 use serde_json::Value;
 

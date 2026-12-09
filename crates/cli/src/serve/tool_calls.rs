@@ -38,23 +38,22 @@ const QWEN_PARAM: Tag = Tag {
     close: "</parameter>",
 };
 
-/// A parsed tool call before OpenAI envelope formatting.
-struct ParsedCall {
-    name: String,
-    args: serde_json::Map<String, Value>,
+/// A parsed tool call before OpenAI envelope formatting. `pub` because every arch's parser
+/// ends here — DeepSeek-V4.1's lives in `super::v41` — so the envelope and the id scheme a
+/// client may key on are spelled once.
+pub struct ParsedCall {
+    pub name: String,
+    /// OpenAI's `arguments` is a JSON STRING, not an object.
+    pub arguments: String,
 }
 
 impl ParsedCall {
     /// Format as one OpenAI `tool_calls` entry with a deterministic completion-derived id.
-    fn into_json(self, id: &str, index: usize) -> Value {
+    pub fn into_json(self, id: &str, index: usize) -> Value {
         json!({
             "id": format!("call_{id}_{index}"),
             "type": "function",
-            "function": {
-                "name": self.name,
-                // OpenAI's `arguments` is a JSON string, not an object.
-                "arguments": Value::Object(self.args).to_string(),
-            }
+            "function": {"name": self.name, "arguments": self.arguments}
         })
     }
 }
@@ -91,7 +90,7 @@ impl<'a> Scan<'a> {
         let name_end = self.0.find(ARG_KEY.open).unwrap_or(self.0.len());
         Some(ParsedCall {
             name: self.0[..name_end].trim().to_string(),
-            args: Self(&self.0[name_end..]).parse_glm_args(),
+            arguments: Value::Object(Self(&self.0[name_end..]).parse_glm_args()).to_string(),
         })
     }
 
@@ -136,7 +135,7 @@ impl<'a> Scan<'a> {
         let args = Self(body).parse_qwen_args()?;
         Some(ParsedCall {
             name: name.to_string(),
-            args,
+            arguments: Value::Object(args).to_string(),
         })
     }
 
@@ -242,17 +241,34 @@ pub fn parse_qwen_tool_calls(text: &str, id: &str) -> (String, Vec<Value>) {
 /// that would leak a fragment which the next token turns into a marker, after which `content`
 /// would have to shrink. A delta stream cannot express shrinking.
 pub fn streamable(text: &str) -> &str {
-    if let Some(i) = text.find(TOOL_OPEN) {
-        return &text[..i];
-    }
-    // Longest suffix that is a proper prefix of the marker. ASCII, so a match can never
-    // land mid-codepoint.
-    for k in (1..TOOL_OPEN.len().min(text.len() + 1)).rev() {
-        if text.ends_with(&TOOL_OPEN[..k]) {
-            return &text[..text.len() - k];
+    Opener(TOOL_OPEN).streamable(text)
+}
+
+/// The marker a reply's tool calls open with — GLM's `<tool_call>`, DeepSeek-V4.1's
+/// `\n\n<｜DSML｜ calls`. A newtype so the holdback below takes one string, not two that a
+/// transposition would swap silently.
+pub struct Opener(pub &'static str);
+
+impl Opener {
+    /// [`streamable`] for this marker.
+    ///
+    /// Prefix lengths are taken at the marker's CHAR boundaries, because V4.1's is not ASCII and
+    /// a byte prefix of `｜` is not a `str`. Cutting `text` at `len - k` is then safe too: a
+    /// valid UTF-8 string that ends with a valid UTF-8 suffix ends it on a char boundary.
+    pub fn streamable<'a>(&self, text: &'a str) -> &'a str {
+        let marker = self.0;
+        if let Some(i) = text.find(marker) {
+            return &text[..i];
         }
+        // Longest suffix that is a proper prefix of the marker.
+        marker
+            .char_indices()
+            .map(|(k, _)| k)
+            .filter(|&k| k > 0)
+            .rev()
+            .find(|&k| text.ends_with(&marker[..k]))
+            .map_or(text, |k| &text[..text.len() - k])
     }
-    text
 }
 
 #[cfg(test)]

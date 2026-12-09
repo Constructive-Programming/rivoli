@@ -15,8 +15,8 @@ fn generation_prompt_and_effort_prefixes() {
     // A closure, not three `EncodeOpts` setter methods: rustfmt explodes an inline
     // `EncodeOpts { .. }` across six lines and three of those blocks are then a jscpd
     // clone.
-    let effort = |base: EncodeOpts, reasoning_effort| EncodeOpts {
-        reasoning_effort,
+    let effort = |base: EncodeOpts, effort| EncodeOpts {
+        dialect: Dialect::V4(effort),
         ..base
     };
 

@@ -214,6 +214,7 @@
 pub mod message;
 pub mod parse;
 pub mod render;
+pub mod v41;
 
 #[cfg(test)]
 mod tests;
@@ -222,8 +223,11 @@ pub use message::{
     AssistantTurn, Body, Instructions, Message, Tool, ToolCall, message_from_openai,
     messages_from_openai,
 };
-pub use parse::{ParsedMessage, ParsedToolCall, parse_message_from_completion_text};
+pub use parse::{
+    ParsedMessage, ParsedToolCall, parse_message_from_completion_text, parse_v41_completion_text,
+};
 pub use render::{EncodeOpts, encode_messages};
+pub use v41::{EffortBudget, IMAGE, messages_from_openai_v41};
 
 // ============================================================
 // Special tokens
@@ -241,6 +245,61 @@ const DSML: &str = "｜DSML｜";
 const USER: &str = "<｜User｜>";
 const ASSISTANT: &str = "<｜Assistant｜>";
 const LATEST_REMINDER: &str = "<｜latest_reminder｜>";
+/// V4.1 only: leads the conversation's system/effort block and every mid-conversation system
+/// turn. id 128799 in the V4.1 vocabulary.
+const SYSTEM: &str = "<｜System｜>";
+
+// ============================================================
+// Dialects
+// ============================================================
+
+/// Which checkpoint's `encoding` script this render follows, with the reasoning-effort axis in
+/// THAT script's own units — V4's three prose prefixes, V4.1's numeric budget — so an effort
+/// from one dialect cannot reach the other's renderer.
+///
+/// One renderer with a dialect rather than a second module: V4.1's `encoding.py` is a
+/// self-contained copy of `encoding_dsv4.py` with a handful of surgical differences (its own
+/// header lists three; reading the code finds the rest — see [`v41`]), and a parallel copy
+/// of `render.rs` would be a jscpd build error and, worse, two places to fix the next bug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// `encoding_dsv4.py` (DeepSeek-V4-Flash).
+    V4(ReasoningEffort),
+    /// `encoding.py` (DeepSeek-V4.1-Flash).
+    V41(EffortBudget),
+}
+
+impl Dialect {
+    const fn tags(self) -> &'static DsmlTags {
+        match self {
+            Self::V4(_) => &DsmlTags::V4,
+            Self::V41(_) => &DsmlTags::V41,
+        }
+    }
+}
+
+/// The three DSML tag NAMES, written after the bare `｜DSML｜` token. V4.1's carry a leading
+/// space (`<｜DSML｜ calls>`), and V4's block name is a different word (`tool_calls`), so the
+/// whole name is the unit — not a space prefix applied to V4's.
+struct DsmlTags {
+    calls: &'static str,
+    invoke: &'static str,
+    parameter: &'static str,
+}
+
+impl DsmlTags {
+    const V4: Self = Self {
+        calls: "tool_calls",
+        invoke: "invoke",
+        parameter: "parameter",
+    };
+    /// `tool_calls_block_name`, `tool_call_tag_name`, `tool_parameter_tag_name` in `encoding.py`.
+    const V41: Self = Self {
+        calls: " calls",
+        invoke: " invoke",
+        parameter: " parameter",
+    };
+}
 
 // ============================================================
 // Modes

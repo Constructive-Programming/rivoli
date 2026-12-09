@@ -20,144 +20,72 @@
 //! > `crates/artifact/tests/` with one caller, and the RULE it carries travelled with it: an
 //! > explicitly-set env var that does not resolve is a FAILURE, not a skip. Move it out when
 //! > the loading suites arrive; a shared helper with one caller is the shape that rots.
+//! >
+//! > **MOVED 2026-12-09.** The second caller arrived as `v41_encoding_gold.rs` rather than as
+//! > a loading suite; the lookup and the vector reader now live in `tests/common/vectors.rs`
+//! > ([`Checkpoint::dir`] carries the rule), and `checkpoint` above names the old inline form.
 //!
 //! Host-only: two JSON files and a 19 MB vocab, no device.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
+mod common;
+
+use common::vectors::{Checkpoint, Vectors, assistant_turns, case_1_round_trip};
 use rivoli_artifact::tokenizer::Tokenizer;
 use rivoli_artifact::v4_encoding::{
-    EncodeOpts, ParsedToolCall, ThinkingMode, encode_messages, messages_from_openai,
+    EncodeOpts, ThinkingMode, encode_messages, messages_from_openai,
     parse_message_from_completion_text,
 };
-use serde_json::Value;
 
-/// The env var that points this suite at a checkpoint, and the path it defaults to.
-const VAR: &str = "RIVOLI_V4_SRC";
-const DEFAULT: &str = "/var/db/rivoli/deepseek-v4-flash-0731";
+/// The env var that points this suite at a checkpoint, and the path it defaults to. The
+/// explicit-but-unresolved-is-a-FAILURE rule lives with [`Checkpoint::dir`].
+const V4: Checkpoint = Checkpoint {
+    var: "RIVOLI_V4_SRC",
+    default: "/var/db/rivoli/deepseek-v4-flash-0731",
+    script: "encoding_dsv4.py",
+};
 
-/// The checkpoint directory, or `None` when this machine has none.
-///
-/// **An explicitly-set `RIVOLI_V4_SRC` that does not resolve is a failure, not a skip.**
-/// libtest captures stderr on passing tests, so an `eprintln!` skip is invisible in a green
-/// run: someone who pointed this at a checkpoint and got all-pass would have no way to tell the
-/// ground-truth cases never ran. The default path still skips, because a machine without the
-/// 146 GB checkpoint is the ordinary case.
-///
-/// `probe` is a file that must exist inside it — the caller names what it actually needs — so a
-/// directory holding half a checkpoint fails on the half that is missing rather than later and
-/// elsewhere.
-fn checkpoint(probe: &str) -> Option<String> {
-    let named = std::env::var(VAR).ok();
-    let dir = named.clone().unwrap_or_else(|| DEFAULT.into());
-    if std::fs::metadata(format!("{dir}/{probe}")).is_ok() {
-        return Some(dir);
-    }
-    assert!(
-        named.is_none(),
-        "{VAR}={dir} has no {probe} — refusing to pass by skipping"
-    );
-    eprintln!("SKIP: no checkpoint at {dir} (set {VAR})");
-    None
+fn vectors() -> Option<Vectors> {
+    Vectors::open(&V4)
 }
 
-/// The checkpoint's `encoding/tests/` folder — the four `(input, output)` pairs, located once.
-///
-/// A type rather than four functions that each take a `dir: &str`: the directory is one fact,
-/// threading it through every helper made three quarters of this module's arguments strings, and
-/// the code-health gate scores exactly that ratio.
-struct Vectors {
-    dir: String,
-}
-
-impl Vectors {
-    /// The checkpoint's `encoding/` folder, or `None` when this machine has no checkpoint. The
-    /// probe is the script this module ports, so a checkpoint missing it fails on the half that
-    /// is missing rather than later and elsewhere.
-    fn open() -> Option<Self> {
-        checkpoint("encoding/encoding_dsv4.py").map(|dir| Self {
-            dir: format!("{dir}/encoding"),
-        })
-    }
-
-    fn read(&self, name: &str) -> String {
-        let path = format!("{}/tests/{name}", self.dir);
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
-    }
-
-    fn gold(&self, n: u8) -> String {
-        self.read(&format!("test_output_{n}.txt"))
-    }
-
-    fn input(&self, n: u8) -> Value {
-        serde_json::from_str(&self.read(&format!("test_input_{n}.json"))).unwrap()
-    }
-
-    /// Encode the messages of `test_input_{n}.json` and diff against `test_output_{n}.txt`.
-    fn check(&self, n: u8, messages: &[Value], thinking: ThinkingMode) -> String {
-        let msgs = messages_from_openai(messages).unwrap();
-        let got = encode_messages(msgs, &EncodeOpts::new(thinking)).unwrap();
-        assert_eq!(got, self.gold(n), "test_output_{n}.txt mismatch");
-        got
-    }
-}
-
-/// Every completion-shaped span of `prompt`: after a thinking-mode assistant prefix, up to
-/// the next user turn or the end.
-fn assistant_turns(prompt: &str) -> Vec<&str> {
-    const MARKER: &str = "<｜Assistant｜><think>";
-    prompt
-        .split(MARKER)
-        .skip(1)
-        .map(|turn| turn.split("<｜User｜>").next().unwrap_or(turn))
-        .collect()
+/// Encode `test_input_{n}.json` and diff against `test_output_{n}.txt`. A case that is an
+/// object carries `tools`, and `messages[0]["tools"] = tools` is the reference test's own
+/// setup, not ours.
+fn check(v: &Vectors, n: u8, thinking: ThinkingMode) -> String {
+    v.check(n, |case| {
+        let mut messages = case
+            .get("messages")
+            .unwrap_or(&case)
+            .as_array()
+            .unwrap()
+            .clone();
+        if let Some(tools) = case.get("tools") {
+            messages[0]["tools"] = tools.clone();
+        }
+        let msgs = messages_from_openai(&messages).unwrap();
+        encode_messages(msgs, &EncodeOpts::new(thinking)).unwrap()
+    })
 }
 
 /// Case 1 — thinking mode with tools: tool schemas in the system turn, a DSML tool call, a
-/// tool result merged into a following user turn. `messages[0]["tools"] = tools` is the
-/// reference test's own setup, not ours.
+/// tool result merged into a following user turn.
 #[test]
 fn case_1_thinking_with_tools() {
-    let Some(v) = Vectors::open() else { return };
-    let td = v.input(1);
-    let mut messages = td["messages"].as_array().unwrap().clone();
-    messages[0]["tools"] = td["tools"].clone();
-    let prompt = v.check(1, &messages, ThinkingMode::Thinking);
-
-    // The reference's own round-trip: slice the two assistant turns back out of the prompt
-    // it just built and parse them. This is what proves encode and parse are inverse — a
-    // parser tested only on hand-written strings can agree with a wrong encoder.
-    let turns = assistant_turns(&prompt);
-    assert_eq!(turns.len(), 2, "{prompt:?}");
-    let tc = parse_message_from_completion_text(turns[0], ThinkingMode::Thinking).unwrap();
+    let Some(v) = vectors() else { return };
+    let prompt = check(&v, 1, ThinkingMode::Thinking);
     assert_eq!(
-        tc.reasoning_content,
+        case_1_round_trip(&prompt, parse_message_from_completion_text),
         "The user wants to know the weather in Beijing. I should use the get_weather tool."
     );
-    assert_eq!(tc.content, "");
-    assert_eq!(
-        tc.tool_calls,
-        vec![ParsedToolCall {
-            name: "get_weather".into(),
-            arguments: r#"{"location": "Beijing", "unit": "celsius"}"#.into(),
-        }]
-    );
-
-    let fin = parse_message_from_completion_text(turns[1], ThinkingMode::Thinking).unwrap();
-    assert_eq!(
-        fin.reasoning_content,
-        "Got the weather data. Let me format a nice response."
-    );
-    assert!(fin.content.contains("22°C"), "{:?}", fin.content);
-    assert!(fin.tool_calls.is_empty());
 }
 
 /// Case 2 — thinking without tools: `drop_thinking` strips the earlier turn's reasoning.
 #[test]
 fn case_2_thinking_without_tools() {
-    let Some(v) = Vectors::open() else { return };
-    let messages = v.input(2);
-    let prompt = v.check(2, messages.as_array().unwrap(), ThinkingMode::Thinking);
+    let Some(v) = vectors() else { return };
+    let prompt = check(&v, 2, ThinkingMode::Thinking);
 
     let turns = assistant_turns(&prompt);
     let parsed =
@@ -176,17 +104,15 @@ fn case_2_thinking_without_tools() {
 /// `latest_reminder`, and CJK content that must survive `ensure_ascii=False` unescaped.
 #[test]
 fn case_3_developer_tools_and_reminder() {
-    let Some(v) = Vectors::open() else { return };
-    let messages = v.input(3);
-    v.check(3, messages.as_array().unwrap(), ThinkingMode::Thinking);
+    let Some(v) = vectors() else { return };
+    check(&v, 3, ThinkingMode::Thinking);
 }
 
 /// Case 4 — chat mode with a quick-instruction `action` task and a `latest_reminder`.
 #[test]
 fn case_4_quick_instruction_task() {
-    let Some(v) = Vectors::open() else { return };
-    let messages = v.input(4);
-    v.check(4, messages.as_array().unwrap(), ThinkingMode::Chat);
+    let Some(v) = vectors() else { return };
+    check(&v, 4, ThinkingMode::Chat);
 }
 
 /// Every framing token must tokenize to ONE id.
@@ -204,7 +130,7 @@ fn special_tokens_survive_the_tokenizer() {
     // The CHECKPOINT's own tokenizer, not a converted artifact's. `convert_v4` copies
     // `tokenizer.json` and `generation_config.json` verbatim, so the two are the same bytes —
     // and reading the source means this gate does not need a 10 GB artifact to have been built.
-    let Some(dir) = checkpoint("tokenizer.json") else {
+    let Some(dir) = V4.dir("tokenizer.json") else {
         return;
     };
     let tok = Tokenizer::load(&dir).unwrap();

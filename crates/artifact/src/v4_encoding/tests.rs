@@ -27,6 +27,7 @@
 mod boundary;
 mod encode;
 mod parse;
+mod v41;
 
 use super::*;
 use anyhow::Result;

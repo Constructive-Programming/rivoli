@@ -75,7 +75,7 @@ fn warn(msg: &str) {
 
 pub struct Tokenizer {
     vocab: Vocabulary,
-    /// End-of-sequence ids from generation_config (any one stops decode).
+    /// End-of-sequence ids (any one stops decode) — see [`stop_ids`] for where they come from.
     pub eos: Vec<u32>,
 }
 
@@ -144,6 +144,40 @@ pub fn eos_token_ids(dir: &str) -> Result<Vec<u32>> {
             .collect(),
         Some(other) => other.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
         None => Vec::new(),
+    })
+}
+
+/// `tokenizer_config.json`'s `eos_token` (a string, or an `AddedToken` object's `content`)
+/// resolved through `id_of`. Absent is `Ok(vec![])`, as [`eos_token_ids`] treats a missing key;
+/// a name the vocabulary lacks is an `Err` — the two files disagree. **DeepSeek-V4.1 ships no
+/// `generation_config.json`**, so without this a live serve request ran past
+/// `<｜end▁of▁sentence｜>` to its budget (2026-12-09); `tests/v41_encoding_gold.rs` gates it.
+fn tokenizer_config_eos(dir: &str, id_of: impl Fn(&str) -> Option<u32>) -> Result<Vec<u32>> {
+    let p = format!("{dir}/tokenizer_config.json");
+    let text = std::fs::read_to_string(&p).with_context(|| format!("read {p}"))?;
+    let v: Value = serde_json::from_str(&text).with_context(|| format!("{p} is not JSON"))?;
+    let name = match v.get("eos_token") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => other
+            .get("content")
+            .and_then(Value::as_str)
+            .with_context(|| format!("{p}: eos_token {other} has no string `content`"))?,
+    };
+    let id = id_of(name).with_context(|| format!("{p}: eos_token {name:?} not in the vocab"))?;
+    Ok(vec![id])
+}
+
+/// The stop ids: [`eos_token_ids`] whenever `generation_config.json` exists — it stays the
+/// authority, so a broken one is reported, not papered over — else [`tokenizer_config_eos`].
+fn stop_ids(dir: &str, vocab: &Vocabulary) -> Result<Vec<u32>> {
+    if std::fs::metadata(format!("{dir}/generation_config.json")).is_ok() {
+        return eos_token_ids(dir);
+    }
+    tokenizer_config_eos(dir, |name| match vocab {
+        Vocabulary::Hf(t) => t.token_to_id(name),
+        // The eos is a special token on this arm, and `special` is its only by-name lookup.
+        Vocabulary::Tiktoken(v) => v.special(name),
     })
 }
 
@@ -388,10 +422,10 @@ impl Tokenizer {
         };
         // An empty eos means decode can never stop on an end token (runaway
         // generation) — surface a broken generation_config loudly, don't swallow.
-        let eos = match eos_token_ids(snapshot_dir) {
+        let eos = match stop_ids(snapshot_dir, &vocab) {
             Ok(e) if !e.is_empty() => e,
             Ok(_) => {
-                warn("generation_config has no eos_token_id — decode won't stop on EOS");
+                warn("no eos id in generation/tokenizer config — decode won't stop on EOS");
                 Vec::new()
             }
             Err(e) => {
@@ -737,6 +771,28 @@ mod tests {
 
         std::fs::write(&p, b"not json").unwrap();
         assert!(eos_token_ids(d).is_err(), "unreadable content is an Err");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both `eos_token` spellings, and the two outcomes that must stay distinct: absent is "no
+    /// stop tokens", a name the vocabulary lacks is an error.
+    #[test]
+    fn tokenizer_config_eos_resolves_both_spellings_and_refuses_an_unknown_name() {
+        let dir = std::env::temp_dir().join(format!("rivoli-tok-cfg-eos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tokenizer_config.json");
+        for (cfg, want) in [
+            (r#"{"eos_token": "<e>"}"#, Some(vec![1])),
+            (r#"{"eos_token": {"content": "<e>"}}"#, Some(vec![1])),
+            (r#"{"bos_token": "<b>"}"#, Some(vec![])),
+            (r#"{"eos_token": "<nope>"}"#, None),
+            (r#"{"eos_token": {"lstrip": false}}"#, None),
+        ] {
+            std::fs::write(&p, cfg).unwrap();
+            let got = tokenizer_config_eos(dir.to_str().unwrap(), |t| (t == "<e>").then_some(1));
+            assert_eq!(got.ok(), want, "{cfg}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

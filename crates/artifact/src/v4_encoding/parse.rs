@@ -7,7 +7,7 @@
 //! and `super::tests::encode::encode_then_parse_is_the_identity_on_arguments` is what proves
 //! the two agree about them.
 
-use super::{BOS, DSML, EOS, THINK_CLOSE, THINK_OPEN, ThinkingMode};
+use super::{BOS, DSML, DsmlTags, EOS, THINK_CLOSE, THINK_OPEN, ThinkingMode};
 use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 
@@ -147,13 +147,18 @@ struct Tags {
 }
 
 impl Tags {
-    fn new() -> Self {
+    fn new(names: &DsmlTags) -> Self {
+        let DsmlTags {
+            calls,
+            invoke,
+            parameter,
+        } = names;
         Self {
-            invoke_open: format!("<{DSML}invoke"),
-            invoke_close: format!("</{DSML}invoke"),
-            param_open: format!("<{DSML}parameter"),
-            param_close: format!("/{DSML}parameter"),
-            calls_close: format!("</{DSML}tool_calls>"),
+            invoke_open: format!("<{DSML}{invoke}"),
+            invoke_close: format!("</{DSML}{invoke}"),
+            param_open: format!("<{DSML}{parameter}"),
+            param_close: format!("/{DSML}{parameter}"),
+            calls_close: format!("</{DSML}{calls}>"),
         }
     }
 
@@ -246,7 +251,21 @@ pub fn parse_message_from_completion_text(
     text: &str,
     thinking: ThinkingMode,
 ) -> Result<ParsedMessage> {
-    let tool_calls_open = format!("\n\n<{DSML}tool_calls");
+    parse_completion(text, thinking, &DsmlTags::V4)
+}
+
+/// [`parse_message_from_completion_text`] for DeepSeek-V4.1: `encoding.py`'s parser is V4's with
+/// the spaced tag names (`<｜DSML｜ calls>` …), so V4's spelling is refused here exactly as the
+/// reference's `test_v41_parse_rejects_unspaced_v4_dsml` requires.
+///
+/// Tool names come back whole: the reference would split a `ns::name` into `namespace` and
+/// `name`, and namespaces are not ported (see [`super::v41`]).
+pub fn parse_v41_completion_text(text: &str, thinking: ThinkingMode) -> Result<ParsedMessage> {
+    parse_completion(text, thinking, &DsmlTags::V41)
+}
+
+fn parse_completion(text: &str, thinking: ThinkingMode, names: &DsmlTags) -> Result<ParsedMessage> {
+    let tool_calls_open = format!("\n\n<{DSML}{}", names.calls);
     let mut scan = Scan::new(text);
 
     let reasoning_content = match thinking {
@@ -266,7 +285,7 @@ pub fn parse_message_from_completion_text(
     };
 
     let tool_calls = if is_tool_calling {
-        let calls = Tags::new().parse_tool_calls(&mut scan)?;
+        let calls = Tags::new(names).parse_tool_calls(&mut scan)?;
         let (tail, _) = scan.read_until(&[EOS]);
         ensure!(tail.is_empty(), "unexpected content after tool calls");
         calls

@@ -10,15 +10,17 @@
 // identifiers, so the two files' import runs were a 29-token clone until one of them changed
 // shape. Recorded because the obvious tidy-up — making every module's preamble identical —
 // re-creates it.
+use std::borrow::Cow;
+
 use anyhow::{Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::tokenizer::{json_truthy, python_json};
 
 use super::message::{AssistantTurn, Body, Instructions, Message, Tool, ToolCall};
 use super::{
-    ASSISTANT, DSML, EOS, LATEST_REMINDER, ReasoningEffort, THINK_CLOSE, THINK_OPEN, Task,
-    ThinkingMode, USER,
+    ASSISTANT, DSML, Dialect, DsmlTags, EOS, LATEST_REMINDER, ReasoningEffort, SYSTEM, THINK_CLOSE,
+    THINK_OPEN, Task, ThinkingMode, USER,
 };
 
 // ============================================================
@@ -28,9 +30,9 @@ use super::{
 /// The knobs `encode_messages` takes, one per keyword argument of `encode_messages` in the
 /// reference (minus `context` — see [`super`]'s header).
 ///
-/// `Copy` with public fields and no builder: `EncodeOpts { reasoning_effort:
-/// ReasoningEffort::High, ..EncodeOpts::new(ThinkingMode::Thinking) }` is the whole of what
-/// three `#[must_use]` setters would buy.
+/// `Copy` with public fields and no builder: `EncodeOpts { dialect:
+/// Dialect::V4(ReasoningEffort::High), ..EncodeOpts::new(ThinkingMode::Thinking) }` is the whole
+/// of what three `#[must_use]` setters would buy.
 #[derive(Debug, Clone, Copy)]
 pub struct EncodeOpts {
     pub thinking: ThinkingMode,
@@ -39,20 +41,25 @@ pub struct EncodeOpts {
     pub drop_thinking: bool,
     /// The reference's `add_default_bos_token`.
     pub add_bos: bool,
-    pub reasoning_effort: ReasoningEffort,
+    /// Which checkpoint's script, carrying `reasoning_effort` in that script's units.
+    pub dialect: Dialect,
 }
 
 impl EncodeOpts {
     /// The reference's defaults for everything except `thinking_mode`, which has no default
     /// there (it is a required positional) and gets none here: picking one silently is how a
     /// prompt ends up off-template.
+    ///
+    /// The dialect is V4's, at V4's default effort — this constructor predates V4.1, and every
+    /// V4 caller relies on it. A V4.1 caller states its dialect:
+    /// `EncodeOpts { dialect: Dialect::V41(budget), ..EncodeOpts::new(mode) }`.
     #[must_use]
     pub const fn new(thinking: ThinkingMode) -> Self {
         Self {
             thinking,
             drop_thinking: true,
             add_bos: true,
-            reasoning_effort: ReasoningEffort::Low,
+            dialect: Dialect::V4(ReasoningEffort::Low),
         }
     }
 }
@@ -107,14 +114,28 @@ impl Turn {
         }
     }
 
-    /// The renderer needs "is this a user-ish turn" in two places: the last-user scan and
-    /// the generation-prompt decision. Developer counts as user in both — it is framed with
-    /// `<｜User｜>`.
-    fn is_user_like(&self) -> bool {
-        match self.body {
-            TurnBody::User(_) | TurnBody::Developer(_) => true,
-            TurnBody::System(_) | TurnBody::LatestReminder(_) | TurnBody::Assistant(_) => false,
+    /// Whether the generation prompt follows this turn (when nothing else does) — the
+    /// reference's `role == "user"` test. On V4 developer counts — it is framed with
+    /// `<｜User｜>`; on V4.1 a system turn past index 0 counts — it "behaves like a user message
+    /// for the purpose of appending the assistant generation header".
+    fn prompts_reply(&self, index: usize, dialect: Dialect) -> bool {
+        match (&self.body, dialect) {
+            (TurnBody::User(_), _) | (TurnBody::Developer(_), Dialect::V4(_)) => true,
+            (TurnBody::System(_), Dialect::V41(_)) => index > 0,
+            (TurnBody::Developer(_), Dialect::V41(_))
+            | (TurnBody::System(_), Dialect::V4(_))
+            | (TurnBody::LatestReminder(_) | TurnBody::Assistant(_), _) => false,
         }
+    }
+
+    /// Whether this turn is the one `drop_thinking` measures from — [`Self::prompts_reply`],
+    /// except that on V4.1 a user turn holding ONLY tool results does not start a new turn
+    /// (`find_last_user_index`), so reasoning survives across a turn's own tool calls.
+    fn starts_user_turn(&self, index: usize, dialect: Dialect) -> bool {
+        let only_results = matches!(&self.body, TurnBody::User(blocks)
+            if blocks.iter().all(|b| matches!(b, Block::ToolResult { .. })));
+        let skips_results = matches!(dialect, Dialect::V41(_)) && only_results;
+        self.prompts_reply(index, dialect) && !skips_results
     }
 }
 
@@ -284,22 +305,25 @@ fn sort_tool_results_by_call_order(mut turns: Vec<Turn>) -> Vec<Turn> {
     turns
 }
 
-/// Index of the last `user` **or `developer`** turn, or `None` when there is none.
+/// Index of the last `user` **or `developer`** turn (V4) / `user` or later `system` turn (V4.1;
+/// see [`Turn::starts_user_turn`]), or `None` when there is none.
 ///
 /// `None` is the reference's `-1`, and every comparison against it is true there — which is
 /// why the callers below use `is_none_or` and not `map_or(false, …)`. It is not a
 /// degenerate case that cannot happen: a conversation of `[system, assistant]` hits it, and
 /// the reference then renders the assistant's reasoning and emits no `<｜Assistant｜>` at all.
-fn last_user_index(turns: &[Turn]) -> Option<usize> {
-    turns.iter().rposition(Turn::is_user_like)
+fn last_user_index(turns: &[Turn], dialect: Dialect) -> Option<usize> {
+    (0..turns.len())
+        .rev()
+        .find(|&i| turns.get(i).is_some_and(|t| t.starts_user_turn(i, dialect)))
 }
 
 /// Strip reasoning from assistant turns before the last user message, and drop developer
 /// turns from before it entirely.
 ///
 /// Only reached in thinking mode with `drop_thinking` still on — i.e. no tools anywhere.
-fn drop_thinking_turns(turns: Vec<Turn>) -> Vec<Turn> {
-    let last_user = last_user_index(&turns);
+fn drop_thinking_turns(turns: Vec<Turn>, dialect: Dialect) -> Vec<Turn> {
+    let last_user = last_user_index(&turns, dialect);
     turns
         .into_iter()
         .enumerate()
@@ -330,7 +354,12 @@ fn drop_thinking_turns(turns: Vec<Turn>) -> Vec<Turn> {
 /// Built with `format!` rather than pasted pre-substituted so that the `｜DSML｜` and
 /// `<think>` constants in [`super`] are the single source of truth: change one and this block
 /// follows, instead of drifting into a literal nobody re-reads.
-fn render_tools(tools: &[Tool]) -> String {
+fn render_tools(tools: &[Tool], tags: &DsmlTags) -> String {
+    let DsmlTags {
+        calls,
+        invoke,
+        parameter,
+    } = tags;
     let schemas = tools
         .iter()
         .map(|t| python_json(&t.0))
@@ -338,11 +367,11 @@ fn render_tools(tools: &[Tool]) -> String {
         .join("\n");
     format!(
         "## Tools\n\nYou have access to a set of tools to help answer the user's question. \
-         You can invoke tools by writing a \"<{DSML}tool_calls>\" block like the following:\
-         \n\n<{DSML}tool_calls>\n<{DSML}invoke name=\"$TOOL_NAME\">\n<{DSML}parameter \
-         name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML}parameter>\
-         \n...\n</{DSML}invoke>\n<{DSML}invoke name=\"$TOOL_NAME2\">\n...\n</{DSML}invoke>\
-         \n</{DSML}tool_calls>\n\nString parameters should be specified as is and set \
+         You can invoke tools by writing a \"<{DSML}{calls}>\" block like the following:\
+         \n\n<{DSML}{calls}>\n<{DSML}{invoke} name=\"$TOOL_NAME\">\n<{DSML}{parameter} \
+         name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{DSML}{parameter}>\
+         \n...\n</{DSML}{invoke}>\n<{DSML}{invoke} name=\"$TOOL_NAME2\">\n...\n</{DSML}{invoke}>\
+         \n</{DSML}{calls}>\n\nString parameters should be specified as is and set \
          `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass \
          the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled \
          (triggered by {THINK_OPEN}), you MUST output your complete reasoning inside \
@@ -353,12 +382,20 @@ fn render_tools(tools: &[Tool]) -> String {
     )
 }
 
+/// A `system` or `developer` turn: its framing token (when it has one), its content, and the
+/// suffix. One function for both so their bytes differ only in the token.
+fn push_instructions(out: &mut String, token: Option<&str>, i: &Instructions, dialect: Dialect) {
+    out.push_str(token.unwrap_or_default());
+    out.push_str(&i.content);
+    push_instructions_suffix(out, i, dialect.tags());
+}
+
 /// What a `system` or `developer` turn appends after its instructions. Shared by both so
 /// the two orderings cannot drift — tools first, response format second.
-fn push_instructions_suffix(out: &mut String, i: &Instructions) {
+fn push_instructions_suffix(out: &mut String, i: &Instructions, tags: &DsmlTags) {
     if !i.tools.is_empty() {
         out.push_str("\n\n");
-        out.push_str(&render_tools(&i.tools));
+        out.push_str(&render_tools(&i.tools, tags));
     }
     if let Some(rf) = i.response_format.as_ref().filter(|v| json_truthy(v)) {
         out.push_str(
@@ -370,52 +407,80 @@ fn push_instructions_suffix(out: &mut String, i: &Instructions) {
 }
 
 /// One tool call as DSML, appended in place: `\n`-joined parameters inside
-/// `<｜DSML｜invoke>…</｜DSML｜invoke>`.
-fn push_tool_call(out: &mut String, tc: &ToolCall) -> Result<()> {
-    out.push_str(&format!("<{DSML}invoke name=\"{}\">\n", tc.name));
-    push_dsml_parameters(out, tc)?;
-    out.push_str(&format!("\n</{DSML}invoke>"));
+/// `<｜DSML｜invoke>…</｜DSML｜invoke>` (V4.1: `<｜DSML｜ invoke>`).
+fn push_tool_call(out: &mut String, tc: &ToolCall, dialect: Dialect) -> Result<()> {
+    let invoke = dialect.tags().invoke;
+    out.push_str(&format!("<{DSML}{invoke} name=\"{}\">\n", tc.name));
+    push_dsml_parameters(out, tc, dialect)?;
+    out.push_str(&format!("\n</{DSML}{invoke}>"));
     Ok(())
 }
 
-/// One `<｜DSML｜parameter>`.
-///
-/// A string value is written **raw** with `string="true"`; everything else as JSON with
-/// `string="false"`. That asymmetry is the whole contract, and it is what lets
-/// [`super::parse_message_from_completion_text`] reconstruct the original `arguments`. ONE
-/// function so the rule is provably the same on the per-key and wrapper paths below.
-///
-/// The value goes straight into `out` rather than through a `format!` argument: it is the
-/// large payload on this path (a file body, a whole search query) and this is the difference
-/// between copying it once and twice.
-fn push_param(out: &mut String, k: &str, v: &Value) {
-    let is_str = matches!(v, Value::String(_));
-    out.push_str(&format!(
-        "<{DSML}parameter name=\"{k}\" string=\"{is_str}\">"
-    ));
-    match v {
-        Value::String(s) => out.push_str(s),
-        other => out.push_str(&python_json(other)),
+impl DsmlTags {
+    /// One `<｜DSML｜parameter>`.
+    ///
+    /// A string value is written **raw** with `string="true"`; everything else as JSON with
+    /// `string="false"`. That asymmetry is the whole contract, and it is what lets
+    /// [`super::parse_message_from_completion_text`] reconstruct the original `arguments`. ONE
+    /// function so the rule is provably the same on the per-key and wrapper paths below.
+    ///
+    /// The value goes straight into `out` rather than through a `format!` argument: it is the
+    /// large payload on this path (a file body, a whole search query) and this is the
+    /// difference between copying it once and twice.
+    fn push_param(&self, out: &mut String, k: &str, v: &Value) {
+        let (param, is_str) = (self.parameter, matches!(v, Value::String(_)));
+        out.push_str(&format!("<{DSML}{param} name=\"{k}\" string=\"{is_str}\">"));
+        match v {
+            Value::String(s) => out.push_str(s),
+            other => out.push_str(&python_json(other)),
+        }
+        out.push_str(&format!("</{DSML}{param}>"));
     }
-    out.push_str(&format!("</{DSML}parameter>"));
 }
 
-/// `arguments` → one `<｜DSML｜parameter>` per key, `\n`-separated.
-fn push_dsml_parameters(out: &mut String, tc: &ToolCall) -> Result<()> {
+/// `arguments` → one `<｜DSML｜parameter>` per key, `\n`-separated — or, when the dialect's rule
+/// finds no object in them, ONE parameter named `arguments` holding the original value.
+fn push_dsml_parameters(out: &mut String, tc: &ToolCall, dialect: Dialect) -> Result<()> {
+    let tags = dialect.tags();
+    let per_key = match dialect {
+        Dialect::V4(_) => v4_arguments(tc)?.map(Cow::Owned),
+        Dialect::V41(_) => v41_arguments(&tc.arguments),
+    };
+    let Some(args) = per_key else {
+        tags.push_param(out, "arguments", &tc.arguments);
+        return Ok(());
+    };
+    for (n, (k, v)) in args.iter().enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        tags.push_param(out, k, v);
+    }
+    Ok(())
+}
+
+/// Python's `json.loads` on a value that may not be a string: `None` for both of its failures,
+/// a string that is not JSON and a non-string it refuses outright (`TypeError`) — the two
+/// cases both references' bare `except` folds into one fallback.
+fn json_loads(v: &Value) -> Option<Value> {
+    match v {
+        Value::String(s) => serde_json::from_str(s).ok(),
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            None
+        }
+    }
+}
+
+/// `encoding_dsv4.py`'s rule: the object a JSON-string `arguments` decodes to, or `None` for
+/// the single-`arguments`-parameter fallback.
+fn v4_arguments(tc: &ToolCall) -> Result<Option<Map<String, Value>>> {
     // The reference's `try json.loads(...) / except Exception: {"arguments": <the original>}`.
     // The `except` is bare and catches BOTH failure modes: a string that is not JSON, and a
     // non-string that `json.loads` refuses outright (`TypeError`). Either way the ORIGINAL
     // value — not a re-encoding of it — becomes the single `arguments` parameter, so a raw
     // string comes back out with `string="true"` and an object with `string="false"`.
-    let parsed = match &tc.arguments {
-        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
-            None
-        }
-    };
-    let Some(parsed) = parsed else {
-        push_param(out, "arguments", &tc.arguments);
-        return Ok(());
+    let Some(parsed) = json_loads(&tc.arguments) else {
+        return Ok(None);
     };
     // `json.loads("5")` SUCCEEDS and then `.items()` raises AttributeError, which is outside
     // the `try`. The reference has no handling for it, so neither is silently invented here.
@@ -426,25 +491,41 @@ fn push_dsml_parameters(out: &mut String, tc: &ToolCall) -> Result<()> {
             tc.name
         )
     };
-    for (n, (k, v)) in args.iter().enumerate() {
-        if n > 0 {
-            out.push('\n');
-        }
-        push_param(out, k, v);
+    Ok(Some(args))
+}
+
+/// `encoding.py`'s `encode_arguments_to_dsml`: an object is used as it is; a string is decoded
+/// up to TWICE ("tolerate JSON strings, including double-encoded ones") while it stays a
+/// string; whatever does not end as an object is `None` — the wrapper, never an error.
+fn v41_arguments(arguments: &Value) -> Option<Cow<'_, Map<String, Value>>> {
+    match arguments {
+        Value::Object(m) => Some(Cow::Borrowed(m)),
+        other => match json_loads(other)? {
+            Value::Object(m) => Some(Cow::Owned(m)),
+            twice @ Value::String(_) => match json_loads(&twice)? {
+                Value::Object(m) => Some(Cow::Owned(m)),
+                Value::Null
+                | Value::Bool(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Array(_) => None,
+            },
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => None,
+        },
     }
-    Ok(())
 }
 
 /// The full DSML tool-call block an assistant turn appends after its content.
-fn push_tool_calls(out: &mut String, tool_calls: &[ToolCall]) -> Result<()> {
-    out.push_str(&format!("\n\n<{DSML}tool_calls>\n"));
+fn push_tool_calls(out: &mut String, tool_calls: &[ToolCall], dialect: Dialect) -> Result<()> {
+    let calls = dialect.tags().calls;
+    out.push_str(&format!("\n\n<{DSML}{calls}>\n"));
     for (n, tc) in tool_calls.iter().enumerate() {
         if n > 0 {
             out.push('\n');
         }
-        push_tool_call(out, tc)?;
+        push_tool_call(out, tc, dialect)?;
     }
-    out.push_str(&format!("\n</{DSML}tool_calls>"));
+    out.push_str(&format!("\n</{DSML}{calls}>"));
     Ok(())
 }
 
@@ -498,18 +579,23 @@ impl RenderCtx<'_> {
 fn push_body(out: &mut String, index: usize, ctx: &RenderCtx<'_>, turn: &Turn) -> Result<()> {
     match &turn.body {
         TurnBody::System(i) => {
-            out.push_str(&i.content);
-            push_instructions_suffix(out, i);
+            // V4.1's mid-conversation system token. At index 0 it was already written, ahead
+            // of the effort line, by `push_conversation_head`.
+            let mid_conversation = index > 0 && matches!(ctx.opts.dialect, Dialect::V41(_));
+            push_instructions(out, mid_conversation.then_some(SYSTEM), i, ctx.opts.dialect);
         }
         TurnBody::Developer(i) => {
+            ensure!(
+                matches!(ctx.opts.dialect, Dialect::V4(_)),
+                "unknown role: developer — V4.1's encoding.py has no such role (it raises \
+                 NotImplementedError); send it as `system`"
+            );
             // Framed as a user turn — this role has no token of its own.
             ensure!(
                 !i.content.is_empty(),
                 "a `developer` message must have content (the reference asserts this)"
             );
-            out.push_str(USER);
-            out.push_str(&i.content);
-            push_instructions_suffix(out, i);
+            push_instructions(out, Some(USER), i, ctx.opts.dialect);
         }
         TurnBody::User(blocks) => {
             out.push_str(USER);
@@ -557,7 +643,7 @@ fn push_assistant(
     }
     out.push_str(&a.content);
     if !a.tool_calls.is_empty() {
-        push_tool_calls(out, &a.tool_calls)?;
+        push_tool_calls(out, &a.tool_calls, ctx.opts.dialect)?;
     }
     if !a.wo_eos {
         out.push_str(EOS);
@@ -598,7 +684,9 @@ fn push_transition(out: &mut String, index: usize, ctx: &RenderCtx<'_>, turn: &T
         Some(t @ (Task::Query | Task::Authority | Task::Domain | Task::Title | Task::ReadUrl)) => {
             out.push_str(t.token());
         }
-        None if turn.is_user_like() => push_generation_prompt(out, index, ctx),
+        None if turn.prompts_reply(index, ctx.opts.dialect) => {
+            push_generation_prompt(out, index, ctx);
+        }
         None => {}
     }
 }
@@ -618,6 +706,31 @@ fn push_generation_prompt(out: &mut String, index: usize, ctx: &RenderCtx<'_>) {
     });
 }
 
+/// What precedes the first turn's own bytes: the effort prefix, and on V4.1 the `<｜System｜>`
+/// that leads it.
+///
+/// The effort prefix goes before everything, including the system message, and only in
+/// thinking mode. V4's `Low` contributes nothing, so this is a no-op for its default; V4.1's
+/// budget always renders. V4.1 writes `<｜System｜>` here when there is an effort line OR the
+/// first turn is a system message — so a user-first thinking conversation still opens
+/// `<｜System｜>Reasoning Effort: …` (`render_message`'s `index == 0 and (reasoning_effort_prompt
+/// or role == "system")`).
+fn push_conversation_head(out: &mut String, opts: &EncodeOpts, turn: &Turn) {
+    let thinking = opts.thinking == ThinkingMode::Thinking;
+    match opts.dialect {
+        Dialect::V4(effort) if thinking => out.push_str(effort.prompt()),
+        Dialect::V4(_) => {}
+        Dialect::V41(budget) => {
+            if thinking || matches!(turn.body, TurnBody::System(_)) {
+                out.push_str(SYSTEM);
+            }
+            if thinking {
+                out.push_str(&budget.prompt());
+            }
+        }
+    }
+}
+
 /// Render one turn, including the transition tokens that lead into whatever follows it.
 fn render_turn(out: &mut String, index: usize, ctx: &RenderCtx<'_>) -> Result<()> {
     // `get` rather than `[]`: the caller's loop is `0..turns.len()`, so this cannot fire, but
@@ -628,12 +741,9 @@ fn render_turn(out: &mut String, index: usize, ctx: &RenderCtx<'_>) -> Result<()
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("turn {index} is past the conversation"))?;
 
-    // The effort prefix goes before everything, including the system message, and only in
-    // thinking mode. `Low` contributes nothing, so this is a no-op for the default.
-    if index == 0 && ctx.opts.thinking == ThinkingMode::Thinking {
-        out.push_str(ctx.opts.reasoning_effort.prompt());
+    if index == 0 {
+        push_conversation_head(out, ctx.opts, turn);
     }
-
     push_body(out, index, ctx, turn)?;
     push_transition(out, index, ctx, turn);
     Ok(())
@@ -647,8 +757,9 @@ fn render_turn(out: &mut String, index: usize, ctx: &RenderCtx<'_>) -> Result<()
 /// `crates/artifact/tests/v4_encoding_gold.rs::special_tokens_survive_the_tokenizer` is the
 /// gate on that claim and carries the argument.
 ///
-/// Errors come from exactly two places, both the reference's own: a `developer` message
-/// with no content, and tool-call `arguments` that parse to something other than an object.
+/// Errors come from exactly three places, all the references' own: a `developer` message with
+/// no content (V4) or at all (V4.1), and tool-call `arguments` that parse to something other
+/// than an object (V4 only — V4.1 wraps them instead).
 pub fn encode_messages(messages: Vec<Message>, opts: &EncodeOpts) -> Result<String> {
     let turns = sort_tool_results_by_call_order(merge_tool_messages(messages));
 
@@ -656,13 +767,13 @@ pub fn encode_messages(messages: Vec<Message>, opts: &EncodeOpts) -> Result<Stri
     // model has to track multi-step work across the calls.
     let drop_thinking = opts.drop_thinking && !turns.iter().any(Turn::declares_tools);
     let turns = if opts.thinking == ThinkingMode::Thinking && drop_thinking {
-        drop_thinking_turns(turns)
+        drop_thinking_turns(turns, opts.dialect)
     } else {
         turns
     };
     // AFTER the drop: removing a developer turn moves the last user index.
     let ctx = RenderCtx {
-        last_user: last_user_index(&turns),
+        last_user: last_user_index(&turns, opts.dialect),
         turns: &turns,
         opts,
         drop_thinking,
