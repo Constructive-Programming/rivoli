@@ -49,6 +49,13 @@ impl DsparkDrafter {
             main_hidden.len(),
             3 * g.dim
         );
+        // Only the last `window` rows can survive in a `window`-row ring, and each row's KV is a
+        // function of its own hidden and position alone, so the rest are never computed. Without
+        // this the prompt scratch on the 8 GB secondary grew 60 KiB per prompt row and a
+        // 7608-token prompt failed `hipMalloc(467435520)` (measured 2026-12-09).
+        let keep = rows.min(g.window);
+        let (start_pos, rows) = (start_pos + rows - keep, keep);
+        let main_hidden = &main_hidden[main_hidden.len() - rows * 3 * g.dim..];
         let _guard = DeviceGuard::enter(self.pin.dev)?;
         self.ensure_freqs(start_pos + rows)?;
         self.ensure_prefill_rows(rows)?;
