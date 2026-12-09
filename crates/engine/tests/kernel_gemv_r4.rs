@@ -90,13 +90,16 @@ const FP8_CASES: [Fp8Case; 4] = [
 ];
 
 /// The bf16 shapes, all `i_dim % 4 == 0` or below one wave step so the bit match is the
-/// contract: one wave step (256), a step plus a tail (272), Glimmer's `hidden` (6656), and a
-/// width the single-row kernel also reduces scalar-only (16).
-const BF16_CASES: [Extents; 4] = [
+/// contract: one wave step (256), a step plus a tail (272), Glimmer's `hidden` (6656), a
+/// width the single-row kernel also reduces scalar-only (16), and 260 — `i_dim % 8 == 4`, so
+/// the two weight rows `gemv_bf16_r4`'s waves pair disagree on 16-byte alignment and the pair
+/// runs one row at a time — at an odd `o_dim`, whose last wave owns one row.
+const BF16_CASES: [Extents; 5] = [
     Extents::new(17, 16),
     Extents::new(17, 256),
     Extents::new(384, 272),
     Extents::new(128, 6656),
+    Extents::new(33, 260),
 ];
 
 /// `n` fp8-e4m3 codes from `r`'s stream, with the two NaN codes (`0x7f`, `0xff`) moved to

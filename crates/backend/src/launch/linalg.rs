@@ -223,12 +223,17 @@ pub(crate) unsafe fn rivoli_gemv_bf16(a: Gemv<*const u16>, nrow: i32, stream: *m
 
 /// Four token rows through one read of the bf16 weights — the verify-block shape, each row
 /// bit-identical to [`rivoli_gemv_bf16`] on that row when `i_dim % 4 == 0` (the shared
-/// row-alignment condition). Same refusals and row grid, no LDS.
+/// row-alignment condition). Same refusals as the row grid, no LDS; the grid is HALF the row
+/// grid, because each wave owns two output rows (`linalg.rs::gemv_bf16_rows2`).
 ///
 /// # Safety
 /// The `launch_gemv_bf16_r4` contract: `x` is `4·i_dim` live f32, `y` is `4·o_dim` writable.
 pub(crate) unsafe fn rivoli_gemv_bf16_r4(a: Gemv<*const u16>, stream: *mut c_void) -> i32 {
-    unsafe { run(&GEMV_BF16_R4, row_grid(&a, 0), stream, &a) }
+    let pairs = row_grid(&a, 0).map(|geom| Geometry {
+        blocks: (a.o_dim as u32).div_ceil(2 * ROWS_PER_BLOCK),
+        ..geom
+    });
+    unsafe { run(&GEMV_BF16_R4, pairs, stream, &a) }
 }
 
 /// Eight token rows through one read of the bf16 weights — the DFlash2 verify block's `lm_head`

@@ -313,8 +313,10 @@ fn bf16_aligned<const R: usize>(x: *const f32, w: *const u16, i_dim: usize) -> b
     i_dim & 3 == 0
 }
 
-/// `R` token rows' dots, wave-cooperative: `Σ_i x[r][i]·bf16(w[i])` over this row's `i_dim`
-/// codes, ONE read of the weights shared by every token row.
+/// `R` token rows' dots against each of `O` weight rows, wave-cooperative:
+/// `Σ_i x[r][i]·bf16(w[k][i])` over `i_dim` codes, ONE read of the weights shared by every token
+/// row and ONE read of each activation shared by every weight row. `vector` is the caller's
+/// [`bf16_aligned`] verdict, which must hold for all `O` weight rows alike.
 ///
 /// **Eight columns per lane per step while BOTH spans are 16-byte aligned** — one 16 B weight
 /// load against two 16 B activation loads per token row, `WAVE·8 = 256` columns per wave step,
@@ -329,8 +331,8 @@ fn bf16_aligned<const R: usize>(x: *const f32, w: *const u16, i_dim: usize) -> b
 /// fixed ladder.
 ///
 /// **Per-row bit-identity across `R`** (the speculative verify's constraint): row `r`'s chain
-/// reads only `x[r]`, the shared weight values, and its own `lo[r]`/`hi[r]`/`acc[r]`, in the
-/// order `R = 1` uses — `R` adds rows, never reorders a row. The one shared DECISION is the
+/// reads only `x[r]`, the shared weight values, and its own `lo[k][r]`/`hi[k][r]`/`acc[k][r]`,
+/// in the order `R = 1` uses — `R` and `O` add chains, never reorder one. The one shared DECISION is the
 /// vector bound, taken on row 0's address; the selectable launcher refuses `R > 1` unless
 /// `i_dim % 4 == 0`, which makes every row's address agree with row 0's modulo 16, so each row
 /// takes the path an `R = 1` launch on it alone would take.
@@ -343,20 +345,16 @@ fn bf16_aligned<const R: usize>(x: *const f32, w: *const u16, i_dim: usize) -> b
 /// re-association rather than the `R = 1` answer for a row the single-row kernel would have
 /// vectorized. The callers' widths (Glimmer's 6656, Inkling's 2304/4608) are multiples of 4.
 #[inline(always)]
-unsafe fn dot_bf16_wave_r<const R: usize>(
+unsafe fn dot_bf16_wave_r<const R: usize, const O: usize>(
     x: RowsView,
-    w: *const u16,
-    i_dim: usize,
-    lane: usize,
-) -> [f32; R] {
+    w: [*const u16; O],
+    vector: bool,
+    (i_dim, lane): (usize, usize),
+) -> [[f32; R]; O] {
     // Columns per wave step: one lane's eight, across the wave.
     const STEP: usize = WAVE * 8;
-    let vector = if bf16_aligned::<R>(x.x, w, i_dim) {
-        i_dim / STEP * STEP
-    } else {
-        0
-    };
-    let (mut lo, mut hi) = ([0.0f32; R], [0.0f32; R]);
+    let vector = if vector { i_dim / STEP * STEP } else { 0 };
+    let (mut lo, mut hi) = ([[0.0f32; R]; O], [[0.0f32; R]; O]);
     // Both gfx1151 (68 VGPRs, 235 GB/s = 97% peak) and gfx1010 (30 VGPRs, 346.5 GB/s = 16
     // waves/SIMD) run fastest on `for_strided::<4>`: manually hoisting two steps into live
     // variables raised gfx1010 from 30 -> 46 VGPRs, cutting wave occupancy 16 -> 10 waves/SIMD
@@ -364,35 +362,40 @@ unsafe fn dot_bf16_wave_r<const R: usize>(
     for_strided::<4>(lane * 8, vector, STEP, |c| {
         // SAFETY: `c` is a multiple of 8 and both spans are 16-byte aligned, so the 16 B
         // load and the two `float4`s it is paired with are aligned and inside each row.
-        let wp = U32x4::load(w.add(c)).0;
+        let wp: [[u32; 4]; O] = core::array::from_fn(|k| U32x4::load(w[k].add(c)).0);
         for r in 0..R {
             // SAFETY: the vector test above holds for every row (`bf16_aligned`).
             let el = unsafe { x.at(r, c) };
             let xl = F32x4::load(el).0;
             let xh = F32x4::load(el.add(4)).0;
-            lo[r] = fma_pair(
-                [xl[0], xl[1]],
-                wp[0],
-                fma_pair([xl[2], xl[3]], wp[1], lo[r]),
-            );
-            hi[r] = fma_pair(
-                [xh[0], xh[1]],
-                wp[2],
-                fma_pair([xh[2], xh[3]], wp[3], hi[r]),
-            );
+            for k in 0..O {
+                lo[k][r] = fma_pair(
+                    [xl[0], xl[1]],
+                    wp[k][0],
+                    fma_pair([xl[2], xl[3]], wp[k][1], lo[k][r]),
+                );
+                hi[k][r] = fma_pair(
+                    [xh[0], xh[1]],
+                    wp[k][2],
+                    fma_pair([xh[2], xh[3]], wp[k][3], hi[k][r]),
+                );
+            }
         }
     });
-    let mut acc = core::array::from_fn(|r| lo[r] + hi[r]);
+    let mut acc: [[f32; R]; O] =
+        core::array::from_fn(|k| core::array::from_fn(|r| lo[k][r] + hi[k][r]));
     // SAFETY: the tail columns are the ones the vector pass did not take, each inside `x` and
     // the weight row.
     for_strided::<1>(vector + lane, i_dim, WAVE, |i| {
-        let wv = bf16f(*w.add(i));
-        for (r, a) in acc.iter_mut().enumerate() {
-            // SAFETY: `i < i_dim`, so the column is inside every row.
-            *a = crate::gpu::fma(unsafe { *x.at(r, i) }, wv, *a);
+        for k in 0..O {
+            let wv = bf16f(*w[k].add(i));
+            for (r, a) in acc[k].iter_mut().enumerate() {
+                // SAFETY: `i < i_dim`, so the column is inside every row.
+                *a = crate::gpu::fma(unsafe { *x.at(r, i) }, wv, *a);
+            }
         }
     });
-    acc.map(wave_sum)
+    acc.map(|a| a.map(wave_sum))
 }
 
 /// `gemv_bf16_rows<R>`: `R` token rows through ONE read of the `o_dim · i_dim` weights —
@@ -402,8 +405,59 @@ unsafe fn dot_bf16_wave_r<const R: usize>(
 unsafe fn gemv_bf16_rows<const R: usize>(a: Gemv<*const u16>) {
     let i_dim = ext(a.i_dim);
     wave_per_row(&a, |o, lane| {
-        dot_bf16_wave_r::<R>(x_rows(&a), a.w.add(o * i_dim), i_dim, lane)
+        let w = a.w.add(o * i_dim);
+        let v = bf16_aligned::<R>(a.x, w, i_dim);
+        dot_bf16_wave_r::<R, 1>(x_rows(&a), [w], v, (i_dim, lane))[0]
     });
+}
+
+/// [`gemv_bf16_rows`] with each wave owning TWO adjacent output rows `2·o'` and `2·o' + 1`, so
+/// one activation load feeds two weight rows (the launcher halves the grid to match).
+///
+/// **Why:** at `R = 4` the activation loads, not the weights, bound the one-row-per-wave form —
+/// 128 B of `x` per 16 B of weight per lane, re-read by every wave from cache. V4.1's `lm_head`
+/// (`[129280, 5120]`, 1.32 GB) measured 8.74 ms at `R = 4` against 5.67 ms at `R = 1`; paired,
+/// `R = 4` is 5.79 ms (228.8 GB/s), the `R = 1` bandwidth (gfx1151, 2026-12-09, zero weights,
+/// median of 7 blocks of 10 launches, witness clean).
+///
+/// Each `(o, r)` chain is the one-row-per-wave chain, so the outputs are bit-identical. A pair
+/// whose rows disagree on the vector decision (`i_dim % 8 == 4` alternates row alignment) runs
+/// its rows one after the other.
+///
+/// The results come back as a destructured pair and are stored by name: storing them from an
+/// `enumerate()` over the `[[f32; R]; 2]` put the array in scratch (48 B private at `R = 4`)
+/// and cost 11.8 ms. `R = 8` keeps the one-row form: paired it needs 68 B of scratch even so
+/// and measured 22.8 ms against 14.6 ms.
+#[inline(always)]
+unsafe fn gemv_bf16_rows2<const R: usize>(a: Gemv<*const u16>) {
+    let t = tid() as usize;
+    let (lane, o) = (
+        t & (WAVE - 1),
+        2 * (bid() as usize * ROWS_PER_BLOCK + t / WAVE),
+    );
+    let (o_dim, i_dim) = (ext(a.o_dim), ext(a.i_dim));
+    if o >= o_dim {
+        return;
+    }
+    // A last wave whose second row is past `o_dim` pairs its row with itself: both chains are
+    // the same chain, so the second store rewrites the first's value.
+    let o1 = (o + 1).min(o_dim - 1);
+    let (w0, w1) = (a.w.add(o * i_dim), a.w.add(o1 * i_dim));
+    let v0 = bf16_aligned::<R>(a.x, w0, i_dim);
+    let x = x_rows(&a);
+    let [s0, s1] = if v0 == bf16_aligned::<R>(a.x, w1, i_dim) {
+        dot_bf16_wave_r::<R, 2>(x, [w0, w1], v0, (i_dim, lane))
+    } else {
+        let [s0] = dot_bf16_wave_r::<R, 1>(x, [w0], v0, (i_dim, lane));
+        let [s1] = dot_bf16_wave_r::<R, 1>(x, [w1], !v0, (i_dim, lane));
+        [s0, s1]
+    };
+    if lane == 0 {
+        for r in 0..R {
+            *a.y.add(r * o_dim + o) = s0[r];
+            *a.y.add(r * o_dim + o1) = s1[r];
+        }
+    }
 }
 
 /// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])` — `R` token rows through one read of a
@@ -443,12 +497,14 @@ pub unsafe extern "gpu-kernel" fn gemv_bf16_r3(a: Gemv<*const u16>) {
 }
 
 /// `y[r·o_dim + o]` at FOUR token rows — the verify-block shape, through one read of the
-/// weights. `lm_head` is the hot call: reading it once per four rows is the whole point. Each
-/// row's chain is [`gemv_bf16`]'s, so every row is bit-identical to a single-row launch on that
-/// row (see [`dot_bf16_wave_r`] for the `i_dim % 4` condition the shared alignment test adds).
+/// weights. `lm_head` is the hot call: reading it once per four rows is the whole point, and
+/// each wave owns two output rows ([`gemv_bf16_rows2`]) so the four rows' activations are read
+/// once per two weight rows. Each row's chain is [`gemv_bf16`]'s, so every row is bit-identical
+/// to a single-row launch on that row (see [`dot_bf16_wave_r`] for the `i_dim % 4` condition
+/// the shared alignment test adds).
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemv_bf16_r4(a: Gemv<*const u16>) {
-    gemv_bf16_rows::<4>(a);
+    gemv_bf16_rows2::<4>(a);
 }
 
 /// The same at EIGHT token rows: a DFlash2 verify step's `lm_head` reads the head once per
