@@ -2718,3 +2718,74 @@ refetched. Loading the whole 128-byte line (8 groups) before the first WMMA give
 7608-token V4.1 prefill takes 163.1 s, against 262 s for the first w16 kernel and 287 s for the
 g8 baseline. The witness was clean, and the greedy ids are identical to the baseline arm's
 (`/var/cache/rivoli/scratch/resume-ab/w16L.*`).
+
+## 30. The matrix-core prefill fp8 GEMM, `kernel_gemm_fp8_w16.rs` (added 2026-12-10, device)
+
+`gemm_fp8_bf16_w16` (`crates/kernels/src/gemm_fp8_wmma.rs`) is `gemv_fp8_bf16` on
+`v_wmma_f32_16x16x16_bf16` for a prefill's `m >= 16` rows, through the tile loop it now shares
+with §29's pair (`crates/kernels/src/wmma.rs`). Its own launcher is `launch_gemm_fp8_bf16_w16`.
+The census holds it as `ORACLE_VALIDATED` because it has no C twin. The engine picks it in
+`Fp8Bf16Gemv::grouped` when `m >= 16` and the shape tiles. Decode and verify (`m <= 5`) stay on
+the bit-identical GEMV. V4's `wo_a` also stays on the GEMV, because its input is not
+act-quantized and so is not exact in bf16.
+
+**The tolerance is §29's, carried over, not re-fitted.** `WMMA_EPS = 2^-21` is the measured
+one-WMMA worst case rounded up one binade. Each 32-group costs two WMMAs, then one f32 scale
+multiply and one f32 add, each at most `2^-24` of a magnitude at most `M = Σ|s·q·x|`. So
+`B = (2·WMMA_EPS + 2·groups·2^-24)·M`. Each output must satisfy
+`bf16↓(d − B) ≤ out ≤ bf16↑(d + B)`, where `d` is the f64 exact dot and the f64→f32 rounding
+is directed outward. The suite also runs the GEMV through the same check as a printed control.
+It stayed inside the bound on every draw, so the check does not redden an ordinary IEEE dot.
+
+**Green** (2026-12-10, final kernel). Draws: seeds 0x8101/0x8102 over six shapes, with
+111,488 outputs examined:
+- an `m` tail;
+- a short band, and a full band plus a short one (`m = 150`);
+- `k` with and without a one-group tail after the 2-group burst;
+- block 32 and block 128;
+- an `n_out` that is not a whole number of scale tiles;
+- `groups = 4`.
+
+Result: 0 outside the bound, 0 to 5 rounding flips per draw (the GEMV control flipped 0 to 5
+on the same draws). The 16 guard rows past `m` held their sentinel.
+`/var/cache/rivoli/scratch/prefix/f8gate.log`.
+
+**Red.** Each plant ran through `/var/cache/rivoli/scratch/prefix/f8plant.sh`. The script
+refuses a sed that changed nothing, takes the binary path from the build log and refuses one
+older than the plant, runs under flock with a KFD witness, and restores the file. Every plant
+ran against the final kernel:
+
+| plant | change | result |
+|---|---|---|
+| scale | scale column `g >> shift` instead of `32·g >> shift` | RED, 9,467 of 9,472 outside on the first shape, every shape red |
+| tailmask | store mask `r <= m` | RED through the guard rows (`guards false`) on every shape whose `m` is not a multiple of 16; 0 outside |
+| band | row tile `w % BAND` instead of `w % tall` | RED, 4,736 of 9,472 outside (the short band's unwritten rows) |
+| dropgroup | `wmma.rs`'s one-group tail loop stops one early | RED only on the shapes with a tail (`k` = 288, 4128), as it should; green where `k/32` is a whole number of bursts |
+
+**Speed, and why the first kernel was slower than the GEMV.** One wave per 16 × 16 tile
+(rocprofv3 microbench at V4.1's shapes, `m = 2048`, `zz_f8_timing.rs`, flock, KFD witness
+empty) lost to `gemv_fp8_bf16_r4` everywhere except `wq_b`. Example: `wo_a` 256 ms against
+51 ms. A 7608-token V4.1 prefill took 288.6 s against the control's 149.9 s. Each wave
+re-read 16 activation rows of f32 (4 B an element against the weight's 1) for only 16
+outputs. Two changes fixed it:
+- Four 16-wide blocks per wave share each activation load (`FP8_WMMA_COLS = 64`). With 4-group
+  bursts this spilled 156 VGPRs, so the burst is 2 groups.
+- The waves are ordered in bands of 8 row tiles, so a block's 8 waves read the same weight
+  tile, and each weight is read once per 128 rows instead of once per 16.
+
+Times after the fix, GEMV → w16:
+
+| shape | GEMV (ms) | w16 (ms) |
+|---|---|---|
+| `wq_a` | 8.3 | 4.3 |
+| `wq_b` | 93.2 | 19.8 |
+| `wo_a` | 50.6 | 30.9 |
+| `wo_b` | 115.3 | 29.8 |
+| shared gate | 14.9 | 7.9 |
+| shared down | 16.4 | 5.2 |
+
+The 7608-token prefill takes 132.0 s against 157.9 s for the control in the same window
+(attend 24.4 s against 40.6 s, ffn 90.0 s against 104.1 s). Both arms were witness-clean.
+The greedy ids are identical through position 7648 of 7650 and the text is coherent. DSpark
+accepted 21/21 drafts against 21/22
+(`/var/cache/rivoli/scratch/resume-ab/f8B2.*`, `f8A2.*`).

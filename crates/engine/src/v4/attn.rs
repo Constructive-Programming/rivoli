@@ -422,6 +422,8 @@ impl V4Engine<'_> {
             // `groups = o_groups`: `o` is `m` rows of `o_groups` contiguous `group_width`-wide
             // head runs, and output row `j` takes run `j / o_lora_rank`. No gather is needed
             // because a group IS a contiguous run of heads, all `head_dim` dims of each.
+            // NOT `Fp8Bf16Gemv::grouped`: `o` is unquantized here (V4 quantizes nothing in front
+            // of `wo_a`), so it is not exact in bf16 and the matrix-core path would truncate it.
             launch_gemv_fp8_bf16(
                 p.o,
                 w.wo_a.packed,

@@ -645,6 +645,10 @@ fn layer_states(
 /// [`Fp8Bf16Gemv::proj`]: one quantized activation feeds several weights, and the one extent
 /// `proj` takes positionally is the only `usize` among its arguments, so no two extents can
 /// trade places silently.
+/// The fewest rows [`Fp8Bf16Gemv`] sends to the matrix cores: one 16-row WMMA tile. Below it
+/// the tile would read padding, and every row count that low is decode or verify.
+pub(crate) const W16_MIN_ROWS: usize = 16;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Fp8Bf16Gemv {
     /// `[m, k]` f32, **already fp8-quantized**.
@@ -663,19 +667,36 @@ impl Fp8Bf16Gemv {
     /// `m * n_out` f32, none aliasing another, all live until `stream` completes.
     pub(crate) unsafe fn proj(self, w: Fp8Weight, n_out: usize, out: *mut f32) -> Result<()> {
         // SAFETY: forwarded verbatim from this function's own contract.
+        unsafe { self.grouped(w, (n_out, 1), out) }
+    }
+
+    /// [`Self::proj`] with `x` read as `m` rows of `groups` `k`-wide slices, output `j` reading
+    /// slice `j / (n_out / groups)` (the grouped `wo_a`). A prefill (`m >=` [`W16_MIN_ROWS`])
+    /// runs on the matrix cores, one weight read per 16 rows, where the shape tiles; that output
+    /// is within the measured accumulator bound of the GEMV's, not bit-identical
+    /// (`kernel_gemm_fp8_w16.rs`). Decode and verify (`m <= 5`) stay on the GEMV, whose rows are
+    /// bit-identical at every `m` (the speculative verify's contract).
+    ///
+    /// # Safety
+    /// [`Self::proj`]'s, with `x` holding `m * groups * k` f32.
+    pub(crate) unsafe fn grouped(
+        self,
+        w: Fp8Weight,
+        (n_out, groups): (usize, usize),
+        out: *mut f32,
+    ) -> Result<()> {
+        let w16 = self.m >= W16_MIN_ROWS
+            && rivoli_backend::gemm_fp8_w16_fits(n_out, self.k, self.block, groups);
+        let (x, m, k, block, stream) = (self.x, self.m, self.k, self.block, self.stream);
+        let (pw, ps) = (w.packed, w.scale);
+        use rivoli_backend::{launch_gemm_fp8_bf16_w16, launch_gemv_fp8_bf16};
+        // SAFETY: forwarded verbatim from this function's own contract; both launchers share it.
         unsafe {
-            rivoli_backend::launch_gemv_fp8_bf16(
-                self.x,
-                w.packed,
-                w.scale,
-                self.m,
-                n_out,
-                self.k,
-                self.block,
-                1,
-                out,
-                self.stream,
-            )
+            if w16 {
+                launch_gemm_fp8_bf16_w16(x, pw, ps, m, n_out, k, block, groups, out, stream)
+            } else {
+                launch_gemv_fp8_bf16(x, pw, ps, m, n_out, k, block, groups, out, stream)
+            }
         }
     }
 }

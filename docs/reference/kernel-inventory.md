@@ -181,6 +181,7 @@ column is a query, and a query can be wrong.
 | `gemv_bf16` | *(no C twin)* | linalg.rs | · | · | · | · | · | inkling/forward :: proj |
 | `gemm_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: gr_read, gdn_tile, moe_shared_tile; qwen/decode :: ple_project; qwen/qsa/device :: project_tile |
 | `gemm_fp8_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `gemm_fp8_bf16_w16` | *(no C twin)* | gemm_fp8_wmma.rs | · | **✓** | · | · | · | v4/engine :: grouped |
 | `moe_combine_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: moe_tail |
 | `moe_gather_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
 | `moe_scatter_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |

@@ -51,6 +51,8 @@ mod attn;
 mod blockindex;
 mod dflash2;
 mod fwd;
+#[cfg(not(feature = "gfx10"))]
+mod gemm_fp8_wmma;
 mod gpu;
 mod headtail;
 mod indexer;
@@ -69,11 +71,13 @@ pub mod prelude;
 mod moe;
 mod moe_f4;
 mod moe_mxfp8;
-// No WMMA on GFX10: the secondary object never runs a prefill (`moe_wmma.rs`).
+// No WMMA on GFX10: the secondary object never runs a prefill (`wmma.rs`).
 #[cfg(not(feature = "gfx10"))]
 mod moe_wmma;
 #[cfg(feature = "probes")]
 mod probes;
+#[cfg(not(feature = "gfx10"))]
+mod wmma;
 mod recurrent;
 mod residual;
 mod touch;

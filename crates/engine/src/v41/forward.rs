@@ -31,7 +31,7 @@ use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f8_prefix, launch_argmax, launch_engram_gate_f32,
-    launch_gemv_bf16_r4, launch_gemv_fp8_bf16, launch_hc_head_collapse, launch_rmsnorm_batch,
+    launch_gemv_bf16_r4, launch_hc_head_collapse, launch_rmsnorm_batch,
 };
 use rivoli_core::v41_schedule::{LayerId, engram_slot};
 
@@ -460,7 +460,7 @@ impl V41Engine<'_> {
         let rows_f32 = self.take_engram_rows(at, slot)?;
         self.eng_rows.copy_in_at(0, as_le_bytes(&rows_f32))?;
         // SAFETY: `eng_rows` is `m · stride` f32; `eng_kv` is `m · out_len` f32; batched
-        // `launch_gemv_fp8_bf16` runs R=4 chunks over all `m` rows in one weight pass.
+        // `Fp8Bf16Gemv::proj` reads the weight once per 4 rows (16 on the matrix cores).
         unsafe {
             launch_act_quant_f8_prefix(
                 self.eng_rows.ptr_mut().cast(),
@@ -471,18 +471,14 @@ impl V41Engine<'_> {
                 crate::v41::geometry::FP8_BLOCK,
                 NULL_STREAM,
             )?;
-            launch_gemv_fp8_bf16(
-                self.eng_rows.ptr().cast(),
-                wkv.packed,
-                wkv.scale,
+            crate::v4::engine::Fp8Bf16Gemv {
+                x: self.eng_rows.ptr().cast(),
                 m,
-                out_len,
-                stride,
-                crate::v41::geometry::FP8_BLOCK,
-                1,
-                self.eng_kv.ptr_mut().cast(),
-                NULL_STREAM,
-            )?;
+                k: stride,
+                block: crate::v41::geometry::FP8_BLOCK,
+                stream: NULL_STREAM,
+            }
+            .proj(wkv, out_len, self.eng_kv.ptr_mut().cast())?;
             launch_engram_gate_f32(
                 self.h[self.cur].ptr_mut().cast(),
                 self.eng_kv.ptr().cast(),

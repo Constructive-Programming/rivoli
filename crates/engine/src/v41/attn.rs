@@ -36,8 +36,7 @@ use rivoli_backend::hip::ScoreBufs;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f4_rotated, launch_act_quant_f8_prefix,
     launch_bf16_scale_inplace_f32, launch_gather_attn_shared_kv, launch_gemm_bf16,
-    launch_gemv_fp8_bf16, launch_index_score_blocks, launch_rmsnorm_batch, launch_rope_adjacent,
-    memcpy_dtod_async,
+    launch_index_score_blocks, launch_rmsnorm_batch, launch_rope_adjacent, memcpy_dtod_async,
 };
 use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES};
 
@@ -713,31 +712,18 @@ impl V41Engine<'_> {
         unsafe {
             self.rope(o, freqs, RopeShape::Attn { at, inverse: true })?;
             launch_act_quant_f8_prefix(o, o, m, nh * hd, nh * hd, FP8_BLOCK, NULL_STREAM)?;
-            launch_gemv_fp8_bf16(
-                o,
-                wo_a.packed,
-                wo_a.scale,
+            let from = |x, k| Fp8Bf16Gemv {
+                x,
                 m,
-                gr,
-                self.geom.group_width(),
-                FP8_BLOCK,
-                groups,
-                y,
-                NULL_STREAM,
-            )?;
+                k,
+                block: FP8_BLOCK,
+                stream: NULL_STREAM,
+            };
+            // `o` was just act-quantized, so `grouped` may take the matrix cores (V4's `wo_a`
+            // reads an unquantized `o` and may not).
+            from(o, self.geom.group_width()).grouped(wo_a, (gr, groups), y)?;
             launch_act_quant_f8_prefix(y, y, m, gr, gr, FP8_BLOCK, NULL_STREAM)?;
-            launch_gemv_fp8_bf16(
-                y,
-                wo_b.packed,
-                wo_b.scale,
-                m,
-                dim,
-                gr,
-                FP8_BLOCK,
-                1,
-                out,
-                NULL_STREAM,
-            )?;
+            from(y, gr).proj(wo_b, dim, out)?;
         }
         Ok(())
     }

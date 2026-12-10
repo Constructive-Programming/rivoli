@@ -105,3 +105,8 @@ pub struct GemvFp8Bf16 {
     pub groups: i32,
 }
 const _: () = assert!(size_of::<GemvFp8Bf16>() == 56);
+
+/// Outputs per wave of `gemm_fp8_bf16_w16` (`GemvFp8Bf16` on the matrix cores): 16-wide WMMA
+/// column blocks sharing each activation load, the activation being 4 bytes an element to the
+/// weight's 1.
+pub const FP8_WMMA_COLS: usize = 64;

@@ -82,6 +82,10 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     ("gemm_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
     ("gemm_fp8_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
     ("moe_combine_rows", "kernel_qwen_prefill_gemm.rs"),
+    // The V4/V4.1 prefill fp8 GEMM on the matrix cores (2026-12-10): bf16 WMMA, so not bitwise
+    // to `gemv_fp8_bf16`; scored per output against an f64 oracle at the measured accumulator
+    // bound, with three planted defects shown red (`gate-red-proofs.md` §30).
+    ("gemm_fp8_bf16_w16", "kernel_gemm_fp8_w16.rs"),
     ("moe_gather_rows", "kernel_qwen_prefill_ops.rs"),
     ("moe_scatter_rows", "kernel_qwen_prefill_ops.rs"),
     ("gated_residual_write_rows", "kernel_qwen_prefill_gr.rs"),
