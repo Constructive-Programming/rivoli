@@ -680,6 +680,27 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Keep served prompts' states in `store` so they survive a restart. Only the V4.1
+    /// speculative arm resumes prompts at all ([`crate::v41::resume`]); every other arm
+    /// refuses, because a store it never reads would be a flag that changes nothing.
+    pub fn attach_prompt_store(
+        &mut self,
+        store: Box<dyn crate::prompt_store::PromptStore>,
+    ) -> Result<()> {
+        #[cfg(feature = "rocm")]
+        if let Engine::V41(arm) = self
+            && arm.drafter.is_some()
+        {
+            arm.eng.set_prompt_store(store);
+            return Ok(());
+        }
+        let _ = store;
+        anyhow::bail!(
+            "--prompt-store needs a V4.1 run with --dspark: that is the only arm that resumes \
+             a prompt"
+        )
+    }
+
     /// Teacher-forced scoring: one NLL per position of `ids`, each row scored against the
     /// token that is then FORCED as the consumed input — the producer `bin/ppl`'s paired
     /// statistics consume. See `crate::score` for the scoring arithmetic and the

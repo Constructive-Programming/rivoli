@@ -38,6 +38,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rivoli-artifact = { path = "../artifact" }
 rivoli-backend = { path = "../backend", default-features = false }
+# `--prompt-store` (src/prompt_store.rs argues both at the use site): the Postgres client,
+# and sha256 for the prefix hashes and the model key — the hash `rivoli-oracles` already pins.
+postgres = "0.19"
+sha2 = "0.10"
 clap = { version = "4", default-features = false, features = [
     "std",
     "derive",

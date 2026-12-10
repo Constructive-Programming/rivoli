@@ -38,7 +38,7 @@ use rivoli_backend::{
     launch_bf16_scale_inplace_f32, launch_gather_attn_shared_kv, launch_gemm_bf16,
     launch_index_score_blocks, launch_rmsnorm_batch, launch_rope_adjacent, memcpy_dtod_async,
 };
-use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES};
+use rivoli_core::v41_schedule::INDEX_SOURCES;
 
 impl V41Engine<'_> {
     /// The whole attention sublayer for `layer` over the rows `at` names.
@@ -211,14 +211,8 @@ impl V41Engine<'_> {
         let src = comp.blocks.ptr();
         let base = at.start_pos / ratio;
         let win = self.geom.window;
-        let range = self.range.clone();
-        let next = KV_SOURCES
-            .iter()
-            .copied()
-            .find(|&s| s > layer)
-            .unwrap_or(range.end);
-        for member in layer..next {
-            let idx = member - range.start;
+        for member in self.kv_members(layer) {
+            let idx = member - self.range.start;
             let dst = self.layers[idx].cache.ptr_mut().cast::<f32>();
             // SAFETY: the compressed region of every member's cache is `max_ctx/ratio` rows,
             // and `base + emitted` is bounded by the call's own position arithmetic.

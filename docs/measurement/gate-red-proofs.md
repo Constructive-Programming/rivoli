@@ -2789,3 +2789,42 @@ The 7608-token prefill takes 132.0 s against 157.9 s for the control in the same
 The greedy ids are identical through position 7648 of 7650 and the text is coherent. DSpark
 accepted 21/21 drafts against 21/22
 (`/var/cache/rivoli/scratch/resume-ab/f8B2.*`, `f8A2.*`).
+
+## 31. The prompt store, `tests/prompt-store.sh` (added 2026-12-10, device)
+
+`--prompt-store FILE` keeps V4.1's prompt-end snapshot in Postgres
+(`crates/cli/src/prompt_store.rs`). With it go the position-addressed rows the snapshot
+depends on: each KV source's closed compressed blocks and each index owner's keys
+(`crates/engine/src/v41/persist.rs`). A restarted server then resumes a conversation instead of
+prefilling it again. A stored state is imported onto a reset engine as the snapshot, so it
+takes the same restore path as the in-memory one. The gate's claim follows from that: a state
+restored from the database continues exactly as the in-memory snapshot it was taken from.
+
+**The gate.** Four server lifetimes, each under the flock with the contention witness:
+- `ctl` runs without a store. It sends R1 (774 tokens), then R4 (R1 plus a reply and a
+  question, 796 tokens). R4 takes the in-memory `Restore(774)`, so `ctl` is the reference.
+- `a` runs R1 fresh and stores the state.
+- `b` is a new process. R4 must restore 774 tokens from the database, then prefill the suffix.
+- `c` is a new process. R1 is an exact restore: the saved token is reused and no rows run.
+
+`a == ctl` is the A-vs-A control. Without it, the two comparisons would not say whether the
+engine reproduces itself. Each run executes a copy of the binary with 16 random bytes appended.
+The binary's sha256 is in the row key, so every run starts from an empty key. That was found
+the hard way: the first run of the committed script had `a` restore a row left by an earlier
+run of the same binary instead of prefilling. It then waited out its put timeout, and the
+harness killed it at 10 min. The gate now also refuses an `a` that did not start `Fresh`.
+Replies are compared as text, which is a lower bound on id divergence.
+
+**Green** (2026-12-10). `a`, `b` and `c` were all SAME as `ctl`, with every witness clean:
+- `b` logged `restored 774 of 796 tokens`, and its prefill took 4.5 s against 28.7 s fresh.
+- `c` logged `restored 774 of 774`, and its prefill took 0.1 s.
+- A stored state is 16.3 MB at 774 tokens and was written in 0.3 s.
+
+**Red.** The plant builds a binary whose import skips writing the compressed regions. The
+`--expect-red` run differed from the reference in both `b` and `c`, while `a` stayed SAME:
+- `b` replied "One of its design principles is the **Engineer's**."
+- `c` replied "rivet/rive is documented…"
+
+An earlier run of the same plant from a scratch copy of the script also reddened `b`.
+
+`/var/cache/rivoli/scratch/pstore/t-good.log` and `t-plant.log`.

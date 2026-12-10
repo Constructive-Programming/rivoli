@@ -368,6 +368,18 @@ impl<'a> V41Engine<'a> {
         self.pin.routed.fetched()
     }
 
+    /// The layers whose caches hold KV source `layer`'s compressed region: the source and
+    /// every layer up to the next source. The compressor writes each emitted block to all of
+    /// them, and a restored state must too.
+    pub(super) fn kv_members(&self, layer: usize) -> std::ops::Range<usize> {
+        let next = KV_SOURCES
+            .iter()
+            .copied()
+            .find(|&s| s > layer)
+            .unwrap_or(self.range.end);
+        layer..next
+    }
+
     /// Clear every persistent cache and the MoE accumulator — between sequences, not
     /// between tokens.
     pub(super) fn reset(&mut self) -> Result<()> {

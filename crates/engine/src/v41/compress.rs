@@ -85,6 +85,21 @@ pub struct CompSnapshot {
     kv: Vec<u8>,
     score: Vec<u8>,
 }
+
+impl CompSnapshot {
+    /// The carry's two buffers, for a state that outlives the process.
+    pub(super) fn parts(&self) -> [&[u8]; 2] {
+        [&self.kv, &self.score]
+    }
+
+    /// A carry read back from [`Self::parts`]; [`Compressor::restore`] checks the sizes.
+    pub(super) fn from_parts(kv: &[u8], score: &[u8]) -> Self {
+        Self {
+            kv: kv.to_vec(),
+            score: score.to_vec(),
+        }
+    }
+}
 impl Compressor {
     pub(super) fn new(
         cfg: &V41TextConfig,
@@ -368,7 +383,18 @@ impl Compressor {
     }
 
     /// Put the carry back to `snap` (a ratio-1 compressor's empty snapshot is a no-op).
+    /// Sizes are checked exactly: a stored state from another geometry must be refused, not
+    /// written as a prefix of the carry.
     pub(super) fn restore(&mut self, snap: &CompSnapshot) -> Result<()> {
+        let want = match self.geom.ratio {
+            1 => [0, 0],
+            _ => [self.state_kv.len(), self.state_score.len()],
+        };
+        ensure!(
+            [snap.kv.len(), snap.score.len()] == want,
+            "compressor carry of {:?} bytes, this compressor holds {want:?}",
+            [snap.kv.len(), snap.score.len()]
+        );
         if self.geom.ratio == 1 {
             return Ok(());
         }

@@ -357,6 +357,11 @@ impl DsparkDrafter {
         self.layers.iter().map(|l| l.window_kv.copy_out()).collect()
     }
 
+    /// How many rings [`Self::save_rings`] returns.
+    pub fn ring_count(&self) -> usize {
+        self.layers.len()
+    }
+
     /// Put back rings [`Self::save_rings`] returned.
     pub fn load_rings(&mut self, rings: &[Vec<u8>]) -> Result<()> {
         ensure!(

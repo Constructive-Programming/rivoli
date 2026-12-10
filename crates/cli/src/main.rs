@@ -48,6 +48,7 @@ mod args;
 mod bench;
 mod dpm;
 mod nll;
+mod prompt_store;
 mod serve;
 // `Args` and the two questions the legality table asks about it. Imported rather than
 // re-exported: `bench` and `nll` name `crate::args::Args` directly, so there is one path
@@ -341,6 +342,10 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
             dspark_min_conf: a.dspark_min_conf,
         },
     )?;
+    if let Some(url_file) = &a.prompt_store {
+        let model = prompt_store::Model::new(&a.model, a.dspark.as_deref(), a.prompt_store_keep)?;
+        eng.attach_prompt_store(Box::new(prompt_store::PgStore::open(url_file, model)?))?;
+    }
     match inv {
         Invocation::Bench(b) => bench::run_bench(&mut eng, tok, a, b),
         Invocation::Ppl(p) => nll::run_ppl(&mut eng, a, p),

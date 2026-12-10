@@ -59,6 +59,7 @@ pub mod routed;
 /// The routed-MoE machinery the two `.f4` arms share: one algorithm, per-arm inputs.
 #[cfg(feature = "rocm")]
 pub(crate) mod moe_shared;
+pub mod prompt_store;
 pub mod score;
 pub mod seam;
 /// Option 2's execution half: the logit head (and later a layer suffix) on a second, discrete

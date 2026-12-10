@@ -225,6 +225,25 @@ pub(crate) struct Args {
     #[arg(long, value_name = "PROB", default_value_t = 0.85)]
     pub(crate) dspark_min_conf: f32,
 
+    /// File holding a Postgres URL (`postgres://user:password@host/db`) where served
+    /// prompts' engine states are kept, so a restarted server resumes a conversation instead
+    /// of prefilling it again.
+    ///
+    /// V4.1 with `--dspark` only, the arm that resumes prompts. The table is created on
+    /// first connect and shared by every model: rows are keyed by this binary, the model and
+    /// the drafter, so no run reads another's. An unreachable database costs only the
+    /// prefill it would have saved.
+    // A file rather than the URL itself: the password stays out of argv and the process
+    // table, and out of the environment, which this repo keeps free of knobs.
+    #[arg(long, value_name = "FILE", requires = "port")]
+    pub(crate) prompt_store: Option<String>,
+
+    /// How many stored prompt states to keep for this model; the least recently used go
+    /// first.
+    #[arg(long, value_name = "N", default_value_t = 32, requires = "prompt_store",
+          value_parser = clap::value_parser!(i64).range(1..))]
+    pub(crate) prompt_store_keep: i64,
+
     /// Write the generated token ids, one per line, under a header naming the arm.
     ///
     /// Comparing decoded TEXT is not a substitute: different id sequences can decode to

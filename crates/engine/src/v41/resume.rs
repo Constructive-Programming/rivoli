@@ -24,10 +24,18 @@
 //! prefix of the new prompt (the previous reply round-tripped into the new history); restore
 //! the snapshot when the common prefix reaches it (the reply did not round-trip — a tool call
 //! re-rendered, reasoning dropped); otherwise prefill from scratch.
+//!
+//! **Across restarts ([`crate::prompt_store`]).** With a store attached, every new snapshot
+//! is also packed with the position-addressed rows it depends on ([`super::persist`]) and
+//! handed to the store, and a request that cannot continue asks the store for a longer
+//! stored prefix than the in-memory snapshot offers. A stored state is imported onto a reset
+//! engine as the snapshot, so it then takes the ordinary restore path: one restore code path,
+//! whichever memory the state came from.
 
 use super::compress::CompSnapshot;
 use super::dspark::DsparkDrafter;
 use super::engine::V41Engine;
+use crate::prompt_store::PromptStore;
 use crate::v4::decode::GreedyArm;
 use anyhow::{Result, ensure};
 
@@ -40,18 +48,20 @@ pub struct Resume {
     pub(super) snap_rows: bool,
     /// The rolling state at the end of the last prompt, for the next request to resume from.
     pub(super) prompt: Option<PromptSnap>,
+    /// Where snapshots outlive the process, when the run was given one.
+    pub(super) store: Option<Box<dyn PromptStore>>,
 }
 
 /// The rolling state after the first `pos` tokens of the last prompt, and the greedy token
 /// its last row decoded to.
 pub struct PromptSnap {
-    pos: usize,
-    next: u32,
+    pub(super) pos: usize,
+    pub(super) next: u32,
     /// Each layer's ring prefix of `cache`, `window · head_dim` f32.
-    rings: Vec<Vec<u8>>,
+    pub(super) rings: Vec<Vec<u8>>,
     /// Each layer's compressor carry (`None` on a layer without a compressor).
-    comps: Vec<Option<CompSnapshot>>,
-    drafter: Vec<Vec<u8>>,
+    pub(super) comps: Vec<Option<CompSnapshot>>,
+    pub(super) drafter: Vec<Vec<u8>>,
 }
 
 /// Where a request's prefill starts, and from what state.
@@ -87,6 +97,57 @@ pub fn plan(history: &[u32], prompt: &[u32], snap: Option<usize>) -> Start {
 }
 
 impl V41Engine<'_> {
+    /// Keep snapshots in `store` as well as in memory.
+    pub(crate) fn set_prompt_store(&mut self, store: Box<dyn PromptStore>) {
+        self.resume.store = Some(store);
+    }
+
+    /// Ask the store for a stored prefix of `prompt` longer than `floor` tokens and import
+    /// it. `None` leaves the engine untouched (no store, or nothing longer stored); otherwise
+    /// the start to take: `Restore` on success, `Fresh` when a state was found but could not
+    /// be imported, because the reset before the import has already dropped the live state.
+    fn restore_stored(
+        &mut self,
+        drafter: &mut DsparkDrafter,
+        prompt: &[u32],
+        floor: usize,
+    ) -> Result<Option<Start>> {
+        let Some(store) = self.resume.store.as_mut() else {
+            return Ok(None);
+        };
+        let Some((n, blob)) = store.fetch(prompt, floor) else {
+            return Ok(None);
+        };
+        self.reset()?;
+        drafter.reset()?;
+        self.resume.prompt = None;
+        match self.import_prompt_state(&blob, (&prompt[..n], drafter.ring_count())) {
+            Ok(()) => {
+                tracing::info!("prompt store: restored {n} of {} tokens", prompt.len());
+                Ok(Some(Start::Restore(n)))
+            }
+            Err(e) => {
+                tracing::warn!("prompt store: refused a {n}-token state: {e:#}");
+                self.reset()?;
+                self.history.clear();
+                self.resume.prompt = None;
+                Ok(Some(Start::Fresh))
+            }
+        }
+    }
+
+    /// Hand the snapshot just taken after `ids` to the store, when there is one.
+    fn store_prompt_snap(&mut self, ids: &[u32]) -> Result<()> {
+        if self.resume.store.is_none() {
+            return Ok(());
+        }
+        let blob = self.export_prompt_state()?;
+        if let Some(store) = self.resume.store.as_mut() {
+            store.put(ids, blob);
+        }
+        Ok(())
+    }
+
     /// Capture the rolling state at `pos` (the live state must hold exactly `pos` tokens) and
     /// the greedy token its last row decoded to.
     fn save_prompt_snap(
@@ -163,11 +224,21 @@ pub fn prefill(
     prompt: &[u32],
 ) -> Result<(Start, u32)> {
     ensure!(!prompt.is_empty(), "empty prompt");
-    let start = plan(
+    let mut start = plan(
         &eng.history,
         prompt,
         eng.resume.prompt.as_ref().map(|s| s.pos),
     );
+    let floor = match start {
+        Start::Continue(_) => None,
+        Start::Restore(s) => Some(s),
+        Start::Fresh => Some(0),
+    };
+    if let Some(floor) = floor
+        && let Some(stored) = eng.restore_stored(drafter, prompt, floor)?
+    {
+        start = stored;
+    }
     let (from, saved) = match start {
         Start::Fresh => {
             eng.reset()?;
@@ -185,6 +256,7 @@ pub fn prefill(
             eng.forward_committed(drafter, &prompt[from..], from)?;
             let next = eng.argmax()?;
             eng.save_prompt_snap((n, next), drafter)?;
+            eng.store_prompt_snap(prompt)?;
             next
         }
     };

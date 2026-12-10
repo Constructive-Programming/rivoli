@@ -326,6 +326,18 @@ mod tier {
             })
         }
 
+        /// The allocation's size in bytes, for a caller that must check a host copy
+        /// against it exactly ([`DeviceBuf::copy_in_at`] checks only that it fits).
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        /// Never true for a successful [`DeviceBuf::new`] of a nonzero size; here because
+        /// `len` without it is a lint.
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
         /// Overwrite `bytes` at byte offset `off` (partial H2D) — grows a KV
         /// slab by one token or fills a cold-expert slot without reallocating.
         ///
