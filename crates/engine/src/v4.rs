@@ -58,7 +58,7 @@
 //!    The fixed-point accumulator is the arithmetic here; rounding it would be a second
 //!    quantization the kernel does not perform.
 
-// **Not gated on the backend, and the other seven are.** These three are arithmetic over a
+// **Not gated on the backend, and the other eight are.** These three are arithmetic over a
 // config that touches no device: layer classes, rotary tables, and which rows a query may
 // read. CI has no `rocm` job, so anything behind that gate is compiled as often as someone
 // runs it here — and this is the half where a wrong answer is silent. `crate::glimmer`'s
@@ -71,12 +71,13 @@ pub mod select;
 pub mod attn;
 #[cfg(feature = "rocm")]
 pub mod blocksel;
-#[cfg(feature = "rocm")]
-pub mod decode;
 /// The device half. Gated, unlike the three above, for the reason this module's own comment
 /// gives: these need a backend, and a featureless build has none to give them.
 #[cfg(feature = "rocm")]
 pub mod engine;
+/// The `.f4` pin skeleton V4 and V4.1 both instantiate.
+#[cfg(feature = "rocm")]
+pub mod f4_pin;
 #[cfg(feature = "rocm")]
 pub mod forward;
 #[cfg(feature = "rocm")]
@@ -93,7 +94,7 @@ pub mod pin;
 //
 // > **UPDATED: the device half landed and this arm is REACHABLE.** [`pin`] places the
 // > resident set and opens the `.f4` pool; [`engine`], [`kvcompress`], [`attn`], [`moe`],
-// > [`forward`] and [`decode`] are the loop; `Engine::V4` and
+// > [`forward`] and [`crate::greedy`] are the loop; `Engine::V4` and
 // > `rivoli_core::legality::deepseek_v4` landed in the SAME commit, which they had to —
 // > `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` asserts that every
 // > architecture's default invocation is accepted, so a loop without a row is a red tree; a

@@ -46,6 +46,22 @@
 // there, not silently.
 #![allow(improper_gpu_kernel_arg)]
 
+/// `#[no_mangle]` kernel entry points, one row each: `name(a: Args) => body;` is exactly
+/// `pub unsafe extern "gpu-kernel" fn name(a: Args) { body; }`, so the exported symbol, its one
+/// by-value kernarg and the body's monomorphisation are those of the hand-written form. It
+/// carries the per-width families, whose entry points differ only in a const generic
+/// (`gemv_fp8_r4(a: GemvFp8) => gemv_fp8_rows::<4>(a);`); each row keeps its own doc.
+/// `kernel_coverage.rs`'s `shipped_kernels` reads the rows as declarations, one row per line.
+macro_rules! kernels {
+    ($($(#[$attr:meta])* $name:ident($a:ident: $args:ty) => $body:expr;)+) => {$(
+        $(#[$attr])*
+        #[unsafe(no_mangle)]
+        pub unsafe extern "gpu-kernel" fn $name($a: $args) {
+            $body;
+        }
+    )+};
+}
+
 mod activation;
 mod attn;
 mod blockindex;

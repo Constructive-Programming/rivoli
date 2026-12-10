@@ -41,18 +41,14 @@ pub fn admit(ids: &[u32], max_ctx: usize) -> Result<()> {
     Ok(())
 }
 
-/// The forced-scoring walk shared by the sync arms (Glimmer, V4, K3): score position
-/// `i-1`'s row against `ids[i]`, then force `ids[i]`. One author, because the first
-/// draft had this loop four times and the duplication gate reported all the pairs.
+/// The forced-scoring walk: score position `i-1`'s row against `ids[i]`, then force `ids[i]`.
+/// Its synchronous caller is `greedy::score`, over every `GreedyArm`.
 ///
 /// `step` is one arm's turn: hand back the logits row the last forward produced
 /// together with the device's own argmax over it, then — unless `next` is `None` (the
 /// final position) — consume the forced `(token, position)` through the arm's OWN
-/// decode-step calls (`forward`/`argmax`, `hidden_state`/`sample_x`). That reuse is the
-/// whole fidelity argument: the TF path must BE the decode path. A closure rather than
-/// a trait, deliberately — the first factoring used a per-arm `Steps` impl and the
-/// three identical struct/impl/signature skeletons were themselves the next thing the
-/// duplication gate reported.
+/// decode step (`GreedyArm::step`). That reuse is the whole fidelity argument: the TF path
+/// must BE the decode path.
 ///
 /// GLM deliberately does NOT come through here: its forward is async and its whole
 /// score runs inside ONE `block_on` (the decode loop's own shape — a per-token

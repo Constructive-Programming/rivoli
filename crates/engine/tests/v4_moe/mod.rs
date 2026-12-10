@@ -1,5 +1,7 @@
 //! The V4 routed-FP4 dispatch harness, shared by `kernel_v4_moe.rs` (the expert comparison and
-//! its deliberate breaks) and `kernel_v4_fp4_decode.rs` (what the fixture's CODES actually cover).
+//! its deliberate breaks) and `kernel_v4_fp4_decode.rs` (what the fixture's CODES actually cover);
+//! since 2026-12-10 also by `kernel_k3_expert_f4.rs` and `kernel_inkling_moe_f4_f32.rs`, for its
+//! FP4 matrix draw, row decode and upload.
 //!
 //! One module because the two binaries drive the SAME dispatch: every number either reports comes
 //! out of [`Dispatch::run`] over an [`F4Experts`] upload, and a second copy of either would be a
@@ -18,9 +20,9 @@ use rivoli_engine::device::DeviceBuf;
 use rivoli_oracles::v4oracle::forward::{Counters, ExpertOperand, ExpertW};
 use rivoli_oracles::v4oracle::weights::{V4Config, WMat, fixed_bf16};
 
-use super::common::moe::{Dims, Drain, desc_buf, drain, moe_bufs};
+use super::common::moe::{Dims, Drain, drain, f4_descs, moe_bufs};
 use super::common::{
-    Toy, Want, assert_rel, assert_separates, dev, f32b, f32v, max_abs, stream, toy_fixture,
+    Lcg, Toy, Want, assert_rel, assert_separates, dev, f32b, f32v, max_abs, stream, toy_fixture,
 };
 
 // =======================================================================================
@@ -65,6 +67,38 @@ pub fn fp4_spans(m: &WMat) -> (&[u8], &[u8]) {
         WMat::Fp4 { w, s, .. } => (w, s),
         WMat::Dense { .. } | WMat::Fp8 { .. } => panic!("expected an fp4 weight"),
     }
+}
+
+/// Packed nibbles and group-32 e8m0 scales for one `[rows][cols]` fp4 matrix, as a
+/// [`WMat::Fp4`] so the host side decodes through the SAME transliteration the V4 oracle is
+/// scored by, and the device side uploads through [`F4Experts`] unchanged. Shared by the K3 and
+/// Inkling fp32-latent FP4 suites.
+///
+/// Codes are drawn rather than quantized from floats: the fixture's question is what the
+/// kernel does with a given set of codes, and going through an encoder would make a wrong
+/// encoder look like a right kernel. Scales stay in `0x70..=0x7a` — the band the real K3
+/// checkpoint's scale bytes measured in `repack-one-expert.md` actually hold (11 distinct
+/// codes), so this is the shipped range and not a convenient one
+/// (`k3:tests/k3_kernels.rs:1872`).
+pub fn f4_matrix(r: &mut Lcg, rows: usize, cols: usize) -> WMat {
+    let groups = cols / 32;
+    let w = (0..rows * cols / 2)
+        .map(|_| ((r.f() * 0.5 + 0.5) * 255.0) as u8)
+        .collect();
+    let s = (0..rows * groups)
+        .map(|_| 0x70u8 + (((r.f() * 0.5 + 0.5) * 10.99) as u8).min(10))
+        .collect();
+    WMat::Fp4 { rows, cols, w, s }
+}
+
+/// `w[row][*]` decoded to f64 — [`WMat::Fp4::row`] widened, so the nibble order, the group
+/// stride and the e8m0 decode are the oracle crate's own and not a fourth spelling. The
+/// decode is exact in f32 (e2m1 magnitudes times power-of-two scales), so the widening loses
+/// nothing.
+pub fn f4_row(m: &WMat, row: usize) -> Vec<f64> {
+    let mut buf = Vec::new();
+    m.row(row, &mut buf);
+    buf.into_iter().map(f64::from).collect()
 }
 
 /// The device-side FP4 expert set: one `ExpertDescF4` per routed expert, plus the buffers that
@@ -140,56 +174,53 @@ pub enum Wiring {
     SwapNibbles,
 }
 
+impl Wiring {
+    /// The three projections in descriptor order (`gate, up, down`) and whether their nibbles
+    /// are exchanged. ONE exhaustive match decides both halves. Deciding the nibble order
+    /// separately with `wiring == Wiring::SwapNibbles` would put a wildcard in disguise beside an
+    /// exhaustive match: a new variant would compile-error here and silently take the `else`
+    /// there, producing a "break" test that quietly ran the reference wiring.
+    fn order(self, e: &ExpertW) -> ([&WMat; 3], bool) {
+        match self {
+            Wiring::Correct => ([&e.w1, &e.w3, &e.w2], false),
+            Wiring::SwapGateUp => ([&e.w3, &e.w1, &e.w2], false),
+            Wiring::SwapNibbles => ([&e.w1, &e.w3, &e.w2], true),
+        }
+    }
+}
+
+/// One projection's two device spans, weights then scales. The nibble swap inline rather than
+/// behind a helper: it is one `rotate_left(4)` per byte, and the whole content of
+/// `Wiring::SwapNibbles` is that this is a permutation INSIDE each 32-element scale group, which
+/// the expression says and a name would hide.
+fn upload_fp4(m: &WMat, swap_nibbles: bool) -> [DeviceBuf; 2] {
+    let (w, sc) = fp4_spans(m);
+    let wb = match swap_nibbles {
+        true => dev(&w.iter().map(|b| b.rotate_left(4)).collect::<Vec<u8>>()),
+        false => dev(w),
+    };
+    [wb, dev(sc)]
+}
+
 impl F4Experts {
     pub fn upload(experts: &[&ExpertW], wiring: Wiring) -> Self {
         let mut parts = Vec::new();
-        let mut descs = Vec::new();
         for e in experts {
-            // ONE exhaustive match decides both halves. Deciding the nibble order separately
-            // with `wiring == Wiring::SwapNibbles` would put a wildcard in disguise beside an
-            // exhaustive match: a new variant would compile-error here and silently take the
-            // `else` there, producing a "break" test that quietly ran the reference wiring.
-            let (gate, up_proj, swap_nibbles) = match wiring {
-                Wiring::Correct => (&e.w1, &e.w3, false),
-                Wiring::SwapGateUp => (&e.w3, &e.w1, false),
-                Wiring::SwapNibbles => (&e.w1, &e.w3, true),
-            };
-            let mut push = |m: &WMat| {
-                let (w, sc) = fp4_spans(m);
-                // The nibble swap inline rather than behind a helper: it is one `rotate_left(4)`
-                // per byte, and the whole content of `Wiring::SwapNibbles` is that this is a
-                // permutation INSIDE each 32-element scale group, which the expression says and a
-                // name would hide.
-                let wb = match swap_nibbles {
-                    true => dev(&w.iter().map(|b| b.rotate_left(4)).collect::<Vec<u8>>()),
-                    false => dev(w),
-                };
-                let sb = dev(sc);
-                // Addresses taken BEFORE the move. Recovering them as `parts[n-2]`/`[n-1]`
-                // after the pushes works until someone adds a third buffer, at which point the
-                // descriptor silently points at another projection's weights — which is
-                // precisely the class of defect this file exists to detect, presenting as an
-                // arithmetic miss.
-                let addrs = (wb.ptr(), sb.ptr());
-                parts.push(wb);
-                parts.push(sb);
-                addrs
-            };
-            let (gp, gs) = push(gate);
-            let (up_p, up_s) = push(up_proj);
-            let (dp, ds) = push(&e.w2);
-            descs.push(ExpertDescF4 {
-                gate_packed: gp,
-                gate_scale: gs,
-                up_packed: up_p,
-                up_scale: up_s,
-                down_packed: dp,
-                down_scale: ds,
-            });
+            let (mats, swap_nibbles) = wiring.order(e);
+            for m in mats {
+                parts.extend(upload_fp4(m, swap_nibbles));
+            }
         }
+        // Six spans per expert in descriptor order, so `parts[6e + k]` is expert `e`'s field `k`
+        // — held, because a seventh buffer per expert would point every later descriptor at
+        // another projection's weights, the class of defect this file exists to detect,
+        // presenting as an arithmetic miss. (A `DeviceBuf`'s address is its allocation's, so
+        // it survives the move into `parts`.)
+        let n = experts.len();
+        assert_eq!(parts.len(), 6 * n, "six spans per expert");
         Self {
-            descs: desc_buf(&descs),
-            n: descs.len(),
+            descs: f4_descs(n, |e, k| parts[6 * e + k].ptr()),
+            n,
             parts,
         }
     }

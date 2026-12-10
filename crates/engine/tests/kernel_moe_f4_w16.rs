@@ -48,7 +48,7 @@
 #![cfg(feature = "rocm")]
 
 mod common;
-use common::moe::{TileRow, desc_buf, f4_matrix, routes, tiles};
+use common::moe::{TileRow, desc_buf, f4_desc_table, f4_matrix, routes, tiles};
 use common::{DeviceBuf, Mix, back, dev, f32b, stream, token_rows, zeros};
 use rivoli_backend::hip::{ExpertDescF4, device_sync, launch_moe_expert_range_f4_gather};
 use rivoli_oracles::v4oracle::numerics::{
@@ -88,28 +88,22 @@ struct Pool {
 }
 
 fn pool(m: &mut Mix) -> Pool {
-    let (mut host, mut descs, mut bufs) = (vec![], vec![], vec![]);
-    for _ in 0..POOL {
-        let mats =
-            [(INTER, HIDDEN), (INTER, HIDDEN), (HIDDEN, INTER)].map(|(r, c)| f4_matrix(m, r, c));
-        let p: Vec<(*const u8, *const u8)> = mats
-            .iter()
-            .map(|[w, s]| {
-                bufs.push(dev(w));
-                bufs.push(dev(s));
-                (bufs[bufs.len() - 2].ptr(), bufs[bufs.len() - 1].ptr())
-            })
-            .collect();
-        descs.push(ExpertDescF4 {
-            gate_packed: p[0].0,
-            gate_scale: p[0].1,
-            up_packed: p[1].0,
-            up_scale: p[1].1,
-            down_packed: p[2].0,
-            down_scale: p[2].1,
-        });
-        host.push(HostExpert(mats));
-    }
+    let host: Vec<HostExpert> = (0..POOL)
+        .map(|_| {
+            HostExpert(
+                [(INTER, HIDDEN), (INTER, HIDDEN), (HIDDEN, INTER)]
+                    .map(|(r, c)| f4_matrix(m, r, c)),
+            )
+        })
+        .collect();
+    // Six buffers per expert in descriptor order — gate, up, down, each packed then scales — so
+    // `bufs[6e + k]` is expert `e`'s field `k`.
+    let bufs: Vec<DeviceBuf> = host
+        .iter()
+        .flat_map(|HostExpert(mats)| mats.iter().flatten())
+        .map(|b| dev(b))
+        .collect();
+    let descs = f4_desc_table(POOL, |e, k| bufs[6 * e + k].ptr());
     Pool {
         host,
         descs,

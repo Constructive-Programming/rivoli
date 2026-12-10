@@ -21,7 +21,7 @@
 //! the reference's.
 
 use crate::arch::Arch;
-use crate::schema::{ArchConfig, ensure_f4_group_aligned, ensure_f32_positive};
+use crate::schema::{self, ArchConfig, ensure_f4_group_aligned, ensure_f32_positive};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
@@ -269,24 +269,7 @@ impl ArchConfig for K3Config {
     }
 }
 
-impl K3Config {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json` for
-    /// reading a raw checkpoint.
-    ///
-    /// An inherent wrapper over [`crate::schema::load_config`] because the converter and
-    /// its gates both spell it, and `K3Config::load(dir)` is what a reader greps for. The
-    /// other three configs' `load` carry the same argument.
-    //
-    // The turbofish is doing gate work, not style: this is the FOURTH identical `load`
-    // wrapper in the crate, and jscpd flagged this one (the other three sit inside larger
-    // impls whose surrounding tokens differ; this impl ends here, exactly like
-    // `GlimmerConfig`'s). Spelling the type parameter breaks the token run without
-    // changing what a reader greps for. Measured 2026-08-16: 1 clone reported without it,
-    // 0 with.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config::<Self>(dir)
-    }
-}
+schema::inherent_load!(K3Config);
 
 impl K3TextConfig {
     /// Cross-field checks. As in `V4Config`, each guards a failure that produces text
@@ -361,11 +344,9 @@ impl K3TextConfig {
         Ok(())
     }
 
-    /// Every width is positive. A zero passes every divisibility check below (0 is a
-    /// multiple of anything) and then sizes an expert row, an arena stride and a GEMV `dim`
-    /// to nothing.
+    /// Every width is positive.
     fn validate_widths(&self) -> Result<()> {
-        for (what, dim) in [
+        schema::ensure_nonzero(&[
             ("hidden_size", self.hidden),
             ("routed_expert_hidden_size", self.expert_in),
             ("moe_intermediate_size", self.moe_inter),
@@ -397,20 +378,7 @@ impl K3TextConfig {
                 "linear_attn_config.short_conv_kernel_size",
                 self.linear_attn_config.short_conv_kernel_size,
             ),
-        ] {
-            // The message names the consequence where the k3 branch's bare "{what} is 0"
-            // did not — a deliberate deviation with a mechanical co-benefit: Glimmer's
-            // width gate spells its refusal rows with that exact message, and identical
-            // (pointer, message) rows in two gate files are a token run the duplication
-            // gate reports (measured 2026-08-16: two clones with the shared spelling,
-            // zero with this one).
-            ensure!(
-                dim > 0,
-                "{what} = 0 would size an expert row, an arena stride or a GEMV dim to \
-                 nothing"
-            );
-        }
-        Ok(())
+        ])
     }
 
     /// The two attention families' non-width geometry: the KV-head equality and the KDA
@@ -449,29 +417,26 @@ impl K3TextConfig {
     /// The named settings that change arithmetic without changing a shape, so that nothing
     /// downstream would refuse them.
     fn validate_arithmetic_settings(&self) -> Result<()> {
-        ensure!(
-            self.moe_layer_freq == 1,
-            "moe_layer_freq {} != 1 — this port's layer loop treats every layer past the \
-             dense prefix as MoE, and at 2 half of them ship no expert tensors at all",
-            self.moe_layer_freq
+        schema::pinned!(
+            "moe_layer_freq",
+            self.moe_layer_freq,
+            1,
+            "this port's layer loop treats every layer past the dense prefix as MoE, and at 2 \
+             half of them ship no expert tensors at all"
         );
-        for (what, got, want) in [
-            ("dtype", &self.dtype, "bfloat16"),
-            ("hidden_act", &self.hidden_act, "situ"),
-            (
-                "moe_router_activation_func",
-                &self.moe_router_activation_func,
-                "sigmoid",
-            ),
-        ] {
-            ensure!(
-                got == want,
-                "{what} is {got:?}, not {want:?} — each of these three changes the \
-                 arithmetic without changing a single shape, so nothing downstream would \
-                 refuse it"
-            );
-        }
-        Ok(())
+        schema::ensure_pins(
+            &[
+                ("dtype", self.dtype.as_str(), "bfloat16"),
+                ("hidden_act", self.hidden_act.as_str(), "situ"),
+                (
+                    "moe_router_activation_func",
+                    self.moe_router_activation_func.as_str(),
+                    "sigmoid",
+                ),
+            ],
+            "the setting changes the arithmetic without changing a single shape, so nothing \
+             downstream would refuse it",
+        )
     }
 
     /// Per-layer structure: the MLA latent's kernel bounds, the KDA/MLA partition, and the
@@ -538,12 +503,12 @@ impl K3TextConfig {
             self.num_expert_group,
             self.topk_group
         );
-        ensure!(
-            self.topk_method == "noaux_tc",
-            "topk_method {:?}: only `noaux_tc` (bias on SELECTION only, never on the \
-             returned weight) is implemented. Any other method picks plausible-but-wrong \
-             experts and never crashes",
-            self.topk_method
+        schema::pinned!(
+            "topk_method",
+            self.topk_method.as_str(),
+            "noaux_tc",
+            "only `noaux_tc` (bias on SELECTION only, never on the returned weight) is \
+             implemented. Any other method picks plausible-but-wrong experts and never crashes"
         );
         Ok(())
     }
@@ -554,38 +519,31 @@ impl K3TextConfig {
         // for the two gates, and in Rust for any `bool` this port forgot to read. Requiring
         // the POSITIVE value means a config that omits one is a refusal, not a silent
         // downgrade to an architecture the weights were not trained for.
-        for (what, flag) in [
-            ("mla_use_nope", self.mla_use_nope),
-            ("mla_use_output_gate", self.mla_use_output_gate),
-            // One level down, and the label says so — the file puts it inside
-            // `linear_attn_config`, which is where it belongs: it is a KDA property.
-            (
-                "linear_attn_config.use_full_rank_gate",
-                self.linear_attn_config.use_full_rank_gate,
-            ),
-            ("latent_moe_use_norm", self.latent_moe_use_norm),
-            ("moe_renormalize", self.moe_renormalize),
-        ] {
-            ensure!(
-                flag,
-                "{what} is false; this port implements only the true form and the shipped \
-                 config sets it. Turning it off changes the arithmetic, not the shapes"
-            );
-        }
-        ensure!(
-            self.num_nextn_predict_layers == 0,
-            "num_nextn_predict_layers {} != 0 — this checkpoint has no MTP head, so a \
-             non-zero value means tensors nothing here converts and a batched verify pass \
-             with no kernel behind it",
-            self.num_nextn_predict_layers
+        schema::ensure_pins(
+            &[
+                ("mla_use_nope", self.mla_use_nope, true),
+                ("mla_use_output_gate", self.mla_use_output_gate, true),
+                // One level down, and the label says so — the file puts it inside
+                // `linear_attn_config`, which is where it belongs: it is a KDA property.
+                (
+                    "linear_attn_config.use_full_rank_gate",
+                    self.linear_attn_config.use_full_rank_gate,
+                    true,
+                ),
+                ("latent_moe_use_norm", self.latent_moe_use_norm, true),
+                ("moe_renormalize", self.moe_renormalize, true),
+            ],
+            "this port implements only the true form and the shipped config sets it. Turning it \
+             off changes the arithmetic, not the shapes",
+        )?;
+        schema::pinned!(
+            "num_nextn_predict_layers",
+            self.num_nextn_predict_layers,
+            0,
+            "this checkpoint has no MTP head, so a non-zero value means tensors nothing here \
+             converts and a batched verify pass with no kernel behind it"
         );
-        ensure!(
-            !self.tie_word_embeddings,
-            "tie_word_embeddings is true — K3 ships a separate lm_head, and reading the \
-             output projection out of the embedding table is a different set of weights at \
-             the same shape"
-        );
-        Ok(())
+        schema::ensure_untied(self.tie_word_embeddings)
     }
 
     /// `full_attn_layers` and `kda_layers` must partition `1..=n_layers` — both present, no

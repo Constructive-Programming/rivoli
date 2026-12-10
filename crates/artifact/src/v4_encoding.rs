@@ -260,7 +260,7 @@ const SYSTEM: &str = "<｜System｜>";
 /// One renderer with a dialect rather than a second module: V4.1's `encoding.py` is a
 /// self-contained copy of `encoding_dsv4.py` with a handful of surgical differences (its own
 /// header lists three; reading the code finds the rest — see [`v41`]), and a parallel copy
-/// of `render.rs` would be a jscpd build error and, worse, two places to fix the next bug.
+/// of `render.rs` would be two places to fix the next bug.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
     /// `encoding_dsv4.py` (DeepSeek-V4-Flash).

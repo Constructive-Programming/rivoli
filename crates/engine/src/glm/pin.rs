@@ -21,7 +21,7 @@ use crate::device::DeviceTier;
 // `crate::glm::pin::Fp8Weight` path in this arm is unchanged.
 use crate::resident::{
     Batch, Fp8Source, PinCfg, PoolPlan, dims2, head_spec, place_f32, place_fp8, safetensors_bytes,
-    split_offload, stream_units, tier_after_offload, try_offload_int8_head,
+    split_offload, tier_after_offload, try_offload_int8_head,
 };
 use crate::routed::{ExpertSlot, RoutedGeom, RoutedPool, slot_at};
 use crate::secondary::SecondaryHead;
@@ -31,7 +31,6 @@ use rivoli_artifact::format::{
 };
 use rivoli_artifact::glm_config::ModelConfig;
 use rivoli_artifact::quant::vq::{VQ_DIM, VQ_K};
-use rivoli_core::residency::Unit;
 
 /// `Fp8Weight` and `Fp8Mlp` moved to [`crate::resident`] when the V4 arm needed the same
 /// two (M8) — same types, same bodies, one home. Re-exported so every
@@ -176,19 +175,6 @@ fn expert_bytes(cfg: &ModelConfig, fmt: RoutedFmt) -> Result<usize> {
     }
 }
 
-/// The routed experts as residency units, LAYER-MAJOR — the priority order handed to
-/// `partition()`. Layer-major because decode's access is cyclic over layers: pinning a
-/// prefix of it is the static partition that cyclic access makes optimal (the Belady
-/// degenerate), and any per-expert evidence that beats uniform arrives later as a
-/// reordering of this list, never as a second placement author.
-///
-/// The construction is [`stream_units`]'s and the ORDER is this function's, which is the
-/// whole split: GLM's list skips the dense layers and V4's spans the artifact's own range,
-/// and neither fact belongs in a shared helper.
-fn expert_units(cfg: &ModelConfig, unit: usize) -> Vec<Unit> {
-    stream_units((cfg.n_layers - cfg.dense_layers) * cfg.n_experts, unit)
-}
-
 /// The three per-projection codebooks (gate/up/down), narrowed f32 → fp16 at load. VQ
 /// only — int4 decodes without a codebook, and its three pointers stay null.
 fn place_codebooks(tier: &mut DeviceTier, dir: &str, fmt: RoutedFmt) -> Result<[*const u16; 3]> {
@@ -244,14 +230,12 @@ impl<'a> GlmPin<'a> {
         const SLACK: usize = 256 << 20; // 256 MiB
         let resident = resident_bytes(dir, cfg, fmt)?;
         let tier_cap = tier_after_offload(resident, freed)? + SLACK;
-        let unit = src.expert_slot();
-        let units = expert_units(cfg, unit);
         // A batched forward submits the UNION of every token row's picks, and folds the ONE
         // routed-format shared expert in beside them — so the scratch bound is
         // `top_k * MAXROW + n_shared` and not one row's picks. `Batch::union` is where that
         // bound is checked, at startup, with the friendly message.
-        let batch = Batch::union(cfg.top_k, super::MAXROW, cfg.n_shared, unit)?;
-        let (_, pool) = PoolPlan::new("GLM", &units, tier_cap, batch).decide(pin)?;
+        let batch = Batch::union(cfg.top_k, super::MAXROW, cfg.n_shared, src.expert_slot())?;
+        let (_, pool) = PoolPlan::for_set("GLM", &src, tier_cap, batch).decide(pin)?;
         let mut tier = DeviceTier::new(tier_cap)?;
 
         // Codebooks resident (gate/up/down), narrowed f32 → fp16 at load.

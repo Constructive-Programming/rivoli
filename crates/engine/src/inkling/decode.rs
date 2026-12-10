@@ -11,16 +11,14 @@
 
 use super::attention::attention;
 use super::engine::InklingEngine;
-use super::forward::{
-    AttnCall, BlockRes, LayerCall, LayerDims, LogitTail, copy_dev, logit_tail, p, pc,
-};
+use super::forward::{AttnCall, BlockRes, LayerCall, LayerDims, copy_dev, p, pc};
 use super::geometry::{is_block_boundary, log_scale_tau, sconv_static_divisor};
 use super::passes::{Gate, GateRow, GateWhich};
-use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
+use crate::greedy::{LogitTail, launch_pick, logit_tail, read_pick};
+use crate::seam::Fetched;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_rmsnorm_single,
-    launch_sconv, launch_vadd,
+    NULL_STREAM, launch_embed_bf16_row_bcast, launch_rmsnorm_single, launch_sconv, launch_vadd,
 };
 
 /// One stored layer's application: stored layer, cache layer (T16), position, full-attention flag.
@@ -65,14 +63,6 @@ impl NormDst {
             dst,
         }
     }
-}
-
-/// Run `res`'s producer's error path through a device join, so an error returned mid-layer never
-/// leaves kernels in flight against buffers the caller is about to free: the engine has no
-/// `Drop`, and its field order frees the weight slab FIRST. Every public entry point that
-/// launches routes its result through here.
-pub(super) fn joined<T>(res: Result<T>) -> Result<T> {
-    res.inspect_err(|_| drop(device_sync()))
 }
 
 /// The loop's cursor over one position: the block-residual bank's length and, inside an extra
@@ -448,7 +438,8 @@ impl InklingEngine<'_> {
         if let Some(head) = self.pin.secondary_head.as_mut() {
             // SAFETY: `res_out` is the final query's `hidden` row on the primary; the head's
             // peer copy joins the primary before it reads, and its own D2H is the join.
-            let (tok, _) = unsafe { head.sample_from_primary(pc(&self.sc.res_out))? };
+            let pick = unsafe { head.sample_from_primary(pc(&self.sc.res_out))? };
+            let tok = pick.token(self.cfg.unpadded_vocab_size)?;
             self.prof.lap(crate::telemetry::Phase::Head, t);
             self.sampled = true;
             return Ok(tok);
@@ -456,10 +447,11 @@ impl InklingEngine<'_> {
         let cfg = self.cfg;
         let tail = LogitTail {
             norm_w: self.pin.globals.final_norm,
-            head: &self.pin.globals.lm_head,
+            head: self.pin.globals.lm_head,
             hidden: cfg.hidden_size,
             vocab: cfg.unpadded_vocab_size,
             eps: cfg.rms_norm_eps as f32,
+            mult: 1.0,
             cap: cfg.final_logit_softcapping as f32,
         };
         // SAFETY: `res_out` is the final query's `hidden` row, `xn` `hidden` f32, `logits` `vocab`
@@ -471,36 +463,26 @@ impl InklingEngine<'_> {
                 p(&self.sc.logits),
                 &tail,
             )?;
-            launch_argmax(
+            launch_pick(
                 pc(&self.sc.logits),
                 cfg.unpadded_vocab_size,
-                p(&self.sc.pick) as *mut i32,
-                p(&self.sc.pick).add(1),
+                p(&self.sc.pick).cast(),
             )?;
         }
         // No `device_sync` here: `copy_out_into` is a blocking null-stream D2H `hipMemcpy`, which
         // returns only after every launch enqueued on the null stream before it has retired
         // (`device.rs::copy_out_joined` states the contract it restates). A sync here joined the
         // same work twice and is measurable on the per-token path.
-        self.sc.pick.copy_out_into(&mut self.pick_host)?;
+        let tok = read_pick(&self.sc.pick, &mut self.pick_host, cfg.unpadded_vocab_size)?;
         self.prof.lap(crate::telemetry::Phase::Head, t);
         self.sampled = true;
-        Ok(i32::from_le_bytes([
-            self.pick_host[0],
-            self.pick_host[1],
-            self.pick_host[2],
-            self.pick_host[3],
-        ]) as u32)
+        Ok(tok)
     }
 
     /// Feed the whole prompt, then sample the token the last position predicts.
     pub(super) fn prefill_and_sample(&mut self, prompt: &[u32], enabled: bool) -> Result<u32> {
         ensure!(!prompt.is_empty(), "empty prompt");
-        let progress = crate::seam::PrefillProgress::new("inkling", prompt.len(), 1, enabled);
-        for (pos, &tok) in prompt.iter().enumerate() {
-            self.hidden_state(tok, pos)?;
-            progress.done(pos + 1);
-        }
+        crate::seam::prefill_tokens("inkling", prompt, enabled, |t, p| self.hidden_state(t, p))?;
         self.sample_x()
     }
 
@@ -524,97 +506,29 @@ impl InklingEngine<'_> {
     }
 }
 
-/// The seam's decode entry point.
-impl InklingEngine<'_> {
-    /// Greedy-decode up to `spec.ngen` tokens continuing `spec.prompt`, stopping on any `spec.eos`.
-    ///
-    /// **Every short-convolution state is zeroed first** (`reset_state`): the state belongs to a
-    /// REQUEST, and a second prompt that inherited the first one's windows would let tokens the
-    /// caller never wrote influence the text.
-    ///
-    /// **Every error path joins the device before returning** ([`joined`]).
-    pub fn decode(&mut self, spec: GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
-        joined(self.decode_inner(&spec, sink))
-    }
-
-    fn decode_inner(&mut self, spec: &GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
-        ensure!(!spec.prompt.is_empty(), "empty prompt");
-        // `checked_add`: a wrapped sum would satisfy the bound and then write past the KV cache.
-        let fits = spec.prompt.len().checked_add(spec.ngen);
-        let ctx = self.max_ctx();
-        ensure!(
-            fits.is_some_and(|n| n <= ctx),
-            "a {} token prompt plus {} new does not fit the {} positions this engine's KV cache \
-             holds",
-            spec.prompt.len(),
-            spec.ngen,
-            ctx
-        );
+// The seam's decode entry point. **Every short-convolution state is zeroed first**
+// (`reset_state`, in `prefill`): the state belongs to a REQUEST, and a second prompt that
+// inherited the first one's windows would let tokens the caller never wrote influence the text.
+crate::greedy::greedy_arm!(InklingEngine<'_> {
+    fn prefill(&mut self, prompt: &[u32], progress: bool) -> Result<u32> {
         self.reset_state()?;
-        let prefill_wall = std::time::Instant::now();
-        let mut cur = self.prefill_and_sample(spec.prompt, spec.progress)?;
+        let first = self.prefill_and_sample(prompt, progress)?;
         self.flush_trace()?;
-        let f0 = self.fetched();
-        let (pinned, streamed) = self.residency();
-        let prefill_s = prefill_wall.elapsed().as_secs_f64();
-        tracing::info!(
-            "PREFILL: {} tokens in {:.1} s | {pinned} pinned / {streamed} streamed | {} fills, \
-             {} hits",
-            spec.prompt.len(),
-            prefill_s,
-            f0.misses,
-            f0.hits,
-        );
-        // The counters and the phase buckets rebase together: stats describe steady-state decode,
-        // and the prefill's fills are warm-up.
-        let decode_wall = std::time::Instant::now();
-        let prof0 = self.prof;
-        let mut emit = Emit::new(spec);
-        let mut pos = spec.prompt.len();
-        while emit.offer(cur, sink) {
-            cur = self.advance(cur, pos)?;
-            pos += 1;
-        }
-        let phases = self.prof.since(&prof0);
-        let fetched = self.fetched().since(f0);
-        Ok(emit.finish(decode_wall.elapsed(), fetched, &phases))
+        Ok(first)
     }
-
-    /// Feed `cur` at `pos` and decide the token after it — one greedy step, the unit both the
-    /// decode loop and the teacher-forced walk are built from.
-    pub(super) fn advance(&mut self, cur: u32, pos: usize) -> Result<u32> {
+    fn prefill_note(&self, f0: Fetched, _tokens: usize) -> String {
+        let (pinned, streamed) = self.residency();
+        format!(
+            " | {pinned} pinned / {streamed} streamed | {} fills, {} hits",
+            f0.misses, f0.hits
+        )
+    }
+    /// The trace is flushed at the ONE step the decode loop, the teacher-forced walk and the
+    /// verify probe all go through, so none can capture a run whose sink silently stopped.
+    fn step(&mut self, cur: u32, pos: usize) -> Result<u32> {
         self.hidden_state(cur, pos)?;
         let decided = self.sample_x()?;
-        // The trace is flushed at the ONE step both the decode loop and the teacher-forced walk
-        // go through, so neither can capture a run whose sink silently stopped writing.
         self.flush_trace()?;
         Ok(decided)
     }
-}
-
-/// Teacher-forced scoring: the SAME per-position calls the decode loop makes (`prefill_and_sample`,
-/// `hidden_state`, `sample_x`), so the TF path cannot diverge from the decode path.
-#[cfg(feature = "teacher-forcing")]
-impl InklingEngine<'_> {
-    /// One NLL per forced position, over `ids`.
-    pub fn score(&mut self, ids: &[u32]) -> Result<crate::seam::Scored> {
-        crate::score::admit(ids, self.max_ctx())?;
-        joined(self.score_inner(ids))
-    }
-
-    fn score_inner(&mut self, ids: &[u32]) -> Result<crate::seam::Scored> {
-        self.reset_state()?;
-        let mut own = self.prefill_and_sample(&ids[..1], false)?;
-        // Counters rebase AFTER position 0: its fill is warm-up, exactly as in `decode`.
-        let f0 = self.fetched();
-        let tally = crate::score::walk(ids, |next| {
-            let row = self.logits()?;
-            let decided = own;
-            if let Some((tok, pos)) = next {
-                own = self.advance(tok, pos)?;
-            }
-            Ok((row, decided))
-        })?;
-        tally.into_scored(self.fetched().since(f0))
-    }
-}
+});

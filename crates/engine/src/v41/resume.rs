@@ -36,7 +36,6 @@ use super::compress::CompSnapshot;
 use super::dspark::DsparkDrafter;
 use super::engine::V41Engine;
 use crate::prompt_store::PromptStore;
-use crate::v4::decode::GreedyArm;
 use anyhow::{Result, ensure};
 
 /// The engine's resume state.

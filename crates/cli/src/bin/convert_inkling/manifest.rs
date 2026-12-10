@@ -3,17 +3,15 @@
 //! from. Split from the bin root for the 800-line soft cap.
 
 use super::Mode;
-use super::nvfp4_pass::Tail;
 use anyhow::Result;
-use rivoli_artifact::format::{FormatMeta, f4_source, mxfp8_source, nvfp4_source};
+use rivoli_artifact::format::{FormatMeta, f4_source, mxfp8_source};
 use rivoli_artifact::quant::FP8_BLOCK;
 
 impl Mode {
     /// The manifest's `inkling_source.experts` and the closing log line's name for the experts.
     pub(super) fn label(self) -> &'static str {
         match (self.nvfp4, self.f4, self.mxfp8) {
-            (Some(Tail::Mxfp8), _, _) => "nvfp4+mxfp8-streamed",
-            (Some(Tail::F4), _, _) => "nvfp4+f4-streamed",
+            (Some(tail), _, _) => tail.label(),
             (None, true, _) => "f4-streamed",
             (None, false, true) => "mxfp8-streamed",
             (None, false, false) => "dequantized-to-bf16",
@@ -52,18 +50,8 @@ pub(super) fn build_manifest(
         manifest["inkling_source"]["dense"] = serde_json::json!("fp8-block128");
     }
     let n_layers = layers.all.end;
-    if let (Some(tail), Some((native, rest))) = (mode.nvfp4, layers.split) {
-        manifest["nvfp4_source"] = nvfp4_source("convert_inkling", src_dir, native);
-        match tail {
-            // The vendor's MXFP8 bytes, repacked: `mxfp8_source`'s own chain is true of them.
-            Tail::Mxfp8 => {
-                manifest["mxfp8_source"] = mxfp8_source("convert_inkling", src_dir, rest)
-            }
-            Tail::F4 => {
-                manifest["f4_source"] = f4_source("convert_inkling", src_dir, rest);
-                manifest["f4_source"]["chain"] = serde_json::json!("fp8 -> fp4 (quantize)");
-            }
-        }
+    if let (Some(tail), Some(split)) = (mode.nvfp4, layers.split) {
+        tail.stamp(&mut manifest, ("convert_inkling", src_dir), split);
     }
     if mode.mxfp8 {
         manifest["mxfp8_source"] = mxfp8_source("convert_inkling", src_dir, 0..n_layers);

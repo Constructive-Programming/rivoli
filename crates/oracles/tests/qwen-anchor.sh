@@ -40,6 +40,7 @@ OUT=${QWEN_ANCHOR_OUT:-/var/cache/rivoli/scratch/qwen-anchor/out}
 CONFIG=$ROOT/docs/measurement/qwen-reference/config.json
 PY=$VENV/bin/python
 DRIVER=$TESTS/qwen_anchor_driver.py
+source "$TESTS/anchor-lib.sh"
 # `/home` is NFS on this box and its attribute cache serves stale mtimes, so a `.pyc` written by
 # an earlier run can shadow an edited source -- observed while authoring this matrix, as a
 # traceback whose quoted line came from a different revision of the file than the code that ran.
@@ -70,11 +71,7 @@ for name, rows in CLASSES.items():
 
 for salt in "${SALTS[@]}"; do
 for mode in "${MODES[@]}"; do
-    for d in "${DEFECTS[@]}"; do
-        "$PY" "$DRIVER" --config "$CONFIG" --mode "$mode" --defect "$d" --salt "$salt" \
-            --out "$OUT/gold-$mode-$salt-$d.bin" >/dev/null
-    done
-    echo "=== $mode $salt ==="
+    regen_cell "$mode" "$salt" "$PY" "$DRIVER" --config "$CONFIG"
     # ONE `--compare` per defect, printing the matrix that was gated. It exits non-zero if the
     # defect changed nothing, if its own declared first-touched bucket stayed identical, if a
     # bucket UPSTREAM of that one moved, or if the two runs captured different tensors -- see

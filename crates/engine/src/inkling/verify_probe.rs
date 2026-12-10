@@ -12,12 +12,12 @@
 //! The timer brackets only the measured work: a `device_sync` before it starts (so nothing the
 //! probe itself enqueued is billed), and each measured call ends in its own blocking readback.
 //! The syncs, the folds and the logit readbacks all live in this file and run only under the
-//! flag; the serial step the probe times is the stock `advance`.
+//! flag; the serial step the probe times is the stock `GreedyArm::step`.
 
-use super::decode::joined;
 use super::engine::InklingEngine;
 use super::verify::{Verifier, VerifyPath, WindowSet, WindowSnap};
 use super::verify_tally::{Arm, Cmp, Rec, Residency, Tally, VerifyRows, fold_bits, rows_at};
+use crate::greedy::{GreedyArm, joined};
 use anyhow::{Context, Result, ensure};
 use std::time::Instant;
 
@@ -43,7 +43,7 @@ impl InklingEngine<'_> {
         let (mut ids, mut recs) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for j in 0..n {
             ids.push(cur);
-            cur = self.advance(cur, prompt.len() + j)?;
+            cur = self.step(cur, prompt.len() + j)?;
             recs.push(Rec {
                 fold: fold_bits(&self.logits()?),
                 argmax: cur,
@@ -157,7 +157,7 @@ impl Record {
     ) -> Result<()> {
         rivoli_backend::device_sync()?;
         let t0 = Instant::now();
-        let argmax = eng.advance(self.ids[t], self.p0 + t)?;
+        let argmax = eng.step(self.ids[t], self.p0 + t)?;
         tally.serial(ms(t0));
         let got = Rec {
             fold: fold_bits(&eng.logits()?),

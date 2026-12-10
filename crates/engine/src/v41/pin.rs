@@ -1,14 +1,14 @@
 //! The V4.1 resident set (attention core, hyper-connections, the fp8 shared expert, the
 //! layered KV/index producers and the two Engram blocks) plus the `.f4` routed pool.
 //!
-//! Same ONE re-architecture as [`crate::v4::pin`] and [`crate::glm::pin`]: the pin enumerates
-//! its streamable units (the routed experts, layer-major), states its
-//! [`Floor`](rivoli_core::residency::Floor) through
+//! Same ONE re-architecture as [`crate::v4::pin`] and [`crate::glm::pin`], and the same code:
+//! the shared skeleton ([`crate::v4::f4_pin`]) enumerates the streamable units (the routed
+//! experts, layer-major), states the [`Floor`](rivoli_core::residency::Floor) through
 //! [`PoolPlan`](crate::resident::PoolPlan), and EXECUTES the
 //! [`Partition`](rivoli_core::residency::Partition) that `partition()` returns. A budget below
 //! the floor is a refusal with the arithmetic in it, at startup, before any device allocation
-//! (P6). Opening the pool is the LAST thing `build` does, because the resident tier is the
-//! allocation that must not fail.
+//! (P6). Opening the pool is the LAST thing the skeleton does, because the resident tier is the
+//! allocation that must not fail. This file places V4.1's own tensors.
 //!
 //! # One authority per producer set: the schedule, not the artifact
 //!
@@ -36,23 +36,12 @@
 //!   block's `q_weight`/`k_weight`/`wkv` (157.7 MB), which is the part that is actually
 //!   multiplied every token.
 
-use crate::{
-    device::DeviceTier,
-    resident::{
-        Batch, Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, PoolPlan, head_spec,
-        no_bf16_weight, place_bf16, place_f32, place_fp8, safetensors_bytes, split_offload,
-        stream_units, tier_after_offload, try_offload_bf16_head,
-    },
-    routed::{RoutedGeom, RoutedPool},
-    secondary::SecondaryHead,
-    secondary_moe::{SecondaryMoETier, TierCfg, TierRequest, plan_tier},
-};
-use anyhow::{Context, Result, ensure};
-use rivoli_artifact::{
-    format::{Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, f4_layer_range},
-    quant::{V4_PROJ, f4::f4_expert_stride},
-    v41_config::{QUANT_BLOCK, V41TextConfig},
-};
+use crate::device::DeviceTier;
+use crate::resident::{Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, place_f32, place_fp8};
+use crate::v4::f4_pin::{F4Dims, F4Pin, place_hc, place_shared, read_bias};
+use anyhow::{Context, Result};
+use rivoli_artifact::format::Safetensors;
+use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
 use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES, LayerId, compress_ratio, engram_slot};
 
 /// One shared-KV compressor's tensors, all f32 in the artifact.
@@ -134,7 +123,8 @@ pub struct V41LayerPin {
     pub wo_a: Fp8Weight,
     pub wo_b: Fp8Weight,
     /// The always-resident fp8 e4m3 shared expert — NOT in the `.f4`, which names the routed
-    /// experts only. [`V4_PROJ`]'s `[w1, w3, w2]` order is gate/up/down.
+    /// experts only. [`V4_PROJ`](rivoli_artifact::quant::V4_PROJ)'s `[w1, w3, w2]` order is
+    /// gate/up/down.
     pub shared: Fp8Mlp,
     /// `ffn.gate.weight`, `[n_routed_experts, hidden]` f32 (`convert_v41` widens the bf16
     /// source to f32, matching V4's router projection `linear(x.float(), weight.float())`).
@@ -148,55 +138,6 @@ pub struct V41LayerPin {
     pub indexer: Option<IndexerWeights>,
     /// Present iff this layer carries an Engram block (layers 1 and 14).
     pub engram: Option<EngramWeights>,
-}
-
-/// The V4.1 resident weight set, plus the validated `.f4` routed-expert source and its pool.
-pub struct V41Pin {
-    /// The resident weight slab. Never read through after `build` — held purely as the RAII
-    /// owner of the VMM allocation every resident pointer points into.
-    #[allow(dead_code)]
-    tier: DeviceTier,
-    /// `[vocab, hidden]` bf16. See [`Bf16Weight`] — exposed, not consumed.
-    pub embed: Bf16Weight,
-    /// `head.weight`, `[vocab, hidden]` bf16. Null when the head was offloaded;
-    /// [`Self::secondary_head`] is then its reader.
-    pub head: Bf16Weight,
-    /// Present when the head (and its weight upload) went to a secondary device.
-    pub secondary_head: Option<SecondaryHead>,
-    pub final_norm: *const f32,
-    /// The `.f4` set: fd owner for the routed pool's `(fd, begin, len)` read table, and the
-    /// thing whose headers and lengths were validated at startup rather than at the first miss.
-    #[allow(dead_code)]
-    f4: ExpertSet,
-    /// Artifact order, so `layers[0]` is [`Self::range`]`.start` — which is not always 0.
-    /// Private, and reachable only through [`Self::layer`], because an absolute layer id used
-    /// as a direct index reads the wrong layer's weights and never fails.
-    layers: Vec<V41LayerPin>,
-    range: std::ops::Range<usize>,
-    /// The routed FP4 streaming pool. Not optional: the shipped set is 40 layers × 384
-    /// experts and cannot be resident on any configuration this machine has.
-    pub routed: RoutedPool,
-    /// Option 2's expert half: a static slice of the routed experts on the second device.
-    /// `None` on every single-GPU run, under `--trace`, and when the primary holds them all.
-    pub secondary_moe: Option<SecondaryMoETier>,
-}
-
-/// Alignment slack added to the tier cap before the partition.
-///
-/// `DeviceTier::place` starts every reservation at the next 256-byte boundary, so total
-/// padding is under 256 B per placement; V4.1 places ~40 tensors a layer over 40 layers plus
-/// three model-level ones, i.e. under 0.5 MB. 16 MiB is ~30× that bound — and it is a TRADE,
-/// because every over-counted byte comes out of the pool.
-const SLACK: usize = 16 << 20;
-
-/// Place one hyper-connection triple. `base` is the tensor-name PREFIX (`layers.3.hc_attn`).
-fn place_hc(tier: &mut DeviceTier, st: &Safetensors, base: &str) -> Result<HyperConn> {
-    let mut table = |suffix: &str| place_f32(tier, st, &format!("{base}{suffix}"));
-    Ok(HyperConn {
-        base: table("_base")?,
-        func: table("_fn")?,
-        scale: table("_scale")?,
-    })
 }
 
 /// Place one compressor. `attn` is the layer's `layers.{l}.attn` prefix; `gated` is the
@@ -247,37 +188,6 @@ fn place_engram(from: Fp8Source<'_>, lb: &str) -> Result<EngramWeights> {
     })
 }
 
-/// Place one layer's always-resident fp8 shared expert.
-///
-/// The slot meanings must match [`Fp8Mlp`]'s FIELDS rather than the tensors' names, which is
-/// what [`V4_PROJ`]'s `[w1, w3, w2]` order carries: gate/up/down against w1/w3/w2.
-fn place_shared(from: Fp8Source<'_>, l: usize) -> Result<Fp8Mlp> {
-    let Fp8Source { tier, st, block } = from;
-    let base = format!("layers.{l}.ffn.shared_experts");
-    let [gate, up, down] = V4_PROJ.map(|p| place_fp8(tier, st, &format!("{base}.{p}"), block));
-    Ok(Fp8Mlp {
-        gate: gate?,
-        up: up?,
-        down: down?,
-    })
-}
-
-/// Read one router bias HOST-side, refusing an extent the top-k would index past.
-///
-/// The length check is the whole point of reading it here rather than placing it: the device
-/// placement would check the tensor's byte span, which a `[n_experts]` shape disagrees with
-/// only if the header lies, while the consumer indexes `0..n_experts` regardless.
-fn read_bias(st: &Safetensors, name: &str, n_experts: usize) -> Result<Vec<f32>> {
-    let (raw, _) = st.typed(name, Dtype::F32)?;
-    let bias = rivoli_artifact::quant::read_f32(raw);
-    ensure!(
-        bias.len() == n_experts,
-        "{name} has {} entries, expected {n_experts}",
-        bias.len()
-    );
-    Ok(bias)
-}
-
 /// One layer's resident weights.
 ///
 /// Driven off the schedule for the module's reason; the tensor names are literals because
@@ -309,7 +219,7 @@ fn place_layer(from: Fp8Source<'_>, cfg: &V41TextConfig, l: usize) -> Result<V41
         wkv,
         wo_a,
         wo_b,
-        shared: place_shared(Fp8Source::new(tier, st, block), l)?,
+        shared: place_shared(Fp8Source::new(tier, st, block), l, cfg.n_routed_experts)?,
         gate_w: place_f32(tier, st, &format!("{gate}.weight"))?,
         bias: RouterBias {
             text: read_bias(st, &format!("{gate}.bias"), cfg.n_routed_experts)?,
@@ -344,162 +254,27 @@ fn place_layers(
     Ok(layers)
 }
 
-/// The three model-level tensors, placed.
-///
-/// `offload_head` keeps the head's bytes out of the primary tier but leaves `final_norm` here:
-/// the head tail runs the final RMSNorm on the primary so the secondary sees exactly the
-/// bytes `launch_rmsnorm_batch` would have handed the GEMM — V4's bit-identity argument,
-/// unchanged because the two arms share the head kernels.
-struct Globals {
-    embed: Bf16Weight,
-    head: Bf16Weight,
-    final_norm: *const f32,
-}
-
-impl Globals {
-    fn place(tier: &mut DeviceTier, st: &Safetensors, offload_head: bool) -> Result<Self> {
-        let head = (!offload_head)
-            .then(|| place_bf16(tier, st, "head.weight"))
-            .transpose()?
-            .unwrap_or_else(no_bf16_weight);
-        Ok(Self {
-            embed: place_bf16(tier, st, "embed.weight")?,
-            head,
-            final_norm: place_f32(tier, st, "norm.weight")?,
-        })
-    }
-}
-
-/// The artifact's open handles and the facts its manifest states.
-///
-/// A struct rather than five `let`s in [`V41Pin::build`] for [`Globals`]'s reason: `build`
-/// already owns the offload, the partition and the pool, and every tensor name it also spells
-/// is one more thing in a function whose subject is the DECISION.
-struct Artifact {
-    range: std::ops::Range<usize>,
-    st: Safetensors,
-    f4: ExpertSet,
-    geom: RoutedGeom,
-    /// The artifact's declared fp8 block, checked equal to [`QUANT_BLOCK`].
-    block: usize,
-}
-
-impl Artifact {
-    /// Open the resident file and the routed set, and refuse a block this arm cannot decode.
-    ///
-    /// Every quantized projection on this path quantizes its ACTIVATION at the same block its
-    /// WEIGHT was quantized on, so the layer loop reads the compiled-in constant while the
-    /// weights carry the file's number. If the two disagreed, every fp8 GEMV would tile its
-    /// activation against the wrong scale grid: right addresses, wrong arithmetic.
-    fn open(dir: &str, cfg: &V41TextConfig) -> Result<Self> {
-        let block = FormatMeta::load(dir)?.fp8_block;
-        ensure!(
-            block == QUANT_BLOCK,
-            "this artifact declares an fp8 block of {block}; the V4.1 layer loop quantizes \
-             activations at {QUANT_BLOCK} and the two must be the same number"
-        );
-        let range = f4_layer_range(dir, cfg.num_hidden_layers)?;
-        let st = Safetensors::open_dir(dir)?;
-        let dims = SetDims::new(
-            range.clone(),
-            cfg.n_routed_experts,
-            cfg.hidden_size,
-            cfg.moe_intermediate_size,
-        );
-        let f4 = ExpertSet::open_routed(dir, RoutedFmt::F4, dims)?;
-        let geom = RoutedGeom::new(&f4).context("v4.1 routed geometry")?;
-        Ok(Self {
-            range,
-            st,
-            f4,
-            geom,
-            block,
-        })
-    }
-}
+/// The V4.1 resident weight set: the [`F4Pin`] skeleton over V4.1's layers. Its model level is
+/// `embed`/`head`/`norm` and nothing else, hence `()`.
+pub type V41Pin = F4Pin<V41LayerPin, ()>;
 
 impl V41Pin {
     /// Build the V4.1 resident set and its `.f4` streaming pool from artifact directory `dir`.
     pub fn build(dir: &str, cfg: &V41TextConfig, pin: PinCfg<'_>) -> Result<Self> {
-        let art = Artifact::open(dir, cfg)?;
-        let spec = head_spec(cfg.hidden_size, cfg.vocab_size, cfg.rms_norm_eps as f32);
-        let (secondary_head, freed) = split_offload(try_offload_bf16_head(
-            pin.secondary_gpu,
-            &art.st,
-            ("norm.weight", "head.weight"),
-            spec,
-        )?);
-        // The freed primary bytes leave the resident set BEFORE the partition, because that
-        // is the GTT the pinned `.f4` experts are sized from (P6).
-        let resident = safetensors_bytes(dir, None)?;
-        let tier_cap = tier_after_offload(resident, freed)? + SLACK;
-        let unit = art.f4.expert_slot();
-        let units = stream_units(art.range.len() * cfg.n_routed_experts, unit);
-        let batch = Batch::union(
-            cfg.num_experts_per_tok,
-            crate::moe_shared::MOE_BATCH_ROWS,
-            0,
-            unit,
-        )?;
-        let (placement, pool) = PoolPlan::new("V4.1", &units, tier_cap, batch).decide(pin)?;
-        let routed_total = (art.range.len() * cfg.n_routed_experts) as u64
-            * f4_expert_stride(cfg.hidden_size, cfg.moe_intermediate_size) as u64;
-        let pct = 100.0 * (placement.pinned.len() * unit) as f64 / routed_total.max(1) as f64;
-        tracing::info!(
-            "v4.1 resident {:.2} GiB layers [{}, {}); routed {:.2} GiB ({pct:.1}% resident)",
-            resident as f64 / (1u64 << 30) as f64,
-            art.range.start,
-            art.range.end,
-            routed_total as f64 / (1u64 << 30) as f64,
-        );
-        let mut tier = DeviceTier::new(tier_cap)?;
-        let g = Globals::place(&mut tier, &art.st, secondary_head.is_some())?;
-        let layers = place_layers(
-            Fp8Source::new(&mut tier, &art.st, art.block),
-            cfg,
-            &art.range,
-        )?;
-        let tier_cfg = TierCfg {
+        let dims = F4Dims {
+            label: "V4.1",
+            n_layers: cfg.num_hidden_layers,
+            n_experts: cfg.n_routed_experts,
             hidden: cfg.hidden_size,
-            inter: cfg.moe_intermediate_size,
-            max_k: cfg.num_experts_per_tok,
+            moe_inter: cfg.moe_intermediate_size,
+            vocab: cfg.vocab_size,
+            rms_norm_eps: cfg.rms_norm_eps as f32,
+            top_k: cfg.num_experts_per_tok,
+            rows: crate::moe_shared::MOE_BATCH_ROWS,
+            fp8_block: QUANT_BLOCK,
         };
-        let req = TierRequest {
-            set: &art.f4,
-            cfg: tier_cfg,
-            pinned: placement.pinned.len(),
-            enabled: pin.secondary_gpu && pin.trace_path.is_none(),
-        };
-        let secondary_moe = plan_tier(req)?;
-        Ok(Self {
-            routed: RoutedPool::new(pool, art.geom)?,
-            secondary_moe,
-            range: art.range,
-            layers,
-            f4: art.f4,
-            final_norm: g.final_norm,
-            secondary_head,
-            head: g.head,
-            embed: g.embed,
-            tier,
+        F4Pin::assemble(dir, dims, pin, |from, range| {
+            Ok(((), place_layers(from, cfg, range)?))
         })
-    }
-
-    /// Absolute layer range held by this V4.1 pin.
-    pub fn layer_range(&self) -> std::ops::Range<usize> {
-        self.range.clone()
-    }
-    /// Resident weights for absolute layer `layer_id`.
-    pub fn layer(&self, layer_id: usize) -> Result<&V41LayerPin> {
-        let idx = layer_id
-            .checked_sub(self.range.start)
-            .filter(|&i| i < self.layers.len())
-            .with_context(|| {
-                format!(
-                    "layer {layer_id} outside [{}, {})",
-                    self.range.start, self.range.end
-                )
-            })?;
-        Ok(&self.layers[idx])
     }
 }

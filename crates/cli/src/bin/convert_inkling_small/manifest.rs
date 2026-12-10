@@ -7,7 +7,7 @@ use super::{Args, Split};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{
     FormatMeta, f4_layer_range, f4_source, has_f4_source, has_mxfp8_source, has_nvfp4_source,
-    mxfp8_layer_range, mxfp8_source, nvfp4_source, routed_layer_plan,
+    mxfp8_layer_range, mxfp8_source, routed_layer_plan,
 };
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::quant::FP8_BLOCK;
@@ -60,27 +60,11 @@ fn expert_blocks(
     a: &Args,
     split: Option<&Split>,
 ) -> Result<()> {
-    if let Some((native, rest)) = split {
+    if let Some(split) = split {
         let tail = a.nvfp4_tail;
-        let experts = match tail {
-            super::nvfp4_pass::Tail::Mxfp8 => "nvfp4+mxfp8-streamed",
-            super::nvfp4_pass::Tail::F4 => "nvfp4+f4-streamed",
-        };
-        manifest["inkling_source"]["experts"] = serde_json::json!(experts);
-        manifest["nvfp4_source"] = nvfp4_source("convert_inkling_small", src_str, native.clone());
+        manifest["inkling_source"]["experts"] = serde_json::json!(tail.label());
         remove_tail_blocks(manifest)?;
-        match tail {
-            super::nvfp4_pass::Tail::Mxfp8 => {
-                manifest["mxfp8_source"] =
-                    mxfp8_source("convert_inkling_small", src_str, rest.clone());
-            }
-            super::nvfp4_pass::Tail::F4 => {
-                manifest["f4_source"] = f4_source("convert_inkling_small", src_str, rest.clone());
-                // `f4_source`'s literal says `fp4->fp4 (repack)`; every expert this run wrote
-                // was fitted from the vendor's MXFP8 by `quantize_f4_row`.
-                manifest["f4_source"]["chain"] = serde_json::json!("fp8 -> fp4 (quantize)");
-            }
-        }
+        tail.stamp(manifest, ("convert_inkling_small", src_str), split.clone());
         return Ok(());
     }
     if a.f4 {

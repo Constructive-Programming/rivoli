@@ -35,9 +35,10 @@ use super::geometry::{
     PIN_SLACK, PREFILL_CHUNK, ProjFmt, check_footprint_inputs, global_bytes, layer_bytes,
     scratch_bytes, slots_of,
 };
-use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs, check_pick, proj, read_f32};
-use super::pin::{GlimmerLayerPin, ProjPin};
+use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs};
+use super::pin::GlimmerLayerPin;
 use super::place::{self, Schema};
+use crate::greedy::{LogitTail, PICK_BYTES, launch_pick, logit_tail, read_f32s, read_pick};
 use crate::resident::Bf16Weight;
 use crate::secondary::{
     PeerStage, SecondaryBuf, SecondaryHead, SecondaryTier, budget_of, probe_secondary,
@@ -45,15 +46,9 @@ use crate::secondary::{
 use anyhow::{Context, Result, anyhow, ensure};
 use rivoli_artifact::format::Safetensors;
 use rivoli_artifact::glimmer_config::GlimmerTextConfig;
-use rivoli_backend::{
-    DeviceGuard, DeviceId, DeviceInfo, NULL_STREAM, device_sync_on, launch_argmax,
-    launch_logit_softcap, launch_rmsnorm_single,
-};
+use rivoli_backend::{DeviceGuard, DeviceId, DeviceInfo, device_sync_on};
 use rivoli_core::residency::{Bytes, Floor, Unit, UnitId};
 use rivoli_core::secondary::{HeadCharge, TailPlan, plan_tail};
-
-/// One argmax result: an `i32` index followed by an `f32` value.
-const PICK_BYTES: usize = 8;
 
 /// Slack over each slab's exact byte sum, for the 256-byte boundary every placement starts on.
 ///
@@ -502,22 +497,27 @@ impl GlimmerTail {
         let xn = self.xn.ptr() as *mut f32;
         let logits = self.logits.ptr() as *mut f32;
         let pick = self.pick.ptr() as *mut u8;
-        let (hidden, vocab) = (self.hidden, self.vocab);
         let (mult, cap) = self.softcap;
+        let tail = LogitTail {
+            norm_w: self.final_norm,
+            head: self.head,
+            hidden: self.hidden,
+            vocab: self.vocab,
+            eps: self.eps,
+            mult,
+            cap,
+        };
         // SAFETY: `x` is row `row` of `xs`, `hidden` live f32 written by the tail's last layer;
         // `xn` and `logits` are this tail's own buffers; `pick` owns 8 bytes, an i32 at +0 and
         // an f32 at +4. None of the three aliases another.
         unsafe {
-            launch_rmsnorm_single(x, self.final_norm, hidden, self.eps, xn)?;
             // The head stays bf16 in both artifact formats, exactly as on the primary, and it
-            // rides the SAME projection helper — a different bf16 kernel reduces in a
-            // different order and would move every logit bit.
-            proj(xn, &ProjPin::Bf16(self.head), logits, hidden)?;
-            launch_logit_softcap(logits, vocab, mult, cap, NULL_STREAM)?;
-            launch_argmax(logits, vocab, pick.cast::<i32>(), pick.add(4).cast::<f32>())?;
+            // rides the SAME tail — a different bf16 kernel reduces in a different order and
+            // would move every logit bit.
+            logit_tail(x, xn, logits, &tail)?;
+            launch_pick(logits, self.vocab, pick)?;
         }
-        self.pick.copy_out_prefix(&mut self.pick_host, PICK_BYTES)?;
-        self.last = check_pick(&self.pick_host, vocab)?;
+        self.last = read_pick(&self.pick, &mut self.pick_host, self.vocab)?;
         self.sampled = true;
         Ok(())
     }
@@ -538,7 +538,7 @@ impl GlimmerTail {
             "no logits yet: `sample` has not run on this engine, so the tail's buffer holds \
              whatever `hipMalloc` returned"
         );
-        read_f32(&self.logits, self.vocab)
+        read_f32s(&self.logits, self.vocab)
     }
 
     /// The branch buffer as the last tail layer left it — its post-FFN norm output, `hidden`
@@ -548,7 +548,7 @@ impl GlimmerTail {
             self.sampled,
             "no branch yet: no forward has completed on this engine"
         );
-        read_f32(&self.br, self.hidden)
+        read_f32s(&self.br, self.hidden)
     }
 
     /// Join the secondary device on an error, before this tail's buffers can be freed with its

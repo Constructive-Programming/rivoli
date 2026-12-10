@@ -51,7 +51,9 @@ appears that enum dispatch cannot fill.
 ## Gates
 
 - **jscpd** — duplication is a build error, zero budget (`crates/cli/build.rs`, every
-  build, both feature arms). The gate belongs to the `crates/cli` unit, so a verification
+  build, both feature arms), over **Rust and bash** in `crates/` and the top-level `tests/`
+  gate scripts (since 2026-12-10; the smoke gates share `tests/smoke-lib.sh`, the anchor
+  matrices `crates/oracles/tests/anchor-lib.sh`). The gate belongs to the `crates/cli` unit, so a verification
   chain that never builds that package has not run it: measured 2026-09-04, an
   `-p rivoli-artifact`-only chain plus one `cargo test` that died at argument parsing let a
   38-token clone reach a commit. Cargo DOES re-run the script for an edit anywhere under
@@ -83,6 +85,22 @@ appears that enum dispatch cannot fill.
   more duplication); the
   count is derived by `crates/cli/tests/docs.rs`, and marker text may appear only on a
   bare marker line.
+  **A finding is fixed by FACTORING, and by nothing else** (owner rule 2026-12-10; this
+  bullet is the one statement of it — agent definitions and skills point here rather than
+  restate it). Reshaping code until the match breaks is a defect even on a green build:
+  re-nesting imports, renaming, rewording a message, reordering fields or a struct literal,
+  swapping `if` for `match`, keeping a preamble blank-line-free, or splitting a copy below
+  the 5-line floor. So is answering with an ignore marker — that is a coordinator decision,
+  not an author's or a reviewer's, and the derived count above reddens on it. Reverting
+  rustfmt is never the answer: it cannot manufacture a clone, only expose one already
+  written. A reviewer flags the near-duplicates jscpd cannot see — reworded copies, copies
+  across files, copies under a macro — as findings. Factored code needs no mention of the
+  gate, and history belongs in the commit message, so a comment naming jscpd is either a
+  confession or a narrative and both are debt: **315** scanned lines name the duplication gate
+  (Rust and shell under `crates/` and `tests/`, as jscpd scans them; `crates/cli/build.rs` and `crates/cli/tests/docs.rs`, the gate's machinery, excluded), a
+  ledger `docs.rs` derives at both ends — it refuses a rise and demands the number be
+  lowered on a fall. The number may only go down; raising it, or renaming the gate in a
+  comment to slip the count, is the same evasion one level out.
 - **CodeScene 10/10** — `crates/cli/tests/codescene.rs`, whole tree, hard threshold;
   standing red-proof fixture must score < 10 every run; exemptions argued in place and
   checked at both ends. Warn-and-skip without a license locally; CI hard-fails via
@@ -200,7 +218,9 @@ appears that enum dispatch cannot fill.
   `--probes` plus the eight plants 281 s, measured 2026-11-18; the launcher-row arm
   unmeasured), not CI.
 - **kernel census** — `crates/cli/tests/kernel_coverage.rs`: every launcher has an oracle
-  suite or a live deferral, checked both ends; the launcher population itself must equal
+  suite or a live deferral, checked both ends (`shipped_kernels` reads hand-written
+  `extern "gpu-kernel" fn` declarations and the rows of `crates/kernels/src`'s `kernels!`
+  blocks; a block whose `=>` count differs from the rows read fails the scan); the launcher population itself must equal
   `docs/reference/kernel-inventory.md`'s table, both ends (DERIVED since 2026-11-18 — no
   hand-bumped floor), and `every_rust_kernel_has_a_gate_row_and_a_launchers_row` holds every
   Rust kernel (`touch_region` excepted, argued at `UNROWED`) to a bit-identity `ROWS` entry

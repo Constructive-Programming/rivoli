@@ -14,9 +14,8 @@
 //! [`Pass::layers`] walks every layer through it; Small's is 24 shards and
 //! [`Pass::layers_indexed`] resolves one layer's shard set at a time through
 //! `model.safetensors.index.json`. Both end in the same [`Pass::layer`], so the permutation,
-//! the shape checks and the consumption marks cannot drift between the two converters (jscpd
-//! is zero budget, and a second copy of this pass is how two artifacts of one model come to
-//! hold different bytes).
+//! the shape checks and the consumption marks cannot drift between the two converters (a
+//! second copy of this pass is how two artifacts of one model come to hold different bytes).
 
 // Shared by two separate binary crates (`convert_inkling` and `convert_inkling_small`) via `#[path]`;
 // each binary uses its own shard-layout entry point (`layers`/`split` vs `layers_indexed`/`open_layer`),
@@ -26,7 +25,8 @@
 use super::f4;
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::{
-    Dtype, LayerInputs, LayerShape, Mxfp8Layer, RoutedFmt, Safetensors, mxfp8_expert_prefix,
+    Dtype, LayerInputs, LayerShape, Mxfp8Layer, RoutedFmt, Safetensors, f4_source,
+    mxfp8_expert_prefix, mxfp8_source, nvfp4_source,
 };
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::quant::{NVFP4_TENSORS, Nvfp4Layout};
@@ -40,6 +40,41 @@ pub(super) enum Tail {
     Mxfp8,
     /// Quantized to MXFP4 (`L{ll}.f4`): fewer bytes, one lossy step.
     F4,
+}
+
+impl Tail {
+    /// The manifest's `inkling_source.experts` for an `--nvfp4` run with this tail.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Tail::Mxfp8 => "nvfp4+mxfp8-streamed",
+            Tail::F4 => "nvfp4+f4-streamed",
+        }
+    }
+
+    /// The two `<fmt>_source` blocks an `--nvfp4` artifact's layers are tiled by — the native
+    /// NVFP4 layers, then this tail's container over the rest — stamped by `tool` from `src`.
+    /// `routed_layer_plan` is what holds the loader to that tiling.
+    ///
+    /// One function for both members because the blocks are the loader's input: a member whose
+    /// copy drifted (a chain string, a key) would write an artifact the other's reads differently.
+    pub(super) fn stamp(
+        self,
+        manifest: &mut serde_json::Value,
+        (tool, src): (&str, &str),
+        (native, rest): (Range<usize>, Range<usize>),
+    ) {
+        manifest["nvfp4_source"] = nvfp4_source(tool, src, native);
+        match self {
+            // The vendor's MXFP8 bytes, repacked: `mxfp8_source`'s own chain is true of them.
+            Tail::Mxfp8 => manifest["mxfp8_source"] = mxfp8_source(tool, src, rest),
+            Tail::F4 => {
+                manifest["f4_source"] = f4_source(tool, src, rest);
+                // `f4_source`'s literal says `fp4->fp4 (repack)`; every expert in the tail was
+                // fitted from the vendor's MXFP8 by `quantize_f4_row`.
+                manifest["f4_source"]["chain"] = serde_json::json!("fp8 -> fp4 (quantize)");
+            }
+        }
+    }
 }
 
 /// The pass: the text config, the artifact directory, the tail's container, and the program

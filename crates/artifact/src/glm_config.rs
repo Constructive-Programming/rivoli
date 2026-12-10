@@ -5,7 +5,7 @@
 
 use crate::arch::Arch;
 use crate::format::RoutedFmt;
-use crate::schema::{ArchConfig, ensure_group_aligned, load_config};
+use crate::schema::{self, ArchConfig, ensure_group_aligned};
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -15,6 +15,10 @@ struct RopeParameters {
     rope_theta: f64,
 }
 
+/// `load` refuses a non-GLM snapshot by name (the manifest's config fields live at top level
+/// beside a `format` section; serde ignores the unknown key). That refusal is the whole guard:
+/// every reader of this type's public fields obtains its value from there, so a `ModelConfig` in
+/// hand IS the evidence that the snapshot is MLA.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModelConfig {
     #[serde(rename = "num_hidden_layers")]
@@ -141,22 +145,9 @@ impl ArchConfig for ModelConfig {
     }
 }
 
-impl ModelConfig {
-    /// Load from the artifact's `manifest.json` (the config fields live at top level
-    /// alongside a `format` section; serde ignores the unknown key), falling back to a
-    /// bare `config.json` for reading a raw checkpoint.
-    ///
-    /// Refuses a non-GLM snapshot by name. That refusal is the whole guard: every reader
-    /// of this type's public fields — `gpu.rs`, `pin.rs`, `main.rs` — obtains its value
-    /// from here, so a `ModelConfig` in hand IS the evidence that the snapshot is MLA.
-    ///
-    /// An inherent wrapper over [`load_config`] rather than a bare call, because ~8 call
-    /// sites across `gpu.rs`/`pin.rs`/`main.rs`/`bin` already spell `ModelConfig::load`.
-    /// `V4Config` is new and has none, so it uses the generic form directly.
-    pub fn load(dir: &str) -> Result<Self> {
-        load_config(dir)
-    }
+schema::inherent_load!(ModelConfig);
 
+impl ModelConfig {
     /// The router affinity this model was trained with. Infallible because
     /// `validate` has already rejected anything it cannot map.
     pub fn scoring(&self) -> rivoli_core::num::Scoring {

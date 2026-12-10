@@ -23,10 +23,9 @@ use rivoli_artifact::glm_config::ModelConfig;
 use rivoli_artifact::quant::{FP8_BLOCK, quantize_fp8_block};
 use rivoli_artifact::schema::load_config;
 use std::path::Path;
-use std::process::Command;
 
 mod common;
-use common::{bf16_bytes, scratch, weights};
+use common::{bf16_bytes, f32_bytes, scratch, weights};
 
 // Tiny but non-degenerate, and sized for the converter's own floors: hidden and
 // moe_inter must be multiples of VQ_GROUP (64), and the codebook learner needs at least
@@ -44,13 +43,6 @@ const QK_ROPE: usize = 8;
 const QK_NOPE: usize = 16;
 const V_HEAD: usize = 16;
 const HEADS: usize = 2;
-
-/// `f32_bytes` stays here: it encodes the fp8 scale blocks and this is its only caller. Its
-/// two neighbours (`weights`, `bf16_bytes`) moved to `common` on 2026-08-16, when
-/// `glimmer_convert.rs` became the second converter gate and jscpd reported them as clones.
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
 
 /// Add an fp8 projection under `<base>.weight` + its `weight_scale_inv`, the pair
 /// `copy_fp8`/`deq` read.
@@ -162,8 +154,8 @@ fn write_tensors(dir: &Path) {
 
 /// The HF-side `config.json` the converter reads — every field its `validate` checks, so
 /// dropping one here is how that check is kept honest.
-fn write_config(dir: &Path) {
-    let config = serde_json::json!({
+fn glm_config_json() -> serde_json::Value {
+    serde_json::json!({
         "model_type": "glm_moe_dsa",
         "architectures": ["GlmMoeDsaForCausalLM"],
         "num_hidden_layers": LAYERS,
@@ -192,42 +184,36 @@ fn write_config(dir: &Path) {
         "index_topk": 64,
         "index_head_dim": 16,
         "index_n_heads": 2,
-    });
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::to_vec_pretty(&config).unwrap(),
-    )
-    .unwrap();
+    })
 }
 
 /// The two files the converter copies through rather than reads. Stub contents on purpose:
 /// this gate asserts they REACH the artifact, and `generation_config.json` is the one the
 /// refusal test deletes.
-fn write_sidecars(dir: &Path) {
-    let tok = dir.join("tokenizer.json");
-    std::fs::write(tok, b"{\"model\":{\"type\":\"BPE\"}}").unwrap();
-    let gen_cfg = dir.join("generation_config.json");
-    std::fs::write(gen_cfg, b"{\"eos_token_id\":[1]}").unwrap();
-}
+const AUX: [&str; 2] = ["tokenizer.json", "generation_config.json"];
 
 /// The synthetic checkpoint, written from the converter's own tensor walk.
 fn write_fixture(dir: &Path) {
-    std::fs::create_dir_all(dir).unwrap();
+    common::write_config(dir, &glm_config_json());
     write_tensors(dir);
-    write_config(dir);
-    write_sidecars(dir);
+    common::write_aux(
+        dir,
+        &[
+            (AUX[0], r#"{"model":{"type":"BPE"}}"#),
+            (AUX[1], r#"{"eos_token_id":[1]}"#),
+        ],
+    );
 }
 
-fn run_convert(src: &Path, out: &Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_convert"))
-        .args([src.to_str().unwrap(), out.to_str().unwrap()])
-        // The learner floor: 4096 subvectors exist in exactly one expert of the one MoE
-        // layer, so sample from it directly and keep iterations small — this is a
-        // structure gate, not a quality measurement.
-        .args(["--sample-experts", "1", "--kmeans-iters", "2"])
-        .output()
-        .expect("run convert")
-}
+const BIN: common::ConvertBin = common::ConvertBin {
+    exe: env!("CARGO_BIN_EXE_convert"),
+    tool: "convert",
+};
+
+/// The learner floor: 4096 subvectors exist in exactly one expert of the one MoE layer, so
+/// sample from it directly and keep iterations small — this is a structure gate, not a quality
+/// measurement.
+const LEARNER: [&str; 4] = ["--sample-experts", "1", "--kmeans-iters", "2"];
 
 #[test]
 fn convert_writes_an_artifact_that_reopens_and_is_deterministic() {
@@ -236,12 +222,7 @@ fn convert_writes_an_artifact_that_reopens_and_is_deterministic() {
     write_fixture(&src);
 
     let out1 = root.join("out1");
-    let o = run_convert(&src, &out1);
-    assert!(
-        o.status.success(),
-        "convert failed:\n{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
+    BIN.at(&src, &out1).convert(&LEARNER);
 
     // Re-opens as the same model: the manifest still parses as a GLM config with every
     // validate check live, and the format section loads.
@@ -250,50 +231,30 @@ fn convert_writes_an_artifact_that_reopens_and_is_deterministic() {
     FormatMeta::load(out1.to_str().unwrap()).unwrap();
     Safetensors::open_file(out1.join("resident.safetensors").to_str().unwrap()).unwrap();
     assert!(out1.join("L01.vq3").exists() || out1.join("L1.vq3").exists());
-    for aux in ["tokenizer.json", "generation_config.json"] {
-        assert!(out1.join(aux).exists(), "{aux} missing from the artifact");
-    }
+    common::assert_aux_copied(&src, &out1, &AUX);
 
-    // THE ROUND-TRIP CLAIM: converting the same checkpoint again is byte-identical.
+    // THE ROUND-TRIP CLAIM: converting the same checkpoint again is byte-identical — every file
+    // the first run wrote, so the list is the artifact's own rather than a remembered one.
     let out2 = root.join("out2");
-    let o = run_convert(&src, &out2);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let mut compared = 0usize;
-    for entry in std::fs::read_dir(&out1).unwrap() {
-        let name = entry.unwrap().file_name();
-        let (a, b) = (
-            std::fs::read(out1.join(&name)).unwrap(),
-            std::fs::read(out2.join(&name)).unwrap_or_default(),
-        );
-        assert!(
-            a == b,
-            "{}: differs between two conversions of the same checkpoint",
-            name.to_string_lossy()
-        );
-        compared += 1;
-    }
+    BIN.at(&src, &out2).convert(&LEARNER);
+    let names = std::fs::read_dir(&out1)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned());
+    let compared = common::assert_byte_identical(&out1, &out2, names);
     assert!(compared >= 5, "only {compared} files compared — wrong dir?");
-    let _ = std::fs::remove_dir_all(&root);
+    common::clean(&root);
 }
 
 #[test]
 fn a_checkpoint_without_generation_config_is_refused() {
     // The lesson-34 gate: the artifact carries the stop tokens or the converter fails —
     // never a warning (the old tree shipped 56 unterminated runs on exactly this).
-    let root = scratch("glm-convert-noeos");
-    let src = root.join("src");
+    let (root, src, out) = common::scratch_src_out("glm-convert-noeos");
     write_fixture(&src);
     std::fs::remove_file(src.join("generation_config.json")).unwrap();
-    let out = root.join("out");
-    let o = run_convert(&src, &out);
-    assert!(
-        !o.status.success(),
-        "convert succeeded without generation_config.json — the artifact has no stop tokens"
-    );
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("generation_config.json"),
-        "refusal must name the missing file: {err}"
-    );
-    let _ = std::fs::remove_dir_all(&root);
+    // `expect_refusal` asserts both halves the two hand-written asserts here did: the run
+    // failed, and its message names the missing file.
+    BIN.at(&src, &out)
+        .refuses(&LEARNER, "generation_config.json is missing from");
+    common::clean(&root);
 }

@@ -22,11 +22,11 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM};
-use rivoli_artifact::format::Dtype;
+use rivoli_artifact::format::{Dtype, Emit, ShardIndex, ensure_same_names};
 use rivoli_artifact::quant::V4_PROJ;
-use rivoli_artifact::v41_config::V41TextConfig;
+use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
 
 /// The five category totals of the shipped index.
 pub const TRUNK: usize = 1_246;
@@ -63,22 +63,8 @@ const ENGRAM_SUFFIXES: [&str; 6] = [
     "wkv.scale",
 ];
 
-/// What the resident writer does with one source tensor. Spelled out rather than inferred
-/// from the dtype, because bf16 alone does not say which: `norm.weight` is widened (the
-/// loader reads norms as f32) while `embed`/`head` stay bf16 on purpose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Emit {
-    /// F8_E4M3 weight + F8_E8M0 scale at [`rivoli_artifact::v41_config::QUANT_BLOCK`],
-    /// emitted as `<name>.weight` + `<name>.weight_scale_inv`.
-    Fp8E8m0,
-    /// Same dtype, same bytes.
-    Verbatim(Dtype),
-    /// bf16 → f32.
-    WidenToF32,
-}
-
-/// One resident tensor: the source base name (`<name>.weight`/`.scale` for [`Emit::Fp8E8m0`]),
-/// how to emit it, and the shape the config implies for its weight.
+/// One resident tensor: the source tensor whose shape the config implies (`<base>.weight` for
+/// [`Emit::Fp8E8m0`], whose `<base>.scale` rides along), how to emit it, and that shape.
 pub struct ResidentTensor {
     pub name: String,
     pub emit: Emit,
@@ -127,22 +113,6 @@ pub fn is_consumed(name: &str) -> bool {
         || name.starts_with("aligner.")
         || name.starts_with("mtp.")
         || image_embedding(name))
-}
-
-/// The index's tensor names and its declared byte total. Read whole: 7.4 MB, and the census
-/// cannot be a filter over what `open_indexed` happened to map.
-fn read_index(src_dir: &str) -> Result<(Vec<String>, u64)> {
-    let path = format!("{src_dir}/model.safetensors.index.json");
-    let bytes = std::fs::read(&path).with_context(|| format!("read {path}"))?;
-    let idx: serde_json::Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {path}"))?;
-    let map = idx["weight_map"]
-        .as_object()
-        .with_context(|| format!("{path}: no weight_map"))?;
-    let total = idx["metadata"]["total_size"]
-        .as_u64()
-        .with_context(|| format!("{path}: no metadata.total_size"))?;
-    Ok((map.keys().cloned().collect(), total))
 }
 
 /// How one index name is accounted for. The payload is the family's own coordinate: a layer
@@ -258,6 +228,12 @@ fn tensor(name: String, emit: Emit, shape: Vec<usize>) -> ResidentTensor {
     ResidentTensor { name, emit, shape }
 }
 
+/// An fp8 weight + e8m0 scale pair at the checkpoint's [`QUANT_BLOCK`], named by its
+/// shape-bearing `<base>.weight` as [`rivoli_artifact::format::SafeWriter::emit`] takes it.
+fn fp8(base: String, shape: Vec<usize>) -> ResidentTensor {
+    tensor(format!("{base}.weight"), Emit::Fp8E8m0(QUANT_BLOCK), shape)
+}
+
 fn is_engram_name(name: &str) -> bool {
     name.starts_with("layers.") && name.contains(".engram.")
 }
@@ -329,18 +305,14 @@ fn layer_into(out: &mut Vec<ResidentTensor>, layer: usize, cfg: &V41TextConfig) 
         ),
         ("wo_b", vec![h, cfg.o_groups * cfg.o_lora_rank]),
     ] {
-        out.push(tensor(format!("{base}.attn.{proj}"), Emit::Fp8E8m0, shape));
+        out.push(fp8(format!("{base}.attn.{proj}"), shape));
     }
     for (proj, shape) in V4_PROJ
         .iter()
         .copied()
         .zip([vec![mi, h], vec![mi, h], vec![h, mi]])
     {
-        out.push(tensor(
-            format!("{base}.ffn.shared_experts.{proj}"),
-            Emit::Fp8E8m0,
-            shape,
-        ));
+        out.push(fp8(format!("{base}.ffn.shared_experts.{proj}"), shape));
     }
     out.push(tensor(
         format!("{base}.ffn.gate.weight"),
@@ -397,9 +369,8 @@ fn producers_into(out: &mut Vec<ResidentTensor>, layer: usize, cfg: &V41TextConf
                 vec![ENGRAM_GATE_RANK, h],
             ));
         }
-        out.push(tensor(
+        out.push(fp8(
             format!("{base}.engram.wkv"),
-            Emit::Fp8E8m0,
             vec![h * (cfg.hc_mult + 1), HASH_COLS * HEAD_DIM],
         ));
     }
@@ -444,9 +415,8 @@ fn indexer_producer_into(
     cfg: &V41TextConfig,
 ) {
     let (h, hd) = (cfg.hidden_size, cfg.head_dim);
-    out.push(tensor(
+    out.push(fp8(
         format!("{base}.attn.indexer.wq_b"),
-        Emit::Fp8E8m0,
         vec![cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank],
     ));
     out.push(tensor(
@@ -474,27 +444,16 @@ fn expected_names(resident: &[ResidentTensor], engram_small: bool) -> BTreeSet<S
         .iter()
         .filter(|t| is_engram_name(&t.name) == engram_small)
     {
-        if matches!(t.emit, Emit::Fp8E8m0) {
-            names.insert(format!("{}.weight", t.name));
-            names.insert(format!("{}.scale", t.name));
-        } else {
-            names.insert(t.name.clone());
+        match t.emit {
+            Emit::Fp8E8m0(_) => {
+                let base = t.name.strip_suffix(".weight").unwrap_or(&t.name);
+                names.insert(format!("{base}.scale"));
+            }
+            Emit::QuantizeFp8(_) | Emit::Verbatim(_) | Emit::WidenToF32 => {}
         }
+        names.insert(t.name.clone());
     }
     names
-}
-
-fn confront_family(what: &str, seen: &BTreeSet<String>, want: &BTreeSet<String>) -> Result<()> {
-    if seen == want {
-        return Ok(());
-    }
-    if let Some(name) = want.difference(seen).next() {
-        bail!("{what}: {name} is implied by the config but absent from the index");
-    }
-    if let Some(name) = seen.difference(want).next() {
-        bail!("{what}: {name} is in the index but the config implies no such tensor");
-    }
-    bail!("{what}: the index and the config disagree")
 }
 
 /// Everything observed in one pass, bundled so the confrontations take one argument.
@@ -572,7 +531,10 @@ fn confront_layers(obs: &Observed, cfg: &V41TextConfig) -> Result<()> {
 /// Read the index and confront it with the config: every name classified, every family
 /// counted, and the resident set compared name-for-name with what the config implies.
 pub fn build(src_dir: &str, cfg: &V41TextConfig) -> Result<Census> {
-    let (names, total_size) = read_index(src_dir)?;
+    // Read whole: 7.4 MB, and the census cannot be a filter over what `open_indexed` mapped.
+    let index = ShardIndex::read(src_dir)?;
+    let total_size = index.total_size()?;
+    let names: Vec<&str> = index.names().collect();
     ensure!(
         total_size == TOTAL_BYTES,
         "index metadata.total_size is {total_size}, expected {TOTAL_BYTES}"
@@ -590,7 +552,7 @@ pub fn build(src_dir: &str, cfg: &V41TextConfig) -> Result<Census> {
         match classify(name, cfg)? {
             Class::Trunk => {
                 obs.counts.trunk += 1;
-                trunk.insert(name.clone());
+                trunk.insert(name.to_string());
             }
             Class::Routed(layer) => {
                 obs.counts.routed += 1;
@@ -598,7 +560,7 @@ pub fn build(src_dir: &str, cfg: &V41TextConfig) -> Result<Census> {
             }
             Class::Engram => {
                 obs.counts.engram += 1;
-                engram_seen.insert(name.clone());
+                engram_seen.insert(name.to_string());
             }
             Class::Vision(family) => {
                 obs.counts.vision += 1;
@@ -614,13 +576,13 @@ pub fn build(src_dir: &str, cfg: &V41TextConfig) -> Result<Census> {
     confront_layers(&obs, cfg)?;
 
     let (resident, engram) = expected(cfg)?;
-    confront_family("trunk", &trunk, &expected_names(&resident, false))?;
+    ensure_same_names("trunk", &trunk, &expected_names(&resident, false))?;
     let mut want_engram = expected_names(&resident, true);
     for table in &engram {
         want_engram.insert(format!("layers.{}.engram.embed.weight", table.layer));
         want_engram.insert(format!("layers.{}.engram.embed.scale", table.layer));
     }
-    confront_family("Engram", &engram_seen, &want_engram)?;
+    ensure_same_names("Engram", &engram_seen, &want_engram)?;
 
     Ok(Census {
         resident,

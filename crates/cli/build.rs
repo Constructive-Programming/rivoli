@@ -5,7 +5,8 @@
 //! It lives in the CLI crate because cli is in every workspace build — `cargo test
 //! --workspace`, `cargo check -p rivoli`, the featureless CI job — so the gate stays armed
 //! no matter which slice of the workspace someone builds. The scan set is the whole
-//! `crates/` tree (every crate's `src`, `tests`, and build script), one list serving as
+//! `crates/` tree (every crate's `src`, `tests`, and build script) plus the top-level `tests/`
+//! gate scripts, in the two formats the config names — Rust and bash — one list serving as
 //! both the scan set and cargo's rerun set so the two cannot drift.
 //!
 //! The two outcomes are told apart by exit code, never by parsing the report:
@@ -33,9 +34,11 @@ fn main() {
     let root = assert_this_checkout();
 
     // ONE list: the scan set and cargo's rerun set. `crates` covers every member's src,
-    // tests, and build scripts; vendored binary fixtures under tests/ are not `.rs`, so
-    // `.jscpd.json`'s `format: ["rust"]` skips them.
-    const SCAN: &[&str] = &["crates"];
+    // tests, build scripts and anchor scripts; `tests` is the on-demand gate scripts (smoke,
+    // parity, ppl, bit-identity …), which share tests/smoke-lib.sh and tests/gpu-witness.sh
+    // and are held to the same zero. Vendored fixtures in either (goldens, id dumps, corpora,
+    // patches) are neither `.rs` nor `.sh`, so `.jscpd.json`'s `format` skips them.
+    const SCAN: &[&str] = &["crates", "tests"];
     declare_scan_reruns(&root, SCAN);
 
     // `None` means jscpd could not be started and its own warning has been printed; the
@@ -111,7 +114,7 @@ fn declare_scan_reruns(root: &Path, scan: &[&str]) {
 /// Run the duplication gate, or `None` if it could not be started.
 fn run_jscpd(root: &Path, scan: &[&str]) -> Option<std::process::Output> {
     // `-c` is explicit on purpose. jscpd's default is ".jscpd.json in <path>", and <path>
-    // here is `crates` — a silent fall-back to the built-in minTokens 50 would leave the
+    // here is a scan directory — a silent fall-back to the built-in minTokens 50 would leave the
     // gate more than three times looser than the file that is supposed to govern it.
     match Command::new("npx")
         .current_dir(root)
@@ -129,7 +132,7 @@ fn run_jscpd(root: &Path, scan: &[&str]) -> Option<std::process::Output> {
     {
         Ok(o) => Some(o),
         Err(e) => {
-            println!("cargo:warning=jscpd not run ({e}); Rust duplication unchecked");
+            println!("cargo:warning=jscpd not run ({e}); duplication unchecked");
             None
         }
     }
@@ -166,14 +169,14 @@ fn judge_jscpd(out: &std::process::Output) {
         // BOTH streams: the clone list is on stdout, but an invocation-level complaint can
         // land on either.
         Some(7) => panic!(
-            "\n\njscpd found duplicated Rust. Duplicates are FORBIDDEN here, not \
-             budgeted — .jscpd.json carries no `threshold`:\n\n{}\n{}\n",
+            "\n\njscpd found duplicated code (Rust or shell). Duplicates are FORBIDDEN here, \
+             not budgeted — .jscpd.json carries no `threshold`:\n\n{}\n{}\n",
             String::from_utf8_lossy(&out.stdout).trim(),
             String::from_utf8_lossy(&out.stderr).trim()
         ),
         _ => println!(
-            "cargo:warning=jscpd did not run ({}); Rust duplication unchecked. Run \
-             `npx --no -- jscpd -c .jscpd.json crates` at the workspace root to see why.",
+            "cargo:warning=jscpd did not run ({}); duplication unchecked. Run \
+             `npx --no -- jscpd -c .jscpd.json crates tests` at the workspace root to see why.",
             out.status
         ),
     }

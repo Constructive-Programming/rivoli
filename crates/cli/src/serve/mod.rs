@@ -60,8 +60,15 @@ mod glimmer;
 mod http;
 mod inkling;
 mod oai;
+mod qwen;
 mod tool_calls;
 mod v41;
+
+/// `--bench` frames its one-turn prompt through these, `think == false`: one renderer per
+/// template rather than a second copy of each one's options in `bench.rs`.
+pub(crate) use {
+    glimmer::glimmer_prompt, inkling::inkling_prompt, oai::TemplateArgs, qwen::qwen_prompt,
+};
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
@@ -187,8 +194,9 @@ struct Ask {
     /// closure, because it is a property OF THE REQUEST that the reader needs, exactly like
     /// `think` beside it — and because the mismatch this prevents is silent: a Glimmer reply
     /// read with GLM's markers yields an empty `content` or leaks `to=user<|message|>` to the
-    /// user's screen.
-    arch: Arch,
+    /// user's screen. A [`Framing`] rather than the `Arch`, so the readers match on templates
+    /// and the architecture grouping is stated once, in [`Framing::of`].
+    framing: Framing,
     /// Who is answering — see [`oai::Completion`] for why the three fields travel together.
     who: oai::Completion,
 }
@@ -265,69 +273,85 @@ fn thinking_mode(body: &Value, default: bool) -> (bool, Option<&str>) {
 /// which renders a nameless call as `to=`: a 400 naming the message index beats a prompt
 /// teaching the model that nameless calls are normal.
 ///
-/// **DeepSeek-V4 and Kimi-K3 take GLM's framing, and that is a KNOWN GAP, not a decision.** V4
-/// has its own encoder (`tok.encode_dsv4`, `--bench`'s) but no OpenAI-body path gated here — its
-/// checkpoint is not on this machine; K3 ships no template and `main` refuses `--port` for it.
-/// V4.1 closed its gap 2026-12-09 ([`v41`], over the V4 encoder's V4.1 dialect).
+/// Returns the [`Framing`] it used beside the ids: the pairing with [`split_channels`] is then
+/// carried by a value, not by two matches that must agree.
 fn frame_prompt(
     body: &Value,
     tok: &Tokenizer,
     arch: Arch,
-    (tools, think, effort): (Option<&Value>, bool, Option<&str>),
-) -> Result<Vec<u32>> {
+    args: TemplateArgs<'_>,
+) -> Result<(Vec<u32>, Framing)> {
     let turns = oai::messages_to_turns(body)?;
-    match arch {
-        Arch::MuseGlimmer => tok.encode(&glimmer::glimmer_prompt(
+    let framing = Framing::of(arch);
+    let ids = match framing {
+        Framing::Glimmer => tok.encode(&glimmer::glimmer_prompt(
             body,
-            (think, effort),
+            args.think_effort(),
             &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
         )?),
-        Arch::V41 => tok.encode(&v41::v41_prompt(body, tools, (think, effort))?),
-        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 => tok.encode_chat_turns(
+        Framing::V41 => tok.encode(&v41::v41_prompt(body, args)?),
+        Framing::GlmChat => tok.encode_chat_turns(
             &turns
                 .iter()
                 .map(|(r, c)| (r.as_str(), c.as_str()))
                 .collect::<Vec<_>>(),
             &ChatOpts {
-                thinking: think,
-                reasoning_effort: effort,
-                tools,
+                thinking: args.think,
+                reasoning_effort: args.effort,
+                tools: args.tools,
             },
         ),
         // Qwen renders its OWN template (`qwen_encoding::render`) rather than falling into the
         // GLM group above: its `chat_template.jinja` carries a `reasoning_effort` axis and its
         // own tool-call markup, so the GLM renderer would frame the wrong turns.
-        Arch::QwenFlashNext => {
-            use rivoli_artifact::qwen_encoding::{JinjaFlag, QwenChatOpts};
-            let messages = body
-                .get("messages")
-                .and_then(Value::as_array)
-                .context("a Qwen request needs a `messages` array")?;
-            let effort_val = effort.map(|s| Value::String(s.to_owned()));
-            tok.encode(&rivoli_artifact::qwen_encoding::render(
-                messages,
-                &QwenChatOpts {
-                    add_generation_prompt: true,
-                    enable_thinking: if think {
-                        JinjaFlag::True
-                    } else {
-                        JinjaFlag::False
-                    },
-                    reasoning_effort: effort_val.as_ref(),
-                    tools,
-                    ..QwenChatOpts::default()
-                },
-            )?)
-        }
+        Framing::Qwen => tok.encode(&qwen::qwen_prompt(body, args)?),
         // Inkling 2 Mini (S5, 2026-11-24): its own OpenAI-body renderer, which quotes the
         // checkpoint's `reasoning_effort` axis rather than collapsing it into a boolean — the
         // provider field `reasoning_effort` is passed through verbatim by `thinking_mode`.
-        //
-        // **BOTH members (S6, 2026-11-25).** The two checkpoints ship a byte-identical
-        // `chat_template.jinja` (asserted by `inkling_pins.rs`), so the OpenAI-body renderer
-        // above serves both — one framing to keep in step with one splitter.
-        Arch::Inkling2Loop | Arch::Inkling2 => {
-            tok.encode(&inkling::inkling_prompt(body, (think, effort))?)
+        Framing::Inkling => tok.encode(&inkling::inkling_prompt(body, args.think_effort())?),
+    }?;
+    Ok((ids, framing))
+}
+
+/// **Which chat template frames a request and reads its reply back**, resolved from the
+/// architecture ONCE, by [`Framing::of`], and carried on [`Ask`] so [`split_channels`] and
+/// [`read_back`] read the reply with the template [`frame_prompt`] framed it in. The matches used
+/// to repeat the architecture grouping each; now none of them names an architecture.
+///
+/// Which architectures take which template is the data in [`Framing::of`]'s exhaustive match
+/// (GLM's template serves three), so a new architecture is a compile error there until it states
+/// its framing.
+#[derive(Clone, Copy, Debug)]
+enum Framing {
+    /// GLM's `[gMASK] <sop>` turns, built as a token-ID list; read back by `oai::split_think`.
+    GlmChat,
+    /// Muse Glimmer's `<|start|>…<|message|>…<|eot|>` string; read back by `split_glimmer`.
+    Glimmer,
+    /// Inkling 2's `<|message_model|><|content_*|>` string; read back by `split_inkling`.
+    Inkling,
+    /// Qwen's `<|im_start|>` string with `<think>` channels and `<function=…>` tool calls.
+    Qwen,
+    /// V4.1's dialect of the V4 encoder; read back by `split_v41` and its DSML tool calls.
+    V41,
+}
+
+impl Framing {
+    fn of(arch: Arch) -> Self {
+        match arch {
+            Arch::MuseGlimmer => Self::Glimmer,
+            // **DeepSeek-V4 and Kimi-K3 take GLM's framing as a KNOWN GAP, not a decision.** V4
+            // has its own encoder (`tok.encode_dsv4`, `--bench`'s) but no OpenAI-body path gated
+            // here — its checkpoint is not on this machine; K3 ships no template and `main`
+            // refuses `--port` for it. Closing each needs its own id-pinned comparison, as
+            // Glimmer's did.
+            Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 => Self::GlmChat,
+            // V4.1 closed its gap 2026-12-09 ([`v41`], over the V4 encoder's V4.1 dialect).
+            Arch::V41 => Self::V41,
+            Arch::QwenFlashNext => Self::Qwen,
+            // **BOTH members (S6, 2026-11-25).** The two checkpoints ship a byte-identical
+            // `chat_template.jinja` (asserted by `inkling_pins.rs`), so one renderer and one
+            // splitter serve both.
+            Arch::Inkling2Loop | Arch::Inkling2 => Self::Inkling,
         }
     }
 }
@@ -352,20 +376,19 @@ fn frame_prompt(
 /// that must be concatenated while GLM's are one span each. That is an allocation per token in
 /// the streaming arm — on a path that already re-decodes the whole prefix at a few tok/s, which
 /// is the measurement that makes it not worth avoiding.
-fn split_channels(text: &str, ask: &Ask, complete: bool) -> Result<(String, String)> {
-    match ask.arch {
-        Arch::MuseGlimmer => Ok(glimmer::split_glimmer(text, complete)),
-        Arch::V41 => Ok(v41::split_v41(text, ask.think, complete)),
-        Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 | Arch::QwenFlashNext => {
+fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
+    match ask.framing {
+        Framing::Glimmer => glimmer::split_glimmer(text, complete),
+        Framing::V41 => v41::split_v41(text, ask.think, complete),
+        // Qwen's template closes reasoning with GLM's `</think>`, so one reader serves both.
+        Framing::GlmChat | Framing::Qwen => {
             let (r, c) = oai::split_think(text, ask.think);
-            Ok((r.to_string(), c.to_string()))
+            (r.to_string(), c.to_string())
         }
-        // Inkling 2 Mini (S5, 2026-11-24): the OTHER half of the framing pair, landed with it
-        // — `inkling_prompt` renders `<|message_model|><|content_thinking|>…` and
-        // `split_inkling` reads exactly those markers back. Wiring one without the other is
-        // the M11b revert this pair exists to prevent.
-        // Both Inkling members read back their own markers (S6): same template, same split.
-        Arch::Inkling2Loop | Arch::Inkling2 => Ok(inkling::split_inkling(text, complete)),
+        // The OTHER half of the framing pair (S5, 2026-11-24): `inkling_prompt` renders
+        // `<|message_model|><|content_thinking|>…` and `split_inkling` reads exactly those
+        // markers back. Wiring one without the other is the M11b revert this pair prevents.
+        Framing::Inkling => inkling::split_inkling(text, complete),
     }
 }
 
@@ -374,7 +397,16 @@ fn parse_ask(body: &[u8], cx: &Ctx<'_, '_>) -> Result<Ask> {
     let body: Value = serde_json::from_slice(body).context("body is not JSON")?;
     let tools = tool_declarations(&body)?;
     let (think, effort) = thinking_mode(&body, opts.think);
-    let prompt_ids = frame_prompt(&body, tok, opts.arch, (tools, think, effort))?;
+    let (prompt_ids, framing) = frame_prompt(
+        &body,
+        tok,
+        opts.arch,
+        TemplateArgs {
+            tools,
+            think,
+            effort,
+        },
+    )?;
     let asked = body
         .get("max_tokens")
         .or_else(|| body.get("max_completion_tokens"))
@@ -393,7 +425,7 @@ fn parse_ask(body: &[u8], cx: &Ctx<'_, '_>) -> Result<Ask> {
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
         prompt_ids,
         think,
-        arch: opts.arch,
+        framing,
         who: oai::Completion {
             id: format!("chatcmpl-{created}"),
             created,
@@ -476,13 +508,7 @@ fn stream_decode(w: &mut impl Write, cx: &mut Ctx<'_, '_>, ask: &Ask) -> Result<
         let Ok(full) = tok.decode_all(&acc) else {
             return true;
         };
-        // Same shape as the `decode_all` let-else above, and the same reason: this closure
-        // reports "stop decoding" as `true`, and a reply this build cannot read back is a
-        // reason to stop rather than to keep spending the GPU on it. The refusal itself
-        // reaches the client through [`read_back`] in the epilogue.
-        let Ok((reasoning, content)) = split_channels(&full, ask, false) else {
-            return true;
-        };
+        let (reasoning, content) = split_channels(&full, ask, false);
         for (field, sent, target) in [
             ("reasoning_content", &mut sent_r, reasoning.as_str()),
             // Prose only. Tool calls leave as one structured delta once the whole
@@ -522,20 +548,23 @@ struct ReadBack {
     calls: Vec<Value>,
 }
 
-fn read_back(text: &str, ask: &Ask) -> Result<ReadBack> {
-    let (reasoning, content) = split_channels(text, ask, true)?;
-    let (prose, calls) = match ask.arch {
-        Arch::QwenFlashNext => tool_calls::parse_qwen_tool_calls(&content, &ask.who.id),
-        Arch::V41 => v41::v41_tool_calls(&content, &ask.who.id),
-        // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer withholds `tools` from its
-        // template (`oai::glimmer_prompt`), so this finds nothing and passes prose through there.
-        _ => tool_calls::parse_tool_calls(&content, &ask.who.id),
+fn read_back(text: &str, ask: &Ask) -> ReadBack {
+    let (reasoning, content) = split_channels(text, ask, true);
+    let (prose, calls) = match ask.framing {
+        Framing::Qwen => tool_calls::parse_qwen_tool_calls(&content, &ask.who.id),
+        Framing::V41 => v41::v41_tool_calls(&content, &ask.who.id),
+        // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer and Inkling withhold
+        // `tools` from their templates (`glimmer::glimmer_prompt`, `inkling::inkling_prompt`), so
+        // this finds nothing and passes prose through there.
+        Framing::GlmChat | Framing::Glimmer | Framing::Inkling => {
+            tool_calls::parse_tool_calls(&content, &ask.who.id)
+        }
     };
-    Ok(ReadBack {
+    ReadBack {
         reasoning,
         prose,
         calls,
-    })
+    }
 }
 
 /// What a finished stream still owes the client: the tool calls, the stop reason, `[DONE]`.
@@ -543,7 +572,7 @@ fn read_back(text: &str, ask: &Ask) -> Result<ReadBack> {
 /// It sits here, after the single `decode_all` in [`chat`], because the streaming arm used
 /// to decode the whole generation a SECOND time to build it.
 fn stream_epilogue(w: &mut impl Write, ask: &Ask, text: &str, generated: usize) -> Result<()> {
-    let rb = read_back(text, ask)?;
+    let rb = read_back(text, ask);
     // Tool calls go out whole rather than as fragments: the markup is only parseable once
     // closed, and OpenAI's streamed tool-call shape (per-call `index`, arguments assembled
     // across deltas) is a reassembly protocol a client is free to receive in one piece.
@@ -566,7 +595,7 @@ fn stream_epilogue(w: &mut impl Write, ask: &Ask, text: &str, generated: usize) 
 }
 
 fn json_reply(w: &mut impl Write, ask: &Ask, text: &str, generated: usize) -> Result<()> {
-    let rb = read_back(text, ask)?;
+    let rb = read_back(text, ask);
     let mut message = json!({"role": "assistant", "content": rb.prose});
     // Only when there is some: a client that does not know the field should not have to
     // filter an empty one out of every non-thinking response.
@@ -648,7 +677,7 @@ mod tests {
             ngen: 1,
             stream: false,
             think,
-            arch,
+            framing: Framing::of(arch),
             who: oai::Completion {
                 id: id.to_string(),
                 created: 0,
@@ -690,7 +719,7 @@ mod tests {
                 "the Qwen arm must split `<think>` channels identically to GLM",
             ),
         ] {
-            assert_eq!(split(arch).ok(), Some(want), "{why}");
+            assert_eq!(split(arch), want, "{why}");
         }
     }
 
@@ -703,16 +732,15 @@ mod tests {
         let mini_reply = "<|message_model|><|content_thinking|>plan<|end_message|>\
                           <|message_model|><|content_text|>hi<|end_message|>";
         let (reasoning, content) =
-            split_channels(mini_reply, &ask_for(Arch::Inkling2Loop, true, ""), true)
-                .expect("mini split");
+            split_channels(mini_reply, &ask_for(Arch::Inkling2Loop, true, ""), true);
         assert_eq!(
             (reasoning.trim(), content.trim()),
             ("plan", "hi"),
             "the Mini arm must read its thinking and content channels without leaking markers"
         );
         assert_eq!(
-            split_channels(mini_reply, &ask_for(Arch::Inkling2, true, ""), true).ok(),
-            Some((reasoning, content)),
+            split_channels(mini_reply, &ask_for(Arch::Inkling2, true, ""), true),
+            (reasoning, content),
             "Small must read its channels exactly as Mini does — one template, one splitter"
         );
     }
@@ -722,7 +750,7 @@ mod tests {
         let qwen_ask = ask_for(Arch::QwenFlashNext, false, "D");
         let qwen_reply = "<tool_call>\n<function=wx>\n<parameter=city>\nParis\n</parameter>\n\
                           </function>\n</tool_call>";
-        let rb = read_back(qwen_reply, &qwen_ask).expect("qwen read_back");
+        let rb = read_back(qwen_reply, &qwen_ask);
         assert_eq!(
             (
                 rb.prose.as_str(),
@@ -736,7 +764,7 @@ mod tests {
         // GLM `<arg_key>` markup is refused on the Qwen arm rather than returning XML as the name.
         let glm_reply =
             "<tool_call>wx<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
-        let rb_bad = read_back(glm_reply, &qwen_ask).expect("qwen refuses glm");
+        let rb_bad = read_back(glm_reply, &qwen_ask);
         assert_eq!(
             (rb_bad.calls.is_empty(), rb_bad.prose.as_str()),
             (true, glm_reply)

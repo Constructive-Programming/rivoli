@@ -270,7 +270,7 @@ fn glimmer_refuses_a_wrong_descent_or_a_broken_layer_map() {
         (
             "/text_config/num_key_value_heads",
             json!(3),
-            "whole number of query heads",
+            "num_attention_heads 32 does not group onto num_key_value_heads 3",
         ),
     ]);
 }
@@ -283,50 +283,34 @@ fn glimmer_refuses_a_wrong_descent_or_a_broken_layer_map() {
 /// failure class this model is full of: nothing downstream crashes on any of them.
 #[test]
 fn glimmer_refuses_the_silently_wrong_settings() {
+    // **One row per entry of the width table**, so deleting any entry reddens exactly one row.
+    // Three of the nine were sampled until review 2026-08-11 pointed out the rest were free.
+    common::each_zero_width::<GlimmerConfig>(
+        common::Object::text(GLIMMER_SHIPPED),
+        &[
+            "hidden_size",
+            "intermediate_size",
+            "vocab_size",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "num_hidden_layers",
+            "sliding_window",
+            "max_position_embeddings",
+        ],
+    );
+    // Tying and the attention bias: both silently unimplemented rather than refused.
+    common::each_pinned_flag::<GlimmerConfig>(
+        common::Object::text(GLIMMER_SHIPPED),
+        &[("tie_word_embeddings", false), ("attention_bias", false)],
+    );
     each_refusal(&[
-        // **One row per entry of the width table**, so deleting any entry reddens exactly one
-        // row. Three of the nine were sampled until review 2026-08-11 pointed out the rest were
-        // free.
-        ("/text_config/hidden_size", json!(0), "hidden_size is 0"),
-        (
-            "/text_config/intermediate_size",
-            json!(0),
-            "intermediate_size is 0",
-        ),
-        ("/text_config/vocab_size", json!(0), "vocab_size is 0"),
-        (
-            "/text_config/num_attention_heads",
-            json!(0),
-            "num_attention_heads is 0",
-        ),
-        (
-            "/text_config/num_key_value_heads",
-            json!(0),
-            "num_key_value_heads is 0",
-        ),
-        ("/text_config/head_dim", json!(0), "head_dim is 0"),
-        (
-            "/text_config/sliding_window",
-            json!(0),
-            "sliding_window is 0",
-        ),
-        (
-            "/text_config/max_position_embeddings",
-            json!(0),
-            "max_position_embeddings is 0",
-        ),
-        // Scaling schemes and tying: both silently unimplemented rather than refused.
+        // The scaling scheme: silently unimplemented rather than refused.
         (
             "/text_config/rope_parameters/rope_type",
             json!("yarn"),
             "RopeNoYarn",
         ),
-        (
-            "/text_config/tie_word_embeddings",
-            json!(true),
-            "declares them untied",
-        ),
-        ("/text_config/attention_bias", json!(true), "none ships"),
         ("/text_config/hidden_activation", json!("gelu"), "SwiGLU"),
         // f32 narrowing. `1e-46` passes any f64 positivity test and reaches every RMSNorm as
         // `0.0f32`; the softcap at 0 is a divide-by-zero the greedy path cannot see.
@@ -349,7 +333,11 @@ fn glimmer_refuses_the_silently_wrong_settings() {
         // visible instead of looking like coverage.
         // The wrapper-level dtype: a 4-bit or fp8 export read as BF16 is noise at every width,
         // and the model card advertises exactly such a release.
-        ("/dtype", json!("float8_e4m3fn"), "BF16 throughout"),
+        (
+            "/dtype",
+            json!("float8_e4m3fn"),
+            "dtype is \"float8_e4m3fn\", not \"bfloat16\"",
+        ),
     ]);
 }
 

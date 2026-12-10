@@ -29,6 +29,7 @@ TESTS=$ROOT/crates/oracles/tests
 OUT=$ROOT/target/glm-anchor
 PY=$VENV/bin/python
 DRIVER=$TESTS/glm_anchor_driver.py
+source "$TESTS/anchor-lib.sh"
 
 # Derived from the driver rather than written here: a defect added there and forgotten here
 # would be a defect nothing ever proves reddens.
@@ -46,44 +47,19 @@ SALTS=(glm-anchor-1 glm-anchor-2)
 
 mkdir -p "$OUT"
 
-if [ -n "${GLM_ANCHOR_REPIN:-}" ]; then
-    echo "== GLM_ANCHOR_REPIN set: not checking this env against the vendored goldens"
-else
-    "$PY" "$DRIVER" --preflight-against "$TESTS/glm-anchor-1.bin" \
-        --out /dev/null --defect None >/dev/null 2>&1 || {
-        "$PY" -c "
-import sys; sys.path.insert(0, '$TESTS')
-from glm_anchor_driver import preflight_env
-preflight_env('$TESTS/glm-anchor-1.bin')"
-    }
-fi
-
-echo "== regenerating into $OUT"
-fail=0
+begin_matrix GLM_ANCHOR_REPIN "preflight_env('$TESTS/glm-anchor-1.bin')"
 
 for salt in "${SALTS[@]}"; do
     n=${salt##*-}
     clean=$OUT/clean-$n.bin
     "$PY" "$DRIVER" --salt "$salt" --out "$clean" --no-preflight >/dev/null
 
-    vendored=$TESTS/glm-anchor-$n.bin
-    if cmp -s "$clean" "$vendored"; then
-        echo "  $salt  reproduces the vendored bytes"
-    else
-        echo "  $salt  DIFFERS from $vendored — find out why it moved before re-vendoring"
-        fail=1
-    fi
+    vendored_check "$salt" "$clean" "$TESTS/glm-anchor-$n.bin"
 
     for defect in "${DEFECTS[@]}"; do
         "$PY" "$DRIVER" --salt "$salt" --defect "$defect" --out "$OUT/d-$n-$defect.bin" \
             --no-preflight >/dev/null
-        printf '  %-26s ' "$salt $defect"
-        if "$PY" "$DRIVER" --compare "$clean" "$OUT/d-$n-$defect.bin" 2>&1 | tr '\n' ' '; then
-            echo
-        else
-            echo "  <== FAILED"
-            fail=1
-        fi
+        defect_check "$salt $defect" "$clean" "$OUT/d-$n-$defect.bin"
     done
 done
 

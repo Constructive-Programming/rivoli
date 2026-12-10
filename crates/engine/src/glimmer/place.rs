@@ -15,8 +15,9 @@
 //! same refusal a pinned prefix layer gets.
 
 use super::geometry::ProjFmt;
-use super::pin::{GlimmerLayerPin, ProjPin};
+use super::pin::GlimmerLayerPin;
 use crate::device::DeviceTier;
+use crate::resident::ProjWeight;
 use crate::resident::{Bf16Weight, Fp8Weight};
 use crate::secondary::SecondaryTier;
 use anyhow::{Result, ensure};
@@ -158,7 +159,7 @@ pub(super) fn place_proj<S: Slab>(
     src: Source<'_>,
     prefix: &str,
     tensor: &str,
-) -> Result<ProjPin> {
+) -> Result<ProjWeight> {
     let want = src.s.cfg.layer_tensor_shape(tensor)?;
     let name = format!("{prefix}.{tensor}.weight");
     let (_, _, shape) = src.st.raw(&name)?;
@@ -170,13 +171,13 @@ pub(super) fn place_proj<S: Slab>(
     match src.s.fmt {
         ProjFmt::Bf16 => {
             let (bytes, _) = src.st.typed(&name, Dtype::Bf16)?;
-            Ok(ProjPin::Bf16(Bf16Weight {
+            Ok(ProjWeight::Bf16(Bf16Weight {
                 packed: slab.place_bytes(bytes)? as *const u16,
                 o_dim: want[0],
                 i_dim: want[1],
             }))
         }
-        ProjFmt::Fp8 { block } => Ok(ProjPin::Fp8(slab.place_fp8(
+        ProjFmt::Fp8 { block } => Ok(ProjWeight::Fp8(slab.place_fp8(
             src.st,
             &format!("{prefix}.{tensor}"),
             block,

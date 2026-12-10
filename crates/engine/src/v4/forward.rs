@@ -27,7 +27,7 @@
 //!
 //! V4.1 holds the same buffers under the same field names and runs the same kernel sequence
 //! over them, so [`Hc`], [`HcGeom`], [`HcMix`], [`HcExpand`] and [`sub_norm`] below ARE that
-//! sequence and [`hc_scratch!`] instantiates the methods that reach into an engine's fields.
+//! sequence and [`hc_arm!`] instantiates the methods that reach into an engine's fields.
 //! What stays per-arm is what the arms genuinely do differently: V4's `hc_head` collapse
 //! against V4.1's `hc_pre` one, and V4.1's Engram pre-hook. A second spelling of `hc_pre`'s
 //! argument order (`scale` then `base`) or of `hc_post`'s no-alias rule is a second chance to
@@ -189,15 +189,31 @@ impl Hc {
     }
 }
 
-/// The sandwich and head-tail steps, as methods on each V4 engine.
+/// The sandwich and head-tail steps, the argmax, and the [`crate::greedy::GreedyArm`], as
+/// methods on each V4 engine.
 ///
 /// The two arms hold these buffers under the same field names (`xw`, `post`, `comb`, `sub`,
-/// `head_pre`, `head_x`, `logits`, `prof`, `pin`, `cfg`) and run the SAME kernel sequence over
-/// them, so the sequence is written once and instantiated twice — the shape
-/// [`crate::v4::decode`]'s `greedy_arm_impl!` already takes for the decode loop's accessors.
-/// The per-arm inputs are the three geometry expressions (the two configs spell the same
-/// numbers under different names) and the vocabulary field.
-macro_rules! hc_scratch {
+/// `head_pre`, `head_x`, `head`, `prof`, `pin`, `cfg`,
+/// `misses0`) and run the SAME kernel sequence over them, so the sequence is written once and
+/// instantiated twice. The per-arm inputs are the three geometry expressions (the two configs
+/// spell the same numbers under different names) and the vocabulary field.
+///
+/// **The prefill is ONE call over the whole prompt**, and not a choice: the attention block's
+/// prefill arm seeds the ring from the prompt's last `window` positions and the compressor's
+/// prefill arm pools every complete block in one go. Both are whole-prompt by construction.
+///
+/// **Prefill and decode index different SPACES**, and nothing in the types says so:
+/// `start_pos == 0` means the selection's window columns are absolute positions over the
+/// prompt's own KV, and `start_pos > 0` means they are ring slots. The greedy loop never steps
+/// at `pos == 0` after the prefill consumed position 0, so the decode arm is unreachable with a
+/// prefill's index space and vice versa.
+///
+/// **Speculative decode is not available on this path and cannot be.**
+/// `crates/kernels/src/moe_f4.rs` instantiates the FP4 expert range at `R = 1` only, so there
+/// is no `--mtp` argument here to switch off; `rivoli_core::legality` refuses it at startup as
+/// a missing KERNEL rather than a missing head, because that is which would have to arrive
+/// first.
+macro_rules! hc_arm {
     ($t:ty, $s:ident, $vocab:ident, $dim:expr, $hc:expr, $eps:expr) => {
         impl $t {
             /// The five numbers the mixing kernels run at.
@@ -290,7 +306,7 @@ macro_rules! hc_scratch {
                     // GEMV's wave per ROW measured 235 and 400+ GB/s. The secondary head runs
                     // the same kernel (`HeadSpec::use_gemv_bf16`), so Option 2 stays
                     // bit-identical.
-                    let out = self.logits.ptr_mut().cast();
+                    let out = self.head.logits.ptr_mut().cast();
                     // SAFETY: `head_x` and `logits` are distinct `dim`/`vocab` buffers and the
                     // weight is resident; no parameter aliases another.
                     unsafe {
@@ -308,10 +324,54 @@ macro_rules! hc_scratch {
                 self.prof.lap($crate::telemetry::Phase::Head, t);
                 Ok(())
             }
+
+            /// Greedy argmax over this arm's logits — [`$crate::greedy::HeadOut::argmax`],
+            /// whose `device_sync` is the join that drains the head chain; an offloaded head's
+            /// own blocking D2H is its join.
+            pub(crate) fn argmax(&mut self) -> anyhow::Result<u32> {
+                let offloaded = self.pin.secondary_head.as_mut();
+                self.head.argmax(&mut self.prof, offloaded)
+            }
+
+            /// Expert fetch totals, Option 2's tier hits included —
+            /// [`crate::v4::f4_pin::F4Pin::fetched`].
+            pub(crate) fn fetched(&self) -> $crate::seam::Fetched {
+                self.pin.fetched()
+            }
+
+            /// The row the last pick reduced, on the host — the offloaded head's own buffer, or
+            /// the primary's `vocab`-f32 tail.
+            #[cfg(feature = "teacher-forcing")]
+            fn logits(&self) -> anyhow::Result<Vec<f32>> {
+                match self.pin.secondary_head.as_ref() {
+                    Some(head) => head.logits(),
+                    None => self.head.read_logits(),
+                }
+            }
         }
+
+        $crate::greedy::greedy_arm!($t {
+            fn prefill(&mut self, prompt: &[u32], _progress: bool) -> anyhow::Result<u32> {
+                self.reset()?;
+                self.forward(prompt, 0)?;
+                self.argmax()
+            }
+            fn prefill_note(&self, f0: $crate::seam::Fetched, tokens: usize) -> String {
+                let misses = f0.misses - self.misses0;
+                format!(
+                    " (one whole-prompt pass) | {misses} expert reads, {:.2}/token",
+                    misses as f64 / tokens as f64
+                )
+            }
+            fn step(&mut self, cur: u32, pos: usize) -> anyhow::Result<u32> {
+                self.forward(&[cur], pos)?;
+                self.pin.routed.flush_trace()?;
+                self.argmax()
+            }
+        });
     };
 }
-pub(crate) use hc_scratch;
+pub(crate) use hc_arm;
 
 impl V4Engine<'_> {
     /// Bind this step's token ids and bound its position; returns the row count.
@@ -400,7 +460,7 @@ impl V4Engine<'_> {
     }
 }
 
-hc_scratch!(
+hc_arm!(
     V4Engine<'_>,
     this,
     vocab,

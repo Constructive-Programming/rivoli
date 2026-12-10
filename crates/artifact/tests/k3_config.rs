@@ -58,6 +58,12 @@ fn refuses_naming_both<T: ArchConfig>(doc: &str, halves: [&str; 2]) {
     );
 }
 
+/// The KDA block of the text stack, whose widths and switches two tables mutate.
+const LINEAR_ATTN: common::Object = common::Object {
+    shipped: K3_SHIPPED,
+    path: "/text_config/linear_attn_config",
+};
+
 /// The shipped config parses, and every value this port acts on is what
 /// `k3:docs/reference/k3-architecture.md` §1 records. Pinned against the FILE, so the doc
 /// and the schema cannot drift apart silently.
@@ -330,73 +336,29 @@ fn a_rope_theta_in_text_config_is_refused() {
 /// review 2026-08-10).
 #[test]
 fn every_width_of_zero_is_refused() {
-    each_refusal(&[
-        // The K3-only widths are interleaved between the four HF-standard ones on purpose:
-        // Glimmer's width table spells those four rows identically (same pointer, same
-        // message), and two consecutive shared rows are a token run the duplication gate
-        // reports. The interleaving is also the honest grouping — each HF width sits next
-        // to the K3 width it must not be confused with (hidden/latent, dense/moe inter).
-        ("/text_config/hidden_size", json!(0), "hidden_size = 0"),
-        (
-            "/text_config/routed_expert_hidden_size",
-            json!(0),
-            "routed_expert_hidden_size = 0",
-        ),
-        (
-            "/text_config/intermediate_size",
-            json!(0),
-            "intermediate_size = 0",
-        ),
-        (
-            "/text_config/moe_intermediate_size",
-            json!(0),
-            "moe_intermediate_size = 0",
-        ),
-        ("/text_config/vocab_size", json!(0), "vocab_size = 0"),
-        (
-            "/text_config/num_hidden_layers",
-            json!(0),
-            "num_hidden_layers = 0",
-        ),
-        (
-            "/text_config/num_attention_heads",
-            json!(0),
-            "num_attention_heads = 0",
-        ),
-        (
-            "/text_config/attn_res_block_size",
-            json!(0),
-            "attn_res_block_size = 0",
-        ),
-        ("/text_config/q_lora_rank", json!(0), "q_lora_rank = 0"),
-        ("/text_config/kv_lora_rank", json!(0), "kv_lora_rank = 0"),
-        (
-            "/text_config/qk_nope_head_dim",
-            json!(0),
-            "qk_nope_head_dim = 0",
-        ),
-        (
-            "/text_config/qk_rope_head_dim",
-            json!(0),
-            "qk_rope_head_dim = 0",
-        ),
-        ("/text_config/v_head_dim", json!(0), "v_head_dim = 0"),
-        (
-            "/text_config/linear_attn_config/num_heads",
-            json!(0),
-            "linear_attn_config.num_heads = 0",
-        ),
-        (
-            "/text_config/linear_attn_config/head_dim",
-            json!(0),
-            "linear_attn_config.head_dim = 0",
-        ),
-        (
-            "/text_config/linear_attn_config/short_conv_kernel_size",
-            json!(0),
-            "linear_attn_config.short_conv_kernel_size = 0",
-        ),
-    ]);
+    common::each_zero_width::<K3Config>(
+        common::Object::text(K3_SHIPPED),
+        &[
+            "hidden_size",
+            "routed_expert_hidden_size",
+            "intermediate_size",
+            "moe_intermediate_size",
+            "vocab_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "attn_res_block_size",
+            "q_lora_rank",
+            "kv_lora_rank",
+            "qk_nope_head_dim",
+            "qk_rope_head_dim",
+            "v_head_dim",
+        ],
+    );
+    // The three KDA widths live one object down.
+    common::each_zero_width::<K3Config>(
+        LINEAR_ATTN,
+        &["num_heads", "head_dim", "short_conv_kernel_size"],
+    );
 }
 
 /// The structural RELATIONS: a wrong value here reshapes a launch rather than refusing one.
@@ -494,7 +456,7 @@ fn the_silently_wrong_settings_are_refused() {
         (
             "/text_config/moe_layer_freq",
             json!(2),
-            "moe_layer_freq 2 != 1",
+            "moe_layer_freq is 2, not 1",
         ),
         ("/text_config/topk_method", json!("greedy"), "noaux_tc"),
         // Grouped routing is DEGENERATE in this checkpoint, not absent — one group of 896,
@@ -517,44 +479,26 @@ fn the_silently_wrong_settings_are_refused() {
 /// which passes any f64 positivity test and reaches every RMSNorm as `0.0f32`.
 #[test]
 fn the_flags_and_narrowing_scalars_are_refused() {
+    // Each of these defaults to `false` somewhere — in the first-party modeling code for the
+    // gates, and in Rust for any bool the port forgot to read. Requiring the POSITIVE value
+    // means an omission is a refusal, not a silent downgrade. `tie_word_embeddings` is the one
+    // pinned false.
+    common::each_pinned_flag::<K3Config>(
+        common::Object::text(K3_SHIPPED),
+        &[
+            ("mla_use_nope", true),
+            ("mla_use_output_gate", true),
+            ("latent_moe_use_norm", true),
+            ("moe_renormalize", true),
+            ("tie_word_embeddings", false),
+        ],
+    );
+    common::each_pinned_flag::<K3Config>(LINEAR_ATTN, &[("use_full_rank_gate", true)]);
     each_refusal(&[
-        // Each of these defaults to `false` somewhere — in the first-party modeling code for
-        // the gates, and in Rust for any bool the port forgot to read. Requiring the
-        // POSITIVE value means an omission is a refusal, not a silent downgrade.
-        (
-            "/text_config/mla_use_nope",
-            json!(false),
-            "mla_use_nope is false",
-        ),
-        (
-            "/text_config/mla_use_output_gate",
-            json!(false),
-            "mla_use_output_gate is false",
-        ),
-        (
-            "/text_config/linear_attn_config/use_full_rank_gate",
-            json!(false),
-            "use_full_rank_gate is false",
-        ),
-        (
-            "/text_config/latent_moe_use_norm",
-            json!(false),
-            "latent_moe_use_norm is false",
-        ),
-        (
-            "/text_config/moe_renormalize",
-            json!(false),
-            "moe_renormalize is false",
-        ),
         (
             "/text_config/num_nextn_predict_layers",
             json!(1),
             "no MTP head",
-        ),
-        (
-            "/text_config/tie_word_embeddings",
-            json!(true),
-            "separate lm_head",
         ),
         // f32 narrowing, the domain the kernels work in. `1e-46` passes any f64 positivity
         // test and reaches every RMSNorm as `0.0f32`; overflow saturates to inf, which

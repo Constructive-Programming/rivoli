@@ -61,7 +61,7 @@ use std::ffi::c_void;
 mod common;
 mod k3;
 
-use common::moe::{desc_buf, words};
+use common::moe::{f4_descs, words};
 use common::{DeviceBuf, assert_rel, assert_separates};
 use k3::*;
 
@@ -262,20 +262,9 @@ impl Mx8Experts {
             }
         }
         let span = |e: usize, k: usize| parts[6 * e + k].ptr();
-        let descs: Vec<ExpertDescF4> = (0..c.experts.len())
-            .map(|e| ExpertDescF4 {
-                gate_packed: span(e, 0),
-                gate_scale: span(e, 1),
-                up_packed: span(e, 2),
-                up_scale: span(e, 3),
-                down_packed: span(e, 4),
-                down_scale: span(e, 5),
-            })
-            .collect();
-        let n = descs.len();
-        let table = desc_buf(&descs);
+        let n = c.experts.len();
         Self {
-            descs: table,
+            descs: f4_descs(n, span),
             n,
             parts,
         }

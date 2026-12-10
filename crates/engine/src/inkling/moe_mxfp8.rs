@@ -41,6 +41,7 @@ use rivoli_backend::{
     launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ,
     launch_moe_expert_range_nvfp4_situ, stream_signal,
 };
+use rivoli_core::routing::Combine;
 use std::ffi::c_void;
 
 /// The activation one range reads, the config its extents come from, and the container its
@@ -123,13 +124,13 @@ impl InklingEngine<'_> {
     /// rows it reads, so a zero-miss layer drains row 0 alone and leaves row 1 at the zero the
     /// previous miss layer's drain left there — which is why the shapes can share one
     /// accumulator.
-    pub(super) fn moe_mxfp8(&mut self, layer: usize, scale: f32) -> Result<()> {
+    pub(super) fn moe_mxfp8(&mut self, layer: usize, combine: Combine) -> Result<()> {
         let t = std::time::Instant::now();
         // FIRST: the second device's experts are enqueued there and never submitted to the
         // pool, so they cost this device no slot and no NVMe read — and the launch is
         // asynchronous, so everything below runs beside it.
-        self.split_secondary(layer, scale)?;
-        let n_res = self.stage_moe8(layer, scale)?;
+        self.split_secondary(layer, combine)?;
+        let n_res = self.stage_moe8(layer, combine)?;
         self.prof.lap(crate::telemetry::Phase::Ffn, t);
         let rows = MoeRows {
             x: pc(&self.sc.xn),
@@ -195,7 +196,7 @@ impl InklingEngine<'_> {
     ///
     /// `route_pri` is a copy of `route_sel` on every run without a tier, which keeps the pool's
     /// batch exactly what it has always been (P4: the memory knob moves bytes, never text).
-    fn split_secondary(&mut self, layer: usize, scale: f32) -> Result<()> {
+    fn split_secondary(&mut self, layer: usize, combine: Combine) -> Result<()> {
         self.route_pri.clear();
         let Some(sec) = self.pin.secondary_moe_mut() else {
             self.route_pri.extend_from_slice(&self.route_sel);
@@ -208,7 +209,7 @@ impl InklingEngine<'_> {
         }
         let weights = TierWeights::Scored {
             scores: &self.route_scores,
-            scale,
+            combine,
         };
         let kernel = TierKernel::Situ {
             b1: self.cfg.mlp_gate_softcap as f32,
@@ -268,7 +269,7 @@ impl InklingEngine<'_> {
     /// assigned one, and BOTH are wrong if a previous layer's expert kernel is still reading that
     /// slot. The same drain retires those kernels, so the reuse is ordered by the router's
     /// readback rather than by a `device_sync` of its own.
-    fn stage_moe8(&mut self, layer: usize, scale: f32) -> Result<usize> {
+    fn stage_moe8(&mut self, layer: usize, combine: Combine) -> Result<usize> {
         // The pool's demand is this device's share of the picks: `split_secondary` already
         // removed the experts the second device's tier owns, so the descriptors and the weights
         // below name exactly what this pool serves (P4: the tier moves bytes, never text).
@@ -278,7 +279,7 @@ impl InklingEngine<'_> {
             experts: sel,
             choice: &self.route_choice,
             rows: 1,
-            weight: |i: usize, _| scores[sel[i]] * scale,
+            weight: |i: usize, _| combine.of(scores[sel[i]]),
         };
         stage_pool((&mut self.moe8, &mut self.pin), st)
     }

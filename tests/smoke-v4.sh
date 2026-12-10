@@ -12,19 +12,16 @@
 # ran. The ids cell decodes at --ctx 2048, BELOW the boundary, where no indexer state is
 # built at all; it pins the legality flip and the below-cap identity, not the selection.
 #
-#   tests/smoke-v4.sh <artifact-dir> [max-mem-GiB]
+#   tests/smoke-v4.sh [--expect-red[=FRAGMENT]] <artifact-dir> [max-mem-GiB]
 #
-# GPU cells run under flock, serially, dev profile (correctness, not timing). Cost is
-# ~20-30 min, dominated by one ~2.6k-token prefill at dev-profile speed. Exit 0 all cells
-# green; first red exits 1 with the cell named.
+# GPU cells run serially through tests/gpu-witness.sh's run_arm (flock + contention witness),
+# dev profile (correctness, not timing); cells and the --expect-red proof: tests/smoke-lib.sh.
+# Cost is ~20-30 min, dominated by one ~2.6k-token prefill at dev-profile speed. Exit 0 all
+# cells green; first red exits 1 with the cell named.
 set -euo pipefail
 
-BIN=${SMOKE_BIN:-${CARGO_TARGET_DIR:-$(dirname "$0")/../target}/debug/rivoli}
-ARTIFACT=${1:?usage: smoke-v4.sh <artifact-dir> [max-mem-GiB]}
-MEM=${2:-100}
-LOCK=/var/run/sys-gpu.lock
-source "$(dirname "$0")/scratch.sh"  # never /tmp: tests/scratch.sh
-SCRATCH=$(scratch_dir smoke-v4)
+source "$(dirname "$0")/smoke-lib.sh"
+smoke_setup smoke-v4 '' "$@"
 # The recorded reference decode: captured at the PRE-M15 pin (264758c) with the same
 # command cell 2 runs, then re-verified against the M15 tree before being committed —
 # below the cap the scored arm is byte-identical by construction, so a drift here is a
@@ -32,25 +29,8 @@ SCRATCH=$(scratch_dir smoke-v4)
 # not a skip, so the cell cannot pass vacuously.
 IDS_REF=$(dirname "$0")/v4-bench32-ctx2048.ids
 
-[ -x "$BIN" ] || { echo "FAIL: rivoli binary missing: $BIN (cargo build first — rocm is default since the 2026-08-16 fuse)" >&2; exit 1; }
-[ -e "$LOCK" ] || { echo "FAIL: GPU lock file missing: $LOCK" >&2; exit 66; }
-
-pass=0
-cell() { echo "== cell: $1"; }
-ok() { pass=$((pass + 1)); echo "   ok: $1"; }
-red() { echo "SMOKE RED in cell '$1': $2 — see $SCRATCH" >&2; exit 1; }
-
-# --- refusal cell: no GPU, the legality check runs before any weight is placed ---------
-# Quotes a fragment of core/legality.rs's V4_MTP_NEEDS_A_KERNEL; if the const is
-# reworded at its source, reword it here — the fragment match keeps the cell from
-# passing on some unrelated error.
-cell "refuse: mtp"
-rc=0
-"$BIN" "$ARTIFACT" --mtp --bench 1 >"$SCRATCH/mtp.out" 2>"$SCRATCH/mtp.err" || rc=$?
-[ "$rc" -ne 0 ] || red mtp "expected a refusal, got exit 0"
-grep -q "missing KERNEL" "$SCRATCH/mtp.err" ||
-    red mtp "refused (rc=$rc) but without V4's kernel-shaped reason"
-ok "refused with the table's message"
+# --- refusal cell: quotes a fragment of core/legality.rs's V4_MTP_NEEDS_A_KERNEL ----------
+refuse mtp "missing KERNEL" --mtp --bench 1
 
 # --- ceiling cell: the 2052 refusal is GONE and the scored selection decodes ----------
 # The prompt is ~2.6k tokens of deterministic prose, so the PREFILL itself crosses the
@@ -75,9 +55,8 @@ EOF
 )
 # `--ctx 4096` is TYPED and not left to the CLI default, because both bounds below are
 # derived from it — 4083 is `max_ctx - 1` minus the 12 decode steps.
-flock "$LOCK" "$BIN" "$ARTIFACT" --max-mem "$MEM" --ctx 4096 \
-    --prompt "$PROMPT" --bench 12 --dump-ids "$SCRATCH/ceiling.ids" \
-    >"$SCRATCH/ceiling.out" 2>"$SCRATCH/ceiling.err" ||
+decode ceiling --max-mem "$MEM" --ctx 4096 \
+    --prompt "$PROMPT" --bench 12 --dump-ids "$SCRATCH/ceiling.ids" ||
     red ceiling "decode failed rc=$? — see ceiling.err (pre-M15 this refused at the door)"
 # The boundary must actually have been CROSSED, or this cell is the vacuous-boundary
 # trap: the engine's own PREFILL line carries the token count, so assert from it.
@@ -92,8 +71,8 @@ NTOK=$(grep -oE 'PREFILL: [0-9]+ tokens' "$SCRATCH/ceiling.err" | grep -oE '[0-9
 [ -n "$NTOK" ] || red ceiling "no PREFILL line in stderr — cannot prove the boundary was crossed"
 [ "$NTOK" -ge 2053 ] || red ceiling "prompt tokenized to $NTOK < 2053 — grow the prompt, the cell is vacuous"
 [ "$NTOK" -le 4083 ] || red ceiling "prompt tokenized to $NTOK, too close to the 4095-row bound"
-NIDS=$(grep -cvE '^#' "$SCRATCH/ceiling.ids" || true)
-[ "${NIDS:-0}" -eq 12 ] || red ceiling "expected 12 decoded ids, got ${NIDS:-0}"
+NIDS=$(count_ids "$SCRATCH/ceiling.ids")
+[ "$NIDS" -eq 12 ] || red ceiling "expected 12 decoded ids, got $NIDS"
 ok "prefilled $NTOK tokens across the old ceiling and decoded 12/12 finite tokens"
 
 # --- bench cell: below the cap, ids pinned, and the M15 legality flip in one run ------
@@ -102,18 +81,15 @@ ok "prefilled $NTOK tokens across the old ceiling and decoded 12/12 finite token
 # strongest form of "the flag toggles nothing".
 cell "bench 32 @ ctx 2048, --attn dsa falls back loudly"
 [ -f "$IDS_REF" ] || red bench "recorded reference ids missing: $IDS_REF — capture per the file's header note"
-flock "$LOCK" "$BIN" "$ARTIFACT" --attn dsa --max-mem "$MEM" --ctx 2048 \
-    --bench 32 --dump-ids "$SCRATCH/bench.ids" \
-    >"$SCRATCH/bench.out" 2>"$SCRATCH/bench.err" ||
+decode bench --attn dsa --max-mem "$MEM" --ctx 2048 \
+    --bench 32 --dump-ids "$SCRATCH/bench.ids" ||
     red bench "decode failed rc=$? — see bench.err"
 grep -q "toggles nothing" "$SCRATCH/bench.err" ||
     red bench "--attn dsa proceeded without the fallback warning"
-# `|| true` for the reason the ceiling cell's does: an all-comment (i.e. EMPTY) id dump
-# would otherwise kill the script silently instead of failing this comparison by name.
-WANT=$(grep -vE '^#' "$IDS_REF" | tr '\n' ' ' || true)
-GOT=$(grep -vE '^#' "$SCRATCH/bench.ids" | tr '\n' ' ' || true)
+WANT=$(ids_of "$IDS_REF")
+GOT=$(ids_of "$SCRATCH/bench.ids")
 [ -n "$WANT" ] || red bench "recorded ids file has no id lines: $IDS_REF"
 [ "$GOT" = "$WANT" ] || red bench "ids [$GOT] != recorded [$WANT]"
 ok "warned, then decoded 32/32 ids identical to the recorded run"
 
-echo "SMOKE GREEN: $pass cells | evidence: $SCRATCH"
+smoke_done

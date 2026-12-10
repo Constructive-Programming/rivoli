@@ -11,8 +11,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rivoli_artifact::format::{
-    ArtifactDirs, Dtype, ExpertFile, ExpertHeader, FormatMeta, LAYER_WINDOW, LayerDims, SafeWriter,
-    Safetensors, TensorData, VQ3_MAGIC, finish_artifact, load_codebooks, write_expert_layer,
+    Dtype, ExpertFile, ExpertHeader, FormatMeta, LAYER_WINDOW, LayerDims, SafeWriter, Safetensors,
+    TensorData, VQ3_MAGIC, load_codebooks, write_expert_layer,
 };
 use rivoli_artifact::quant::{
     ExpertBlocks, ExpertProjs, FP8_BLOCK, PROJ, VQ_DIM, expert_base, expert_projs, learn_codebook,
@@ -175,7 +175,7 @@ fn requant_int8(bytes: &[u8], o_dim: usize, i_dim: usize) -> (Vec<u8>, Vec<u8>) 
 
 /// What `load_codebooks` reads: the 3 codebooks concatenated as little-endian f32. The
 /// split side is NOT restated here — `format::load_codebooks` owns it, and the copy this
-/// converter used to keep was a second statement of the file's layout (jscpd, 2026-08-15).
+/// converter used to keep was a second statement of the file's layout.
 fn codebook_bytes(cbs: &[Vec<f32>; 3]) -> Vec<u8> {
     cbs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -197,7 +197,8 @@ fn codebook_bytes(cbs: &[Vec<f32>; 3]) -> Vec<u8> {
 struct Args {
     /// The fp8 GLM-5.2 checkpoint directory: config.json, the `*.safetensors` shards,
     /// and the tokenizer files that get copied into the artifact.
-    fp8_dir: String,
+    #[arg(value_name = "FP8_DIR")]
+    src_dir: String,
 
     /// Artifact directory to write — manifest.json, codebooks.f32, resident.safetensors,
     /// one `L{ll}.vq3` per MoE layer, and the copied tokenizer. Created if absent, and an
@@ -497,10 +498,9 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
-    /// Stages 4 and 5 — manifest.json (source config + a `format` section), then it and the
-    /// tokenizer files, so the artifact is self-contained (the runtime loads tokenizer.json
-    /// + generation_config.json from the model dir).
-    fn finish(&self, cfg: &serde_json::Value, mtp: bool) -> Result<()> {
+    /// Stage 4 — manifest.json: the source config + a `format` section. Stage 5, publishing it
+    /// beside the [`AUX`] files, is `ArtifactRun::finish`.
+    fn manifest(&self, cfg: &serde_json::Value, mtp: bool) -> Result<serde_json::Value> {
         let mut manifest = cfg.clone();
         // A `--layers`-limited convert only writes layers `0..last`, so report the reduced
         // count — the loader iterates `0..num_hidden_layers` and would otherwise demand
@@ -510,50 +510,47 @@ impl<'a> Job<'a> {
         }
         manifest["num_nextn_predict_layers"] = serde_json::json!(u8::from(mtp));
         manifest["format"] = serde_json::to_value(FormatMeta::current(FP8_BLOCK))?;
-        finish_artifact(
-            "convert",
-            ArtifactDirs {
-                out: &self.args.out_dir,
-                src: &self.args.fp8_dir,
-            },
-            &manifest,
-            &["tokenizer.json", "generation_config.json"],
-        )
+        Ok(manifest)
     }
 }
 
+/// The files copied beside the weights so the artifact is self-contained: the runtime loads
+/// `tokenizer.json` and `generation_config.json` (its stop tokens) from the model dir.
+const AUX: [&str; 2] = ["tokenizer.json", "generation_config.json"];
+
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let cfg: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(format!("{}/config.json", args.fp8_dir))?)?;
-    let d = dims(&cfg)?;
-    let last = args
-        .layers
-        .map_or(d.n_layers, |n| (d.dense_layers + n).min(d.n_layers));
-    std::fs::create_dir_all(&args.out_dir)?;
-    let src = Safetensors::open_dir(&args.fp8_dir)?;
-    eprintln!(
-        "convert: hidden={} moe_inter={} experts={} layers {}..{} (dense<{})",
-        d.hidden, d.moe_inter, d.n_experts, d.dense_layers, last, d.dense_layers
-    );
-    let job = Job {
-        args: &args,
-        d: &d,
-        src: &src,
-        last,
-    };
-    let codebooks = job.codebooks()?;
-    let encoders = job.encoders(&codebooks)?;
-    let mtp = job.mtp();
-    eprintln!(
-        "convert: mtp head {}",
-        if mtp { "carried" } else { "absent" }
-    );
-    job.encode_layers(&codebooks, encoders.as_ref(), mtp)?;
-    job.write_resident(mtp)?;
-    job.finish(&cfg, mtp)?;
-    eprintln!("convert: done — {} → {}", args.fp8_dir, args.out_dir);
-    Ok(())
+    rivoli::convert::run("convert", &AUX, |args: &Args, run| {
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{}/config.json", args.src_dir))?)?;
+        let d = dims(&cfg)?;
+        let last = args
+            .layers
+            .map_or(d.n_layers, |n| (d.dense_layers + n).min(d.n_layers));
+        std::fs::create_dir_all(&args.out_dir)?;
+        let src = Safetensors::open_dir(&args.src_dir)?;
+        eprintln!(
+            "convert: hidden={} moe_inter={} experts={} layers {}..{} (dense<{})",
+            d.hidden, d.moe_inter, d.n_experts, d.dense_layers, last, d.dense_layers
+        );
+        let job = Job {
+            args,
+            d: &d,
+            src: &src,
+            last,
+        };
+        let codebooks = job.codebooks()?;
+        let encoders = job.encoders(&codebooks)?;
+        let mtp = job.mtp();
+        eprintln!(
+            "convert: mtp head {}",
+            if mtp { "carried" } else { "absent" }
+        );
+        job.encode_layers(&codebooks, encoders.as_ref(), mtp)?;
+        job.write_resident(mtp)?;
+        run.finish(&job.manifest(&cfg, mtp)?)?;
+        eprintln!("convert: done — {} → {}", args.src_dir, args.out_dir);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

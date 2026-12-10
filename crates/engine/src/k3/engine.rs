@@ -43,7 +43,7 @@ use super::pin::{Attn, K3Pin};
 use crate::device::DeviceBuf;
 use crate::routed::ResolvedBatch;
 use crate::telemetry::Phases;
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use rivoli_artifact::k3_config::K3TextConfig;
 use rivoli_backend::gpustream::HipStream;
 use rivoli_backend::{ExpertDescF4, fill_u32};
@@ -52,9 +52,6 @@ use rivoli_backend::{ExpertDescF4, fill_u32};
 /// mask instead weighs every unreached row `exp(0 - m)`: plausible, wrong, and exactly the
 /// defect class `crate::v4::engine::NEG_INF_BITS` records for its pooling slots.
 pub(super) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
-
-/// Device argmax result bytes: one i32 index then one f32 value.
-pub(super) const ARGMAX_BYTES: usize = 8;
 
 /// Rows of the fixed-point MoE accumulator — one per STREAM (residents on the compute
 /// stream, misses on the miss stream), same value and same no-cross-stream-join reason as
@@ -184,9 +181,7 @@ pub struct K3Engine<'a> {
     pub(super) hits0: u64,
     pub(super) misses0: u64,
 
-    pub(super) logits: DeviceBuf,
-    pub(super) argmax_out: DeviceBuf,
-    pub(super) argmax_bytes: Vec<u8>,
+    pub(super) head: crate::greedy::HeadOut,
     /// Whether any forward has completed — [`K3Engine::logits`]'s guard, on Muse Glimmer's
     /// argument: before the first step the buffer is whatever `hipMalloc` handed back, and
     /// a garbage-but-plausible logit vector is exactly what a readback consumer exists to
@@ -333,9 +328,7 @@ impl<'a> K3Engine<'a> {
             // constructor besides.
             hits0: 0,
             misses0: 0,
-            logits: f32s(cfg.vocab)?,
-            argmax_out: DeviceBuf::new(ARGMAX_BYTES)?,
-            argmax_bytes: Vec::new(),
+            head: crate::greedy::HeadOut::new(cfg.vocab)?,
             stepped: false,
             prof: Phases::default(),
             pin,
@@ -430,7 +423,6 @@ impl<'a> K3Engine<'a> {
         if let Some(head) = self.pin.secondary_head.as_ref() {
             return head.logits();
         }
-        let raw = self.logits.copy_out()?;
-        rivoli_core::num::f32s_le(&raw).context("a logit buffer of whole f32s")
+        self.head.read_logits()
     }
 }

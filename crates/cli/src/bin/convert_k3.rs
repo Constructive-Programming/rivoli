@@ -30,9 +30,9 @@
 
 use anyhow::{Result, ensure};
 use clap::Parser;
+use rivoli::convert::{RangeFlags, RepackFlags};
 use rivoli_artifact::format::{
-    ArtifactDirs, F4_NAMING_K3, FormatMeta, RoutedRepack, SafeWriter, Safetensors, TensorData,
-    f4_source, finish_artifact, require_aux,
+    ExpertShape, F4_NAMING_K3, RoutedRepack, SafeWriter, Safetensors, TensorData, f4_source,
 };
 use rivoli_artifact::k3_config::{K3Config, K3TextConfig};
 use rivoli_artifact::quant::{FP8_BLOCK, K3_TEXT_PREFIX, k3_expert_base};
@@ -80,28 +80,8 @@ struct Args {
     /// rather than rewritten, so a killed run resumes on the same command line.
     out_dir: String,
 
-    /// First MoE layer to convert. The dense prefix has no experts, so this is 1 by
-    /// default and `--from 0` is refused rather than silently producing an empty `L00.f4`.
-    #[arg(long, value_name = "L", default_value_t = 1)]
-    from: usize,
-
-    /// One past the last layer to convert (default: the whole model). The range is
-    /// recorded in the manifest's `f4_source`, so a partial artifact can never claim to be
-    /// whole — and only the shards holding these layers are opened.
-    #[arg(long, value_name = "L")]
-    to: Option<usize>,
-
-    /// After writing each layer, read the FILE back and byte-compare every expert against
-    /// the source tensors. The repack is a copy, so the only correct answer is zero
-    /// differing bytes.
-    #[arg(long)]
-    verify: bool,
-
-    /// Verify and write NOTHING. Implies `--verify`. Use this whenever the target is an
-    /// artifact you want to keep — `--verify` alone still rewrites the resident set and
-    /// the manifest for `--from/--to`, which TRUNCATES a whole artifact to the range.
-    #[arg(long)]
-    verify_only: bool,
+    #[command(flatten)]
+    repack: RepackFlags,
 }
 
 /// Tensors that belong to the routed expert set, i.e. the ones `.f4` carries and the
@@ -131,35 +111,27 @@ fn is_vision(name: &str) -> bool {
 }
 
 /// The layer range this run covers, refused before a single tensor is read.
-/// `convert_v4::refuse_before_writing` is the precedent; here the guard that converter does
-/// not need is the interesting one — the dense prefix has no experts, so the floor of the
-/// range is `first_k_dense_replace`, not 0 — and it is what shapes this as a function of
-/// the TEXT config rather than of the two directories (the SafeWriter guard and the config
-/// load sit in `main`, before this can run).
-fn bounded_range(k3: &K3TextConfig, from: usize, to: Option<usize>) -> Result<Range<usize>> {
-    let to = to.unwrap_or(k3.n_layers);
+/// A function of the TEXT config: the dense prefix has no experts, so the floor of the range
+/// is `first_k_dense_replace`, not 0.
+fn bounded_range(k3: &K3TextConfig, flags: &RangeFlags) -> Result<Range<usize>> {
     // `first_k_dense_replace` is the floor, not 0. Layer 0 ships `mlp.{gate,up,down}_proj`
     // and no experts, so `--from 0` would ask `F4Expert` for tensors that do not exist — a
     // confusing "tensor not found" instead of the real answer, which is that the dense
     // layer has none.
-    ensure!(
-        from >= k3.first_k_dense_replace,
-        "layer {from} is inside the dense prefix (first_k_dense_replace = {}) and has no \
-         routed experts — the MoE layers are {}..{}",
-        k3.first_k_dense_replace,
-        k3.first_k_dense_replace,
-        k3.n_layers
-    );
+    if let Some(from) = flags.from {
+        ensure!(
+            from >= k3.first_k_dense_replace,
+            "layer {from} is inside the dense prefix (first_k_dense_replace = {}) and has no \
+             routed experts — the MoE layers are {}..{}",
+            k3.first_k_dense_replace,
+            k3.first_k_dense_replace,
+            k3.n_layers
+        );
+    }
     // Refused, not clamped: `--to 999` silently converting 93 layers would look like it
-    // did what was asked. The floor named in the message is the DENSE floor, because that
-    // is the bound a K3 range can actually start at.
-    ensure!(
-        from < to && to <= k3.n_layers,
-        "layer range [{from}, {to}) is not inside the MoE layers [{}, {})",
-        k3.first_k_dense_replace,
-        k3.n_layers
-    );
-    Ok(from..to)
+    // did what was asked. The floor is the DENSE floor, because that is the bound a K3 range
+    // can actually start at.
+    flags.layers(k3.first_k_dense_replace..k3.n_layers)
 }
 
 /// Confront the config with the tensors ONCE per resident layer, before copying any of
@@ -180,7 +152,7 @@ fn confront_moe_trunk(src: &Safetensors, k3: &K3TextConfig, l: usize) -> Result<
     // The fused shared MLP: the config's COUNT of shared experts times their width, in ONE
     // tensor set — `num_shared_experts` is not a count of tensors (k3 G0 item 4).
     let fused = k3.n_shared * k3.moe_inter;
-    for (name, want) in [
+    src.expect_shapes([
         // The router scores on FULL width, and its bias is per expert, selection-only.
         (format!("{moe}.gate.weight"), vec![k3.n_experts, h]),
         (
@@ -209,23 +181,7 @@ fn confront_moe_trunk(src: &Safetensors, k3: &K3TextConfig, l: usize) -> Result<
             format!("{moe}.shared_experts.down_proj.weight"),
             vec![h, fused],
         ),
-    ] {
-        confront(src, &name, &want)?;
-    }
-    Ok(())
-}
-
-/// One shape, confronted. A named function rather than the loop-body `ensure!` because the
-/// inline form was token-identical to `convert_v4`'s confrontation tail and jscpd said so;
-/// with one caller each, the two converters' loops now share only their idea.
-fn confront(src: &Safetensors, name: &str, want: &[usize]) -> Result<()> {
-    let got = src.shape(name)?;
-    ensure!(
-        got == want,
-        "{name} is {got:?} where the config implies {want:?} — this trunk is copied \
-         VERBATIM, so no later step would ever compare the two"
-    );
-    Ok(())
+    ])
 }
 
 /// The routed experts this run's MoE layers hold — the floor [`write_resident`]'s skip count
@@ -325,145 +281,104 @@ fn write_resident(
     Ok(())
 }
 
-/// Step 3: `manifest.json` = the source config VERBATIM (wrapper and all — see the module
-/// header) + the `format` section + `f4_source` provenance.
-///
-/// Returns the manifest instead of writing it, and that shape is the duplication gate's doing
-/// rather than a preference. Ending this function with `finish_artifact(tool, dirs, &manifest,
-/// AUX)` made its tail — through the closing brace and into `fn main` — token-identical to
-/// `convert_v4::write_manifest`'s, and jscpd refused it (2026-08-16, 26 tokens). The long
-/// inline aux list had been breaking that run by accident; collapsing the list to [`AUX`]
-/// exposed a clone that was always there. Splitting "build the manifest" from "write the
-/// artifact" is the honest fix — the two converters genuinely share the second step, so only
-/// the first belongs in a per-model function.
-fn build_manifest(src_dir: &str, layers: std::ops::Range<usize>) -> Result<serde_json::Value> {
-    // `manifest_from_config` re-reads the source `config.json` rather than re-serializing
-    // the parsed `K3Config`, so the nested `text_config` — including every key the schema
-    // deliberately does not bind — survives byte-for-byte in spirit and the artifact
-    // re-parses exactly as the source did.
-    let mut m = FormatMeta::manifest_from_config(src_dir, FP8_BLOCK)?;
-    // `layers` is the range this artifact HOLDS; `num_hidden_layers` is deliberately
-    // left alone — every per-layer structure in a K3 config (`linear_attn_config`'s
-    // two one-based arrays, `first_k_dense_replace`) is indexed by the REAL layer id,
-    // so renumbering a partial artifact as a small MODEL would mis-key all of them.
-    m["f4_source"] = f4_source("convert_k3", src_dir, layers);
-    Ok(m)
-}
-
+// Not in the k3 reference: the directory and aux checks run before a shard is opened, because
+// otherwise a missing aux file is reported at the END, hours and 1.3 TiB later.
 fn main() -> Result<()> {
-    // NOT destructured, unlike `convert_v4`'s — its two reasons cut the other way here.
-    // The hazard it names is a REBOUND `args.verify` meaning something the user did not
-    // type; binding the resolved intent to a fresh name (and never reading `args.verify`
-    // again) avoids that without the six-line pattern that was itself the clone jscpd
-    // reported between the first drafts of these two `main`s.
-    let args = Args::parse();
-    // `--verify-only` implies `--verify` — one intent, resolved once, exactly as `--help`
-    // says.
-    let verify = args.verify || args.verify_only;
-    let (src_dir, out_dir) = (args.src_dir, args.out_dir);
-    // Not in the k3 reference, and added deliberately (the hazard and its argument live
-    // with `SafeWriter`): out_dir == src_dir is a SIGBUS mid-write, not an error.
-    SafeWriter::refuse_writing_into_source(&ArtifactDirs {
-        src: &src_dir,
-        out: &out_dir,
-    })?;
-    // Before the config, before a single shard is opened: a missing aux file is otherwise
-    // reported by `finish_artifact` at the END, hours and 1.3 TiB later. See `AUX`.
-    require_aux(&src_dir, AUX)?;
-    let cfg = K3Config::load(&src_dir)?;
-    let k3 = &cfg.text;
-    let range = bounded_range(k3, args.from, args.to)?;
-    // **The latent, not `hidden`.** The single most consequential line in this file.
-    let (expert_in, moe_inter, ne) = (k3.expert_in, k3.moe_inter, k3.n_experts);
-    std::fs::create_dir_all(&out_dir)?;
+    rivoli::convert::run("convert_k3", AUX, |args: &Args, run| {
+        let cfg = K3Config::load(run.dirs.src)?;
+        let (src_dir, out_dir) = (run.dirs.src, run.dirs.out);
+        let k3 = &cfg.text;
+        let range = bounded_range(k3, &args.repack.range)?;
+        std::fs::create_dir_all(out_dir)?;
 
-    let layers: Vec<usize> = range.clone().collect();
-    // **ONE list of layers, driving which shards get opened, what the resident writer
-    // emits, AND what the confrontation walks** — the pairing `convert_v4`'s `MODEL_LEVEL`
-    // comment insists on. The k3 tree broke it from the other end until review 2026-08-11
-    // there: its resident pass looped over every tensor in every OPENED shard, so the
-    // resident set was a function of the checkpoint's shard boundaries rather than of the
-    // request (layer 0's dense `mlp.*` survived only because `embed_tokens` happened to
-    // share shard 1 with them, and a partial run silently over-collected).
-    //
-    // The dense prefix is ALWAYS included, and that is not the same as "the requested
-    // range": layer 0 carries no experts, so it is never in `from..to`; it is also trunk
-    // the model cannot decode without. `convert_v4` has no dense layers and so never had
-    // to say this.
-    let resident_layers: Vec<usize> = (0..k3.first_k_dense_replace).chain(range.clone()).collect();
-    let wanted: Vec<String> = resident_layers
-        .iter()
-        .map(|l| format!("{K3_TEXT_PREFIX}layers.{l}."))
-        .collect();
-    // A tensor this run is responsible for: model-level (no `layers.` at all —
-    // `embed_tokens`, `norm`, `lm_head`, `output_attn_res_*`, verified against all 60
-    // families in `tensor-families.tsv`) or belonging to one of `resident_layers`.
-    let in_scope = |n: &str| {
-        !is_vision(n)
-            && (!n.contains("layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
-    };
-    // Only the shards holding what we are about to read. A checkpoint still downloading
-    // has truncated shards, and opening one would fail a run over layers we are not
-    // converting. K3 is 1.42 TiB across 96 shards, so this is not a nicety.
-    let src = Safetensors::open_indexed(&src_dir, in_scope)?;
-    eprintln!(
-        "convert_k3: hidden={} latent={expert_in} moe_inter={moe_inter} experts={ne} \
-         layers {}..{} (of {}, dense prefix {})",
-        k3.hidden, range.start, range.end, k3.n_layers, k3.first_k_dense_replace
-    );
+        let layers: Vec<usize> = range.clone().collect();
+        // **ONE list of layers, driving which shards get opened, what the resident writer
+        // emits, AND what the confrontation walks** — the pairing `convert_v4`'s `MODEL_LEVEL`
+        // comment insists on. The k3 tree broke it from the other end until review 2026-08-11
+        // there: its resident pass looped over every tensor in every OPENED shard, so the
+        // resident set was a function of the checkpoint's shard boundaries rather than of the
+        // request (layer 0's dense `mlp.*` survived only because `embed_tokens` happened to
+        // share shard 1 with them, and a partial run silently over-collected).
+        //
+        // The dense prefix is ALWAYS included, and that is not the same as "the requested
+        // range": layer 0 carries no experts, so it is never in `from..to`; it is also trunk
+        // the model cannot decode without. `convert_v4` has no dense layers and so never had
+        // to say this.
+        let resident_layers: Vec<usize> =
+            (0..k3.first_k_dense_replace).chain(range.clone()).collect();
+        let wanted: Vec<String> = resident_layers
+            .iter()
+            .map(|l| format!("{K3_TEXT_PREFIX}layers.{l}."))
+            .collect();
+        // A tensor this run is responsible for: model-level (no `layers.` at all —
+        // `embed_tokens`, `norm`, `lm_head`, `output_attn_res_*`, verified against all 60
+        // families in `tensor-families.tsv`) or belonging to one of `resident_layers`.
+        let in_scope = |n: &str| {
+            !is_vision(n)
+                && (!n.contains("layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
+        };
+        // Only the shards holding what we are about to read. A checkpoint still downloading
+        // has truncated shards, and opening one would fail a run over layers we are not
+        // converting. K3 is 1.42 TiB across 96 shards, so this is not a nicety.
+        let src = Safetensors::open_indexed(src_dir, in_scope)?;
+        eprintln!(
+            "convert_k3: hidden={} latent={} moe_inter={} experts={} layers {}..{} (of {}, \
+             dense prefix {})",
+            k3.hidden,
+            k3.expert_in,
+            k3.moe_inter,
+            k3.n_experts,
+            range.start,
+            range.end,
+            k3.n_layers,
+            k3.first_k_dense_replace
+        );
 
-    // The confrontation runs BEFORE the repack loop, so a config/tensor disagreement
-    // refuses with nothing written — including the `.f4` files, which `convert_v4` (whose
-    // confrontation sits inside the resident walk) would already have produced.
-    for &l in &layers {
-        confront_moe_trunk(&src, k3, l)?;
-    }
+        // The confrontation runs BEFORE the repack loop, so a config/tensor disagreement
+        // refuses with nothing written — including the `.f4` files, which `convert_v4` (whose
+        // confrontation sits inside the resident walk) would already have produced.
+        for &l in &layers {
+            confront_moe_trunk(&src, k3, l)?;
+        }
 
-    // 1. Routed experts → one `.f4` per MoE layer. Pure repack, and `RoutedRepack` is the
-    // shared loop — the ONLY thing this converter contributes here is `k3_expert_base` and
-    // the latent.
-    let repack = RoutedRepack {
-        tool: "convert_k3",
-        out_dir: &out_dir,
-        src: &src,
-        naming: &F4_NAMING_K3,
-        expert_in,
-        moe_inter,
-        n_experts: ne,
-        verify,
-        write: !args.verify_only,
-    };
-    for &l in &layers {
-        repack.layer(l, |e| k3_expert_base(l, e))?;
-    }
+        // 1. Routed experts → one `.f4` per MoE layer. Pure repack, and `RoutedRepack` is the
+        // shared loop — the ONLY thing this converter contributes here is `k3_expert_base` and
+        // the latent.
+        // **The latent, not `hidden`.** The single most consequential line in this file.
+        let shape = ExpertShape {
+            expert_in: k3.expert_in,
+            moe_inter: k3.moe_inter,
+            n_experts: k3.n_experts,
+        };
+        args.repack
+            .check
+            .apply(RoutedRepack::for_run(&run, &src, &F4_NAMING_K3, shape))
+            .layers(range.clone(), k3_expert_base)?;
 
-    // A verification pass STOPS HERE — `convert_v4::main` records the near-miss (a narrow
-    // `--verify` aimed at a whole artifact truncates its resident set and manifest to the
-    // range, orphaning every other `.f4`).
-    if args.verify_only {
-        eprintln!("convert_k3: verify-only, resident set and manifest untouched");
-        return Ok(());
-    }
+        // A verification pass STOPS HERE — see `VerifyFlags::stop_after_checks`.
+        if args.repack.check.stop_after_checks(run.tool) {
+            return Ok(());
+        }
 
-    let routed = RoutedScope {
-        moe_layers: layers.len(),
-        n_experts: k3.n_experts,
-    };
-    write_resident(&src, routed, &in_scope, &out_dir)?;
-    // `AUX` again, the same slice `require_aux` checked before any shard was opened — that
-    // pairing is the point, so it is spelled at one call site rather than in two functions.
-    // `ArtifactDirs` inline and src-first, where `convert_v4` routes its two sites through an
-    // `artifact_dirs` helper: with one site here the helper would be a 45-token twin of that
-    // file's.
-    finish_artifact(
-        "convert_k3",
-        ArtifactDirs {
-            src: &src_dir,
-            out: &out_dir,
-        },
-        &build_manifest(&src_dir, range)?,
-        AUX,
-    )?;
-    eprintln!("convert_k3: done — {src_dir} → {out_dir}");
-    Ok(())
+        let routed = RoutedScope {
+            moe_layers: layers.len(),
+            n_experts: k3.n_experts,
+        };
+        write_resident(&src, routed, &in_scope, out_dir)?;
+        // `manifest.json` = the source config VERBATIM (wrapper and all — see the module header) +
+        // `format` + `f4_source`. `manifest_from_config` re-reads the source `config.json` rather
+        // than re-serializing the parsed `K3Config`, so the nested `text_config` — including every
+        // key the schema deliberately does not bind — survives and the artifact re-parses exactly
+        // as the source did. `range` is what this artifact HOLDS; `num_hidden_layers` is
+        // deliberately left alone — every per-layer structure in a K3 config
+        // (`linear_attn_config`'s two one-based arrays, `first_k_dense_replace`) is indexed by the
+        // REAL layer id, so renumbering a partial artifact as a small MODEL would mis-key all of
+        // them.
+        run.finish_from_config(
+            FP8_BLOCK,
+            [("f4_source", f4_source(run.tool, src_dir, range))],
+        )?;
+        eprintln!("convert_k3: done — {src_dir} → {out_dir}");
+        Ok(())
+    })
 }

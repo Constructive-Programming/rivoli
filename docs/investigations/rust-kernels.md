@@ -876,6 +876,9 @@ equal; every other value stays byte-exact. The decision rests on three things:
   (strict `>`, `crates/engine/src/glm/decode.rs:17-19`), and decode bails if the winning
   logit is non-finite (`glm/decode.rs:71`; likewise `v4/decode.rs:62`, `k3/decode.rs:53`,
   `glimmer/forward.rs:595`).
+  > **CORRECTED 2026-12-10:** those per-arm sites no longer exist — the dedup swarm folded every
+  > arm's readback into one `Pick::decode(..).token(vocab)` in `crates/engine/src/greedy.rs`, which
+  > refuses a non-finite winner for all arms (Inkling included, which had not checked).
 
 How it is applied:
 - **Both verdict tools use the rule.** `harness.cpp` (`struct Group`) and `check-arm.py`

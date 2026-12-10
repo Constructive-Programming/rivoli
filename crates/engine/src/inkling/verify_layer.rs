@@ -19,13 +19,15 @@
 
 use super::attention::{AttnBatch, AttnRows, attention_rows};
 use super::decode::{LayerIn, LayerStep, LoopCtx, NormDst};
-use super::forward::{AttnCall, Shape, proj_rows};
+use super::forward::{AttnCall, proj_rows};
 use super::geometry::{F32, Slot, Visit};
 use super::moe_mxfp8::{MoeRows, Stage, stage_pool};
 use super::passes::{Gate, GateRow, GateWhich};
 use super::verify::Verifier;
 use crate::device::DeviceBuf;
+use crate::resident::Shape;
 use anyhow::{Result, ensure};
+use rivoli_core::routing::{Combine, extend_union};
 
 /// One row's routing, saved between the router readback and the union dispatch.
 #[derive(Default)]
@@ -254,19 +256,19 @@ impl<'a> Verifier<'_, 'a> {
         }
         for r in 0..k {
             let logits = &self.host[r * width..(r + 1) * width];
-            let scale = self.eng.route_host(layer, logits);
-            self.save_route(r, scale);
+            let combine = self.eng.route_host(layer, logits);
+            self.save_route(r, combine);
         }
         Ok(())
     }
 
-    fn save_route(&mut self, r: usize, scale: f32) {
+    fn save_route(&mut self, r: usize, combine: Combine) {
         let (sel, scores) = (&self.eng.route_sel, &self.eng.route_scores);
         let rr = &mut self.routes[r];
         rr.sel.clear();
         rr.sel.extend_from_slice(sel);
         rr.w.clear();
-        rr.w.extend(sel.iter().map(|&e| scores[e] * scale));
+        rr.w.extend(sel.iter().map(|&e| combine.of(scores[e])));
     }
 
     /// ONE range over the union of the `k` rows' picks at `nrow = k`, each row's weight `0` on the
@@ -274,7 +276,7 @@ impl<'a> Verifier<'_, 'a> {
     fn moe_union(&mut self, layer: usize, k: usize) -> Result<()> {
         self.union.clear();
         for rr in &self.routes[..k] {
-            rr.sel.iter().for_each(|&e| push_unique(&mut self.union, e));
+            extend_union(&mut self.union, rr.sel.iter().copied());
         }
         let (routes, union, eng) = (&self.routes[..k], &self.union, &mut *self.eng);
         let st = Stage {
@@ -291,12 +293,5 @@ impl<'a> Verifier<'_, 'a> {
             rows: k,
         };
         eng.dispatch_moe8(layer, n_res, rows)
-    }
-}
-
-/// Append `e` unless `v` already holds it — the union keeps each expert's first appearance.
-fn push_unique(v: &mut Vec<usize>, e: usize) {
-    if !v.contains(&e) {
-        v.push(e);
     }
 }

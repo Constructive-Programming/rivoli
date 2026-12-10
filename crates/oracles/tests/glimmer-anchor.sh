@@ -29,6 +29,7 @@ TESTS=$ROOT/crates/oracles/tests
 OUT=$ROOT/target/glimmer-anchor
 PY=$VENV/bin/python
 DRIVER=$TESTS/glimmer_anchor_driver.py
+source "$TESTS/anchor-lib.sh"
 
 # Every defect the driver declares, split by the mode it applies to. Derived from the driver rather
 # than written here: a defect added there and forgotten here would be a defect nothing ever proves
@@ -46,29 +47,10 @@ SALTS=(glimmer-anchor-1 glimmer-anchor-2)
 
 mkdir -p "$OUT"
 
-# **The env is checked ONCE, here, and not on every one of the 28 runs.**
-#
-# The driver's own `preflight_env` compares this interpreter against the versions recorded in a
-# vendored golden, and that is right for a bare invocation. Per-run it is wrong twice over: it is
-# 28 identical checks, and on a deliberate re-pin — where the vendored bytes are stale BY
-# DEFINITION, because replacing them is the point — it refuses the very run that would replace
-# them. An earlier version exempted one cell of the matrix and left the other 27 to refuse, which
-# is a recipe that works until the day you need it.
-#
-# `GLIMMER_ANCHOR_REPIN=1` skips the check entirely. Re-vendoring is a reviewed change, so it
-# should take a deliberate word rather than happening because a run was spelled slightly
-# differently.
-if [ -n "${GLIMMER_ANCHOR_REPIN:-}" ]; then
-    echo "== GLIMMER_ANCHOR_REPIN set: not checking this env against the vendored goldens"
-else
-    "$PY" -c "
-import sys; sys.path.insert(0, '$TESTS')
-from glimmer_anchor_driver import preflight_env
-preflight_env()"
-fi
-
-echo "== regenerating into $OUT"
-fail=0
+# The env is checked once, up front (anchor-lib.sh's begin_matrix says why).
+# `GLIMMER_ANCHOR_REPIN=1` skips the check: re-vendoring is a reviewed change, so it takes a
+# deliberate word rather than happening because a run was spelled slightly differently.
+begin_matrix GLIMMER_ANCHOR_REPIN "preflight_env()"
 
 for salt in "${SALTS[@]}"; do
     n=${salt##*-}
@@ -87,32 +69,15 @@ for salt in "${SALTS[@]}"; do
         if [ "$mode" = text ]; then
             "$PY" "$DRIVER" --mode text --salt "$salt" --defect None --out "$OUT/w-$n.bin" \
                 --dump-weights "$OUT/weights-$n.bin" --no-preflight >/dev/null
-            if cmp -s "$OUT/weights-$n.bin" "$TESTS/glimmer-anchor-weights-$n.bin"; then
-                echo "  weights-$n  reproduces the vendored bytes"
-            else
-                echo "  weights-$n  DIFFERS — find out why it moved before re-vendoring"
-                fail=1
-            fi
+            vendored_check "weights-$n" "$OUT/weights-$n.bin" "$TESTS/glimmer-anchor-weights-$n.bin"
         fi
 
         clean=$OUT/$mode-$n-None.bin
-        vendored=$TESTS/glimmer-anchor-$mode-$n.bin
-        if cmp -s "$clean" "$vendored"; then
-            echo "  $mode-$n  reproduces the vendored bytes"
-        else
-            echo "  $mode-$n  DIFFERS from $vendored — find out why it moved before re-vendoring"
-            fail=1
-        fi
+        vendored_check "$mode-$n" "$clean" "$TESTS/glimmer-anchor-$mode-$n.bin"
 
         for defect in "${defects[@]}"; do
             [ "$defect" = None ] && continue
-            printf '  %-28s ' "$mode-$n $defect"
-            if "$PY" "$DRIVER" --compare "$clean" "$OUT/$mode-$n-$defect.bin" 2>&1 | tr '\n' ' '; then
-                echo
-            else
-                echo "  <== FAILED"
-                fail=1
-            fi
+            defect_check "$mode-$n $defect" "$clean" "$OUT/$mode-$n-$defect.bin"
         done
     done
 done

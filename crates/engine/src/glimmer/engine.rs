@@ -1,5 +1,5 @@
 //! The Muse Glimmer engine: the device scratch, the KV cache, and the one call that opens
-//! both beside a placed pin. `forward.rs` and `decode.rs` drive the state this file
+//! both beside a placed pin. `forward.rs` drives the state this file
 //! allocates; `geometry.rs` owns every shape and byte count it reads.
 //!
 //! Ported from `old:src/glimmer_gpu.rs::Glimmer::new` under this tree's split of authorship.

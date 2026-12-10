@@ -33,8 +33,8 @@
 use super::geometry::Dims;
 use crate::device::{DeviceTier, as_le_bytes};
 use crate::resident::{
-    Batch, Bf16Weight, PinCfg, PoolPlan, head_spec, no_bf16_weight, place_bf16, safetensors_bytes,
-    split_offload, stream_units, tier_after_offload, try_offload_bf16_head_bytes,
+    Batch, Bf16Weight, PinCfg, PoolPlan, head_spec, log_residency, no_bf16_weight, place_bf16,
+    safetensors_bytes, split_offload, tier_after_offload, try_offload_bf16_head_bytes,
 };
 use crate::routed::{RoutedGeom, RoutedPool};
 use crate::secondary::SecondaryHead;
@@ -218,19 +218,9 @@ impl K3Pin {
         // never architecture).
         let resident = safetensors_bytes(dir, None)?;
         let tier_cap = tier_after_offload(resident, freed)? + PIN_SLACK;
-        let unit = f4.expert_slot();
-        let units = stream_units(moe_layers.len() * cfg.n_experts, unit);
-        let batch = Batch::union(cfg.top_k, super::ROWS, 0, unit)?;
-        let (placement, pool) = PoolPlan::new("K3", &units, tier_cap, batch).decide(pin)?;
-        tracing::info!(
-            "K3 pin: {:.1} GiB trunk resident, layers 0..{} ({} MoE), {:.0} GiB routed set, \
-             {:.1}% resident",
-            tier_cap as f64 / (1u64 << 30) as f64,
-            cfg.n_layers.min(moe_layers.end),
-            moe_layers.len(),
-            (units.len() * unit) as f64 / (1u64 << 30) as f64,
-            100.0 * placement.pinned.len() as f64 / units.len().max(1) as f64,
-        );
+        let batch = Batch::union(cfg.top_k, super::ROWS, 0, f4.expert_slot())?;
+        let (placement, pool) = PoolPlan::for_set("K3", &f4, tier_cap, batch).decide(pin)?;
+        log_residency("K3", tier_cap, &f4, placement.pinned.len());
 
         let mut tier = DeviceTier::new(tier_cap)?;
         let mut p = Placer {

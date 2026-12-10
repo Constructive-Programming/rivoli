@@ -20,7 +20,7 @@ use rivoli_artifact::v4_encoding::{
 };
 use serde_json::{Value, json};
 
-use super::inkling::promote_developer;
+use super::oai::{TemplateArgs, messages, promote_developer};
 use super::tool_calls::{Opener, ParsedCall};
 
 /// Where a reply's tool calls begin — `encoding.py`'s `tool_calls_start_token`.
@@ -41,28 +41,21 @@ const CALLS_OPEN: Opener = Opener("\n\n<｜DSML｜ calls");
 /// request asks; `ChatOpts::thinking` argues why) holds here as on every arch. A prompt holding
 /// `<｜deepseek_image｜>` is refused: the boundary already refuses the token in text, so it can
 /// only have come from an image block, and this engine has no vision path to give it pixels.
-pub fn v41_prompt(
-    body: &Value,
-    tools: Option<&Value>,
-    (think, effort): (bool, Option<&str>),
-) -> Result<String> {
-    let mut messages: Vec<Value> = body
-        .get("messages")
-        .and_then(Value::as_array)
-        .context("a V4.1 request needs a `messages` array")?
-        .iter()
-        .map(promote_developer)
-        .collect();
-    if let Some(tools) = tools.filter(|t| t.as_array().is_some_and(|a| !a.is_empty())) {
+pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<String> {
+    let mut messages: Vec<Value> = messages(body)?.iter().map(promote_developer).collect();
+    if let Some(tools) = args
+        .tools
+        .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
+    {
         attach_tools(&mut messages, tools);
     }
-    let thinking = if think {
+    let thinking = if args.think {
         ThinkingMode::Thinking
     } else {
         ThinkingMode::Chat
     };
     let opts = EncodeOpts {
-        dialect: Dialect::V41(budget(effort)?),
+        dialect: Dialect::V41(budget(args.effort)?),
         ..EncodeOpts::new(thinking)
     };
     let prompt = encode_messages(messages_from_openai_v41(messages)?, &opts)?;
@@ -183,6 +176,18 @@ mod tests {
         ask_for(Arch::V41, think, "X")
     }
 
+    fn args<'a>(
+        tools: Option<&'a Value>,
+        think: bool,
+        effort: Option<&'a str>,
+    ) -> TemplateArgs<'a> {
+        TemplateArgs {
+            tools,
+            think,
+            effort,
+        }
+    }
+
     /// The arch DISPATCH, both halves: `frame_prompt`'s V4.1 arm emits V4.1's markers (not
     /// GLM's), and `read_back` reads a V4.1 reply into reasoning, prose and one OpenAI call.
     #[test]
@@ -191,7 +196,7 @@ mod tests {
             "messages": [{"role": "developer", "content": "S"}, {"role": "user", "content": "q"}],
             "tools": [{"type": "function", "function": {"name": "wx", "parameters": {}}}],
         });
-        let prompt = v41_prompt(&body, body.get("tools"), (false, None)).unwrap();
+        let prompt = v41_prompt(&body, args(body.get("tools"), false, None)).unwrap();
         assert!(
             prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools")
                 && prompt.contains("<｜DSML｜ calls>")
@@ -199,7 +204,7 @@ mod tests {
             "{prompt:?}"
         );
 
-        let rb = read_back(REPLY, &ask(true)).unwrap();
+        let rb = read_back(REPLY, &ask(true));
         assert_eq!(
             (rb.reasoning.as_str(), rb.prose.as_str()),
             ("plan", "Let me look.")
@@ -217,17 +222,17 @@ mod tests {
     fn tools_without_a_system_and_effort_words() {
         let body = json!({"messages": [{"role": "user", "content": "q"}]});
         let tools = json!([{"type": "function", "function": {"name": "wx"}}]);
-        let p = v41_prompt(&body, Some(&tools), (true, Some("minimal"))).unwrap();
+        let p = v41_prompt(&body, args(Some(&tools), true, Some("minimal"))).unwrap();
         assert!(
             p.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (")
                 && p.contains("\n\n\n\n## Tools")
                 && p.ends_with("<｜User｜>q<｜Assistant｜><think>"),
             "{p:?}"
         );
-        assert!(v41_prompt(&body, None, (true, Some("extreme"))).is_err());
+        assert!(v41_prompt(&body, args(None, true, Some("extreme"))).is_err());
         let image = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "x"}}]}]});
-        let e = v41_prompt(&image, None, (false, None)).unwrap_err();
+        let e = v41_prompt(&image, TemplateArgs::default()).unwrap_err();
         assert!(e.to_string().contains("text-only"), "{e}");
     }
 

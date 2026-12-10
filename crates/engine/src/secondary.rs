@@ -24,23 +24,20 @@ use anyhow::{Result, ensure};
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_backend::{
     DeviceGuard, DeviceId, DeviceInfo, NULL_STREAM, PeerDst, PeerSrc, PinnedHostBuf,
-    device_sync_on, discover_devices, launch_argmax, launch_gemm_bf16, launch_gemv_bf16,
-    launch_gemv_i8, launch_logit_softcap, launch_rmsnorm_single, memcpy_d2h, memcpy_h2d,
-    memcpy_peer,
+    device_sync_on, discover_devices, launch_gemm_bf16, launch_gemv_bf16, launch_gemv_i8,
+    launch_logit_softcap, launch_rmsnorm_single, memcpy_d2h, memcpy_h2d, memcpy_peer,
 };
 use rivoli_core::residency::Bytes;
 use rivoli_core::secondary::{SECONDARY_HEADROOM, SecondaryBudget};
 use tracing::{debug, info};
 
 use crate::device::DeviceBuf;
+use crate::greedy::{PICK_BYTES, Pick, launch_pick, read_f32s};
 use crate::resident::{Bf16Weight, Fp8Weight, dims2};
 
 /// Bump alignment for [`SecondaryTier`] — the primary tier's (`device::bump`) 256 bytes,
 /// repeated rather than shared because that cursor is private to `device.rs`.
 const ALIGN: usize = 256;
-
-/// One argmax result: an `i32` index followed by an `f32` value.
-const PICK_BYTES: usize = 8;
 
 /// Slack [`SecondaryHead::scratch_bytes`] adds over the exact buffer sum: driver scratch and
 /// the launcher's own kernarg staging on a card whose free memory the planner also read.
@@ -669,39 +666,30 @@ impl SecondaryHead {
         Ok(())
     }
 
-    /// Argmax over the logits the last projection wrote, and the winner's value. The D2H is the
-    /// join: a blocking null-stream copy, so every launch before it on this device has retired.
-    pub fn argmax(&mut self) -> Result<(u32, f32)> {
+    /// Argmax over the logits the last projection wrote, as the kernel's raw [`Pick`] — the
+    /// caller judges it with [`Pick::token`], or first reads its value for a fault coordinate of
+    /// its own (GLM's non-finite tag). The D2H is the join: a blocking null-stream copy, so
+    /// every launch before it on this device has retired.
+    pub fn argmax(&mut self) -> Result<Pick> {
         let _guard = DeviceGuard::enter(self.dev)?;
-        let logits = self.logits_buf.ptr().cast::<f32>();
-        let pick = self.pick_buf.ptr_mut();
-        // SAFETY: `logits` is `vocab` f32; `pick` owns 8 bytes, an i32 at +0 and an f32 at +4.
+        // SAFETY: `logits` is `vocab` f32; `pick_buf` owns `PICK_BYTES`.
         unsafe {
-            launch_argmax(
-                logits,
+            launch_pick(
+                self.logits_buf.ptr().cast(),
                 self.spec.vocab,
-                pick.cast::<i32>(),
-                pick.add(4).cast::<f32>(),
+                self.pick_buf.ptr_mut(),
             )?;
         }
-        // `copy_out_into` refills to `pick_buf`'s own 8 bytes, so the two words below are
-        // exactly what the kernel wrote; the conversion is fallible rather than a panic.
-        self.pick_buf.copy_out_into(&mut self.pick_host)?;
-        let index = i32::from_ne_bytes(self.pick_host[0..4].try_into()?);
-        let value = f32::from_ne_bytes(self.pick_host[4..8].try_into()?);
-        ensure!(
-            index >= 0,
-            "argmax returned a negative token index ({index})"
-        );
-        Ok((index as u32, value))
+        self.pick_buf
+            .copy_out_prefix(&mut self.pick_host, PICK_BYTES)?;
+        Pick::decode(&self.pick_host)
     }
 
-    /// [`Self::project_from_primary`] then [`Self::argmax`] — one token's greedy sample. The
-    /// value is returned rather than checked: each arm's non-finite message is its own.
+    /// [`Self::project_from_primary`] then [`Self::argmax`] — one token's greedy sample.
     ///
     /// # Safety
     /// As [`Self::project_from_primary`].
-    pub unsafe fn sample_from_primary(&mut self, x_primary: *const f32) -> Result<(u32, f32)> {
+    pub unsafe fn sample_from_primary(&mut self, x_primary: *const f32) -> Result<Pick> {
         // SAFETY: the caller's contract.
         unsafe { self.project_from_primary(x_primary)? };
         self.argmax()
@@ -709,13 +697,6 @@ impl SecondaryHead {
 
     /// The last projection's `vocab` logits on the host — what `--ppl`'s teacher forcing scores.
     pub fn logits(&self) -> Result<Vec<f32>> {
-        let bytes = self.logits_buf.copy_out()?;
-        ensure!(
-            bytes.len() == self.spec.vocab * 4,
-            "logits readback was {} bytes, expected {}",
-            bytes.len(),
-            self.spec.vocab * 4
-        );
-        Ok(rivoli_artifact::quant::read_f32(&bytes))
+        read_f32s(&self.logits_buf, self.spec.vocab)
     }
 }

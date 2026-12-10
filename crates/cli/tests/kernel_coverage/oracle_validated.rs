@@ -17,7 +17,7 @@ use std::path::Path;
 /// shipped or its suite stops covering it — the same both-ends discipline as
 /// [`super::DEFERRED`], not an exemption list. A launcher whose suite runs `nrow = 1` does not
 /// reach its `R >= 2` instantiations; [`ROW_SUITES`] holds those. The four/eight-row GEMV
-/// launchers' `kernel_gemv_r4.rs` entry scores every row directly.
+/// launchers' `kernel_rows_gemv.rs` entry scores every row directly.
 pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     ("l2_clip", "kernel_inkling_l2clip.rs"),
     ("scaled_l2_clip", "kernel_inkling_l2clip.rs"),
@@ -58,12 +58,12 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // `gemm_bf16` could not simply be widened instead).
     ("gemv_bf16", "kernel_gemv_bf16.rs"),
     // The verify-block pairs at four and eight rows: each has a dedicated launcher of its own
-    // name, and no C twin, so `kernel_gemv_r4.rs` scores every row bit for bit against the
-    // single-row launch.
-    ("gemv_fp8_r4", "kernel_gemv_r4.rs"),
-    ("gemv_bf16_r4", "kernel_gemv_r4.rs"),
-    ("gemv_fp8_r8", "kernel_gemv_r4.rs"),
-    ("gemv_bf16_r8", "kernel_gemv_r4.rs"),
+    // name, and no C twin, so `kernel_rows_gemv.rs` scores every row against the single-row
+    // launch — bit for bit, but for the ragged-bf16 scalar fallback it scores relative.
+    ("gemv_fp8_r4", "kernel_rows_gemv.rs"),
+    ("gemv_bf16_r4", "kernel_rows_gemv.rs"),
+    ("gemv_fp8_r8", "kernel_rows_gemv.rs"),
+    ("gemv_bf16_r8", "kernel_rows_gemv.rs"),
     // DFlash2's two, likewise new in the rewrite: the reference is `z-lab/dflash/model.py`, so
     // there is no C twin to score bit-for-bit. `kernel_dflash2.rs` ports the conv and the top-16
     // to the CPU and is the oracle the waiver cites.
@@ -150,7 +150,8 @@ pub(super) fn assert_oracle_validated(rowed: &[String]) {
 /// row cannot reach `R > 2`, and the f4_f32 `_r2..r4` pairs to a range suite that runs
 /// `nrow = 1` only — so deleting either row suite left every census green. (CORRECTED
 /// 2026-12-05: the four/eight-row kernels now have launchers of their own name and are
-/// `ORACLE_VALIDATED` through `kernel_gemv_r4.rs`; R = 3 still rides `gemv_fp8`, and the
+/// `ORACLE_VALIDATED` through their own suite — `kernel_gemv_r4.rs` until 2026-12-10, now
+/// `kernel_rows_gemv.rs`; R = 3 still rides `gemv_fp8`, and the
 /// dedicated launchers' split-K phases are excluded from the derived population below.)
 const ROW_SUITES: &[(&str, &str)] = &[
     ("gemv_fp8_r2", "kernel_rows_gemv.rs"),

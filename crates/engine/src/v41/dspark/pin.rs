@@ -7,6 +7,7 @@
 use crate::device::DeviceBuf;
 use crate::resident::{Bf16Weight, Fp8Mlp, Fp8Weight, HyperConn};
 use crate::secondary::{SecondaryBuf, SecondaryTier, probe_secondary};
+use crate::v4::f4_pin::hc_triple;
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors, SetDims};
 use rivoli_artifact::quant::read_f32;
@@ -61,11 +62,7 @@ pub struct DsparkPin {
 }
 
 fn place_hc(tier: &mut SecondaryTier, st: &Safetensors, base: &str) -> Result<HyperConn> {
-    Ok(HyperConn {
-        base: tier.place_f32(st, &format!("{base}_base"))?,
-        func: tier.place_f32(st, &format!("{base}_fn"))?,
-        scale: tier.place_f32(st, &format!("{base}_scale"))?,
-    })
+    hc_triple(base, |name| tier.place_f32(st, name))
 }
 
 fn load_expert_slab(

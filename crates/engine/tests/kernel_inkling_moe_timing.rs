@@ -20,7 +20,7 @@
 
 mod common;
 
-use common::moe::{MoeIo, desc_buf};
+use common::moe::{MoeIo, f4_descs};
 use common::{dev, f32b, ok, zeros};
 use rivoli_artifact::inkling_draws::MINI_NVFP4;
 use rivoli_artifact::quant::{
@@ -159,17 +159,7 @@ fn expert_set(c: &Container, stride: usize, set: usize) -> (DeviceBuf, DeviceBuf
     }
     let arena = dev(&arena);
     let at = |e: usize, k: usize| unsafe { arena.ptr().add(e * stride + c.off[k]) };
-    let table: Vec<ExpertDescF4> = (0..TOP_K)
-        .map(|e| ExpertDescF4 {
-            gate_packed: at(e, 0),
-            gate_scale: at(e, 1),
-            up_packed: at(e, 2),
-            up_scale: at(e, 3),
-            down_packed: at(e, 4),
-            down_scale: at(e, 5),
-        })
-        .collect();
-    let descs = desc_buf(&table);
+    let descs = f4_descs(TOP_K, at);
     (arena, descs)
 }
 

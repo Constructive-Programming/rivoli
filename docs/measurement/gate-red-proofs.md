@@ -788,7 +788,10 @@ Both halves are pure functions of the request body and the generated text, so th
 — rather than beside their callers. (The first draft of this line justified that with "`frame_prompt`
 takes a `&Ctx` holding `&mut Engine`" — false, and believing it is what left the dispatch
 ungated; the real reason is that `frame_prompt` needs a 27 MB tokenizer.) Six gates, `cargo test -p rivoli --bin rivoli` — five
-in `serve/glimmer.rs`, one in `serve/mod.rs`. **Each was planted, observed red, reverted, and
+in `serve/glimmer.rs`, one in `serve/mod.rs`. (**CORRECTED 2026-12-10:** the missing-messages refusal
+moved to `serve/oai.rs::template_input`, shared by both string renderers; its test is
+`serve::oai::tests::a_body_without_messages_is_refused`, so `serve/glimmer.rs` now holds four,
+and the plant below applies to `template_input`.) **Each was planted, observed red, reverted, and
 `sha256sum`-verified**, per this document's own standard for the word PAID:
 
 | gate | planted defect → observed red |
@@ -818,7 +821,8 @@ over a broken door.
    `prefix 36 reported content "The sky is blue.<", which the finished "The sky is blue." does
    not start with`. The `<` is three tokens short of `<|eot|>`; emitting it wedges the channel
    exactly as the header did. Fixed by `trim_partial_marker`, which is `delta`'s U+FFFD rule
-   for markers instead of codepoints.
+   for markers instead of codepoints. (**CORRECTED 2026-12-10:** now
+   `serve::oai::hold_partial_marker`, shared with Inkling's splitter; semantics unchanged.)
 
 The gate is therefore its own red proof twice over, which is stronger evidence than a plant:
 it caught duplication of a failure mode nobody had thought of yet. **Write the property, not
@@ -2828,3 +2832,49 @@ Replies are compared as text, which is a lower bound on id divergence.
 An earlier run of the same plant from a scratch copy of the script also reddened `b`.
 
 `/var/cache/rivoli/scratch/pstore/t-good.log` and `t-plant.log`.
+
+## 32. The jscpd confession ledger (added 2026-12-10, deviceless)
+
+`crates/cli/tests/docs.rs::the_jscpd_confession_ledger_never_rises` counts the lines under
+`crates/` that name the duplication gate (`jscpd`, `duplication gate`, `duplication-gate`,
+case-folded), leaving out the gate's machinery (`crates/cli/build.rs`, `docs.rs`) and the bare
+ignore-marker lines, and holds the total against the number CLAUDE.md states: a rise is refused
+with the factoring rule, a fall demands the ledger be lowered. Baseline 373 (2026-12-10). **CORRECTED 2026-12-10 (same day):** the scan now covers what jscpd scans —
+`.rs` and `.sh` under `crates/` and `tests/` — through `tally_scanned` (formerly
+`tally_under_crates`), and the CLAUDE.md phrase is `**N** scanned lines name the duplication
+gate`; after the dedup swarm paid lines off it stood at 315. The
+gate's first build was itself reddened by jscpd — the per-file tally loop had been copied from
+the exemption ledger (6 lines, 26 tokens) — and was fixed by factoring it into
+`tally_under_crates`, which both ledgers now share. Logs: `/var/cache/rivoli/scratch/cab-*.log`.
+
+| # | plant | expected | observed |
+|---|---|---|---|
+| 1 | a comment naming jscpd appended to `crates/core/src/num.rs` | rise refused | red, exit 101: `374 lines under crates/ name the duplication gate; the ledger allows 373`, `cab-red1.log` |
+| 2 | `num.rs:19` "the duplication gate" → "the PLANT gate" | fall demands a lower ledger | red, exit 101: `The count FELL from 373 to 372`, `cab-red2.log` |
+
+Both plants changed the tree (count moved by exactly one each way) and both were restored from
+a copy; `git diff --stat -- crates/core/src/num.rs` empty after. Green after restore: `docs` 5/5.
+Not covered, accepted: a confession that never names the gate, and a commit that raises the
+ledger in CLAUDE.md alongside the new line — the first is what the reviewer rule in CLAUDE.md
+exists for, the second is a visible edit to a number the same paragraph says may only fall.
+
+## 33. The 2026-12-10 deduplication swarm (deviceless unless marked)
+
+Six lanes refactored for reuse in one worktree (`cabezon`); each new or moved check was planted,
+observed red with its exit code read unpiped, and restored (`cmp`/sha-verified). Logs lived in
+`/var/cache/rivoli/scratch/cabezon-swarm/<lane>/`.
+
+| lane | plant | observed |
+|---|---|---|
+| engine (greedy) | old pick logic under `a_non_finite_winner_is_refused_even_at_index_zero` | red: `non-finite winner accepted: 0` — Inkling had accepted a NaN winner at index 0 and decoded on |
+| engine (routing) | `Guard::Divide` folded into one factor; `weigh_refusing` normalises first; zero sum accepted; `Guard::Factor` normalises first | all four red, exit 101, against the frozen `route_into_pre` photograph over 20k seeded rows (1-ulp differences, and `old None vs new Ok(Times(inf))`) |
+| scripts (jscpd bash) | a copy of `smoke_stream` in `smoke-v4.sh` | `Clone found (bash)` against `tests/smoke-lib.sh`; 0 after removal |
+| scripts (smoke classifier) | a refusal cell wanting `NOT-THE-TABLE-S-WORDING`, stub binary | all five smoke scripts RED as demanded under `--expect-red`; wrong-reason rc 4 |
+| kernels (`kernels!` census) | a deleted row; the old scanner on the new tree; `)=>` spelling; a row wrapped after `=>` | each red, exit 101; code objects byte-identical to HEAD for gfx1151 and gfx1010 |
+| converters | empty aux list in `convert::run`; `write: true` in verify-only; `--from` ignored; `RoutedRepack::layers` skipping layer 0 | each red across the converter suites, exit 101 |
+| tensors | `refuse_writing_into_source` with the old `.ok()` canonicalisation | red on a missing source (it had read two missing paths as "same directory") |
+| config validation | each shared `schema` guard disabled in turn (pins table, root bf16, untied, no attention bias, `pinned!` arms, nonzero, GQA, root pair, F4 LUT) plus per-row plants for rows a first red masks | each red at every config that uses it, the panic naming the pointer |
+| prompt framing | one byte in `oai::template_input`; bench think flags flipped | the bench-renders-through-serve pin and the Glimmer/Inkling cells red |
+
+One incident: a config plant's restore was not unique and three plants ran on a contaminated
+tree; the line was restored by hand against the diff and those three re-run.

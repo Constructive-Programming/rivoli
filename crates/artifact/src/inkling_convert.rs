@@ -16,7 +16,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::format::{ArtifactDirs, Dtype, SafeWriter, TensorData, require_aux};
+use crate::format::meta::ArtifactRun;
+use crate::format::{ArtifactDirs, Dtype, SafeWriter, TensorData};
 use rivoli_core::num::bf16_to_f32;
 
 /// The artifact-side name of the tiktoken rank file: NESTED in both checkpoints
@@ -24,19 +25,29 @@ use rivoli_core::num::bf16_to_f32;
 /// reads. BPE tables, so the same file serves both members byte for byte.
 pub const TIKTOKEN_ARTIFACT: &str = "tiktoken.model";
 
-/// The two directories a run reads and writes, after the checks both member converters owe
-/// before a weight is touched.
+/// Where a CHECKPOINT keeps the tiktoken rank file: nested, where an artifact keeps it flat at
+/// [`TIKTOKEN_ARTIFACT`].
+pub const TIKTOKEN_NESTED: &str = "tiktoken/tokenizer.model";
+
+/// The [`ArtifactRun`] for `tool`, after the checks both member converters owe before a weight
+/// is touched: [`ArtifactRun::preflight`] over [`INKLING_AUX`], then the tiktoken rank file at `tiktoken` (relative to the
+/// source — [`TIKTOKEN_NESTED`] in a checkpoint, [`TIKTOKEN_ARTIFACT`] in an artifact being
+/// re-encoded), which is not in [`INKLING_AUX`] because it changes name on the way in.
 ///
-/// One function because it is the same five statements in both binaries and the ORDER is
-/// load-bearing: the cheap refusals run before the multi-hour weight read, and a copy that
-/// reordered them would be a converter which discovers a missing tokenizer at its last step —
-/// the failure [`require_aux`] exists to move forward.
-pub fn preflight<'a>(dirs: ArtifactDirs<'a>) -> Result<ArtifactDirs<'a>> {
-    require_aux(dirs.src, INKLING_AUX)?;
-    SafeWriter::refuse_writing_into_source(&dirs)?;
-    let tiktoken = std::path::Path::new(dirs.src).join("tiktoken/tokenizer.model");
-    require_nonempty(&tiktoken, "the tiktoken vocabulary the runtime reads")?;
-    Ok(dirs)
+/// One function because the ORDER is load-bearing: the cheap refusals run before the
+/// multi-hour weight read, and a copy that reordered them would be a converter which discovers
+/// a missing tokenizer at its last step — the failure [`crate::format::require_aux`] exists to
+/// move forward.
+pub fn preflight<'a>(
+    tool: &'a str,
+    src: &'a str,
+    out: &'a str,
+    tiktoken: &str,
+) -> Result<ArtifactRun<'a>> {
+    let run = ArtifactRun::preflight(tool, src, out, INKLING_AUX)?;
+    let path = std::path::Path::new(run.dirs.src).join(tiktoken);
+    require_nonempty(&path, "the tiktoken vocabulary the runtime reads")?;
+    Ok(run)
 }
 
 /// Copy the nested tiktoken rank file to its flat artifact name and check it arrived.
@@ -44,7 +55,7 @@ pub fn preflight<'a>(dirs: ArtifactDirs<'a>) -> Result<ArtifactDirs<'a>> {
 /// Not part of [`INKLING_AUX`]: that list is what `finish_artifact` copies SAME-NAME, and this
 /// one changes name on the way in.
 pub fn copy_tiktoken(dirs: ArtifactDirs<'_>) -> Result<()> {
-    copy_tiktoken_from(dirs, "tiktoken/tokenizer.model")
+    copy_tiktoken_from(dirs, TIKTOKEN_NESTED)
 }
 
 /// Copy a tiktoken rank file at relative path `rel` inside `dirs.src` to its flat artifact name.

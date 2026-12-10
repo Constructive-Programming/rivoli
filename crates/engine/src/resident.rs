@@ -27,8 +27,8 @@ use crate::secondary::{
     Bf16Upload, HeadSpec, Int8Upload, SecondaryHead, budget_of, probe_secondary,
 };
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{Dtype, Safetensors};
-use rivoli_backend::DeviceId;
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors};
+use rivoli_backend::{DeviceId, NULL_STREAM, launch_gemv_bf16, launch_gemv_fp8};
 use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, Unit, UnitId, partition};
 use rivoli_core::secondary::{HeadCharge, plan_tail};
 
@@ -42,6 +42,101 @@ pub struct Fp8Weight {
     pub block: usize,
     pub o_dim: usize,
     pub i_dim: usize,
+}
+
+/// A row-batched projection's activation shape: `nrow` rows of `i_dim` f32, contiguous.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    pub i_dim: usize,
+    pub nrow: usize,
+}
+
+/// One projection in whichever format the artifact stores: bf16, or fp8-e4m3 block-scaled.
+///
+/// An enum per weight rather than a generic pin, because the two variants genuinely differ in
+/// what a launch needs (the fp8 one carries a scale grid and its block) while everything else
+/// about the layer — names, order, the slot lifecycle, the partition — is format-blind. Two arms
+/// rather than a nullable `Fp8Weight` beside a `Bf16Weight`: a bf16 artifact would then carry
+/// dead pointers per projection, and the forward would test one of them per launch. Its users:
+/// Glimmer's trunk ([`ProjFmt`](crate::glimmer::geometry::ProjFmt)), the Glimmer DFlash
+/// drafter's projections, and Inkling's five large attention projections; [`Self::gemv`] and
+/// Glimmer's multi-row chunking are the only consumers that look inside.
+#[derive(Clone, Copy)]
+pub enum ProjWeight {
+    Bf16(Bf16Weight),
+    Fp8(Fp8Weight),
+}
+
+impl ProjWeight {
+    /// `(o_dim, i_dim)` — the one place the two storage arms' fields are read as a pair.
+    pub fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Bf16(w) => (w.o_dim, w.i_dim),
+            Self::Fp8(w) => (w.o_dim, w.i_dim),
+        }
+    }
+
+    /// The reduction width the activation must match — the one question both formats answer.
+    pub fn i_dim(&self) -> usize {
+        self.dims().1
+    }
+
+    /// The width agreement every projection launch owes its weight: a weight whose `i_dim`
+    /// disagrees with the activation it is handed reads past the end of a live allocation and
+    /// stays fluent.
+    pub fn check_width(&self, i_dim: usize) -> Result<()> {
+        let want = self.i_dim();
+        ensure!(
+            want == i_dim,
+            "a projection whose weight is {want} columns wide was handed {i_dim} — launching it \
+             would read past a live allocation and stay fluent"
+        );
+        Ok(())
+    }
+
+    /// `out = w · x` over `nrow` (1..=4) contiguous rows sharing ONE read of the weight, each
+    /// row bit-identical to its own `nrow = 1` launch (both GEMVs' contracts). Both arms run
+    /// on the null stream — `launch_gemv_fp8` takes none and defaults to it — so the dispatch
+    /// cannot reorder against the rest of a layer's chain.
+    ///
+    /// The bf16 arm is the wave-per-ROW GEMV. Glimmer ran `launch_gemm_bf16` at `m = 1` until
+    /// 2026-12-05, when the GEMV was priced instead of assumed: the GEMM's one wave per OUTPUT
+    /// element ran at 175 GB/s on the 8060S and 251 GB/s on the RX 5700, the GEMV at 235 and
+    /// 400+ GB/s. The fp8 arm is `launch_gemv_fp8`, f32 in and f32 out with the block scales
+    /// applied inside — **deliberately NOT `launch_gemv_fp8_bf16`**, which rounds its output
+    /// to bf16 because V4's reference does; Glimmer's and Inkling's references keep f32
+    /// activations, and a rounding the bf16 arm does not have would put arithmetic between the
+    /// two rungs that the paired-dNLL gate could not attribute to the weights.
+    ///
+    /// # Safety
+    /// `x` is `nrow · i_dim` live f32, `out` `nrow` rows of `o_dim` writable f32, the two do
+    /// not alias, the weight's bytes (bf16, or e4m3 plus its scale grid) are live, and all of
+    /// it outlives the next device join.
+    pub unsafe fn gemv(&self, x: *const f32, out: *mut f32, sh: Shape) -> Result<()> {
+        let Shape { i_dim, nrow } = sh;
+        self.check_width(i_dim)?;
+        // SAFETY: the caller's contract, plus the width agreement checked above; an fp8 scale
+        // grid is the one `place_fp8` verified against this weight's shape.
+        match self {
+            Self::Bf16(w) => unsafe {
+                launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, nrow, out, NULL_STREAM)
+            },
+            Self::Fp8(w) => unsafe {
+                launch_gemv_fp8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, nrow, out)
+            },
+        }
+    }
+}
+
+/// An attention block's four projections. One type for the two decoders that resolve them
+/// per layer (Glimmer's `Handles`, the DFlash drafter's `Layer`), whose launch chains read
+/// them by these names.
+#[derive(Clone, Copy)]
+pub struct AttnProj {
+    pub q: ProjWeight,
+    pub k: ProjWeight,
+    pub v: ProjWeight,
+    pub o: ProjWeight,
 }
 
 /// A three-projection fp8 SwiGLU MLP: gate (`w1`), up (`w3`), down (`w2`).
@@ -149,8 +244,7 @@ pub(crate) unsafe fn bproj(x: *const u8, w: Bf16Weight, out: *mut u8) -> Result<
 ///
 /// `w_stride` is how far the weight advances per row: `0` shares one weight across the rows
 /// (Glimmer's batched sandwich PRE norm), `dim` gives each row its own (Qwen's per-branch
-/// group norm). One author for the loop both arms had spelled — the duplication gate paired
-/// the two when the V4.1 branch merged with the Qwen arm (2026-12-08).
+/// group norm). One author for the loop both arms had spelled.
 #[derive(Clone, Copy)]
 pub(crate) struct CenteredRows {
     pub(crate) rows: usize,
@@ -305,10 +399,9 @@ fn weights_only_floor(tier_cap: usize, slot_bytes: usize) -> Floor {
 /// `count` equal-sized streamable units with dense ascending ids — the priority list
 /// `partition()` pins a PREFIX of.
 ///
-/// The ORDER is the caller's claim and stays documented at the caller: both routed-expert
-/// arms enumerate layer-major, because decode's access is cyclic over layers and a static
-/// prefix is what cyclic access makes optimal. What is here is only the construction, which
-/// is where the saturating conversions live and is identical wherever the units are equal.
+/// The ORDER is the caller's claim and stays documented at the caller ([`PoolPlan::for_set`]
+/// for a set streamed whole). What is here is only the construction, which is where the
+/// saturating conversions live and is identical wherever the units are equal.
 ///
 /// `saturating` rather than `?` on both casts: a `usize` that does not fit a `u32` id means
 /// four billion experts, and a partition over a truncated list would be a wrong answer where
@@ -322,6 +415,12 @@ pub fn stream_units(count: usize, unit: usize) -> Vec<Unit> {
             bytes,
         })
         .collect()
+}
+
+/// Every expert of every layer in `layers`, layer-major — [`PoolPlan::for_set`]'s list, split
+/// out so the span (the set's own range, never the model's) is testable without a set on disk.
+fn units_over(layers: std::ops::Range<usize>, n_experts: usize, slot: usize) -> Vec<Unit> {
+    stream_units(layers.len() * n_experts, slot)
 }
 
 /// The run's device budget and the routed pool's startup knobs — the four things a pin needs
@@ -590,7 +689,9 @@ pub struct PoolPlan<'a> {
     /// placed on a machine that holds more than one artifact.
     arm: &'static str,
     /// The priority list, in the order a prefix of it should be pinned. See [`stream_units`].
-    units: &'a [Unit],
+    /// Borrowed when one list serves several pools (Inkling's chained formats), owned when
+    /// [`Self::for_set`] derives it.
+    units: std::borrow::Cow<'a, [Unit]>,
     /// The always-resident tier, INCLUDING its alignment slack — what the floor charges.
     tier_cap: usize,
     batch: Batch,
@@ -600,13 +701,33 @@ impl<'a> PoolPlan<'a> {
     /// The inputs to one arm's placement decision. Four positional arguments and no
     /// transposition hazard: every type is distinct, which is why this is a constructor
     /// rather than a literal a caller fills in.
-    pub fn new(arm: &'static str, units: &'a [Unit], tier_cap: usize, batch: Batch) -> Self {
+    pub fn new(
+        arm: &'static str,
+        units: impl Into<std::borrow::Cow<'a, [Unit]>>,
+        tier_cap: usize,
+        batch: Batch,
+    ) -> Self {
         Self {
             arm,
-            units,
+            units: units.into(),
             tier_cap,
             batch,
         }
+    }
+
+    /// The plan for one routed set streamed whole: every expert of every layer the SET holds,
+    /// layer-major, at the set's own slot size.
+    ///
+    /// Layer-major because decode's access is cyclic over layers: pinning a prefix of it is
+    /// the static partition that cyclic access makes optimal (the Belady degenerate), and any
+    /// per-expert evidence that beats uniform arrives later as a REORDERING of this list,
+    /// never as a second placement author. It spans the ARTIFACT's range rather than the
+    /// model's — a partial convert enumerates what it holds, or the partition would size the
+    /// pool for experts the set does not contain — and a set opened over `dense..n_layers`
+    /// skips the dense layers by construction.
+    pub fn for_set(arm: &'static str, set: &ExpertSet, tier_cap: usize, batch: Batch) -> Self {
+        let units = units_over(set.layers(), set.n_experts(), set.expert_slot());
+        Self::new(arm, units, tier_cap, batch)
     }
 
     /// **THE PLACEMENT DECISION**, for both routed arms: state the floor, execute the
@@ -624,9 +745,8 @@ impl<'a> PoolPlan<'a> {
     ///
     /// One method and not a sequence per pin, because the sequence is the same five steps over
     /// the same numbers and `build.rs`'s duplication gate said so the moment the second routed
-    /// arm landed. What stays at each caller is what differs: which units, which batch shape,
-    /// and any arm-specific line the log owes — V4 prints its routed set's size and residency
-    /// fraction, because that percentage is what explains every later V4 measurement.
+    /// arm landed. What stays at each caller is what differs: which units and which batch
+    /// shape. The streamed arms' residency line is [`log_residency`].
     ///
     /// **A method on the plan, so each arm's call is ONE statement.** Two callers of one
     /// function is not duplication, but the residue is still a token run, and a four-field
@@ -635,7 +755,7 @@ impl<'a> PoolPlan<'a> {
     pub fn decide(self, pin: PinCfg<'a>) -> Result<(Partition, PoolCfg<'a>)> {
         let b = self.batch;
         let floor = weights_only_floor(self.tier_cap, b.max_batch * b.unit_bytes);
-        let placement = partition(self.units, Bytes(pin.capacity as u64), floor)
+        let placement = partition(&self.units, Bytes(pin.capacity as u64), floor)
             .map_err(|r: Refusal| anyhow::anyhow!("{r} ({} pin, --max-mem)", self.arm))?;
         let budget = pool_budget(
             self.tier_cap + (b.max_batch + placement.pinned.len()) * b.unit_bytes,
@@ -661,5 +781,46 @@ impl<'a> PoolPlan<'a> {
             trace: pin.trace_path,
         };
         Ok((placement, cfg))
+    }
+}
+
+/// The residency line a streamed arm owes after [`PoolPlan::decide`]: the resident tier as
+/// allocated (`tier_cap`: after any head offload, slack included), the set's layer range, the
+/// routed set's size, and the FRACTION of it pinned.
+///
+/// The fraction is the number that explains every later measurement of a set that cannot fit
+/// (V4's 43-layer `.f4` is 137 GiB against ~115 GiB of budget), so a run whose fraction is not
+/// in its log never happened. A log line and not a check: the streaming is the point.
+pub fn log_residency(arm: &str, tier_cap: usize, set: &ExpertSet, pinned: usize) {
+    let layers = set.layers();
+    let gib = |b: f64| b / (1u64 << 30) as f64;
+    let units = layers.len() * set.n_experts();
+    tracing::info!(
+        "{arm} resident {:.2} GiB over layers [{}, {}); routed set {:.2} GiB, {:.1}% resident",
+        gib(tier_cap as f64),
+        layers.start,
+        layers.end,
+        gib(units as f64 * set.expert_slot() as f64),
+        100.0 * pinned as f64 / units.max(1) as f64,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The unit list is the priority ORDER `partition()` pins a prefix of, and it must span the
+    /// SET's own layer range rather than the model's — a partial convert over layers 3..6 that
+    /// enumerated six layers' worth would size the pool for experts the set does not hold.
+    /// Ids dense and ascending, because the prefix `partition` pins is positional.
+    #[test]
+    fn the_unit_list_is_layer_major_over_the_sets_own_range() {
+        let units = units_over(3..6, 4, 1024);
+        assert_eq!(units.len(), 12, "3 layers x 4 experts, not 6 x 4");
+        assert!(
+            units.iter().enumerate().all(|(i, u)| u.id.0 as usize == i),
+            "ids must be dense and ascending — the prefix `partition` pins is positional"
+        );
+        assert!(units.iter().all(|u| u.bytes.get() == 1024));
     }
 }

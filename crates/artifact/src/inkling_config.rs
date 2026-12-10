@@ -42,7 +42,7 @@
 //! `usize`; a sixth that newtyped only its own fields would fork those helpers.
 
 use crate::arch::Arch;
-use crate::schema::{ArchConfig, ensure_f32_positive};
+use crate::schema::{self, ArchConfig, ensure_f32_positive};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
@@ -242,13 +242,7 @@ impl ArchConfig for Inkling2LoopConfig {
     const ARCH: Arch = Arch::Inkling2Loop;
 
     fn validate(&self) -> Result<()> {
-        // One line, not the five-line `ensure!` block glimmer_config.rs:227 writes for the same
-        // bfloat16-root rule: jscpd normalizes the message literal, so the block form clones it.
-        ensure!(
-            self.dtype == "bfloat16",
-            "Mini root dtype {:?} is not bfloat16",
-            self.dtype
-        );
+        schema::ensure_root_bf16(&self.dtype)?;
         validate_member(
             (&self.model_type, &self.architectures),
             &self.quantization_config,
@@ -272,7 +266,7 @@ impl ArchConfig for Inkling2Config {
 }
 
 /// Both wrappers validate the same way — root pair, quant header, then the shared text stack —
-/// so the rule lives here once rather than as a cloned `validate_root`-call pair in two `impl`s
+/// so the rule lives here once rather than as a cloned `ensure_root_pair`-call pair in two `impl`s
 /// (jscpd's 5-line floor). Mini's root-dtype check is the one member-specific step and stays at
 /// its call site; Small has no root `dtype` key to check.
 fn validate_member(
@@ -289,40 +283,13 @@ fn validate_member(
         Arch::Inkling2 => ("inkling2", "Inkling2ForConditionalGeneration"),
         other => bail!("validate_member called for {other:?}, which has no inkling wrapper"),
     };
-    validate_root(root.0, root.1, spelling)?;
+    schema::ensure_root_pair(root.0, root.1, spelling)?;
     validate_quant(quant, arch)?;
     text.validate(arch)
 }
 
-impl Inkling2LoopConfig {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json`. The
-    /// turbofish spells the concrete type for `QwenConfig::load`'s jscpd reason.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config::<Inkling2LoopConfig>(dir)
-    }
-}
-
-impl Inkling2Config {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json`.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config::<Inkling2Config>(dir)
-    }
-}
-
-/// The root pair, asserted as one `ensure!` for `QwenConfig::validate`'s reason: which half
-/// disagrees is not the interesting fact, "this is not the document we think it is" is. Shared
-/// by both members because the check is one rule with two expected pairs, not two rules.
-fn validate_root(model_type: &str, architectures: &[String], want: (&str, &str)) -> Result<()> {
-    ensure!(
-        model_type == want.0 && architectures == [want.1.to_string()],
-        "the document ROOT declares {model_type:?} / {architectures:?} — this member's wrapper \
-         is {:?} / [{:?}]. A promoted `text_config` or `vision_config` block carries a nested \
-         spelling (or none) and is the shape this refusal catches",
-        want.0,
-        want.1
-    );
-    Ok(())
-}
+schema::inherent_load!(Inkling2LoopConfig);
+schema::inherent_load!(Inkling2Config);
 
 /// The root quant header, per member. The per-layer NVFP4/MXFP8 census is the S2 converter's;
 /// this asserts the header the shipped file actually carries.
@@ -479,10 +446,9 @@ impl InklingTextConfig {
         Ok(())
     }
 
-    /// Every width is positive — a zero passes every divisibility check below and then sizes a
-    /// tensor to nothing (`QwenTextConfig::validate_widths`'s consequence argument).
+    /// Every width is positive — one table for Mini's and Small's shared text stack.
     fn validate_widths(&self) -> Result<()> {
-        for (what, dim) in [
+        schema::ensure_nonzero(&[
             ("model_max_length", self.model_max_length),
             ("hidden_size", self.hidden_size),
             ("num_hidden_layers", self.num_hidden_layers),
@@ -506,13 +472,7 @@ impl InklingTextConfig {
             ("n_routed_experts", self.n_routed_experts),
             ("num_experts_per_tok", self.num_experts_per_tok),
             ("intermediate_size", self.intermediate_size),
-        ] {
-            ensure!(
-                dim > 0,
-                "{what} is 0 — it sizes a tensor, a stride or a GEMV dim to nothing"
-            );
-        }
-        Ok(())
+        ])
     }
 
     /// The attention geometry: GQA divisibility, the sliding/full head-count cross-checks, and
@@ -520,18 +480,14 @@ impl InklingTextConfig {
     /// (`(i+1) % block == 0`); every other layer is sliding. Comparing the shipped list against
     /// the derived one catches a hand-edited list that a positivity check would pass.
     fn validate_attention_geometry(&self) -> Result<()> {
-        ensure!(
-            self.num_attention_heads
-                .is_multiple_of(self.num_key_value_heads)
-                && self
-                    .swa_num_attention_heads
-                    .is_multiple_of(self.swa_num_key_value_heads),
-            "head counts are not GQA-divisible: {}/{} and {}/{}",
-            self.num_attention_heads,
-            self.num_key_value_heads,
-            self.swa_num_attention_heads,
-            self.swa_num_key_value_heads
-        );
+        schema::ensure_gqa(
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+        )?;
+        schema::ensure_gqa(
+            ("swa_num_attention_heads", self.swa_num_attention_heads),
+            ("swa_num_key_value_heads", self.swa_num_key_value_heads),
+        )?;
         ensure!(
             self.num_attention_heads == self.swa_num_attention_heads
                 && self.num_key_value_heads == self.swa_num_key_value_heads
@@ -587,25 +543,30 @@ impl InklingTextConfig {
     /// The pinned settings: the booleans that select a math path, the sconv kernel the divisors
     /// depend on, the vocabulary padding relation, and the bf16 compute dtype.
     fn validate_named_settings(&self) -> Result<()> {
-        ensure!(
-            !self.q_bias && !self.o_bias,
-            "q_bias/o_bias are {}/{} — both members ship false; a bias is a different projection",
-            self.q_bias,
-            self.o_bias
-        );
-        ensure!(
-            self.use_value_norm_no_gamma && self.attn_res_normalize_values && self.use_gate_bias,
-            "use_value_norm_no_gamma/attn_res_normalize_values/use_gate_bias are {}/{}/{} — \
-             both members ship true/true/true",
-            self.use_value_norm_no_gamma,
-            self.attn_res_normalize_values,
-            self.use_gate_bias
-        );
-        ensure!(
-            self.sconv_kernel_size == 4,
-            "sconv_kernel_size is {} — the static sconv's /√5 and the dynamic sconv's /3 are \
-             functions of k=4; a different kernel is different math",
-            self.sconv_kernel_size
+        schema::ensure_pins(
+            &[
+                ("q_bias", self.q_bias, false),
+                ("o_bias", self.o_bias, false),
+                (
+                    "use_value_norm_no_gamma",
+                    self.use_value_norm_no_gamma,
+                    true,
+                ),
+                (
+                    "attn_res_normalize_values",
+                    self.attn_res_normalize_values,
+                    true,
+                ),
+                ("use_gate_bias", self.use_gate_bias, true),
+            ],
+            "both members ship this value; the other is a different projection or normalisation",
+        )?;
+        schema::pinned!(
+            "sconv_kernel_size",
+            self.sconv_kernel_size,
+            4,
+            "the static sconv's /√5 and the dynamic sconv's /3 are functions of k=4; a \
+             different kernel is different math"
         );
         ensure!(
             self.unpadded_vocab_size <= self.vocab_size,
@@ -613,158 +574,12 @@ impl InklingTextConfig {
             self.unpadded_vocab_size,
             self.vocab_size
         );
-        ensure!(
-            self.torch_dtype == "bfloat16",
-            "text_config.torch_dtype is {:?} — the text stack computes bfloat16",
-            self.torch_dtype
+        schema::pinned!(
+            "text_config.torch_dtype",
+            self.torch_dtype.as_str(),
+            "bfloat16",
+            "the text stack computes bfloat16"
         );
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
-
-    use crate::inkling_config::{Inkling2Config, Inkling2LoopConfig};
-    use crate::schema::{ArchConfig, parse_config};
-    use serde_json::{Value, json};
-    const MINI: &str =
-        include_str!("../../../docs/measurement/inkling2-reference/mini/config.json");
-    const SMALL: &str =
-        include_str!("../../../docs/measurement/inkling2-reference/small-mxfp8/config.json");
-
-    /// One negative row: the pointer to the OBJECT the key lives in, the key, the value written
-    /// there, and the fragment the refusal must name.
-    ///
-    /// A TABLE rather than one call per row: `refuses::<T>(BASE, |d| …, "…")` is a five-line call
-    /// whose normalized tokens are the same for every row, which is a jscpd clone the moment
-    /// there are two of them. The pointer addresses the PARENT because two rows write a key the
-    /// shipped file does not carry, and `Value::pointer_mut` cannot create a missing key.
-    type Row<'a> = (&'a str, &'a str, Value, &'a str);
-
-    /// Apply every row to a fresh copy of the shipped `base` document, parse it as `T`, and
-    /// require the refusal to name that row's fragment.
-    ///
-    /// Each row starts from the vendored FILE, so there is no transcribed base for the
-    /// checkpoint's values to drift away from; a row that stopped refusing would score the
-    /// unmutated document, which the positive cell below proves parses.
-    fn refuses<T: ArchConfig>(base: &str, rows: &[Row<'_>]) {
-        for (parent, key, value, want) in rows {
-            let mut document: Value =
-                serde_json::from_str(base).expect("the vendored config is JSON");
-            let object = document
-                .pointer_mut(parent)
-                .expect("the row's parent pointer must name an object");
-            object[*key] = value.clone();
-            let err = parse_config::<T>(&document.to_string())
-                .err()
-                .unwrap_or_else(|| panic!("{parent}/{key} was mutated and still parsed"));
-            let text = format!("{err:#}");
-            assert!(
-                text.contains(*want),
-                "{parent}/{key} refused, but not for the reason under test: {text}"
-            );
-        }
-    }
-
-    /// The base every mutation starts from: both shipped members parse.
-    #[test]
-    fn both_shipped_members_parse() {
-        parse_config::<Inkling2LoopConfig>(MINI).expect("Mini's own config must load");
-        parse_config::<Inkling2Config>(SMALL).expect("Small's own config must load");
-    }
-
-    /// Every setting Mini's file pins: the loop recurrence, the member split, the arithmetic
-    /// selectors, the widths, and the DERIVED sliding-layer list. Each row names the branch it
-    /// holds, so a guard that stopped refusing reddens on its own row rather than on a bare
-    /// `is_err()`.
-    #[test]
-    fn mini_refuses_every_setting_the_shipped_file_pins() {
-        refuses::<Inkling2LoopConfig>(
-            MINI,
-            &[
-                (
-                    "/text_config/loop_config",
-                    "is_varloop",
-                    json!(true),
-                    "is_varloop",
-                ),
-                // 6 is the block size; 7 sits mid-block, off the residual grid.
-                (
-                    "/text_config/loop_config",
-                    "core_start",
-                    json!(7),
-                    "loop_config",
-                ),
-                (
-                    "/quantization_config",
-                    "quant_method",
-                    json!("fp8"),
-                    "quantization_config",
-                ),
-                (
-                    "/text_config",
-                    "pre_norm_pre_affine",
-                    json!(false),
-                    "pre_norm_pre_affine",
-                ),
-                (
-                    "/text_config",
-                    "sconv_kernel_size",
-                    json!(3),
-                    "sconv_kernel_size",
-                ),
-                (
-                    "/text_config",
-                    "n_shared_experts",
-                    json!(1),
-                    "n_shared_experts",
-                ),
-                ("/text_config", "hidden_size", json!(0), "hidden_size is 0"),
-                (
-                    "/text_config",
-                    "local_layer_ids",
-                    json!([0, 1]),
-                    "local_layer_ids",
-                ),
-            ],
-        );
-    }
-
-    /// Small is the NON-looped member with no nested text spelling, and its `[1, 32]` scale block
-    /// is the truth `hf_quant_config.json`'s `[32, 32]` refutes (trap T1) — a document claiming
-    /// the square block is refused rather than admitted.
-    #[test]
-    fn small_refuses_mini_only_keys_and_the_square_scale_block() {
-        refuses::<Inkling2Config>(
-            SMALL,
-            &[
-                (
-                    "/text_config",
-                    "loop_config",
-                    json!({
-                        "core_start": 6,
-                        "core_end": 18,
-                        "num_passes": 3,
-                        "gate_rank": 64,
-                        "is_varloop": false,
-                    }),
-                    "carries loop_config",
-                ),
-                (
-                    "/text_config",
-                    "model_type",
-                    json!("inkling2_text"),
-                    "declares model_type",
-                ),
-                (
-                    "/quantization_config",
-                    "weight_block_size",
-                    json!([32, 32]),
-                    "weight_block_size",
-                ),
-            ],
-        );
     }
 }

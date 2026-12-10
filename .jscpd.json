@@ -6,5 +6,5 @@
   "absolute": true,
   "gitignore": true,
   "ignore": ["**/target/**"],
-  "format": ["rust"]
+  "format": ["rust", "bash"]
 }

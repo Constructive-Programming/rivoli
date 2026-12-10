@@ -17,9 +17,7 @@ const OS_RESERVE: u64 = 16 << 30;
 /// The run's budget joined to the pool knobs and the secondary-device gate — what a routed pin
 /// takes.
 ///
-/// One function because every routed arm builds the identical value out of the same inputs, and
-/// the literal is five lines under rustfmt's `struct_lit_width` — enough for `build.rs`'s
-/// duplication gate to match a second copy.
+/// One function because every routed arm builds the identical value out of the same inputs.
 #[cfg(feature = "rocm")]
 pub(super) fn pin_cfg(
     capacity: usize,

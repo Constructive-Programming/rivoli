@@ -42,13 +42,14 @@
 
 use super::engine::GlimmerEngine;
 use super::geometry::PREFILL_CHUNK;
-use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs, check_pick, proj, read_f32};
-use super::pin::ProjPin;
+use super::layer::{ActBufs, At, Handles, LayerWork, act_bufs};
+use super::spec::Anchor;
 use super::tail::Chunk;
+use crate::greedy::{Advanced, LogitTail, Offer, launch_pick, logit_tail, read_f32s, read_pick};
+use crate::seam::Fetched;
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_argmax, launch_embed_bf16_row_bcast, launch_logit_softcap,
-    launch_rmsnorm_single, launch_rmsnorm_weightless_batch,
+    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_rmsnorm_weightless_batch,
 };
 
 impl GlimmerEngine<'_> {
@@ -315,47 +316,33 @@ impl GlimmerEngine<'_> {
                  tail owns the final norm and the logits"
             );
         };
+        // The head stays bf16 in BOTH artifact formats — requantizing a tensor read once per
+        // token is a quality question `--fp8` deliberately does not take up.
+        let tail = LogitTail {
+            norm_w: norm,
+            head,
+            hidden,
+            vocab,
+            eps: self.eps_pre,
+            mult: self.cfg.output_multiplier as f32,
+            cap: self.cfg.final_logit_softcapping as f32,
+        };
         // SAFETY: `x` is the `hidden` f32 the layer loop left; `norm` is `hidden` f32 in the
         // pin; `logits` is `vocab` writable f32; `pick` is 8 bytes taking one i32 then one
         // f32.
         unsafe {
-            launch_rmsnorm_single(x, norm, hidden, self.eps_pre, self.xn.ptr() as *mut f32)?;
-            // The head stays bf16 in BOTH artifact formats — requantizing a tensor read once
-            // per token is a quality question `--fp8` deliberately does not take up — so it is
-            // wrapped rather than stored as a `ProjPin`: the pin's field says what the
-            // artifact guarantees, and this site says how the shared helper consumes it.
-            let head = ProjPin::Bf16(head);
-            proj(
-                self.xn.ptr() as *const f32,
-                &head,
-                self.logits.ptr() as *mut f32,
-                hidden,
-            )?;
-            launch_logit_softcap(
-                self.logits.ptr() as *mut f32,
-                vocab,
-                self.cfg.output_multiplier as f32,
-                self.cfg.final_logit_softcapping as f32,
-                NULL_STREAM,
-            )?;
-            launch_argmax(
+            let logits = self.logits.ptr() as *mut f32;
+            logit_tail(x, self.xn.ptr() as *mut f32, logits, &tail)?;
+            launch_pick(
                 self.logits.ptr() as *const f32,
                 vocab,
-                self.pick.ptr() as *mut i32,
-                (self.pick.ptr() as *mut f32).add(1),
+                self.pick.ptr() as *mut u8,
             )?;
         }
         device_sync()?;
         self.prof.lap(crate::telemetry::Phase::Head, t);
         self.sampled = true;
-        self.read_pick()
-    }
-
-    /// `pick`'s two words, read and judged by [`check_pick`].
-    fn read_pick(&self) -> Result<u32> {
-        let mut out = Vec::new();
-        self.pick.copy_out_prefix(&mut out, 8)?;
-        check_pick(&out, self.cfg.vocab)
+        read_pick(&self.pick, &mut Vec::new(), self.cfg.vocab)
     }
 
     /// The logit vector the last sample produced — post-softcap, `vocab` long.
@@ -387,7 +374,7 @@ impl GlimmerEngine<'_> {
             "no logits yet: `sample` has not run on this engine, so this buffer holds \
              whatever `hipMalloc` returned"
         );
-        read_f32(&self.logits, self.cfg.vocab)
+        read_f32s(&self.logits, self.cfg.vocab)
     }
 
     /// The branch buffer as the last completed layer left it — its post-FFN norm output,
@@ -414,6 +401,60 @@ impl GlimmerEngine<'_> {
             self.sampled,
             "no branch yet: no forward has completed on this engine"
         );
-        read_f32(&self.br, self.cfg.hidden)
+        read_f32s(&self.br, self.cfg.hidden)
     }
 }
+
+// **The greedy loop is `crate::greedy`'s; this is Glimmer's arm of it** — the layer-major
+// prefill, the one-token step, and the `--mtp` iteration that replaces that step. Synchronous,
+// where GLM's is an async flow: GLM's `forward` awaits the expert stream inline, so its loop runs
+// under `block_on`; a Glimmer layer's fill is a host memcpy that has completed by the time the
+// pin returns, so an async wrapper here would be a runtime with no suspension point. When the
+// fill goes async (see `pin::Slot::fill`'s upgrade path) this arm leaves the shared loop for
+// GLM's shape.
+//
+// The decode joins the device on every error path, which matters most here: `GlimmerEngine`
+// has no `Drop` and its field order frees the weight slab (`pin`, first) before the activation
+// buffers whose free would implicitly join.
+//
+// Teacher forcing scores [`GlimmerEngine::logits`]: post-softcap, the model's real
+// distribution, and read after the `device_sync` that `sample` already pays. Its position 0
+// goes through `prefill_and_sample`, unlike GLM's `score`, which moved onto `forward`
+// (2026-08-16) because GLM is the arm the TF-alignment gate pairs against a pinned reference;
+// this arm has no such comparison, and `prefill_and_sample` is where its slot placement
+// happens; if a Glimmer reference pairing ever lands, move position 0 onto `hidden_state`/
+// `sample_x` first. Counters rebase after it — the first forward is where every streamed layer
+// pays its 967.942 MB slot fill, so reading them before it would put the whole warm-up into the
+// `.nll` header's `hit_pct` while `--bench` excluded it (review, 2026-08-16).
+crate::greedy::greedy_arm!(GlimmerEngine<'_> {
+    fn prefill(&mut self, prompt: &[u32], progress: bool) -> Result<u32> {
+        self.prefill_and_sample(prompt, progress)
+    }
+    /// Layer-slot hits and fills: the seam's `hits`/`misses` at this arm's own granularity —
+    /// see `DecodeStats` for why the counts are not comparable across arms.
+    fn prefill_note(&self, f0: Fetched, _tokens: usize) -> String {
+        let (pinned, streamed) = self.residency();
+        format!(
+            " (layer-major) | {pinned} layers pinned, {streamed} streamed | {} slot fills, {} hits",
+            f0.misses, f0.hits
+        )
+    }
+    fn step(&mut self, cur: u32, pos: usize) -> Result<u32> {
+        self.hidden_state(cur, pos)?;
+        self.sample_x()
+    }
+    /// **`--mtp` replaces the single-token step, it does not wrap it.** One speculative step
+    /// does what one autoregressive iteration does — offer `cur`, advance one position — plus
+    /// whatever drafts the target verified beyond it.
+    fn advance(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Advanced {
+        match self.spec {
+            Some(_) => self.spec_step(Anchor { tok: cur, pos }, out.emit, out.sink),
+            None => Ok(Some((pos + 1, self.step(cur, pos)?))),
+        }
+    }
+    fn decode_done(&self) {
+        if let Some(state) = &self.spec {
+            state.report();
+        }
+    }
+});

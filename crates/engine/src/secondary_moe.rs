@@ -63,6 +63,7 @@ use rivoli_backend::{
     launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ,
 };
 use rivoli_core::residency::Bytes;
+use rivoli_core::routing::Combine;
 use rivoli_core::secondary::plan_expert_tier;
 use std::{
     collections::HashMap,
@@ -179,15 +180,15 @@ pub fn spread_picks(
 pub enum TierWeights<'a> {
     /// Indexed by absolute expert id.
     Absolute(&'a [f32]),
-    /// `scores[e] · scale`, the router's combine.
-    Scored { scores: &'a [f32], scale: f32 },
+    /// `combine.of(scores[e])`, the router's combine.
+    Scored { scores: &'a [f32], combine: Combine },
 }
 
 impl TierWeights<'_> {
     fn of(&self, expert: usize) -> f32 {
         match self {
             Self::Absolute(w) => w[expert],
-            Self::Scored { scores, scale } => scores[expert] * scale,
+            Self::Scored { scores, combine } => combine.of(scores[expert]),
         }
     }
 }

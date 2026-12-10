@@ -5,12 +5,13 @@
 
 use super::MAXROW;
 use super::engine::{ARGMAX_BYTES, GlmEngine};
+use crate::greedy::{PICK_BYTES, Pick, launch_picks};
 use anyhow::{Result, bail, ensure};
-use rivoli_backend::launch_argmax;
 // The request and result shapes live at the seam, not here: neither names anything
 // GLM-shaped, and `Engine::generate` must be able to name both in a build where this
 // module does not exist at all.
-use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
+use crate::greedy::Emit;
+use crate::seam::{Decoded, GenSpec, TokenSink};
 
 impl GlmEngine<'_> {
     /// Greedy argmax over each of the pass's `n` logit rows — reduced ON DEVICE, so
@@ -24,17 +25,11 @@ impl GlmEngine<'_> {
         if self.pin.secondary_head.is_some() {
             return self.argmax_secondary(n, t);
         }
-        for r in 0..n {
-            // SAFETY: logits is MAXROW·vocab device f32 (written + joined); argmax_dev
-            // owns ARGMAX_BYTES, and r < n ≤ MAXROW keeps both slots in bounds.
-            unsafe {
-                launch_argmax(
-                    (self.logits.ptr() as *const f32).add(r * self.cfg.vocab),
-                    self.cfg.vocab,
-                    self.argmax_dev.ptr_mut().add(r * 8) as *mut i32,
-                    self.argmax_dev.ptr_mut().add(r * 8 + 4) as *mut f32,
-                )?;
-            }
+        // SAFETY: logits is MAXROW·vocab device f32 (written + joined); argmax_dev
+        // owns ARGMAX_BYTES, and n ≤ MAXROW keeps every slot in bounds.
+        unsafe {
+            let logits = self.logits.ptr() as *const f32;
+            launch_picks(logits, n, self.cfg.vocab, self.argmax_dev.ptr_mut())?;
         }
         // The one blocking call the whole tail phase hides behind: this D2H drains the
         // final rmsnorm, lm_head AND argmax — which is why its span (stamped below,
@@ -47,24 +42,16 @@ impl GlmEngine<'_> {
             ARGMAX_BYTES,
             "argmax result must be MAXROW*[idx | val] + a nonfinite tag"
         );
-        let word = |o: usize| {
-            let b = &self.argmax_host[o..o + 4];
-            [b[0], b[1], b[2], b[3]]
-        };
+        let host = &self.argmax_host;
         let mut out = [0u32; MAXROW];
         for (r, o) in out.iter_mut().enumerate().take(n) {
-            let idx = i32::from_le_bytes(word(r * 8));
-            let val = f32::from_le_bytes(word(r * 8 + 4));
-            if !val.is_finite() {
+            let pick = Pick::decode(&host[r * PICK_BYTES..])?;
+            if !pick.val().is_finite() {
                 // The tag rode the same D2H, so this costs nothing and turns
                 // "somewhere in 78 layers x every position" into a coordinate.
-                bail!(
-                    "{}",
-                    nonfinite_message(r, u32::from_le_bytes(word(MAXROW * 8)))
-                );
+                bail!("{}", nonfinite_message(r, nonfinite_tag(host)?));
             }
-            debug_assert!(idx >= 0, "argmax returned negative index {idx}");
-            *o = idx as u32;
+            *o = pick.token(self.cfg.vocab)?;
         }
         Ok(out)
     }
@@ -81,17 +68,18 @@ impl GlmEngine<'_> {
         let Some(head) = self.pin.secondary_head.as_mut() else {
             bail!("secondary head disappeared between the check and the launch");
         };
-        let (idx, val) = head.argmax()?;
+        let pick = head.argmax()?;
         self.prof.lap(crate::telemetry::Phase::Head, t);
-        if !val.is_finite() {
+        if !pick.val().is_finite() {
             self.argmax_dev
                 .copy_out_prefix(&mut self.argmax_host, ARGMAX_BYTES)?;
-            let o = MAXROW * 8;
-            let tag = u32::from_le_bytes(self.argmax_host[o..o + 4].try_into()?);
-            bail!("{}", nonfinite_message(0, tag));
+            bail!(
+                "{}",
+                nonfinite_message(0, nonfinite_tag(&self.argmax_host)?)
+            );
         }
         let mut out = [0u32; MAXROW];
-        out[0] = idx;
+        out[0] = pick.token(self.cfg.vocab)?;
         Ok(out)
     }
 
@@ -148,7 +136,7 @@ impl GlmEngine<'_> {
     /// there is no per-layer block_on. The token loop is serial by data dependency
     /// (T+1 needs T's argmax); this is the shape speculative decode later slots into.
     pub fn generate(&mut self, spec: GenSpec<'_>, on_tok: TokenSink<'_>) -> Result<Decoded> {
-        ensure!(!spec.prompt.is_empty(), "empty prompt");
+        spec.admit(self.max_ctx())?;
         // The emission protocol — which tokens are output, and when the run may continue —
         // is [`Emit`]'s, shared with every other arm. What stays here is this loop's own
         // shape: one `block_on` around the whole flow, because `forward` awaits the expert
@@ -241,6 +229,12 @@ impl GlmEngine<'_> {
             tally.into_scored(self.fetched().since(f0))
         })
     }
+}
+
+/// The u32 non-finite tag that rides after the `MAXROW` picks in an [`ARGMAX_BYTES`] readback.
+fn nonfinite_tag(host: &[u8]) -> Result<u32> {
+    let o = MAXROW * PICK_BYTES;
+    Ok(u32::from_le_bytes(host[o..o + 4].try_into()?))
 }
 
 /// The non-finite refusal both argmax paths share. The tag rode the primary's flag buffer in

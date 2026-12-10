@@ -6,7 +6,7 @@
 //! sublayer, `hc_post` expands it back and mixes the residual in, and the residual stream
 //! flips buffers because `hc_post`'s output must not alias its input. The loop, the embed and
 //! the head's norm-and-projection are the SAME code, instantiated for this arm by
-//! [`hc_scratch!`]; what is below is only what V4.1 does differently.
+//! [`hc_arm!`]; what is below is only what V4.1 does differently.
 //!
 //! **Two orderings are this arm's own.** The Engram block runs at the START of its layer,
 //! before attention (layers 1 and 14). And the head collapses the final stream with the LAST
@@ -24,18 +24,18 @@
 
 use super::engine::V41Engine;
 use crate::device::{DeviceBuf, as_le_bytes};
-use crate::v4::forward::{HcOut, hc_pre, hc_scratch, join_layer, sub_norm};
+use crate::v4::forward::{HcOut, hc_arm, hc_pre, join_layer, sub_norm};
 use crate::v4::select::Extent;
 use anyhow::{Context, Result};
 use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
-    NULL_STREAM, launch_act_quant_f8_prefix, launch_argmax, launch_engram_gate_f32,
-    launch_gemv_bf16_r4, launch_hc_head_collapse, launch_rmsnorm_batch,
+    NULL_STREAM, launch_act_quant_f8_prefix, launch_engram_gate_f32, launch_gemv_bf16_r4,
+    launch_hc_head_collapse, launch_rmsnorm_batch,
 };
 use rivoli_core::v41_schedule::{LayerId, engram_slot};
 
-hc_scratch!(
+hc_arm!(
     V41Engine<'_>,
     this,
     vocab_size,
@@ -383,7 +383,8 @@ impl V41Engine<'_> {
         }
         for j in 0..chunk {
             let row_ptr = unsafe { lg.add(j * vocab) };
-            let tok = self.argmax_ptr(row_ptr, vocab)?;
+            // SAFETY: `row_ptr` holds `vocab` f32.
+            let tok = unsafe { self.head.argmax_row(row_ptr)? };
             let idx = base + j;
             if idx < draft.len() && tok != draft[idx] {
                 return Ok(Some((idx, tok)));
@@ -395,24 +396,6 @@ impl V41Engine<'_> {
         Ok(None)
     }
 
-    /// Argmax of one `vocab`-f32 device row at `row_ptr`.
-    fn argmax_ptr(&mut self, row_ptr: *const f32, vocab: usize) -> Result<u32> {
-        // SAFETY: `row_ptr` holds `vocab` f32; `argmax_dev` holds `ARGMAX_BYTES`.
-        unsafe {
-            let out_idx = self.argmax_dev.ptr_mut().cast::<i32>();
-            let out_val = out_idx.add(1).cast::<f32>();
-            launch_argmax(row_ptr, vocab, out_idx, out_val)?;
-        }
-        rivoli_backend::device_sync()?;
-        self.argmax_dev
-            .copy_out_prefix(&mut self.argmax_host, crate::v4::engine::ARGMAX_BYTES)?;
-        let idx = i32::from_le_bytes(self.argmax_host[0..4].try_into()?);
-        let val = f32::from_le_bytes(self.argmax_host[4..8].try_into()?);
-        crate::seam::finite_top(val)?;
-        anyhow::ensure!(idx >= 0, "argmax returned negative index {idx}");
-        Ok(idx as u32)
-    }
-
     /// One row's head tail: collapse, norm, project, argmax.
     fn head_row(&mut self, t: usize) -> Result<u32> {
         let dst = self.head_x.ptr_mut().cast();
@@ -421,18 +404,13 @@ impl V41Engine<'_> {
         self.row_argmax()
     }
     fn row_argmax(&mut self) -> Result<u32> {
-        if let Some(head) = self.pin.secondary_head.as_mut() {
-            let (idx, val) = head.argmax()?;
-            crate::seam::finite_top(val)?;
-            return Ok(idx);
-        }
         let vocab = self.cfg.vocab_size;
-        crate::v4::decode::argmax_primary(
-            &self.logits,
-            vocab,
-            &mut self.argmax_dev,
-            &mut self.argmax_host,
-        )
+        if let Some(head) = self.pin.secondary_head.as_mut() {
+            return head.argmax()?.token(vocab);
+        }
+        let row = self.head.logits.ptr().cast();
+        // SAFETY: `logits` holds `vocab` f32.
+        unsafe { self.head.argmax_row(row) }
     }
 
     /// Apply one Engram block to every row of this step.

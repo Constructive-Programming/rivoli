@@ -23,25 +23,12 @@
 mod budget;
 #[cfg(feature = "rocm")]
 mod helpers;
-#[cfg(feature = "rocm")]
-mod sync_decode;
-#[cfg(all(feature = "rocm", feature = "teacher-forcing"))]
-mod sync_score;
 
 pub(crate) use budget::check_context_bounds;
 #[cfg(feature = "rocm")]
 use budget::{device_budget, pin_cfg};
 #[cfg(feature = "rocm")]
-pub(crate) use helpers::{
-    ArgmaxScratch, PrefillProgress, SeqPrefill, device_argmax, finite_top, prefill_sequential,
-    sync_ffn_phase,
-};
-#[cfg(feature = "rocm")]
-pub(crate) use sync_decode::{
-    Emit, SyncArm, decode_sync, impl_decode_score, impl_seq_sync_arm, impl_sync_arm,
-};
-#[cfg(all(feature = "rocm", feature = "teacher-forcing"))]
-pub(crate) use sync_score::score_sync;
+pub(crate) use helpers::{PrefillProgress, prefill_tokens, sync_ffn_phase};
 
 use anyhow::Result;
 use rivoli_artifact::format::RoutedFmt;
@@ -96,9 +83,9 @@ pub struct DecodeStats {
 pub struct Decoded {
     pub ids: Vec<u32>,
     pub stats: DecodeStats,
-    /// The per-token phase decomposition of `stats.decode_s` — built by [`Emit::finish`]
-    /// from the spans the arm's loop stamped, so an arm cannot ship ids without also
-    /// shipping where their time went. `main` hands it to `telemetry::export_decode`.
+    /// The per-token phase decomposition of `stats.decode_s` — built by
+    /// `greedy::Emit::finish` from the spans the arm's loop stamped, so an arm cannot ship ids
+    /// without also shipping where their time went. `main` hands it to `telemetry::export_decode`.
     pub profile: crate::telemetry::ProfileSummary,
 }
 
@@ -143,7 +130,7 @@ pub struct Scored {
 
 /// One run's weight-fetch counters, rebased to the arm's own start — the pair that already
 /// rides together everywhere it lands ([`DecodeStats`], [`Scored`], the `.nll` header's
-/// `hit_pct`), bundled at the two protocol doors ([`Emit::finish`],
+/// `hit_pct`), bundled at the two protocol doors (`greedy::Emit::finish`,
 /// `score::Tally::into_scored`) so no arm can hand one without the other or swap them
 /// silently: two bare `u64`s read the same whichever way round they are — the argument
 /// [`Decoded`] makes against the bare tuple, one level down. The granularity caveat on
@@ -639,12 +626,6 @@ impl<'a> Engine<'a> {
     /// Greedy-decode `req`, streaming each token to `sink` the moment it lands; return
     /// false from it to stop early. The delegating match is the whole seam — everything
     /// architecture-shaped is on the other side of it.
-    ///
-    /// **Every arm now returns [`Decoded`] itself**, so the match is five forwarding
-    /// lines. It used to yield `(ids, stats)` and build the struct once below, because
-    /// jscpd reported the two wrapping arms as the same twenty tokens; M10 gave `Decoded`
-    /// a third field and moved GLM onto it, which left the arms textually distinct (each
-    /// names its own method) and the hoist with nothing to do.
     ///
     /// **The two builds are separate blocks rather than one `#[cfg]`-attributed match**,
     /// which is the shape every other method here uses. The hoist forced it originally

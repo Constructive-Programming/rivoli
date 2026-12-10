@@ -204,9 +204,15 @@ fn each_refusal_fires_on_its_own_document() {
     for (extra, want) in [
         (
             r#", "num_key_value_heads": 7"#,
-            "do not divide into KV heads",
+            "does not group onto num_key_value_heads",
         ),
-        (r#", "hidden_size": 0"#, "hidden_size is zero"),
+        // `ensure_gqa`'s own zero guard, on the one shape it alone catches: `0.is_multiple_of(0)`
+        // is true, so without it this refuses one check later as "num_attention_heads is 0".
+        (
+            r#", "num_attention_heads": 0, "num_key_value_heads": 0"#,
+            "num_attention_heads 0 does not group onto num_key_value_heads 0",
+        ),
+        (r#", "hidden_size": 0"#, "hidden_size is 0 —"),
         (r#", "block_size": 1"#, "leaves no candidate"),
         (r#", "target_layer_ids": [13, 1]"#, "strictly increasing"),
         (r#", "target_layer_ids": []"#, "strictly increasing"),

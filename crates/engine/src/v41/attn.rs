@@ -26,7 +26,7 @@ use super::engine::V41Engine;
 use super::geometry::{FP8_BLOCK, KV_QUANT_BLOCK};
 use super::pin::{IndexerWeights, V41LayerPin};
 use crate::device::as_le_bytes;
-use crate::v4::engine::Fp8Bf16Gemv;
+use crate::v4::engine::{Cores, Fp8Bf16Gemv};
 use crate::v4::geometry::LayerKind;
 use crate::v4::select::{Extent, Sel, SelRule, compress_offset, scored_rows};
 use anyhow::{Context, Result, ensure};
@@ -706,16 +706,10 @@ impl V41Engine<'_> {
         unsafe {
             self.rope(o, freqs, RopeShape::Attn { at, inverse: true })?;
             launch_act_quant_f8_prefix(o, o, m, nh * hd, nh * hd, FP8_BLOCK, NULL_STREAM)?;
-            let from = |x, k| Fp8Bf16Gemv {
-                x,
-                m,
-                k,
-                block: FP8_BLOCK,
-                stream: NULL_STREAM,
-            };
+            let from = |x, k| Fp8Bf16Gemv::on_null(x, (m, k), FP8_BLOCK);
             // `o` was just act-quantized, so `grouped` may take the matrix cores (V4's `wo_a`
             // reads an unquantized `o` and may not).
-            from(o, self.geom.group_width()).grouped(wo_a, (gr, groups), y)?;
+            from(o, self.geom.group_width()).grouped((wo_a, Cores::May), (gr, groups), y)?;
             launch_act_quant_f8_prefix(y, y, m, gr, gr, FP8_BLOCK, NULL_STREAM)?;
             from(y, gr).proj(wo_b, dim, out)?;
         }

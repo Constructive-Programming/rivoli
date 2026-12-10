@@ -344,24 +344,35 @@ fn the_index_lists_every_doc_with_a_matching_verdict() {
 /// wrong order — they differ by one word and the failure would be a silent miscount.
 struct Marker(String);
 
-/// One walked `.rs` file: repo-relative path and text, paired for `Doc`'s reason — a marker
+/// One walked source file: repo-relative path and text, paired for `Doc`'s reason — a marker
 /// finding is only actionable with a file and a line number in it.
 struct Source {
     rel: String,
     text: String,
+    /// The line-comment opener of the file's language — `//` for Rust, `#` for bash — which
+    /// is what a bare marker line starts with.
+    comment: &'static str,
+}
+
+impl Source {
+    /// Whether `line` is a bare `marker` line in this file's comment syntax.
+    fn is_marker_line(&self, line: &str, marker: &Marker) -> bool {
+        line.trim_start()
+            .starts_with(&format!("{} {}", self.comment, marker.0))
+    }
 }
 
 impl Source {
     /// Lines that ARE `marker` lines, asserting that no line merely MENTIONS it.
     fn count(&self, marker: &Marker) -> usize {
-        let (rel, bare) = (&self.rel, format!("// {}", marker.0));
+        let rel = &self.rel;
         let mut seen = 0usize;
         for (n, l) in self.text.lines().enumerate() {
             if !l.contains(marker.0.as_str()) {
                 continue;
             }
             assert!(
-                l.trim_start().starts_with(&bare),
+                self.is_marker_line(l, marker),
                 "{rel}:{} mentions the ignore marker without being one:\n  {}\nA doc \
                  comment or mid-sentence mention IS a marker to jscpd (measured in the \
                  old tree), so this silently moves where an exemption begins. Reword it \
@@ -406,33 +417,60 @@ impl Markers {
     }
 }
 
-/// `(total exempt regions, per-file tally)` over every `.rs` file under `crates/`.
-fn exemptions_under_crates(root: &Path) -> (usize, Vec<String>) {
-    let mut files: Vec<PathBuf> = common::walk(&root.join("crates"), "rs");
-    files.sort();
-    // Anti-vacuity: the walk found the workspace, not an empty directory.
+/// Every file the duplication gate scans, sorted, as [`Source`]s: `.rs` and `.sh` under
+/// `crates/`, `.sh` under `tests/` — the same tree `crates/cli/build.rs` hands jscpd, so the
+/// ledgers below cannot count a narrower tree than the gate reads. The one walk both ledgers
+/// count over.
+fn sources_jscpd_scans(root: &Path) -> Vec<Source> {
+    let walks: [(&str, &str, &'static str); 3] = [
+        ("crates", "rs", "//"),
+        ("crates", "sh", "#"),
+        ("tests", "sh", "#"),
+    ];
+    let mut sources: Vec<Source> = walks
+        .iter()
+        .flat_map(|&(dir, ext, comment)| {
+            common::walk(&root.join(dir), ext)
+                .into_iter()
+                .map(move |f| (f, comment))
+        })
+        .map(|(f, comment)| Source {
+            rel: f.strip_prefix(root).unwrap_or(&f).to_string_lossy().into(),
+            text: std::fs::read_to_string(&f).expect("read a source file"),
+            comment,
+        })
+        .collect();
+    sources.sort_by(|a, b| a.rel.cmp(&b.rel));
+    // Anti-vacuity: the walk found the workspace and its scripts, not an empty directory.
+    let rs = sources.iter().filter(|s| s.comment == "//").count();
     assert!(
-        files.len() >= 6,
-        "walked {} .rs files under crates/ — fewer than the six crate roots, so the walk \
-         is looking at the wrong tree",
-        files.len()
+        rs >= 6 && rs < sources.len(),
+        "walked {rs} .rs and {} .sh files — fewer .rs than the six crate roots, or no \
+         scripts at all, so the walk is looking at the wrong tree",
+        sources.len() - rs
     );
+    sources
+}
 
-    let markers = Markers::new();
+/// `(total, per-file tally)` of `count` over every file [`sources_jscpd_scans`] walks, files counting
+/// zero left out of the tally — the shape both ledgers below report in.
+fn tally_scanned(root: &Path, count: impl Fn(&Source) -> usize) -> (usize, Vec<String>) {
     let mut total = 0usize;
     let mut per_file: Vec<String> = Vec::new();
-    for f in &files {
-        let src = Source {
-            rel: f.strip_prefix(root).unwrap_or(f).to_string_lossy().into(),
-            text: std::fs::read_to_string(f).expect("read a source file"),
-        };
-        let starts = markers.regions_in(&src);
-        if starts > 0 {
-            total += starts;
-            per_file.push(format!("`{}` {starts}", src.rel));
+    for src in sources_jscpd_scans(root) {
+        let n = count(&src);
+        if n > 0 {
+            total += n;
+            per_file.push(format!("`{}` {n}", src.rel));
         }
     }
     (total, per_file)
+}
+
+/// `(total exempt regions, per-file tally)` over every file the gate scans.
+fn exemptions_scanned(root: &Path) -> (usize, Vec<String>) {
+    let markers = Markers::new();
+    tally_scanned(root, |src| markers.regions_in(src))
 }
 
 /// `CLAUDE.md`'s jscpd-exemption count is derived here, not asserted there.
@@ -449,7 +487,7 @@ fn exemptions_under_crates(root: &Path) -> (usize, Vec<String>) {
 #[test]
 fn the_jscpd_exemption_count_is_derived() {
     let root = common::repo_root();
-    let (total, per_file) = exemptions_under_crates(&root);
+    let (total, per_file) = exemptions_scanned(&root);
 
     // Matched as a DIGIT, written only once. `contains` would be satisfied by a dated
     // correction quoting the superseded line; exactly-one forces a preserved quote to be
@@ -490,6 +528,98 @@ fn the_guard_row_count_is_derived() {
              than measured.",
             common::GUARD_ALLOW_POP,
             common::GUARD_BLOCK_POP
+        ),
+    );
+}
+
+/// How a line names the duplication gate, lowercased. Every spelling the tree has used: a
+/// confession reworded to a new name for the gate is the evasion this ledger counts, one level
+/// out, and CLAUDE.md says so.
+const GATE_NAMES: [&str; 3] = ["jscpd", "duplication gate", "duplication-gate"];
+
+/// The gate's own machinery, which names it because it IS it: the build script that runs jscpd,
+/// and this file, which counts its markers and its confessions. Nothing else is exempt.
+const GATE_MACHINERY: [&str; 2] = ["crates/cli/build.rs", "crates/cli/tests/docs.rs"];
+
+/// The CLAUDE.md phrase that carries the ledger, after its bold number.
+const CONFESSION_PHRASE: &str = "** scanned lines name the duplication gate";
+
+/// `(lines naming the gate, per-file tally)` over every file the gate scans, the machinery and the bare ignore
+/// markers left out (the markers are the exemption ledger's population, not this one's).
+fn confessions_scanned(root: &Path) -> (usize, Vec<String>) {
+    let markers = Markers::new();
+    tally_scanned(root, |src| {
+        if GATE_MACHINERY.contains(&src.rel.as_str()) {
+            return 0;
+        }
+        src.text
+            .lines()
+            .filter(|l| {
+                !src.is_marker_line(l, &markers.open) && !src.is_marker_line(l, &markers.close)
+            })
+            .map(str::to_lowercase)
+            .filter(|l| GATE_NAMES.iter().any(|g| l.contains(g)))
+            .count()
+    })
+}
+
+/// The number CLAUDE.md states in front of [`CONFESSION_PHRASE`].
+fn stated_confessions(claude: &str) -> usize {
+    let at = claude
+        .find(CONFESSION_PHRASE)
+        .expect("CLAUDE.md states the confession ledger under ## Gates → jscpd");
+    let digits: String = claude[..at]
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    digits.parse().expect("the ledger number parses")
+}
+
+/// The jscpd CONFESSION ledger: scanned lines (`.rs` + `.sh`) that name the duplication gate may only
+/// fall.
+///
+/// A finding is fixed by factoring, and factored code needs no mention of the gate — the shared
+/// helper explains itself and the history belongs in the commit message. So a line that names
+/// the gate is one of two things: a confession that code was reshaped to stop jscpd matching
+/// (imports re-nested, a message reworded, a preamble kept blank-line-free, fields reordered —
+/// all measured in this tree, 2026-12-10), or a narrative of a past factoring. The two cannot be
+/// told apart by a pattern, and a narrow pattern is a check a rewording silently escapes, so the
+/// ledger counts both and both are debt. Checked at both ends: a rise is refused with the rule,
+/// a fall demands the ledger be lowered to match, so the number in CLAUDE.md is always the
+/// ceiling the next commit must not exceed.
+#[test]
+fn the_jscpd_confession_ledger_never_rises() {
+    let root = common::repo_root();
+    let (total, per_file) = confessions_scanned(&root);
+    // Anti-vacuity: the tree carries confessions today, so a zero is a broken scan, not a clean
+    // tree. Delete this assertion in the commit that pays the last one off.
+    assert!(
+        total > 0,
+        "counted no lines naming the gate — the scan is broken"
+    );
+
+    let claude = std::fs::read_to_string(root.join("CLAUDE.md")).expect("read CLAUDE.md");
+    let stated = stated_confessions(&claude);
+    assert!(
+        total <= stated,
+        "{total} scanned lines name the duplication gate; the ledger allows {stated}. A \
+         jscpd finding is fixed by FACTORING, never by reshaping code until the match breaks, \
+         and never by narrating it in a comment (CLAUDE.md § Gates → jscpd). Do not raise the \
+         ledger. Find the new lines with `git diff -U0 | grep -iE 'jscpd|duplication.gate'`. \
+         Per-file: {}",
+        per_file.join(", ")
+    );
+    common::assert_count_said_once(
+        &claude,
+        "CLAUDE.md",
+        &format!("**{total}{CONFESSION_PHRASE}"),
+        &format!(
+            "The count FELL from {stated} to {total} — lower the ledger to {total}; it is a \
+             ceiling, and a stale one would let the paid-off lines grow back."
         ),
     );
 }

@@ -311,7 +311,11 @@ fn the_structurally_wrong_dimensions_are_refused() {
         ("/o_groups", json!(0), "not divisible by o_groups"),
         ("/o_groups", json!(7), "not divisible by o_groups"),
         // The shared expert is a single always-on FFN; `MoE.__init__` asserts this outright.
-        ("/n_shared_experts", json!(2), "n_shared_experts 2 != 1"),
+        (
+            "/n_shared_experts",
+            json!(2),
+            "n_shared_experts is 2, not 1",
+        ),
         ("/num_experts_per_tok", json!(257), "top_k 257 > n_experts"),
         // The per-layer tables. One entry short is an index panic mid-load or, worse, a layer
         // silently treated as ratio 0 — and an UNSEEN ratio would land in the

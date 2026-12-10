@@ -1,7 +1,7 @@
 //! The V4.1 decode loop: device argmax, greedy generation, and the DSpark speculative path.
 //!
 //! The protocol is the seam's — `Emit` owns "is this token output?" and the phase profile —
-//! and the plain loop itself is [`crate::v4::decode`]'s, over this arm's buffers: one
+//! and the plain loop itself is [`crate::greedy::decode`], over this arm's buffers: one
 //! whole-prompt prefill, then one row per step. The FP4 expert kernel is `R = 1`-only, so
 //! there is no verify block to batch and `--mtp` is refused upstream by the legality table.
 //!
@@ -12,20 +12,20 @@
 
 use super::dspark::DsparkDrafter;
 use super::engine::V41Engine;
+use super::resume::Start;
 use crate::device::DeviceBuf;
+use crate::greedy::{Advanced, Emit, GreedyArm, Offer};
 use crate::resident::Bf16Weight;
-use crate::seam::{Decoded, Emit, GenSpec, TokenSink};
-use crate::v4::decode::{GreedyArm, greedy_arm_impl};
-use anyhow::{Result, ensure};
+use crate::seam::{Decoded, Fetched, GenSpec, TokenSink};
+use anyhow::{Result, bail, ensure};
 use rivoli_backend::{
     NULL_STREAM, launch_gemv_bf16, launch_gemv_bf16_r4, launch_row_topk16_f32, launch_vadd,
 };
+use rivoli_core::num::bf16_to_f32;
 use std::mem::size_of;
 
 /// Candidate width of `launch_row_topk16_f32` (`rivoli_abi::geom::TOPK16`).
 const TOP_K: usize = 16;
-
-greedy_arm_impl!(V41Engine<'_>, vocab_size);
 
 impl V41Engine<'_> {
     /// Turn on the per-layer hidden capture the drafter seeds from. Off by default, so a
@@ -244,7 +244,7 @@ fn embed_row_into(w: &Bf16Weight, tok: u32, bytes: &mut Vec<u8>, out: &mut Vec<f
     out.extend(
         bytes
             .chunks_exact(2)
-            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)),
+            .map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))),
     );
     Ok(())
 }
@@ -285,13 +285,104 @@ fn verify_block(
     let (hit, next) = eng.forward_verify_greedy((cur, pos), draft, |hiddens| {
         drafter.commit_window(hiddens, pos, m)
     })?;
-    eng.flush_trace()?;
+    eng.pin.routed.flush_trace()?;
     if hit < draft.len() {
         eng.rollback_after_row(hit, (pos, m))?;
         drafter.rollback_window((pos, m), hit)?;
     }
     eng.truncate_history(hist_len + hit + 1);
     Ok((hit, next))
+}
+
+/// The DSpark [`GreedyArm`]: the target's own prefill plus the drafter's, then one
+/// draft-and-verify block per [`GreedyArm::advance`].
+struct Dspark<'e, 'a> {
+    eng: &'e mut V41Engine<'a>,
+    drafter: &'e mut DsparkDrafter,
+    min_conf: f32,
+    probe: DsparkProbe,
+    noise_embed: Vec<f32>,
+    /// Where the last prefill started ([`super::resume::prefill`]), and the counters it
+    /// started from: a continued or restored prompt does not reset them.
+    start: Option<(Start, u64, crate::telemetry::Phases)>,
+    /// Draft rows over the run: confirmed by the target, proposed, and cut by `min_conf`.
+    accepted: usize,
+    drafted: usize,
+    gated: usize,
+}
+
+impl GreedyArm for Dspark<'_, '_> {
+    fn max_ctx(&self) -> usize {
+        self.eng.max_ctx()
+    }
+    /// Whatever [`super::resume::prefill`] can reuse of the last request's state, then the
+    /// rest of the prompt through the target and into the drafter's rings.
+    fn prefill(&mut self, prompt: &[u32], _progress: bool) -> Result<u32> {
+        let (misses, ph0) = (self.eng.fetched().misses, self.eng.phases());
+        let (start, first) = super::resume::prefill(self.eng, self.drafter, prompt)?;
+        self.start = Some((start, misses, ph0));
+        Ok(first)
+    }
+    fn prefill_note(&self, f0: Fetched, _tokens: usize) -> String {
+        let Some((start, misses, ph0)) = &self.start else {
+            return String::new();
+        };
+        let ph = self.eng.phases().since(ph0);
+        let s = |ns: u64| ns as f64 * 1e-9;
+        format!(
+            " | {} expert reads | start {start:?} | attend {:.1} s, ffn {:.1} s, fetch wait \
+             {:.1} s, head {:.1} s",
+            f0.misses - misses,
+            s(ph.attend_ns),
+            s(ph.ffn_ns),
+            s(ph.fetch_wait_ns),
+            s(ph.head_ns),
+        )
+    }
+    fn step(&mut self, _cur: u32, _pos: usize) -> Result<u32> {
+        bail!("the DSpark arm advances by draft-and-verify blocks, never by one plain step")
+    }
+    fn advance(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Advanced {
+        // The budget clamps the block: a verify row past the last token is a position spent
+        // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
+        let k_max = self.drafter.block_size().min(out.emit.remaining());
+        // `pos - 1` was already committed into the drafter's window KV rings by `prefill` (step 0)
+        // or by the previous verify pass's overlapped `commit_window` at layer 39.
+        let step = DraftStep {
+            seed: cur,
+            pos: pos - 1,
+            max_rows: k_max,
+            min_conf: self.min_conf,
+            main_hidden: None,
+            noise_embed: &self.noise_embed,
+        };
+        let draft = self.probe.draft(self.eng, self.drafter, step)?;
+        let (hit, next) = verify_block(self.eng, self.drafter, &draft, (cur, pos))?;
+        self.accepted += hit;
+        self.drafted += draft.len();
+        self.gated += k_max - draft.len();
+        Ok(emit_drafts(out.emit, &draft[..hit], out.sink).then_some((pos + hit + 1, next)))
+    }
+    fn decode_done(&self) {
+        let (accepted, drafted, gated) = (self.accepted, self.drafted, self.gated);
+        let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
+        let min_conf = self.min_conf;
+        tracing::info!(
+            "DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%) | gated {gated} \
+             (min_conf={min_conf:.2})"
+        );
+    }
+    fn fetched(&self) -> Fetched {
+        self.eng.fetched()
+    }
+    fn phases(&self) -> crate::telemetry::Phases {
+        self.eng.prof
+    }
+    /// Unreached: `--ppl` scores V4.1 through the plain arm, never through DSpark.
+    #[cfg(feature = "teacher-forcing")]
+    fn logit_row(&mut self) -> Result<Vec<f32>> {
+        GreedyArm::logit_row(self.eng)
+    }
 }
 
 /// Lossless DSpark speculative decode: prefill the target, then alternate the 3-layer drafter
@@ -309,78 +400,30 @@ pub(crate) fn dspark_decode(
     sink: TokenSink<'_>,
 ) -> Result<Decoded> {
     eng.set_dspark_capture(true);
-    let res = dspark_run(eng, drafter, min_conf, (spec, sink));
+    let probe = DsparkProbe::new(
+        eng.cfg.hidden_size,
+        eng.cfg.vocab_size,
+        drafter.block_size(),
+    )?;
+    let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
+    let mut arm = Dspark {
+        eng,
+        drafter,
+        min_conf,
+        probe,
+        noise_embed,
+        start: None,
+        accepted: 0,
+        drafted: 0,
+        gated: 0,
+    };
+    let res = crate::greedy::decode(&mut arm, &spec, sink);
     if res.is_err() {
         // A failed decode leaves rings that match no history; never resume from them.
-        eng.history.clear();
-        eng.resume.prompt = None;
+        arm.eng.history.clear();
+        arm.eng.resume.prompt = None;
     }
     res
-}
-
-/// [`dspark_decode`]'s body, split out so its caller can drop the reusable state on any error.
-fn dspark_run(
-    eng: &mut V41Engine<'_>,
-    drafter: &mut DsparkDrafter,
-    min_conf: f32,
-    (spec, sink): (GenSpec<'_>, TokenSink<'_>),
-) -> Result<Decoded> {
-    let mut emit = Emit::new(&spec);
-    let wall = std::time::Instant::now();
-    let (misses, ph0) = (eng.fetched().misses, eng.phases());
-    let (start, first) = super::resume::prefill(eng, drafter, spec.prompt)?;
-    let (f0, ph) = (eng.fetched(), eng.phases().since(&ph0));
-    let s = |ns: u64| ns as f64 * 1e-9;
-    tracing::info!(
-        "PREFILL: {} tokens in {:.1} s | {} expert reads | start {start:?} | attend {:.1} s, \
-         ffn {:.1} s, fetch wait {:.1} s, head {:.1} s",
-        spec.prompt.len(),
-        wall.elapsed().as_secs_f64(),
-        f0.misses - misses,
-        s(ph.attend_ns),
-        s(ph.ffn_ns),
-        s(ph.fetch_wait_ns),
-        s(ph.head_ns),
-    );
-    let decode_wall = std::time::Instant::now();
-    let prof0 = eng.phases();
-    let block = drafter.block_size();
-    let mut probe = DsparkProbe::new(eng.cfg.hidden_size, eng.cfg.vocab_size, block)?;
-    let noise_embed = embed_row(&eng.pin.embed, drafter.noise_token_id())?;
-    let mut pos = spec.prompt.len();
-    let mut cur = first;
-    let (mut accepted, mut drafted, mut gated) = (0usize, 0usize, 0usize);
-    while emit.offer(cur, sink) {
-        // The budget clamps the block: a verify row past the last token is a position spent
-        // for nothing, and `--ctx` is a hard ceiling on positions as well as on output.
-        let k_max = block.min(emit.remaining());
-        // `pos - 1` was already committed into the drafter's window KV rings by `prefill` (step 0)
-        // or by the previous verify pass's overlapped `commit_window` at layer 39.
-        let step = DraftStep {
-            seed: cur,
-            pos: pos - 1,
-            max_rows: k_max,
-            min_conf,
-            main_hidden: None,
-            noise_embed: &noise_embed,
-        };
-        let draft = probe.draft(eng, drafter, step)?;
-        gated += k_max - draft.len();
-        let (hit, next) = verify_block(eng, drafter, &draft, (cur, pos))?;
-        accepted += hit;
-        drafted += draft.len();
-        if !emit_drafts(&mut emit, &draft[..hit], sink) {
-            break;
-        }
-        pos += hit + 1;
-        cur = next;
-    }
-    let pct = 100.0 * accepted as f64 / drafted.max(1) as f64;
-    tracing::info!(
-        "DSPARK: accepted {accepted}/{drafted} drafts ({pct:.1}%) | gated {gated} (min_conf={min_conf:.2})"
-    );
-    let ph = eng.phases().since(&prof0);
-    Ok(emit.finish(decode_wall.elapsed(), eng.fetched().since(f0), &ph))
 }
 
 #[cfg(test)]

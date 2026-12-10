@@ -83,6 +83,10 @@ column is a query, and a query can be wrong.
 > `R = 2/3` instantiations plus the f4 `_r2..r4` pairs. The split-K phases ride the dedicated
 > launchers (`LAUNCHED_BY`), and the `ROW_SUITES` population excludes them because the
 > launcher's own suite already scores every row it runs.
+>
+> **2026-12-10:** `kernel_gemv_r4.rs` was folded into `kernel_rows_gemv.rs` (its four
+> launchers, every shape it ran, the ragged-bf16 relative case and the fixed-width guards), so
+> the four/eight-row GEMVs are `ORACLE_VALIDATED` through `kernel_rows_gemv.rs` now.
 
 > **2026-12-07 (V4 k-row speculative verify):** `moe_expert_range_f4_batch` (row above) is
 > `launch_moe_expert_range_f4`'s ABI with `nrow` 1..=4, launching six new `_r{2,3,4}` kernels
@@ -157,7 +161,7 @@ column is a query, and a query can be wrong.
 | `mha_attend` | `mha_attend` | attn/dense.rs | · | · | **✓** | · | · | k3/forward :: mla_attention |
 | `act_quant_f4_rotated` | `act_quant_f4_rotated` | blockindex.rs | · | **✓** | · | · | · | v4/blocksel; v4/kvcompress :: emit, raw_scores |
 | `append_kv` | `append_kv` | fwd.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
-| `argmax` | `argmax` | fwd.rs | **✓** | **✓** | **✓** | **✓** | **✓** | glimmer/forward; glm/decode; k3/decode; qwen/decode; v4/decode :: argmax, argmax_rows, arm_sample (seam/helpers :: device_argmax), sample |
+| `argmax` | `argmax` | fwd.rs | **✓** | **✓** | **✓** | **✓** | **✓** | greedy :: launch_pick, launch_picks (every arm's head pick: glimmer, glm, inkling, k3, qwen, v4, v41) |
 | `embed_i8_row` | `embed_i8_row` | fwd.rs | **✓** | · | · | · | · | glm/forward :: embed_rows |
 | `flag_nonfinite` | `flag_nonfinite` | fwd.rs | **✓** | · | · | · | · | glm/forward :: embed_rows |
 | `gather_rope` | `gather_rope` | fwd.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |

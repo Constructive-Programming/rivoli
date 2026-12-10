@@ -28,12 +28,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-// `parse_config` and `fnv1a` are spelled in full at their call sites rather than imported: with
-// them, this run of `use` lines was token-identical to `qwen_names.rs`'s and jscpd reported the
-// pair, which is the gate asking for two files' heads not to be one file's twice. `collapse` and
-// `ngram_hash` left with the derived-widths cell that moved to that file.
 use rivoli_artifact::census::qwen::{Census, Family, Role};
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
+use rivoli_artifact::schema::parse_config;
 use std::path::{Path, PathBuf};
 
 mod common;
@@ -69,12 +66,10 @@ const CKPT_OVERRIDE: &str = "RIVOLI_QWEN_CKPT";
 const SHARD: &str = "model-00001-of-00001.safetensors";
 
 /// The vendored census and the vendored config, as one value — they are always wanted together
-/// here, and the pair is also what keeps this file's two loaders from being a token-for-token twin
-/// of `qwen_names.rs`'s (jscpd reported that pair on the first build).
+/// here.
 fn pinned() -> (QwenConfig, Census) {
     (
-        rivoli_artifact::schema::parse_config(CONFIG)
-            .expect("the shipped config must load and validate"),
+        parse_config(CONFIG).expect("the shipped config must load and validate"),
         Census::load().expect("the vendored qwen census must parse"),
     )
 }
@@ -384,18 +379,14 @@ fn a_layer_range_outside_the_model_is_refused() {
 /// of the list the checkpoint actually ships.
 #[test]
 fn every_missing_aux_file_is_refused_by_name() {
-    for name in [
+    let (root, src, out) = source("qwen-convert-aux", |_| {});
+    BIN.at(&src, &out).refuses_without_each(&[
         "tokenizer.json",
         "tokenizer_config.json",
         "generation_config.json",
         "chat_template.jinja",
-    ] {
-        let (root, src, out) = source(&format!("qwen-convert-aux-{name}"), |_| {});
-        std::fs::remove_file(src.join(name)).expect("remove one aux file");
-        BIN.at(&src, &out)
-            .refuses(&[], &format!("{name} is missing from"));
-        common::clean(&root);
-    }
+    ]);
+    common::clean(&root);
 }
 
 /// **The chat template's two homes must agree, and the converter is where they are compared.**
@@ -606,7 +597,7 @@ fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
          census was taken from",
         dir.display(),
     );
-    rivoli_artifact::schema::parse_config(std::str::from_utf8(&cfg_bytes)?)
+    parse_config(std::str::from_utf8(&cfg_bytes)?)
 }
 
 fn confront_live_index(dir: &Path, text: &QwenTextConfig) -> anyhow::Result<usize> {

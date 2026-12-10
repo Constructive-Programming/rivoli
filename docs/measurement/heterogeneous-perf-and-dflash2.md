@@ -57,6 +57,9 @@ Target verification uses bit-exact 8-row batched GEMVs (`gemv_fp8_r8`, `gemv_fp8
 width 8 (`SPEC_VERIFY_MAX = 8`, one weight read per step), with a sliding-window ring boundary
 guard at position 2048 so rejected rows never overwrite live ring slots.
 
+> **CORRECTED 2026-12-10:** `kernel_gemv_r4.rs` was folded into `crates/engine/tests/kernel_rows_gemv.rs`
+> (every shape and guard kept); cite that suite for the 8-row bitwise check now.
+
 | Muse Glimmer-30B FP8 (`--max-mem 64`) | autoregressive (no-sec) | autoregressive (Option 2) | DFlash2 `--mtp` (RX 5700, R=8) | acceptance (draft tok/step) | speedup vs AR | greedy ids |
 |---|---|---|---|---|---|---|
 | Default prompt (64 tok) | 149.45 ms (6.69 tok/s) | 138.40 ms (7.23 tok/s) | **133.51 ms (7.49 tok/s)** | 2.50 (45/120, 18 steps) | **+12.0%** vs no-sec | **64/64 BYTE-IDENTICAL** |

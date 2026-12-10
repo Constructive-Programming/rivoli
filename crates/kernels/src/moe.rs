@@ -175,50 +175,6 @@ unsafe fn vq_row(
     }
 }
 
-#[inline(always)]
-unsafe fn gateup_vq<const R: usize>(a: &MoeVq) {
-    let hidden = a.range.span.hidden;
-    let dots = |d: &ExpertDesc, j, x, lane| {
-        let g = vq_row(d.gate_indices, d.gate_scales, a.cb[0], (j, hidden));
-        let u = vq_row(d.up_indices, d.up_scales, a.cb[1], (j, hidden));
-        (
-            dot_vq_wave_r::<R>(x, g, lane),
-            dot_vq_wave_r::<R>(x, u, lane),
-        )
-    };
-    gate_up(&a.range, dots, |_, g, u| silu(g) * u);
-}
-
-#[inline(always)]
-unsafe fn down_vq<const R: usize>(a: &MoeVq) {
-    let inter = a.range.span.inter;
-    let dot = |d: &ExpertDesc, o, h, lane| {
-        let w = vq_row(d.down_indices, d.down_scales, a.cb[2], (o, inter));
-        dot_vq_wave_r::<R>(h, w, lane)
-    };
-    down(&a.range, dot, routed(a.range.wexpert));
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_vq(a: MoeVq) {
-    gateup_vq::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_vq_r2(a: MoeVq) {
-    gateup_vq::<2>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_vq(a: MoeVq) {
-    down_vq::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_vq_r2(a: MoeVq) {
-    down_vq::<2>(&a);
-}
-
 /// One nibble-format row: `(i_dim + 1) / 2` packed bytes (fp4's dims are even, where this is
 /// the C's `i_dim / 2`) and `ceil(i_dim / group)` scales of the format's type.
 #[inline(always)]
@@ -237,54 +193,106 @@ pub(crate) unsafe fn nib_row<F: NibFormat>(
     }
 }
 
-/// An int4 projection of `d`: the descriptor's scale pointer is typed for VQ's bf16 and READ
-/// as f32 here (one layout, the kernel picks the interpretation; `ExpertDesc`'s note).
-#[inline(always)]
-unsafe fn i4_row(w: *const u8, scale: *const u16, at: (usize, i32)) -> NibRow<I4> {
-    nib_row::<I4>(w, scale.cast(), at)
+/// A GLM expert format at token-row width `R`: where a projection's rows live and how a wave
+/// scores one. Both passes are written once over it, so the VQ and int4 kernels differ only here.
+trait GlmFormat<const R: usize> {
+    /// What a row needs beyond the descriptor: VQ's fp16 codebook, nothing for int4. The
+    /// passes capture it by value, so int4's `()` leaves their closures as the hand-written
+    /// kernels had them: a by-reference capture of even a ZST moved `moe_down_i4_r2`'s schedule.
+    type Codebook: Copy;
+    type Row;
+    fn range(&self) -> &MoeRange<ExpertDesc>;
+    /// Projection `proj`'s codebook (0 gate, 1 up, 2 down).
+    fn codebook(&self, proj: usize) -> Self::Codebook;
+    /// Row `at` of one projection, from its codebook and the descriptor's weight and scale
+    /// pointers.
+    unsafe fn row(
+        cb: Self::Codebook,
+        w: *const u8,
+        scale: *const u16,
+        at: (usize, i32),
+    ) -> Self::Row;
+    unsafe fn dot(x: RowsView, w: Self::Row, lane: usize) -> [f32; R];
 }
 
+impl<const R: usize> GlmFormat<R> for MoeVq {
+    type Codebook = *const u16;
+    type Row = VqRow;
+    #[inline(always)]
+    fn range(&self) -> &MoeRange<ExpertDesc> {
+        &self.range
+    }
+    #[inline(always)]
+    fn codebook(&self, proj: usize) -> *const u16 {
+        self.cb[proj]
+    }
+    #[inline(always)]
+    unsafe fn row(cb: *const u16, w: *const u8, scale: *const u16, at: (usize, i32)) -> VqRow {
+        vq_row(w, scale, cb, at)
+    }
+    #[inline(always)]
+    unsafe fn dot(x: RowsView, w: VqRow, lane: usize) -> [f32; R] {
+        dot_vq_wave_r::<R>(x, w, lane)
+    }
+}
+
+/// int4 reads the descriptor's scale pointer, typed for VQ's bf16, as f32 (one layout, the
+/// kernel picks the interpretation; `ExpertDesc`'s note).
+impl<const R: usize> GlmFormat<R> for MoeI4 {
+    type Codebook = ();
+    type Row = NibRow<I4>;
+    #[inline(always)]
+    fn range(&self) -> &MoeRange<ExpertDesc> {
+        self
+    }
+    #[inline(always)]
+    fn codebook(&self, _: usize) {}
+    #[inline(always)]
+    unsafe fn row((): (), w: *const u8, scale: *const u16, at: (usize, i32)) -> NibRow<I4> {
+        nib_row::<I4>(w, scale.cast(), at)
+    }
+    #[inline(always)]
+    unsafe fn dot(x: RowsView, w: NibRow<I4>, lane: usize) -> [f32; R] {
+        dot_nib_wave_r::<R, U, I4>(x, w, lane)
+    }
+}
+
+/// The GLM pair's pass 1: `silu(gate) · up`.
 #[inline(always)]
-unsafe fn gateup_i4<const R: usize>(a: &MoeI4) {
-    let hidden = a.span.hidden;
-    let dots = |d: &ExpertDesc, j, x, lane| {
-        let g = i4_row(d.gate_indices, d.gate_scales, (j, hidden));
-        let u = i4_row(d.up_indices, d.up_scales, (j, hidden));
-        (
-            dot_nib_wave_r::<R, U, I4>(x, g, lane),
-            dot_nib_wave_r::<R, U, I4>(x, u, lane),
+unsafe fn glm_gate_up<const R: usize, F: GlmFormat<R>>(a: &F) {
+    let (gcb, ucb, hidden) = (a.codebook(0), a.codebook(1), a.range().span.hidden);
+    let dots = move |d: &ExpertDesc, j, x, lane| {
+        let g = F::row(gcb, d.gate_indices, d.gate_scales, (j, hidden));
+        let u = F::row(ucb, d.up_indices, d.up_scales, (j, hidden));
+        (F::dot(x, g, lane), F::dot(x, u, lane))
+    };
+    gate_up(a.range(), dots, |_, g, u| silu(g) * u);
+}
+
+/// The GLM pair's pass 2: the down projection, [`routed`].
+#[inline(always)]
+unsafe fn glm_down<const R: usize, F: GlmFormat<R>>(a: &F) {
+    let (cb, r) = (a.codebook(2), a.range());
+    let inter = r.span.inter;
+    let dot = move |d: &ExpertDesc, o, h, lane| {
+        F::dot(
+            h,
+            F::row(cb, d.down_indices, d.down_scales, (o, inter)),
+            lane,
         )
     };
-    gate_up(a, dots, |_, g, u| silu(g) * u);
+    down(r, dot, routed(r.wexpert));
 }
 
-#[inline(always)]
-unsafe fn down_i4<const R: usize>(a: &MoeI4) {
-    let inter = a.span.inter;
-    let dot = |d: &ExpertDesc, o, h, lane| {
-        dot_nib_wave_r::<R, U, I4>(h, i4_row(d.down_indices, d.down_scales, (o, inter)), lane)
-    };
-    down(a, dot, routed(a.wexpert));
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_i4(a: MoeI4) {
-    gateup_i4::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_i4_r2(a: MoeI4) {
-    gateup_i4::<2>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_i4(a: MoeI4) {
-    down_i4::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_i4_r2(a: MoeI4) {
-    down_i4::<2>(&a);
+kernels! {
+    moe_gateup_vq(a: MoeVq) => glm_gate_up::<1, _>(&a);
+    moe_gateup_vq_r2(a: MoeVq) => glm_gate_up::<2, _>(&a);
+    moe_down_vq(a: MoeVq) => glm_down::<1, _>(&a);
+    moe_down_vq_r2(a: MoeVq) => glm_down::<2, _>(&a);
+    moe_gateup_i4(a: MoeI4) => glm_gate_up::<1, _>(&a);
+    moe_gateup_i4_r2(a: MoeI4) => glm_gate_up::<2, _>(&a);
+    moe_down_i4(a: MoeI4) => glm_down::<1, _>(&a);
+    moe_down_i4_r2(a: MoeI4) => glm_down::<2, _>(&a);
 }
 
 /// The drains' one body: element `o`'s `rows` accumulator words summed (as i64, wrapping —

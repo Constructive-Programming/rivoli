@@ -310,15 +310,7 @@ fn a_wrong_descent_or_a_padded_architecture_list_is_refused() {
     // than one statement of identity and this is the check that says so. Kept also because
     // `validate` is a `pub` trait method on a `pub` type with `pub` fields, so a caller can reach
     // it without `parse_config` at all — the hazard `K3TextConfig`'s doc names.
-    refuses_after(
-        |d| {
-            d["architectures"] = json!([
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4ExpForConditionalGeneration"
-            ]);
-        },
-        "the document ROOT declares",
-    );
+    common::padded_architectures_refusal::<QwenConfig>(common::Object::root(SHIPPED));
 }
 
 /// **The array-and-interval disagreement, in all four shapes it takes.**
@@ -456,16 +448,10 @@ fn every_width_of_zero_is_refused() {
         "max_position_embeddings",
         "mtp_num_hidden_layers",
     ];
-    let pointers: Vec<String> = keys.iter().map(|k| format!("/text_config/{k}")).collect();
-    let rows: Vec<(&str, Value, &str)> = pointers
-        .iter()
-        .map(|p| (p.as_str(), json!(0), "would size an expert row"))
-        .collect();
-    // Anti-vacuity, and it must be a claim about the SET rather than about the mapping:
-    // `rows.len() == keys.len()` is true by construction and would assert nothing. 31 is the
-    // number of widths `validate_widths` loops over, so a width dropped from either list reddens.
+    // Anti-vacuity, and it must be a claim about the SET rather than about the mapping: 31 is
+    // the number of widths `validate_widths` checks, so a width dropped from either list reddens.
     assert_eq!(keys.len(), 31, "the schema's width set moved");
-    refused(&rows);
+    common::each_zero_width::<QwenConfig>(common::Object::text(SHIPPED), &keys);
 }
 
 /// **The structurally wrong relations** — each is a shape that is self-consistent and wrong.
@@ -592,27 +578,27 @@ fn the_five_named_settings_are_refused() {
         (
             "/text_config/dtype",
             json!("float16"),
-            "implements \"bfloat16\" only",
+            "dtype is \"float16\", not \"bfloat16\"",
         ),
         (
             "/text_config/hidden_act",
             json!("gelu"),
-            "implements \"silu\" only",
+            "hidden_act is \"gelu\", not \"silu\"",
         ),
         (
             "/text_config/output_gate_type",
             json!("silu"),
-            "implements \"sigmoid\" only",
+            "output_gate_type is \"silu\", not \"sigmoid\"",
         ),
         (
             "/text_config/mamba_ssm_dtype",
             json!("bfloat16"),
-            "implements \"float32\" only",
+            "mamba_ssm_dtype is \"bfloat16\", not \"float32\"",
         ),
         (
             "/text_config/rope_parameters/rope_type",
             json!("yarn"),
-            "implements \"default\" only",
+            "rope_parameters.rope_type is \"yarn\", not \"default\"",
         ),
     ]);
 }
@@ -621,22 +607,18 @@ fn the_five_named_settings_are_refused() {
 /// moved -- otherwise it is a two-homes disagreement assertion, not a width assertion.
 #[test]
 fn the_flags_that_change_arithmetic_and_the_scalars_that_narrow_are_refused() {
+    common::each_pinned_flag::<QwenConfig>(
+        common::Object::text(SHIPPED),
+        &[("attention_bias", false), ("tie_word_embeddings", false)],
+    );
+    common::each_pinned_flag::<QwenConfig>(
+        common::Object {
+            shipped: SHIPPED,
+            path: "/text_config/rope_parameters",
+        },
+        &[("mrope_interleaved", true)],
+    );
     refused(&[
-        (
-            "/text_config/rope_parameters/mrope_interleaved",
-            json!(false),
-            "mrope_interleaved is false",
-        ),
-        (
-            "/text_config/attention_bias",
-            json!(true),
-            "no `*_proj.bias` family exists",
-        ),
-        (
-            "/text_config/tie_word_embeddings",
-            json!(true),
-            "ships a separate lm_head",
-        ),
         // Narrowing: positive in f64, zero in f32.
         (
             "/text_config/rms_norm_eps",

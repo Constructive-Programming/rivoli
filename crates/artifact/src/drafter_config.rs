@@ -126,19 +126,12 @@ impl DrafterBackbone {
 
     /// Every refusal the two generations share, in the order they can fire.
     pub(crate) fn validate(&self, x: Extras<'_>) -> Result<()> {
-        // The zero guard stays and must stay FIRST: `is_multiple_of(0)` is `self == 0`, so a
-        // config with no KV heads would otherwise pass this on `num_attention_heads == 0` and
-        // fail one loop later with the wrong message.
-        ensure!(
-            self.num_key_value_heads > 0
-                && self
-                    .num_attention_heads
-                    .is_multiple_of(self.num_key_value_heads),
-            "heads {} do not divide into KV heads {}",
-            self.num_attention_heads,
-            self.num_key_value_heads
-        );
-        for (what, v) in [
+        // First: `ensure_gqa` owns the KV-head zero guard (it is not in the width list below).
+        crate::schema::ensure_gqa(
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+        )?;
+        crate::schema::ensure_nonzero(&[
             ("hidden_size", self.hidden_size),
             ("intermediate_size", self.intermediate_size),
             ("num_hidden_layers", self.num_hidden_layers),
@@ -148,21 +141,15 @@ impl DrafterBackbone {
             // `0.is_multiple_of(8)` is true, so the divisibility guard above waves it through —
             // and produced a census with `q_proj [0, 6656]`.
             ("num_attention_heads", self.num_attention_heads),
-        ]
-        .into_iter()
-        .chain(x.widths.iter().copied())
-        {
-            ensure!(v > 0, "{what} is zero");
-        }
+        ])?;
+        crate::schema::ensure_nonzero(x.widths)?;
         // The eps is an f64 the kernels narrow to f32: `schema.rs`'s rule, and its failure —
         // "a 1e-46 eps passes an f64 positivity test and reaches every RMSNorm as 0.0f32".
         crate::schema::ensure_f32_positive(&[
             ("rms_norm_eps", self.rms_norm_eps),
             ("rope_theta", x.rope_theta),
         ])?;
-        if !x.positive.is_empty() {
-            crate::schema::ensure_f32_positive(x.positive)?;
-        }
+        crate::schema::ensure_f32_positive(x.positive)?;
         // One anchor token plus at least one candidate: the cycle slices index 0 off, so a
         // block of 1 drafts nothing and a block of 0 cannot carry its anchor.
         ensure!(

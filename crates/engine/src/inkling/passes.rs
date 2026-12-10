@@ -10,8 +10,9 @@
 use super::decode::LayerStep;
 use super::decode::LoopCtx;
 use super::engine::InklingEngine;
-use super::forward::{BlockRes, Shape, copy_dev, p, pc, proj_rows};
+use super::forward::{BlockRes, copy_dev, p, pc, proj_rows};
 use super::geometry::{ScratchSizes, Slot, Visit, is_block_end};
+use crate::resident::Shape;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
     NULL_STREAM, launch_message_gate, launch_rmsnorm_weightless_batch, launch_sink_attend,

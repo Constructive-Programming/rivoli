@@ -2,9 +2,10 @@
 //! artifact, and the mmap'd name-indexed reader over one file or a whole shard set.
 //!
 //! **One module rather than two, and the tests are the argument.** A writer's real output is
-//! an OFFSET TABLE, and the only way to assert one is to read it back — every test below
-//! writes with [`SafeWriter`] and reads with [`Safetensors`], including the two that exist
-//! solely to pin the borrow paths' bytes against the owning path's. Splitting the halves
+//! an OFFSET TABLE, and the only way to assert one is to read it back — every writer test (in
+//! `tensors/tests.rs`, a child of this module so it keeps the private access) writes with
+//! [`SafeWriter`] and reads with [`Safetensors`], including the byte pins of the borrow paths
+//! against the owning path and of `emit` against its direct methods. Splitting the halves
 //! would have put each test in a file that cannot build its own fixture. They also share the
 //! one type this format's correctness turns on, [`super::Dtype`]: the reader narrows to it
 //! and refuses anything else, the writer names it per tensor, and an fp8 encoding slipping
@@ -13,7 +14,8 @@
 use anyhow::{Context, Result, ensure};
 use memmap2::Mmap;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Display;
 
 use super::Dtype;
 
@@ -256,6 +258,42 @@ impl<'a> SafeWriter<'a> {
         Ok(())
     }
 
+    /// One source tensor through the path its [`Emit`] names.
+    ///
+    /// `name` is always the tensor whose SHAPE a converter's census declares — for the two fp8
+    /// variants that is `<base>.weight`, and the base the pair is written under is derived here,
+    /// so a census can confront every entry's shape against one name whatever its path.
+    pub fn emit(&mut self, src: &'a Safetensors, name: &str, emit: Emit) -> Result<()> {
+        let base = || {
+            name.strip_suffix(".weight").with_context(|| {
+                format!(
+                    "{name}: an fp8 emit reads `<base>.weight`, and this name has no `.weight` tail"
+                )
+            })
+        };
+        match emit {
+            Emit::Verbatim(dtype) => self.copy_verbatim(src, name, dtype),
+            Emit::WidenToF32 => self.add_widened(src, name),
+            Emit::Fp8E8m0(block) => self.copy_fp8_e8m0_block(src, base()?, block),
+            Emit::QuantizeFp8(block) => self.add_quantized_fp8(src, base()?, block),
+        }
+    }
+
+    /// A new writer holding every `(name, emit)` of `work`, in order, and the count of each
+    /// path taken — the numbers a converter prints and checks its `--fp8` claim against.
+    pub fn emit_all<'n>(
+        src: &'a Safetensors,
+        work: impl IntoIterator<Item = (&'n str, Emit)>,
+    ) -> Result<(Self, EmitTally)> {
+        let mut w = Self::new();
+        let mut tally = EmitTally::default();
+        for (name, emit) in work {
+            w.emit(src, name, emit)?;
+            tally.record(emit);
+        }
+        Ok((w, tally))
+    }
+
     /// Refuse an output directory that IS the source directory, before anything is read.
     ///
     /// **This is [`Self::write`]'s hazard, which is why it lives here and not in a converter.**
@@ -267,25 +305,19 @@ impl<'a> SafeWriter<'a> {
     /// is about to create `resident.safetensors` (and, for the `.f4` models, `L{ll}.f4`) beside
     /// the shards it is reading.
     ///
-    /// > **FACTORED 2026-08-16.** `convert_glimmer` carried this `ensure!` inline; `convert_v4`
-    /// > was written with the same guard and the same words, and `build.rs`'s jscpd reported the
-    /// > pair at 104 tokens on the first build. Neither converter is the owner of the argument —
-    /// > `SafeWriter` is — so it moved rather than being exempted, which is the response this
-    /// > repo prescribes.
-    ///
     /// Compared through `canonicalize`, so `out/.`, a symlink and a relative path all resolve.
-    /// Two paths that BOTH fail to canonicalize compare equal as `None` and are refused; that is
-    /// the safe direction, and an out_dir that does not exist yet still canonicalizes to `None`
-    /// only when its parent is also unreadable, which is a failure either way.
+    /// A src_dir that does not resolve is refused by name: two unresolved paths compare equal,
+    /// and would report a SIGBUS that cannot happen. An out_dir that does not resolve cannot be
+    /// the source, so it passes; the converter's `create_dir_all` reports it if it cannot exist.
     ///
     /// Takes [`ArtifactDirs`] rather than two `&str`, for the reason that type already gives:
     /// the pair travels together and swapping them is a plausible, silent call-site error — and
-    /// here a swap would refuse nothing while looking like it checked. (It is also what keeps
-    /// this module under the code-health gate's string-argument ratio, which the two-`&str` form
-    /// pushed it over the moment it landed.)
+    /// here a swap would refuse nothing while looking like it checked.
     pub fn refuse_writing_into_source(dirs: &super::meta::ArtifactDirs<'_>) -> Result<()> {
+        let src = std::fs::canonicalize(dirs.src)
+            .with_context(|| format!("src_dir {} does not resolve", dirs.src))?;
         ensure!(
-            std::fs::canonicalize(dirs.src).ok() != std::fs::canonicalize(dirs.out).ok(),
+            std::fs::canonicalize(dirs.out).ok() != Some(src),
             "out_dir and src_dir resolve to the same directory; the writer maps the source while \
              it writes, and overwriting a mapped shard is a SIGBUS rather than an error"
         );
@@ -323,6 +355,139 @@ impl<'a> SafeWriter<'a> {
         f.flush()?;
         drop(f);
         std::fs::rename(&part, path).with_context(|| format!("rename {part} -> {path}"))
+    }
+}
+
+/// What a resident writer does with one source tensor. Spelled out per tensor rather than
+/// inferred from its dtype, because bf16 alone does not say which: a norm is widened (every
+/// loader reads norms as f32) while `embed`/`head` stay bf16 on purpose.
+///
+/// > **FACTORED 2026-12-10.** `convert_v4` and `convert_v41` each declared this enum (two and
+/// > three variants), while `convert_glimmer` and `convert_glimmer_drafter` hand-wrote the same
+/// > widen / quantize / copy loop with their own tally. One enum, dispatched once, by
+/// > [`SafeWriter::emit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emit {
+    /// Same dtype, same bytes — borrowed from the source mmap.
+    Verbatim(Dtype),
+    /// bf16 → f32, exactly.
+    WidenToF32,
+    /// F8_E4M3 weight + F8_E8M0 scale at this block, widened to the f32 `.weight_scale_inv`
+    /// ([`SafeWriter::copy_fp8_e8m0_block`]).
+    Fp8E8m0(usize),
+    /// A bf16 weight quantized to fp8-e4m3 at this block ([`SafeWriter::add_quantized_fp8`]).
+    QuantizeFp8(usize),
+}
+
+impl Emit {
+    /// The policy for a bf16 checkpoint, which both Glimmer converters apply: widen what the
+    /// loader reads as f32, quantize at [`crate::quant::FP8_BLOCK`] what `--fp8` selects, and
+    /// copy the rest — asserted BF16 rather than "whatever it is", so an fp8 or 4-bit export
+    /// refuses instead of being copied into an artifact that claims to be bf16. `widen` wins
+    /// when both hold; both callers' predicates are disjoint, so the order decides nothing today.
+    pub fn for_bf16(widen: bool, quantize_fp8: bool) -> Self {
+        if widen {
+            Self::WidenToF32
+        } else if quantize_fp8 {
+            Self::QuantizeFp8(crate::quant::FP8_BLOCK)
+        } else {
+            Self::Verbatim(Dtype::Bf16)
+        }
+    }
+}
+
+/// How many tensors took each [`Emit`] path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EmitTally {
+    pub verbatim: usize,
+    pub widened: usize,
+    /// fp8 pairs written, whether copied ([`Emit::Fp8E8m0`]) or quantized here.
+    pub fp8: usize,
+}
+
+impl EmitTally {
+    fn record(&mut self, emit: Emit) {
+        match emit {
+            Emit::Verbatim(_) => self.verbatim += 1,
+            Emit::WidenToF32 => self.widened += 1,
+            Emit::Fp8E8m0(_) | Emit::QuantizeFp8(_) => self.fp8 += 1,
+        }
+    }
+}
+
+/// Exact set equality between the tensor names a checkpoint HAS and the names its config
+/// implies, both directions reported by name. A missing tensor is an incomplete checkpoint; an
+/// extra one is a checkpoint the converter does not understand, and silently copying it puts
+/// unaudited bytes in the artifact while silently dropping it puts a lie in the census.
+///
+/// The FIRST name of each side, with the counts, rather than both whole lists: V4.1's trunk is
+/// 1,246 names, and a rename shows up as one of each.
+pub fn ensure_same_names<T: Ord + Display>(
+    what: &str,
+    have: &BTreeSet<T>,
+    want: &BTreeSet<T>,
+) -> Result<()> {
+    let report = |side: Vec<&T>| match side.first() {
+        Some(x) => format!("{}, first {x}", side.len()),
+        None => String::new(),
+    };
+    let missing = report(want.difference(have).collect());
+    let extra = report(have.difference(want).collect());
+    ensure!(
+        missing.is_empty() && extra.is_empty(),
+        "{what}: the checkpoint's tensor names are not the ones the config implies — absent: \
+         [{missing}], unexpected: [{extra}]"
+    );
+    Ok(())
+}
+
+/// A checkpoint's `model.safetensors.index.json`: which shard holds each tensor, and the byte
+/// total the publisher declares.
+///
+/// > **FACTORED 2026-12-10.** [`Safetensors::open_indexed`], `convert_qwen`, `convert_v41` and
+/// > `convert_glimmer` each parsed this file by hand, four spellings of one read.
+pub struct ShardIndex {
+    path: String,
+    /// `(tensor, shard file)`, in the index's own order (`serde_json`'s `preserve_order`).
+    weight_map: Vec<(String, String)>,
+    total_size: Option<u64>,
+}
+
+impl ShardIndex {
+    pub fn read(dir: &str) -> Result<Self> {
+        let path = format!("{dir}/model.safetensors.index.json");
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("read {path}"))?)
+                .with_context(|| format!("parse {path}"))?;
+        let weight_map = doc["weight_map"]
+            .as_object()
+            .with_context(|| format!("{path}: no weight_map"))?
+            .iter()
+            .map(|(name, shard)| {
+                let shard = shard
+                    .as_str()
+                    .with_context(|| format!("{path}: {name}'s shard is not a string"))?;
+                Ok((name.clone(), shard.to_string()))
+            })
+            .collect::<Result<_>>()?;
+        let total_size = doc["metadata"]["total_size"].as_u64();
+        Ok(Self {
+            path,
+            weight_map,
+            total_size,
+        })
+    }
+
+    /// Every tensor name the index declares, in its own order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.weight_map.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// `metadata.total_size`, refused when absent — the one number that closes a census against
+    /// bytes rather than against a tensor count two renames could preserve.
+    pub fn total_size(&self) -> Result<u64> {
+        self.total_size
+            .with_context(|| format!("{}: no metadata.total_size", self.path))
     }
 }
 
@@ -372,24 +537,19 @@ impl Safetensors {
     /// Selecting by name keeps the truncation check (a shard we DO need, still short, fails
     /// loudly and by name) while ignoring the ones we do not.
     pub fn open_indexed(dir: &str, want: impl Fn(&str) -> bool) -> Result<Self> {
-        let ipath = format!("{dir}/model.safetensors.index.json");
-        let idx: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(&ipath).with_context(|| format!("read {ipath}"))?,
-        )
-        .with_context(|| format!("parse {ipath}"))?;
-        let map = idx["weight_map"]
-            .as_object()
-            .with_context(|| format!("{ipath}: no weight_map"))?;
-        let mut shards: Vec<String> = map
+        let index = ShardIndex::read(dir)?;
+        let mut shards: Vec<&str> = index
+            .weight_map
             .iter()
             .filter(|(name, _)| want(name))
-            .filter_map(|(_, sh)| sh.as_str().map(str::to_string))
+            .map(|(_, shard)| shard.as_str())
             .collect();
-        shards.sort();
+        shards.sort_unstable();
         shards.dedup();
         ensure!(
             !shards.is_empty(),
-            "{ipath}: no tensor matched the requested selection"
+            "{}: no tensor matched the requested selection",
+            index.path
         );
         let paths: Vec<std::path::PathBuf> =
             shards.iter().map(|s| format!("{dir}/{s}").into()).collect();
@@ -481,6 +641,28 @@ impl Safetensors {
         Ok(&self.loc(name)?.shape)
     }
 
+    /// Refuse a tensor whose shape is not the one the config implies. A converter that copies a
+    /// tensor verbatim is the last place the two are ever compared: `[32768, 1280]` read as
+    /// `[1280, 32768]` is the same byte count, and nothing downstream measures the difference.
+    pub fn expect_shape(&self, name: &str, want: &[usize]) -> Result<()> {
+        let got = self.shape(name)?;
+        ensure!(
+            got == want,
+            "{name}: shape {got:?}, config implies {want:?}"
+        );
+        Ok(())
+    }
+
+    /// [`Self::expect_shape`] over a whole table of `(name, shape)`, stopping at the first
+    /// disagreement.
+    pub fn expect_shapes(
+        &self,
+        want: impl IntoIterator<Item = (String, Vec<usize>)>,
+    ) -> Result<()> {
+        want.into_iter()
+            .try_for_each(|(name, shape)| self.expect_shape(&name, &shape))
+    }
+
     pub fn has(&self, name: &str) -> bool {
         self.index.contains_key(name)
     }
@@ -554,247 +736,4 @@ impl Safetensors {
 }
 
 #[cfg(test)]
-mod tests {
-    // Every test here round-trips: it writes a file with one half and reads it with the
-    // other, or hand-builds a header the reader must refuse. Crate-wide `unwrap`/`expect`
-    // are `deny`; a firing one IS the report.
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::super::fixtures::tmpdir;
-    use super::*;
-
-    #[test]
-    fn safewriter_roundtrips_through_reader() {
-        let dir = tmpdir("fmt_test");
-        let path = format!("{dir}/r.safetensors");
-        let mut w = SafeWriter::new();
-        let a: Vec<u8> = (0..48u8).collect(); // F32 [2,6]
-        let b: Vec<u8> = (100..108u8).collect(); // I8 [2,4]
-        w.add("a", Dtype::F32, TensorData::new(vec![2, 6], a.clone()));
-        w.add("b", Dtype::I8, TensorData::new(vec![2, 4], b.clone()));
-        w.write(&path).unwrap();
-
-        let st = Safetensors::open_file(&path).unwrap();
-        assert_eq!(st.shape("a").unwrap(), &[2, 6]);
-        let (bb, sh) = st.typed("b", Dtype::I8).unwrap();
-        assert_eq!(bb, &b[..]);
-        assert_eq!(sh, &[2, 4]);
-        assert!(st.typed("a", Dtype::I8).is_err()); // dtype mismatch fails loud
-        assert!(!st.has("missing"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The borrowing copy paths must write byte-identical output to the owning one.
-    ///
-    /// `SafeWriter` stopped `to_vec()`-ing verbatim tensors so a ~113.5 GB K3 resident set
-    /// could be written on a 128 GB host. That is pure plumbing and must be invisible in the
-    /// bytes: GLM's 675 GiB and V4's ~146 GiB of published artifacts are read back by offset,
-    /// so a shifted `data_offsets` or a reordered pair invalidates both with no error.
-    ///
-    /// **What this catches, precisely** — worth stating because the obvious reading is wrong.
-    /// Both arms share one `write()`, so a *symmetric* offset bug shifts them equally and the
-    /// comparison alone would pass. It still reddens, but by a different route: the source is
-    /// re-opened through `Safetensors`, whose `read_metadata` demands
-    /// `8 + header + data == file length` and per-tensor extent agreement, so a malformed
-    /// writer fails at `open_file` before any comparison. What the *comparison* uniquely
-    /// catches is asymmetry between the borrowed and owned paths — a borrowed slice that
-    /// under-copies, a length read from the wrong arm, or the fp8 pair emitted in the other
-    /// order (the header is a map, but `data_offsets` follow insertion order, so a swap moves
-    /// bytes while leaving every name and shape intact).
-    ///
-    /// Verified red on all three of those, and on a symmetric offset bug via the reader.
-    #[test]
-    fn borrowed_and_owned_payloads_write_the_same_bytes() {
-        let dir = tmpdir("borrow_test");
-        // One tensor per borrow path: `copy_verbatim` (K3's trunk rides this), `copy_fp8`
-        // (both halves borrow), and `copy_fp8_e8m0` (MIXED — borrowed weight, owned widened
-        // scale), which is what every V4 resident attention tensor rides.
-        let src_path = format!("{dir}/src.safetensors");
-        let bf16: Vec<u8> = (0..24u8).collect();
-        let w8: Vec<u8> = (0..8u8).map(|b| b | 0x38).collect();
-        let sc: Vec<u8> = (0..4u32)
-            .flat_map(|i| (i as f32 + 1.0).to_le_bytes())
-            .collect();
-        // One e8m0 byte: `copy_fp8_e8m0` requires the grid to be ceil(shape/128) per dim,
-        // so a [2,4] weight at block 128 takes exactly [1,1]. 129 = 2^2, and not the 0xFF NaN.
-        let e8: Vec<u8> = vec![129];
-        // A generic fn item fixes its `impl Into` type at first use: every payload here is `Vec<u8>`.
-        let td = TensorData::new;
-        let mut s = SafeWriter::new();
-        s.add("t", Dtype::Bf16, td(vec![3, 4], bf16.clone()));
-        s.add("p.weight", Dtype::F8E4M3, td(vec![2, 4], w8.clone()));
-        s.add("p.weight_scale_inv", Dtype::F32, td(vec![1, 4], sc));
-        s.add("q.weight", Dtype::F8E4M3, td(vec![2, 4], w8.clone()));
-        s.add("q.scale", Dtype::F8E8M0, td(vec![1, 1], e8.clone()));
-        s.write(&src_path).unwrap();
-        let src = Safetensors::open_file(&src_path).unwrap();
-
-        // Arm 1: the borrow paths.
-        let borrowed = format!("{dir}/borrowed.safetensors");
-        let mut b = SafeWriter::new();
-        b.copy_verbatim(&src, "t", Dtype::Bf16).unwrap();
-        b.copy_fp8(&src, "p").unwrap();
-        b.copy_fp8_e8m0(&src, "q").unwrap();
-        b.write(&borrowed).unwrap();
-
-        // Arm 2: the same tensors, same order, through the owning entry point — including
-        // the e8m0 grid widened by hand, so the mixed pair is compared and not just written.
-        let owned = format!("{dir}/owned.safetensors");
-        let widened: Vec<u8> = e8
-            .iter()
-            .flat_map(|&x| crate::quant::e8m0(x).unwrap().to_le_bytes())
-            .collect();
-        let mut o = SafeWriter::new();
-        o.copy_verbatim(&src, "t", Dtype::Bf16).unwrap();
-        o.copy_fp8(&src, "p").unwrap();
-        o.add("q.weight", Dtype::F8E4M3, td(vec![2, 4], w8));
-        o.add("q.weight_scale_inv", Dtype::F32, td(vec![1, 1], widened));
-        o.write(&owned).unwrap();
-
-        assert_eq!(
-            std::fs::read(&borrowed).unwrap(),
-            std::fs::read(&owned).unwrap(),
-            "borrowing changed the bytes on disk"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `dequant_fp8` must apply the right block scale to the right tile, and must
-    /// REJECT a `weight_scale_inv` of the wrong extent — a silently mis-tiled scale
-    /// grid is the failure this guard exists to prevent, and it produces plausible
-    /// weights rather than an obvious error.
-    #[test]
-    fn dequant_fp8_tiles_scales_and_rejects_bad_shapes() {
-        let dir = tmpdir("deqfp8_test");
-        let path = format!("{dir}/w.safetensors");
-        // A [2,4] fp8 matrix with block=2 → a [1,2] scale grid: the left 2 columns
-        // scale by 10, the right 2 by 100. A row/column-swapped tiling gives
-        // different answers here, so this pins the orientation.
-        let mut w = SafeWriter::new();
-        w.add(
-            "t.weight",
-            Dtype::F8E4M3,
-            TensorData::new(
-                vec![2, 4],
-                vec![0x38, 0x40, 0x38, 0xB8, 0xB8, 0x00, 0x40, 0x38], // 1,2,1,-1 / -1,0,2,1
-            ),
-        );
-        w.add(
-            "t.weight_scale_inv",
-            Dtype::F32,
-            TensorData::new(
-                vec![1, 2],
-                [10.0f32, 100.0]
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>(),
-            ),
-        );
-        w.write(&path).unwrap();
-        let st = Safetensors::open_file(&path).unwrap();
-
-        let got = st.dequant_fp8("t", [2, 4], 2).unwrap();
-        assert_eq!(
-            got,
-            vec![10.0, 20.0, 100.0, -100.0, -10.0, 0.0, 200.0, 100.0]
-        );
-
-        // Wrong declared dims, and a scale grid of the wrong extent, both fail loud.
-        assert!(st.dequant_fp8("t", [4, 2], 2).is_err());
-        assert!(st.dequant_fp8("t", [2, 4], 1).is_err()); // would want a [2,4] grid
-    }
-
-    /// A truncated shard — a download in flight, an interrupted copy — must be refused by
-    /// name, not indexed and then panicked on mid-read. Both the header's own extent and
-    /// the last tensor's are checked, because a file can be long enough for one and not
-    /// the other.
-    #[test]
-    fn a_truncated_shard_is_refused_rather_than_indexed() {
-        let dir = tmpdir("trunc");
-        let path = format!("{dir}/t.safetensors");
-        let mut w = SafeWriter::new();
-        w.add("t", Dtype::F32, TensorData::new(vec![4], vec![0u8; 16]));
-        w.write(&path).unwrap();
-        let whole = std::fs::read(&path).unwrap();
-        Safetensors::open_file(&path).expect("the intact file must open");
-
-        for cut in [whole.len() - 8, 4] {
-            std::fs::write(&path, &whole[..cut]).unwrap();
-            let err = match Safetensors::open_file(&path) {
-                Ok(_) => panic!("cut to {cut} still opened"),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(
-                err.contains("truncated") || err.contains("not a safetensors"),
-                "cut to {cut}: {err}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// The reader stopped doing its own offset arithmetic on 2026-08-06 and the comment
-    /// there claims the `safetensors` crate checks strictly MORE. That is the kind of claim
-    /// this repo keeps finding to be false, so it is a test.
-    ///
-    /// The three rejected headers are each the plausible-but-wrong case rather than garbage:
-    /// every one parses as JSON, names a real dtype, and is the right total length, so the
-    /// old hand-rolled reader indexed all three and would have handed out a mis-shaped or
-    /// mis-placed tensor. None of them was reachable by `--verify`, because a converter
-    /// compares bytes it laid out itself.
-    ///
-    /// **The control arm is the point.** Without a well-formed file that must OPEN, three
-    /// `is_err()`s prove only that the reader rejects things — a reader that rejected
-    /// everything would pass. It also pins which property each arm violates: the control and
-    /// the first case differ in exactly one integer.
-    ///
-    /// Each arm asserts the error it should get, not merely that there was one. Bare
-    /// `is_err()` on all three would stay green if a single coarse check started catching
-    /// everything — the arms would stop being three tests and nothing would say so. `shape`
-    /// must fail on the extent-vs-dtype rule and the other two on placement, and the two
-    /// placement arms name the tensor at fault, which is the only thing separating them.
-    #[test]
-    fn a_header_that_disagrees_with_its_own_shape_is_refused() {
-        let dir = tmpdir("hdrmath");
-        let path = format!("{dir}/t.safetensors");
-        let write = |hdr: &str, data: usize| {
-            let mut b = (hdr.len() as u64).to_le_bytes().to_vec();
-            b.extend_from_slice(hdr.as_bytes());
-            b.resize(b.len() + data, 0u8);
-            std::fs::write(&path, &b).unwrap();
-        };
-
-        write(
-            r#"{"t":{"dtype":"F32","shape":[4],"data_offsets":[0,16]}}"#,
-            16,
-        );
-        Safetensors::open_file(&path).expect("the well-formed control must open");
-
-        for (why, hdr, data, want) in [
-            (
-                "shape says 8 f32 = 32 bytes but the extent is 16",
-                r#"{"t":{"dtype":"F32","shape":[8],"data_offsets":[0,16]}}"#,
-                16,
-                "invalid shape, data type, or offset for tensor",
-            ),
-            (
-                "the only tensor does not start at offset 0",
-                r#"{"t":{"dtype":"F32","shape":[4],"data_offsets":[8,24]}}"#,
-                24,
-                "invalid offset for tensor `t`",
-            ),
-            (
-                "two tensors leave an 8-byte hole between them",
-                r#"{"a":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"b":{"dtype":"F32","shape":[4],"data_offsets":[24,40]}}"#,
-                40,
-                "invalid offset for tensor `b`",
-            ),
-        ] {
-            write(hdr, data);
-            let err = match Safetensors::open_file(&path) {
-                Ok(_) => panic!("accepted: {why}"),
-                Err(e) => format!("{e:#}"),
-            };
-            assert!(err.contains(want), "{why}: wanted {want:?}, got {err:?}");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

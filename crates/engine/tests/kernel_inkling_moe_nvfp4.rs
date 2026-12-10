@@ -37,7 +37,7 @@
 mod common;
 mod k3;
 
-use common::moe::{MoeIo, desc_buf, words};
+use common::moe::{MoeIo, f4_descs, words};
 use common::{DeviceBuf, Got, Want, assert_rel, assert_separates, report_rel};
 use k3::{SHIPPED_BETAS, back, dev, f32b, ok, zeros};
 use rivoli_artifact::format::{Safetensors, mxfp8_expert_prefix};
@@ -137,18 +137,7 @@ fn device(d: &Draw, (e_start, e_count): (usize, usize), layout: Nvfp4Layout) -> 
     let off = nvfp4_slot_offsets(layout.hidden, layout.inter);
     let bufs: Vec<DeviceBuf> = d.experts.iter().map(|e| dev(&e.block)).collect();
     let at = |b: &DeviceBuf, k: usize| unsafe { b.ptr().add(off[k]) };
-    let host_descs: Vec<ExpertDescF4> = bufs
-        .iter()
-        .map(|b| ExpertDescF4 {
-            gate_packed: at(b, 0),
-            gate_scale: at(b, 1),
-            up_packed: at(b, 2),
-            up_scale: at(b, 3),
-            down_packed: at(b, 4),
-            down_scale: at(b, 5),
-        })
-        .collect();
-    let descs = desc_buf(&host_descs);
+    let descs = f4_descs(bufs.len(), |e, k| at(&bufs[e], k));
     let n = d.experts.len();
     let (xb, wb) = (dev(&f32b(&d.x)), dev(&f32b(&d.weights)));
     let mut hb = zeros(n * layout.inter * 4);

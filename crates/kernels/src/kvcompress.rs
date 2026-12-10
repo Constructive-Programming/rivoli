@@ -115,7 +115,9 @@ unsafe fn pool_row(w: &Window, ape: impl Fn(usize, usize) -> f32, p: &CompGeom, 
         let mut sum = 0.0f32;
         each_live(w, p.ents, |j| sum += exp(score(j) - mx));
         let mut acc = 0.0f32;
-        each_live(w, p.ents, |j| acc = fma(*(*w.kvp.add(j)).add(e), exp(score(j) - mx) / sum, acc));
+        each_live(w, p.ents, |j| {
+            acc = fma(*(*w.kvp.add(j)).add(e), exp(score(j) - mx) / sum, acc)
+        });
         *out.add(e) = acc;
     });
 }

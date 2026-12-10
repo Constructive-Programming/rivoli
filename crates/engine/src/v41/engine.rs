@@ -23,7 +23,7 @@ use super::engram::EngramTables;
 use super::geometry::{FP8_BLOCK, Geom};
 use crate::device::DeviceBuf;
 use crate::moe_shared::{MoeDims, MoeState};
-use crate::v4::engine::{ARGMAX_BYTES, Ceiling, RopeTables, bind_step, reset_tail};
+use crate::v4::engine::{Ceiling, RopeTables, admit, bind_step, reset_tail};
 use crate::v4::geometry::LayerKind;
 use crate::v4::rope::Params;
 use crate::v41::pin::V41Pin;
@@ -209,7 +209,7 @@ pub struct V41Engine<'a> {
     /// Verify-row snapshots and the last prompt's resume point ([`super::resume::Resume`]).
     pub(super) resume: super::resume::Resume,
     pub(super) head_x: DeviceBuf,
-    pub(super) logits: DeviceBuf,
+    pub(super) head: crate::greedy::HeadOut,
     /// 4-row batched verify head buffers (`head_x` and `logits` for `launch_gemv_bf16_r4`).
     pub(super) verify_head_x: DeviceBuf,
     pub(super) verify_logits: DeviceBuf,
@@ -219,10 +219,6 @@ pub struct V41Engine<'a> {
     pub(super) hits0: u64,
     pub(super) misses0: u64,
     pub(super) prof: crate::telemetry::Phases,
-    /// The decode loop's argmax result: one i32 index then one f32 value — device, then the
-    /// host copy the blocking D2H fills.
-    pub(super) argmax_dev: DeviceBuf,
-    pub(super) argmax_host: Vec<u8>,
 }
 
 const ENGRAM_ROW_F32: usize =
@@ -240,8 +236,9 @@ impl<'a> V41Engine<'a> {
     /// [`Ceiling::max_m`] is the whole-prompt row bound it implies — one author for
     /// `max_ctx - 1` on both arms.
     pub fn new(dir: &str, pin: V41Pin, cfg: &'a V41TextConfig, max_ctx: usize) -> Result<Self> {
-        let range = check_pin_range(&pin, cfg)?;
-        let (geom, ceil) = (Geom::from_config(cfg)?, Ceiling::new(max_ctx)?);
+        let range = pin.range();
+        let ceil = admit(&range, cfg.num_hidden_layers, max_ctx)?;
+        let geom = Geom::from_config(cfg)?;
         let (max_m, pf_rows, nh, hd) =
             (ceil.max_m(), ceil.max_m() * 2, geom.n_heads, geom.head_dim);
         let f32s = |n: usize| DeviceBuf::new(n * std::mem::size_of::<f32>());
@@ -291,7 +288,7 @@ impl<'a> V41Engine<'a> {
             eng_prefetch: [None, None],
             eng_weight: engram_weights(&pin, geom.hc_dim())?,
             head_x: f32s(geom.dim)?,
-            logits: f32s(cfg.vocab_size)?,
+            head: crate::greedy::HeadOut::new(cfg.vocab_size)?,
             verify_head_x: f32s(4 * geom.dim)?,
             verify_logits: f32s(4 * cfg.vocab_size)?,
             moe: build_moe(cfg, geom.dim, max_m)?,
@@ -301,37 +298,18 @@ impl<'a> V41Engine<'a> {
             hits0: 0,
             misses0: 0,
             prof: crate::telemetry::Phases::default(),
-            argmax_dev: DeviceBuf::new(ARGMAX_BYTES)?,
-            argmax_host: Vec::new(),
             pin,
             cfg,
             geom,
         };
         e.reset()?;
-        // The constructor's `hits0: 0` is only correct because `reset` rebases onto the pool's
-        // counters; a run that reported every resident expert as a miss would look like a
-        // residency change, so the invariant is checked where it is created.
-        debug_assert_eq!(e.hits0, e.pin.routed.hits());
+        // The constructor's `hits0: 0` is only correct because `reset` rebases onto the fetch
+        // totals (pool plus Option 2's tier); a run that reported every resident expert as a
+        // miss would look like a residency change, so the invariant is checked where it is
+        // created.
+        debug_assert_eq!(e.hits0, e.fetched().hits);
         Ok(e)
     }
-}
-
-fn check_pin_range(pin: &V41Pin, cfg: &V41TextConfig) -> Result<std::ops::Range<usize>> {
-    let range = pin.layer_range();
-    ensure!(
-        range.start == 0,
-        "this artifact holds layers [{}, {}) and a decode must start at layer 0",
-        range.start,
-        range.end
-    );
-    if range.end < cfg.num_hidden_layers {
-        tracing::warn!(
-            "PARTIAL ARTIFACT: layers [0, {}) of {} — this is NOT the model",
-            range.end,
-            cfg.num_hidden_layers
-        );
-    }
-    Ok(range)
 }
 
 fn build_moe(cfg: &V41TextConfig, dim: usize, max_m: usize) -> Result<MoeState> {
@@ -340,7 +318,7 @@ fn build_moe(cfg: &V41TextConfig, dim: usize, max_m: usize) -> Result<MoeState> 
         n_experts: cfg.n_routed_experts,
         dim,
         top_k: cfg.num_experts_per_tok,
-        route_scale: cfg.routed_scaling_factor as f32,
+        route_scale: rivoli_core::routing::RouteScale(cfg.routed_scaling_factor as f32),
         limit: cfg.swiglu_limit as f32,
         max_m,
         rows: ROWS,
@@ -362,12 +340,6 @@ fn rope_params(cfg: &V41TextConfig) -> Params {
 }
 
 impl<'a> V41Engine<'a> {
-    /// The pool's fetch counters plus the (unused) secondary tier's — totals; the arm
-    /// rebases with [`crate::seam::Fetched::since`].
-    pub(super) fn fetched(&self) -> crate::seam::Fetched {
-        self.pin.routed.fetched()
-    }
-
     /// The layers whose caches hold KV source `layer`'s compressed region: the source and
     /// every layer up to the next source. The compressor writes each emitted block to all of
     /// them, and a restored state must too.

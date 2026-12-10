@@ -55,8 +55,8 @@ as `old:<path>`.
   `!=` is true on NaN, so a divergence proof fires on a fixture that computes only NaN.
 - In-place launches are legitimate here and production does them — write the aliasing argument at the
   kernel, and score the aliased run BIT-IDENTICAL, not against a tolerance.
-- Line caps: 1200 hard, 800 soft (the next edit to a warned file shrinks it). A jscpd complaint is fixed
-  by factoring; an ignore marker is a last resort that must argue in place and update the counted total.
+- Line caps: 1200 hard, 800 soft (the next edit to a warned file shrinks it). Duplication: CLAUDE.md
+  § Gates → jscpd binds.
 
 ## Handoff
 

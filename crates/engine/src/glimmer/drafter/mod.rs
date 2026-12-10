@@ -51,7 +51,7 @@
 //! on; [`selector`] is DFlash2's host-side candidate walk. Nothing in `step` names a tensor, and
 //! nothing in `pin` launches a kernel.
 
-use crate::resident::{Bf16Weight, Fp8Weight};
+use crate::resident::{AttnProj, Bf16Weight, ProjWeight};
 use crate::secondary::{SecondaryBuf, SecondaryTier};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::drafter_config::{DrafterKind, DrafterModel};
@@ -71,19 +71,11 @@ use selector::Selector;
 /// refuses a checkpoint whose `selector_top_k` disagrees, so the two cannot drift silently.
 const TOP_K: usize = 16;
 
-/// One projection in the artifact's own format — the pin-side twin of `ProjPin`, kept local
-/// because the drafter is not a Glimmer layer and must not import that pin's census.
-#[derive(Clone, Copy)]
-enum Proj {
-    Bf16(Bf16Weight),
-    Fp8(Fp8Weight),
-}
-
 /// One grouped dynamic conv's weights: the rank-3 `[2 stages, taps, hidden]` base (widened to
 /// f32 by the converter) and the `[2·taps·groups, hidden]` projection.
 struct ConvWeights {
     base: *const f32,
-    proj: Proj,
+    proj: ProjWeight,
 }
 
 /// One drafter layer's resolved device handles. The caches are absolute-position-indexed and
@@ -93,13 +85,10 @@ struct Layer {
     post_ln: *const f32,
     q_norm: *const f32,
     k_norm: *const f32,
-    q: Proj,
-    k: Proj,
-    v: Proj,
-    o: Proj,
-    gate: Proj,
-    up: Proj,
-    down: Proj,
+    attn: AttnProj,
+    gate: ProjWeight,
+    up: ProjWeight,
+    down: ProjWeight,
     attn_conv: Option<ConvWeights>,
     mlp_conv: Option<ConvWeights>,
     k_cache: SecondaryBuf,
@@ -325,7 +314,7 @@ pub struct GlimmerDrafter {
     /// outlive them and is never read directly.
     _tier: SecondaryTier,
     layers: Vec<Layer>,
-    fc: Proj,
+    fc: ProjWeight,
     hidden_norm: *const f32,
     final_norm: *const f32,
     hidden_proj: Option<Bf16Weight>,
@@ -457,7 +446,7 @@ pub fn footprint(dir: &str, target: &GlimmerTextConfig, n_ctx: usize) -> Result<
 }
 
 struct PlacedDrafter {
-    fc: Proj,
+    fc: ProjWeight,
     hidden_norm: *const f32,
     final_norm: *const f32,
     hidden_proj: Option<Bf16Weight>,

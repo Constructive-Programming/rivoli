@@ -55,7 +55,7 @@ pub(crate) struct DsparkGeom {
     pub hc_eps: f32,
     pub hc_iters: usize,
     pub swiglu_limit: f32,
-    pub route_scale: f32,
+    pub route_scale: rivoli_core::routing::RouteScale,
     pub rope_theta: f32,
 }
 
@@ -81,7 +81,7 @@ impl DsparkGeom {
             hc_eps: cfg.hc_eps as f32,
             hc_iters: cfg.hc_sinkhorn_iters,
             swiglu_limit: cfg.swiglu_limit as f32,
-            route_scale: cfg.routed_scaling_factor as f32,
+            route_scale: rivoli_core::routing::RouteScale(cfg.routed_scaling_factor as f32),
             rope_theta: cfg.rope_theta as f32,
         }
     }

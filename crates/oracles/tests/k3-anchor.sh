@@ -31,6 +31,7 @@ OUT=$ROOT/target/k3-anchor
 CONFIG=$ROOT/docs/measurement/k3-reference/config.json
 PY=$VENV/bin/python
 DRIVER=$TESTS/k3_anchor_driver.py
+source "$TESTS/anchor-lib.sh"
 # The repo's spelling, shared with `mode-matrix.sh`, `smoke-matrix.sh` and
 # `layer-major-neutrality.sh` — which explains why the override exists: a lock path can only move
 # EVERYWHERE AT ONCE, and two cohorts on two paths are two tenants that both believe they hold the
@@ -56,16 +57,12 @@ mkdir -p "$OUT"
 
 for salt in "${SALTS[@]}"; do
 for mode in "${MODES[@]}"; do
-    for d in "${DEFECTS[@]}"; do
-        # One flock per invocation, not one around the loop: an arm that holds the device across
-        # twelve model builds starves every other tenant for no reason, and each run is
-        # independent. `-E 66` so "never acquired the lock" is distinguishable from "the driver
-        # failed" — `flock -w` exits 1 on timeout, which is also what python exits on a traceback.
-        flock -w 900 -E 66 "$LOCK" "$PY" "$DRIVER" \
-            --ref "$REF" --config "$CONFIG" --mode "$mode" --defect "$d" --salt "$salt" \
-            --out "$OUT/gold-$mode-$salt-$d.bin" >/dev/null
-    done
-    echo "=== $mode $salt ==="
+    # One flock per invocation, not one around the loop: an arm that holds the device across
+    # twelve model builds starves every other tenant for no reason, and each run is
+    # independent. `-E 66` so "never acquired the lock" is distinguishable from "the driver
+    # failed" — `flock -w` exits 1 on timeout, which is also what python exits on a traceback.
+    regen_cell "$mode" "$salt" flock -w 900 -E 66 "$LOCK" "$PY" "$DRIVER" \
+        --ref "$REF" --config "$CONFIG"
     # ONE `--compare` per defect, printing the matrix that was gated. It exits non-zero if the
     # defect changed nothing, if it reddened a layer upstream of itself, or if the two runs
     # captured different tensors — see the driver's `compare`. Two invocations (one to print, one

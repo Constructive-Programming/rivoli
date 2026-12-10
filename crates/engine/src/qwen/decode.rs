@@ -1,6 +1,6 @@
 //! Qwen3.8-Flash-Next decode loop, layer-major chunked prefill, and `teacher-forcing` scoring
 //! (`QwenEngine::decode`, `QwenEngine::prefill_chunked`, `QwenEngine::score`), backed by the
-//! shared synchronous arm driver in `crate::seam`.
+//! shared greedy loop, [`crate::greedy::decode`].
 //!
 //! **Prefill is layer-major and the decode step is not.** A prompt walks
 //! [`PREFILL_CHUNK`]-row chunks; inside a chunk every row walks layer 0, then every row walks
@@ -70,15 +70,6 @@ impl QwenEngine<'_> {
         );
         Ok(())
     }
-
-    /// Teacher-forced scoring's first row — the same single-token forward the decode loop
-    /// steps, reached by name so the scoring arm and the prefill arm cannot diverge.
-    #[cfg(feature = "teacher-forcing")]
-    fn score_first_row(&mut self, tok: u32) -> Result<()> {
-        self.forward(tok, 0)
-    }
-
-    
 
     /// One chunk: seed every row's 4-wide stream from the embedding table, then walk the layers.
     fn prefill_chunk(&mut self, base: usize, tokens: &[u32], times: &mut PrefillTimes) -> Result<()> {
@@ -276,14 +267,33 @@ struct RowsIo {
     dst: *mut u8,
 }
 
-crate::seam::impl_sync_arm!(
-    QwenEngine<'_>,
-    max_ctx: |s| s.max_ctx,
-    prefill: |s, prompt, progress| s.prefill_chunked(prompt, PREFILL_CHUNK, progress),
-    step: |s, tok, pos| s.forward(tok, pos),
-    argmax_dev: argmax_out,
-    argmax_host: argmax_bytes,
-    head: |s| None,
-    first_score: |s, tok| s.score_first_row(tok),
-    logits: |s| s.logits(),
-);
+impl QwenEngine<'_> {
+    /// Greedy argmax over the logit buffer — [`crate::greedy::HeadOut::argmax`]; this arm has
+    /// no offloaded head.
+    fn argmax(&mut self) -> Result<u32> {
+        self.head.argmax(&mut self.prof, None)
+    }
+}
+
+crate::greedy::greedy_arm!(QwenEngine<'_> {
+    fn prefill(&mut self, prompt: &[u32], progress: bool) -> Result<u32> {
+        self.reset()?;
+        self.prefill_chunked(prompt, PREFILL_CHUNK, progress)?;
+        self.argmax()
+    }
+    /// The chunked prefill's own `PREFILL (qwen)` line carries its expert reads and shape.
+    fn prefill_note(&self, _f0: crate::seam::Fetched, _tokens: usize) -> String {
+        format!(" (layer-major, C={PREFILL_CHUNK})")
+    }
+    fn step(&mut self, cur: u32, pos: usize) -> Result<u32> {
+        self.forward(cur, pos)?;
+        self.argmax()
+    }
+    /// The same single-token forward the decode loop steps, reached by name so the scoring arm
+    /// and the chunked prefill arm cannot diverge.
+    #[cfg(feature = "teacher-forcing")]
+    fn score_first(&mut self, tok: u32) -> Result<u32> {
+        self.reset()?;
+        self.step(tok, 0)
+    }
+});

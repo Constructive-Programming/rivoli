@@ -15,7 +15,9 @@ use anyhow::Result;
 use rivoli_backend::{
     NULL_STREAM, fill_u32, launch_rmsnorm_single, launch_situ_glu_f32, launch_vadd, launch_vaxpy,
 };
-use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
+use rivoli_core::routing::{
+    Combine, Guard, Picks, RoutePolicy, RouteScale, RouteScratch, route_into, weigh,
+};
 
 /// The MLP half: block-residual query, optional message gate, pre-MLP norm, the routed MoE, the
 /// post-MLP convolution, and the residual add.
@@ -27,22 +29,22 @@ use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
 impl InklingEngine<'_> {
     pub(super) fn mlp_phase(&mut self, s: LayerStep, front: LayerIn) -> Result<()> {
         let t = std::time::Instant::now();
-        let scale = self.mlp_front(s, front, p(&self.sc.xn))?;
+        let combine = self.mlp_front(s, front, p(&self.sc.xn))?;
         self.prof.lap(crate::telemetry::Phase::Ffn, t);
-        self.moe(s.layer, scale)?;
+        self.moe(s.layer, combine)?;
         let t = std::time::Instant::now();
         let r = self.mlp_back(s, pc(&self.sc.moe_acc));
         self.lap_ffn(t, r)
     }
 
     /// Before the MoE: the block-residual query, the message gate, the pre-MLP norm into `xn`, and
-    /// the router reading it. Returns the router's combine scale.
+    /// the router reading it. Returns the router's combine weight.
     fn mlp_front(
         &mut self,
         s: LayerStep,
         LayerIn { n_bank, msg }: LayerIn,
         xn: *mut f32,
-    ) -> Result<f32> {
+    ) -> Result<Combine> {
         let out = p(&self.sc.res_out);
         self.mlp_query(s, n_bank, out)?;
         let mlp_in = match msg {
@@ -93,9 +95,9 @@ impl InklingEngine<'_> {
     }
 
     /// The router: a bf16 gate GEMV on the normed input, one blocking D2H, then host top-k.
-    /// Returns the combine scale `route_scale / (Σ scores + 1e-20)` (T5's epsilon); the bias
+    /// Returns the combine weight `s · (route_scale / (Σ scores + 1e-20))` (T5's epsilon); the bias
     /// shifts SELECTION only.
-    fn route(&mut self, layer: usize, xn: *const f32) -> Result<f32> {
+    fn route(&mut self, layer: usize, xn: *const f32) -> Result<Combine> {
         let hidden = self.cfg.hidden_size;
         let router = self.pin.layers[layer].router;
         // SAFETY: `xn` is `hidden` f32, `router_logits` is `n_routed_experts` writable.
@@ -105,14 +107,14 @@ impl InklingEngine<'_> {
         self.sc.router_logits.copy_out_into(&mut self.router_host)?;
         // Taken for the call and put back: `route_host` writes the route scratch beside it.
         let host = std::mem::take(&mut self.router_host);
-        let scale = self.route_host(layer, &host);
+        let combine = self.route_host(layer, &host);
         self.router_host = host;
-        Ok(scale)
+        Ok(combine)
     }
 
     /// Host top-k over one row's router logits (raw little-endian f32), into `route_sel` /
-    /// `route_scores`; returns that row's combine scale.
-    pub(super) fn route_host(&mut self, layer: usize, logits: &[u8]) -> f32 {
+    /// `route_scores`; returns that row's combine weight.
+    pub(super) fn route_host(&mut self, layer: usize, logits: &[u8]) -> Combine {
         let policy = RoutePolicy {
             top_k: self.cfg.num_experts_per_tok,
             scoring: rivoli_core::num::Scoring::Sigmoid, // the config's `scoring_func` default, pinned (INV-1)
@@ -127,12 +129,15 @@ impl InklingEngine<'_> {
                 sel: &mut self.route_sel,
             },
         );
-        let sum: f32 = self
-            .route_sel
-            .iter()
-            .map(|&e| self.route_scores[e])
-            .sum::<f32>();
-        self.cfg.route_scale as f32 / (sum + 1e-20)
+        let picks = Picks {
+            scores: &self.route_scores,
+            sel: &self.route_sel,
+        };
+        weigh(
+            picks,
+            RouteScale(self.cfg.route_scale as f32),
+            Guard::Factor,
+        )
     }
 
     /// The routed MoE — the ONE branch the two members take differently.
@@ -142,17 +147,17 @@ impl InklingEngine<'_> {
     /// misses at least one expert and on the null stream alone when it misses none
     /// ([`Self::moe_mxfp8`]). Everything before and after this call — the router, the norms, the
     /// post-MLP convolution, the residual — is the same code for both.
-    fn moe(&mut self, layer: usize, scale: f32) -> Result<()> {
+    fn moe(&mut self, layer: usize, combine: Combine) -> Result<()> {
         if self.pin.is_mxfp8() {
-            return self.moe_mxfp8(layer, scale);
+            return self.moe_mxfp8(layer, combine);
         }
-        self.moe_bf16(layer, scale)
+        self.moe_bf16(layer, combine)
     }
 
     /// Mini's MoE: per expert `situ_glu(gate_up · x)`, then `down`, accumulated in fp32 with
-    /// `scores[e] · scale`. The softcaps are K3's SiTU-GLU at b1=4, b2=25 — the sigmoid sees the
+    /// `combine.of(scores[e])`. The softcaps are K3's SiTU-GLU at b1=4, b2=25 — the sigmoid sees the
     /// RAW gate (T6).
-    fn moe_bf16(&mut self, layer: usize, scale: f32) -> Result<()> {
+    fn moe_bf16(&mut self, layer: usize, combine: Combine) -> Result<()> {
         let t = std::time::Instant::now();
         let (hidden, inter) = (self.cfg.hidden_size, self.cfg.intermediate_size);
         let (b1, b2) = (
@@ -172,7 +177,7 @@ impl InklingEngine<'_> {
         // that difference (`docs/measurement/how-to-measure.md`).
         for i in 0..self.route_sel.len() {
             let e = self.route_sel[i];
-            let w = self.route_scores[e] * scale;
+            let w = combine.of(self.route_scores[e]);
             let (gate_up, down) = self.pin.expert_weights(layer, e)?;
             // SAFETY: `moe_gu` is `2·inter`, `moe_h` `inter`, `moe_out`/`moe_acc` `hidden` f32;
             // `proj` checks each weight's input width against the activation.

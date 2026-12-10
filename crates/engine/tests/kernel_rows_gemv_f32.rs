@@ -10,7 +10,7 @@
 use rivoli_backend::hip::launch_gemv_f32;
 
 mod common;
-use common::{RowCase, dev, f32b, fill, score_rows};
+use common::{RowCase, Verdict, dev, f32b, fill, score_rows};
 
 /// Row counts past `common::NROWS` that only the f32 GEMV instantiates. `kernel_coverage`'s
 /// `ROW_SUITES` census reads this literal for `gemv_f32_r8`.
@@ -37,7 +37,7 @@ fn gemv_f32_r8_rows_are_bit_identical_to_single_rows() {
             });
             examined += cases
                 .into_iter()
-                .map(|c| score_rows(c, "gemv_f32", &launch))
+                .map(|c| score_rows(c, "gemv_f32", &launch, Verdict::Bits))
                 .sum::<usize>();
         }
     }

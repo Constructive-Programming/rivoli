@@ -42,15 +42,16 @@ use clap::Parser;
 use std::os::unix::fs::FileExt;
 
 use anyhow::{Context, Result, ensure};
+use rivoli_artifact::format::meta::ArtifactRun;
+use rivoli_artifact::format::set::requested_layers;
 use rivoli_artifact::format::{
     ArtifactDirs, Dtype, LayerInputs, LayerShape, Mxfp8Layer, SafeWriter, Safetensors, TensorData,
-    finish_artifact, mxfp8_expert_prefix, mxfp8_layer_range, require_aux,
+    mxfp8_expert_prefix, mxfp8_layer_range,
 };
 use rivoli_artifact::inkling_config::{Inkling2Config, InklingTextConfig};
 use rivoli_artifact::inkling_convert::{
-    INKLING_AUX, TIKTOKEN_ARTIFACT, VocabRows, copy_tiktoken, emit_lm_head, emit_verbatim_fmt,
+    TIKTOKEN_ARTIFACT, TIKTOKEN_NESTED, VocabRows, copy_tiktoken, emit_lm_head, emit_verbatim_fmt,
     is_dense_fp8_target, is_expert_tensor, merged_range, preflight, query_target, rename_verbatim,
-    require_nonempty,
 };
 use rivoli_artifact::quant::{
     FP8_BLOCK, VQ_ALIGN, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups, mxfp8_slot_offsets,
@@ -170,18 +171,17 @@ fn validate_flags(
 ) -> Result<std::ops::Range<usize>> {
     check_verify_contradictions(a)?;
     check_mode_contradictions(a)?;
+    // Defaults come from the SOURCE artifact's own range under `--from-mxfp8`, the model's
+    // otherwise; either way the bound is the model.
     let (lo, hi) = source.map_or((0, n_layers), |r| (r.start, r.end));
-    let (from, to) = (a.from.unwrap_or(lo), a.to.unwrap_or(hi));
-    ensure!(
-        from < to && to <= n_layers,
-        "--from {from} / --to {to} is not a non-empty range inside [0, num_hidden_layers={n_layers})"
-    );
+    let range = requested_layers(a.from.unwrap_or(lo), Some(a.to.unwrap_or(hi)), 0..n_layers)?;
+    let (from, to) = (range.start, range.end);
     ensure!(
         !a.nvfp4 || (from == 0 && to == n_layers),
         "--nvfp4's manifest tiles every layer between nvfp4_source and its tail, so it converts \
          the WHOLE checkpoint: --from {from} / --to {to} is not available"
     );
-    Ok(from..to)
+    Ok(range)
 }
 
 fn check_verify_contradictions(a: &Args) -> Result<()> {
@@ -257,13 +257,15 @@ fn resolve_manifest_range(
 
 fn main() -> Result<()> {
     let a = Args::parse();
-    let dirs = preflight_dirs(
-        ArtifactDirs {
-            src: &a.src_dir,
-            out: &a.out_dir,
-        },
-        a.from_mxfp8,
-    )?;
+    // A checkpoint keeps the tiktoken rank file NESTED and an artifact keeps it FLAT — the
+    // rename `copy_tiktoken` performs on the way in — so where to look is a function of what
+    // `src_dir` IS.
+    let tiktoken = match a.from_mxfp8 {
+        true => TIKTOKEN_ARTIFACT,
+        false => TIKTOKEN_NESTED,
+    };
+    let run = preflight("convert_inkling_small", &a.src_dir, &a.out_dir, tiktoken)?;
+    let dirs = run.dirs;
     let text = load_text_config(&a)?;
     let source = a
         .from_mxfp8
@@ -272,7 +274,7 @@ fn main() -> Result<()> {
     let want = validate_flags(&a, text.num_hidden_layers, source)?;
     let range = prepare_out_dir(&a, &text, &want)?;
     let (written, split) = execute_passes(&a, dirs, &text, &want)?;
-    publish_artifact(dirs, &range, &a, split.as_ref())?;
+    publish_artifact(run, &range, &a, split.as_ref())?;
     eprintln!(
         "convert_inkling_small: done — {} → {} ({written} layer files; layers [{}, {}))",
         a.src_dir, a.out_dir, range.start, range.end
@@ -330,7 +332,7 @@ fn execute_passes(
 }
 
 fn publish_artifact(
-    dirs: ArtifactDirs<'_>,
+    run: ArtifactRun<'_>,
     range: &std::ops::Range<usize>,
     a: &Args,
     split: Option<&Split>,
@@ -339,33 +341,15 @@ fn publish_artifact(
         return Ok(());
     }
     match a.from_mxfp8 {
-        true => copy_flat_tiktoken(dirs)?,
-        false => copy_tiktoken(dirs)?,
+        true => copy_flat_tiktoken(run.dirs)?,
+        false => copy_tiktoken(run.dirs)?,
     }
-    finish_artifact(
-        "convert_inkling_small",
-        dirs,
-        &build_manifest(std::path::Path::new(&a.src_dir), range, a, split)?,
-        INKLING_AUX,
-    )
-}
-
-/// The three refusals both members' converters owe before a weight is touched, with the tiktoken
-/// path a function of what `src_dir` IS: a checkpoint keeps the rank file NESTED
-/// (`tiktoken/tokenizer.model`) and an artifact keeps it FLAT (`tiktoken.model`) — the rename
-/// [`copy_tiktoken`] performs on the way in. The order is [`preflight`]'s: the cheap refusals
-/// before the multi-hour weight read.
-fn preflight_dirs(dirs: ArtifactDirs<'_>, from_artifact: bool) -> Result<ArtifactDirs<'_>> {
-    if !from_artifact {
-        return preflight(dirs);
-    }
-    require_aux(dirs.src, INKLING_AUX)?;
-    SafeWriter::refuse_writing_into_source(&dirs)?;
-    require_nonempty(
-        &std::path::Path::new(dirs.src).join(TIKTOKEN_ARTIFACT),
-        "the tiktoken vocabulary the runtime reads",
-    )?;
-    Ok(dirs)
+    run.finish(&build_manifest(
+        std::path::Path::new(&a.src_dir),
+        range,
+        a,
+        split,
+    )?)
 }
 
 /// Every non-expert TEXT tensor, renamed into the first-party state-dict names and written to

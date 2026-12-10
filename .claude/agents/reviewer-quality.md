@@ -33,12 +33,8 @@ Review subagents have been observed running GPU suites unlocked because a parent
 
 ## What you review
 
-- **Duplication, zero budget.** jscpd is a build error on every build, both feature arms. The fix is
-  ALWAYS to factor — an ignore marker is a design decision the coordinator makes, not a review outcome,
-  and the exempt count is derived by a test, so adding one silently reddens a different gate. Gates do
-  not author what they find: rustfmt cannot manufacture clones, it only lets jscpd see duplication that
-  was already written, so "revert the format" is never the answer. Flag near-duplicates the tool will
-  miss because they sit in different files or under a macro.
+- **Duplication.** CLAUDE.md § Gates → jscpd is the rule; you enforce it on the diff, including the
+  near-duplicates it names as yours to flag.
 - **Cohesion and arity smells, CodeScene-shaped.** The measured triggers on this tree: cohesion fires
   around 605 code-LOC with a high LCOM4; "primitive obsession" at roughly seven-plus functions with
   eleven-plus primitive arguments; arity at five-plus — and a tuple parameter is a FALSE GREEN there, it

@@ -78,7 +78,7 @@ pub struct LayerSpec {
 /// the three q/k/v input norms (T11) and the dynamic sconv, `looped` the four MessageGates. The
 /// unused slots are null. Each projection's dims ride the weight from the tensor's own shape, so a
 /// mis-shaped artifact fails at load (`place_bf16`'s `dims2`), not at launch — and the five large
-/// attention projections come back as [`DenseWeight`]s, bf16 or fp8 by the artifact's own header.
+/// attention projections come back as [`ProjWeight`]s, bf16 or fp8 by the artifact's own header.
 pub fn place_layer(
     tier: &mut DeviceTier,
     st: &Safetensors,

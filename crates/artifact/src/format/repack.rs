@@ -14,15 +14,15 @@ use anyhow::{Context, Result, ensure};
 use super::expert::{F4Expert, F4Naming};
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims};
 use super::layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
+use super::meta::ArtifactRun;
 use super::tensors::Safetensors;
 use crate::quant::{ExpertBlocks, VQ_ALIGN, f4_expert_bytes, f4_expert_stride};
 
 /// One `.f4` layer file's worth of work: write it if absent, then optionally prove it.
 ///
-/// **Factored out when `convert_k3` became the second caller and the duplication gate refused
-/// it** — 209 tokens of the verify block alone. That is the right outcome and not a formality:
-/// the two converters differ only in how an expert's tensor prefix is spelled, and a copied
-/// verify loop is the shape where one model's converter gets a fix the other's silently does not.
+/// **Factored out when `convert_k3` became the second caller.** The converters differ only in
+/// how an expert's tensor prefix is spelled, and a copied verify loop is the shape where one
+/// model's converter gets a fix the other's silently does not.
 /// `docs/reference/architecture.md`'s rule holds here — everything that is not the difference
 /// between the models belongs in one place.
 pub struct RoutedRepack<'a> {
@@ -31,15 +31,45 @@ pub struct RoutedRepack<'a> {
     pub out_dir: &'a str,
     pub src: &'a Safetensors,
     pub naming: &'static F4Naming,
+    pub shape: ExpertShape,
+    /// Re-read the file and compare against the source spans.
+    pub verify: bool,
+    /// False for a verify-only pass, which must not write.
+    pub write: bool,
+}
+
+/// The routed block's geometry as the source config states it: the three numbers every
+/// [`RoutedRepack`] is built from. Named, because `expert_in` and `moe_inter` transposed keep
+/// the byte count (see [`LayerDims`]).
+pub struct ExpertShape {
     /// The width the ROUTED BLOCK is entered at — `hidden` on V4, the 3584 latent on K3. See
     /// [`crate::quant::vq_expert_layout`].
     pub expert_in: usize,
     pub moe_inter: usize,
     pub n_experts: usize,
-    /// Re-read the file and compare against the source spans.
-    pub verify: bool,
-    /// False for a verify-only pass, which must not write.
-    pub write: bool,
+}
+
+impl<'a> RoutedRepack<'a> {
+    /// The repack every routed converter starts from: logged under `run`'s tool, written into
+    /// `run`'s artifact, writing and not verifying. The read-back policy is the caller's to set
+    /// (`RoutedRepack { verify, write, ..RoutedRepack::for_run(..) }`), because it comes from
+    /// a command line this crate does not parse.
+    pub fn for_run(
+        run: &ArtifactRun<'a>,
+        src: &'a Safetensors,
+        naming: &'static F4Naming,
+        shape: ExpertShape,
+    ) -> Self {
+        Self {
+            tool: run.tool,
+            out_dir: run.dirs.out,
+            src,
+            naming,
+            shape,
+            verify: false,
+            write: true,
+        }
+    }
 }
 
 /// Where one layer's file is, how its blocks are laid out, and whether it is already on disk.
@@ -301,6 +331,18 @@ impl RoutedRepack<'_> {
     /// the bound costs them nothing. (An earlier draft of this line said omitting it would
     /// "silently" make the loop single-threaded — it would not: `write_expert_layer` requires
     /// `Sync`, so leaving it off is a compile error, which is the good outcome.)
+    /// [`Self::layer`] over every layer in `layers`, in order; `base(layer, expert)` names an
+    /// expert's tensors.
+    pub fn layers(
+        &self,
+        layers: impl IntoIterator<Item = usize>,
+        base: impl Fn(usize, usize) -> String + Sync,
+    ) -> Result<()> {
+        layers
+            .into_iter()
+            .try_for_each(|l| self.layer(l, |e| base(l, e)))
+    }
+
     pub fn layer(&self, l: usize, base: impl Fn(usize) -> String + Sync) -> Result<()> {
         let plan = self.plan(l);
         let file = self.file(&plan);
@@ -316,7 +358,7 @@ impl RoutedRepack<'_> {
     /// This layer's file identity: what [`Self::plan`] resolved, plus the format name the log
     /// lines and the header magic are read from.
     fn file<'b>(&'b self, plan: &'b LayerPlan) -> LayerRepack<'b> {
-        let blocks = LayerBlocks::new(&plan.path, (plan.stride, plan.ebytes, self.n_experts));
+        let blocks = LayerBlocks::new(&plan.path, (plan.stride, plan.ebytes, self.shape.n_experts));
         LayerRepack::new(
             (self.tool, "f4", plan.layer),
             (self.write, self.verify, plan.reused),
@@ -330,8 +372,8 @@ impl RoutedRepack<'_> {
         let path = format!("{}/L{layer:02}.f4", self.out_dir);
         LayerPlan {
             layer,
-            stride: f4_expert_stride(self.expert_in, self.moe_inter),
-            ebytes: f4_expert_bytes(self.expert_in, self.moe_inter),
+            stride: f4_expert_stride(self.shape.expert_in, self.shape.moe_inter),
+            ebytes: f4_expert_bytes(self.shape.expert_in, self.shape.moe_inter),
             reused: std::fs::metadata(&path).is_ok(),
             path,
         }
@@ -343,8 +385,8 @@ impl RoutedRepack<'_> {
         F4Expert {
             src: self.src,
             base: base(e),
-            expert_in: self.expert_in,
-            moe_inter: self.moe_inter,
+            expert_in: self.shape.expert_in,
+            moe_inter: self.shape.moe_inter,
             naming: self.naming,
         }
     }
@@ -367,7 +409,7 @@ impl RoutedRepack<'_> {
         // K3's is BF16 at full width), so a block written past `n_experts` would be the wrong
         // ARITHMETIC, not just the wrong weights. Streamed in `LAYER_WINDOW` windows: a K3
         // layer is 15.72 GB and buffering one would be host RAM the GPU shares.
-        let header = file.header(F4_MAGIC, (self.expert_in, self.moe_inter));
+        let header = file.header(F4_MAGIC, (self.shape.expert_in, self.shape.moe_inter));
         file.write(header, |e, slot| self.expert(base, e).pack(slot))
     }
 
@@ -428,9 +470,11 @@ mod tests {
             out_dir: &out,
             src: &st,
             naming: &F4_NAMING_V4,
-            expert_in: fx.expert_in,
-            moe_inter: fx.moe_inter,
-            n_experts: 1,
+            shape: ExpertShape {
+                expert_in: fx.expert_in,
+                moe_inter: fx.moe_inter,
+                n_experts: 1,
+            },
             verify: true,
             write,
         };

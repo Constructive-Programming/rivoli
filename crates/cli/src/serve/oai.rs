@@ -156,6 +156,80 @@ pub fn split_think(full: &str, thinking: bool) -> (&str, &str) {
     }
 }
 
+/// What a STRING-rendering template (Glimmer's, Inkling's) is handed from an OpenAI body: the
+/// raw `messages` array with `developer` rewritten to `system`, and the effort word to render.
+///
+/// **One home for the two decisions both renderers make identically.** Neither template has a
+/// `developer` arm (Glimmer's renders it as NOTHING, Inkling's raises), so the rewrite makes it
+/// behave exactly like `system` — what each costs is argued at [`super::glimmer::glimmer_prompt`]
+/// and [`super::inkling::inkling_prompt`].
+///
+/// **`think == false` OUTRANKS an explicit effort, decided rather than fallen into** (review,
+/// 2026-08-17). `thinking_mode` lets `enable_thinking: false` win over `reasoning_effort`, so
+/// `{"enable_thinking": false, "reasoning_effort": "high"}` arrives as `(false, Some("high"))`.
+/// The first draft read `effort.or(…)`, which rendered `high` — the opposite of what GLM's arm
+/// does with the same body, where `thinking: false` closes `<think>` and the effort is
+/// decoration. The specific instruction is "do not think"; a strength word is what to do IF
+/// thinking. Pinned per template by `glimmer.rs`'s five-cell test and `inkling.rs`'s.
+pub fn template_input<'e>(
+    body: &Value,
+    (think, effort): (bool, Option<&'e str>),
+) -> Result<(Vec<Value>, Option<&'e str>)> {
+    let messages = messages(body)?.iter().map(promote_developer).collect();
+    Ok((messages, if think { effort } else { Some("none") }))
+}
+
+/// What a request asks of its template beyond the messages: the declared tools
+/// (`tool_declarations`), whether to think and the effort word (`thinking_mode`). One value
+/// because every framing takes the three together from the same parse.
+#[derive(Clone, Copy, Default)]
+pub struct TemplateArgs<'a> {
+    pub tools: Option<&'a Value>,
+    pub think: bool,
+    pub effort: Option<&'a str>,
+}
+
+impl<'a> TemplateArgs<'a> {
+    /// The `(think, effort)` pair, for the string templates that take no tools.
+    pub fn think_effort(&self) -> (bool, Option<&'a str>) {
+        (self.think, self.effort)
+    }
+}
+
+/// The request's raw `messages` array, refused when absent or not an array: every string template
+/// would otherwise render a system block and a bare generation prompt, and the model would answer
+/// nobody. One refusal, one wording, for every renderer that reads the raw array.
+pub fn messages(body: &Value) -> Result<&[Value]> {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .context("a request needs a `messages` array")
+}
+
+/// One message with OpenAI's `developer` role rewritten to `system`. Shared with
+/// [`super::v41`], whose `encoding.py` has no `developer` role either.
+pub fn promote_developer(message: &Value) -> Value {
+    let mut promoted = message.clone();
+    if promoted.get("role").and_then(Value::as_str) == Some("developer") {
+        promoted["role"] = Value::String("system".to_owned());
+    }
+    promoted
+}
+
+/// `s` with a trailing fragment that could still grow into one of `markers` dropped.
+///
+/// The streaming twin of [`delta`]'s U+FFFD rule: a decoded PREFIX can end mid-marker
+/// (`"…blue.<"` is a few tokens from `"…blue.<|eot|>"`), and emitting that `<` puts a character
+/// in the stream the finished text does not contain, which wedges `delta`'s `strip_prefix` for
+/// the rest of the request. Holding it back costs one token of latency. Every marker of the
+/// templates that call this starts `<|`, so the last `'<'` is the only place one can begin.
+pub fn hold_partial_marker<'a>(s: &'a str, markers: &[&str]) -> &'a str {
+    match s.rfind('<') {
+        Some(i) if markers.iter().any(|m| m.starts_with(&s[i..])) => &s[..i],
+        _ => s,
+    }
+}
+
 /// The new text a token added, given everything already sent — `None` when it added
 /// nothing emittable yet.
 ///
@@ -227,6 +301,22 @@ pub fn now_secs() -> u64 {
 #[allow(clippy::unwrap_used)] // a test harness that cannot parse its own fixture should panic
 mod tests {
     use super::*;
+
+    /// No `messages` array is a 400, not an empty conversation: both string templates
+    /// (Glimmer's, Inkling's — the two callers) would happily render a system block and a bare
+    /// generation prompt, and the model would answer nobody. One refusal, one wording.
+    #[test]
+    fn a_body_without_messages_is_refused() {
+        for body in [json!({}), json!({"messages": 7}), json!({"prompt": "hi"})] {
+            let Err(e) = template_input(&body, (true, None)) else {
+                panic!("no `messages` array must refuse: {body}");
+            };
+            assert!(
+                e.to_string().contains("a request needs a `messages` array"),
+                "unexpected refusal for {body}: {e}"
+            );
+        }
+    }
 
     #[test]
     fn flattens_both_content_shapes() {

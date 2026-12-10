@@ -175,7 +175,7 @@ pub(super) unsafe fn cycle_norm(c: CycleNorm) -> Result<()> {
 impl QwenEngine<'_> {
     /// Run one token at `pos` through all 48 layers, leaving `logits` populated.
     ///
-    /// This is the DECODE step (`SyncArm::arm_step` forwards here) and the token-sequential
+    /// This is the DECODE step (`GreedyArm::step` forwards here) and the token-sequential
     /// prefill reference the chunked path is scored against; both must stay this exact call
     /// order, which is what the recorded ids were pinned to.
     pub fn forward(&mut self, tok: u32, pos: usize) -> Result<()> {
@@ -543,7 +543,7 @@ impl QwenEngine<'_> {
         let t = std::time::Instant::now();
         self.hc_collapse(self.pin.final_mixer, None)?;
         unsafe {
-            bproj(self.x_in.ptr(), self.pin.lm_head, self.logits.ptr_mut())?;
+            bproj(self.x_in.ptr(), self.pin.lm_head, self.head.logits.ptr_mut())?;
         }
         self.head_done(t);
         Ok(())
@@ -1129,7 +1129,7 @@ impl QwenEngine<'_> {
             launch_gemm_bf16_rows(
                 x.cast(),
                 self.pin.lm_head.packed,
-                self.logits.ptr_mut().cast(),
+                self.head.logits.ptr_mut().cast(),
                 1,
                 vocab,
                 hid,

@@ -268,43 +268,27 @@ echo "   bin: $(stat -c '%y' "$BIN") $BIN"
 # shellcheck source=tests/gpu-witness.sh
 . "$(dirname "$0")/gpu-witness.sh"
 
-run_arm() { # $1 = arm name, $2 = ids out path
-    local wfile="$SCRATCH/witness-$1" wpid apid gtt rc=0
-    gtt=$(gtt_used)
-    # 1 GiB, not 2: the one recorded ghost tenant held 1.6 GB (llama-swap, zero KFD entries —
-    # see tests/gpu-witness.sh), so a 2 GiB threshold would have waved through the exact tenant
-    # the guard was written for. 1 GiB sits below it and above this box's idle ~18 MiB.
-    if [ "$gtt" -gt $((1 << 30)) ]; then
-        echo "DISCARD arm '$1': $((gtt >> 20)) MiB GTT already held before the arm started — a ghost tenant KFD cannot see" >&2
-        exit 3
-    fi
-    : >"$wfile"
+arm() { # $1 = arm name, $2 = ids out path
+    local rc=0
     # Both arms take the SAME argument list, which is the entire experiment. Anything that
     # differs between them — including the ids path, which is why it is not a flag the engine
     # reads — would make this a comparison of two configurations instead of a repeatability
-    # test.
-    flock "$LOCK" "$BIN" "$ARTIFACT" --bench "$NGEN" --mode int3-vq --attn dense \
-        --max-mem "$MEM" --prompt "$PROMPT" $FIX_FLAGS --dump-ids "$2" \
-        >"$SCRATCH/$1.out" 2>"$SCRATCH/$1.log" &
-    apid=$!
-    witness "$wfile" "$apid" &
-    wpid=$!
-    wait "$apid" || rc=$?
-    kill "$wpid" 2>/dev/null || true
-    wait "$wpid" 2>/dev/null || true
-    if [ -s "$wfile" ]; then
-        echo "DISCARD arm '$1': foreign GPU tenant witnessed:" >&2
-        sort -u "$wfile" >&2
-        exit 3
-    fi
+    # test. run_arm (tests/gpu-witness.sh) owns the flock, the GTT ghost-tenant guard and the
+    # KFD witness, and exits 2/3 itself; this gate had its own copy until 2026-12-10, which
+    # read an empty GTT sample as `[ "" -gt … ]` — an error the `if` swallowed, so the guard
+    # passed unarmed, the exact case gpu-witness.sh's gtt_used exists to refuse.
+    # shellcheck disable=SC2086 # FIX_FLAGS is a flag list, split on purpose
+    run_arm "$1" "$SCRATCH/$1.out" "$SCRATCH/$1.log" "$BIN" "$ARTIFACT" --bench "$NGEN" \
+        --mode int3-vq --attn dense --max-mem "$MEM" --prompt "$PROMPT" $FIX_FLAGS \
+        --dump-ids "$2" || rc=$?
     [ "$rc" -eq 0 ] || { echo "FAIL: arm '$1' exited $rc — tail of its log:" >&2; tail -20 "$SCRATCH/$1.log" >&2; exit 1; }
     # The header line `--dump-ids` writes is stripped, so the comparison is ids only: a header
     # naming the arm would differ between arms for reasons that are not the measurement.
     grep -E '^[0-9]+$' "$2" >"$2.ids"
 }
 
-run_arm a "$SCRATCH/a"
-run_arm b "$SCRATCH/b"
+arm a "$SCRATCH/a"
+arm b "$SCRATCH/b"
 
 NA=$(wc -l <"$SCRATCH/a.ids")
 NB=$(wc -l <"$SCRATCH/b.ids")

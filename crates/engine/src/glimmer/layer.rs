@@ -17,77 +17,35 @@
 //! shared: moving it into either caller would make the other one import its execution half.
 
 use super::geometry::{qk_scales, window_of};
-use super::pin::{GlimmerLayerPin, ProjPin};
-use crate::resident::CenteredRows;
-use anyhow::{Context, Result, ensure};
+use super::pin::GlimmerLayerPin;
+use crate::resident::{AttnProj, CenteredRows, ProjWeight, Shape};
+use anyhow::{Context, Result};
 use rivoli_artifact::glimmer_config::{GlimmerTextConfig, LayerKind};
 use rivoli_backend::{
-    NULL_STREAM, launch_gemv_bf16, launch_gemv_bf16_r4, launch_gemv_bf16_r8, launch_gemv_fp8,
-    launch_gemv_fp8_r4, launch_gemv_fp8_r8, launch_gqa_attend, launch_rmsnorm_centered_single,
-    launch_rmsnorm_weightless_batch, launch_rope_split_half, launch_sigmoid_gate, launch_swiglu,
-    launch_vadd, memcpy_dtod_async,
+    NULL_STREAM, launch_gemv_bf16_r4, launch_gemv_bf16_r8, launch_gemv_fp8_r4, launch_gemv_fp8_r8,
+    launch_gqa_attend, launch_rmsnorm_centered_single, launch_rmsnorm_weightless_batch,
+    launch_rope_split_half, launch_sigmoid_gate, launch_swiglu, launch_vadd, memcpy_dtod_async,
 };
 
 /// One projection applied to a single row: `out = w · x`, `w` being `[o_dim, i_dim]` in the
-/// pin's own format — **the only place the layer loop looks inside a [`ProjPin`].**
+/// pin's own format — [`ProjWeight::gemv`] at `nrow = 1`, whose doc carries the measured choice
+/// of both launchers.
 ///
-/// The bf16 arm is [`launch_gemv_bf16`], wave-per-row. It was `launch_gemm_bf16` at `m = 1`
-/// until 2026-12-05, when the bf16 GEMV was priced instead of assumed: the GEMM's one wave per
-/// OUTPUT element ran at 175 GB/s on the 8060S and 251 GB/s on the RX 5700, the GEMV's wave per
-/// ROW at 235 and 400+ GB/s. `proj` is only ever handed one row, so the GEMM's extra shape
-/// bought nothing. The fp8 arm is
-/// [`launch_gemv_fp8`] at `nrow = 1` — the same f32-in/f32-out contract with the block scales
-/// applied inside, and the launcher GLM's resident projections already ride. **Deliberately
-/// NOT [`rivoli_backend::launch_gemv_fp8_bf16`]**: that one rounds its output to bf16 because
-/// V4's reference does; Glimmer's reference keeps f32 activations end to end, and adding a
-/// rounding the bf16 arm doesn't have would put arithmetic between the two rungs that the
-/// paired-dNLL gate could not attribute to the weights. Both launchers enqueue on the default
-/// stream — the same stream every `NULL_STREAM` launch in this file uses, so ordering is
-/// unchanged.
-///
-/// **The secondary card's tail rides this same function**, which is why it is `pub(super)`:
+/// **The secondary card's tail rides the same launch** (through `crate::greedy::logit_tail`):
 /// a different bf16 kernel on the other rung would reduce in a different order and move every
 /// logit bit.
-///
-/// The shape check is here rather than trusted: every caller below passes a buffer sized from
-/// the config, and a projection whose `i_dim` disagrees with the activation it is handed
-/// reads past the end of a live allocation and stays fluent.
 ///
 /// # Safety
 /// `x` is the projection's `i_dim` live f32, `out` its `o_dim` writable f32, the two do not
 /// alias, and both outlive the next device join.
-pub(super) unsafe fn proj(x: *const f32, w: &ProjPin, out: *mut f32, i_dim: usize) -> Result<()> {
-    check_width(w, i_dim)?;
-    // SAFETY: the caller's contract, plus the `i_dim` agreement checked above.
-    match w {
-        ProjPin::Bf16(w) => unsafe {
-            launch_gemv_bf16(x, w.packed, w.o_dim, w.i_dim, 1, out, NULL_STREAM)
-        },
-        ProjPin::Fp8(w) => unsafe {
-            launch_gemv_fp8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, 1, out)
-        },
-    }
-}
-
-/// The `(o_dim, i_dim)` a [`ProjPin`] carries — the one place the two storage arms' fields
-/// are read as a pair.
-pub(super) fn proj_dims(w: &ProjPin) -> (usize, usize) {
-    match w {
-        ProjPin::Bf16(w) => (w.o_dim, w.i_dim),
-        ProjPin::Fp8(w) => (w.o_dim, w.i_dim),
-    }
-}
-
-/// The width agreement every projection launch owes its weight — one author for the
-/// single-row and the batched spellings, so the two cannot disagree about which dim is which.
-fn check_width(w: &ProjPin, i_dim: usize) -> Result<()> {
-    let (_, want) = proj_dims(w);
-    ensure!(
-        want == i_dim,
-        "a projection whose weight is {want} columns wide was handed {i_dim} — launching it \
-         would read past a live allocation and stay fluent"
-    );
-    Ok(())
+pub(super) unsafe fn proj(
+    x: *const f32,
+    w: &ProjWeight,
+    out: *mut f32,
+    i_dim: usize,
+) -> Result<()> {
+    // SAFETY: the caller's contract, at one row.
+    unsafe { w.gemv(x, out, Shape { i_dim, nrow: 1 }) }
 }
 
 /// The multi-row launch widths, widest first: one `_r8` covers a verify block, `_r4` the rest.
@@ -111,18 +69,18 @@ impl Chunk {
 ///
 /// # Safety
 /// `x` is `chunk.rows() · i_dim` live f32 and `out` the same number of writable `o_dim` rows.
-unsafe fn proj_chunk(x: *const f32, w: &ProjPin, out: *mut f32, chunk: Chunk) -> Result<()> {
+unsafe fn proj_chunk(x: *const f32, w: &ProjWeight, out: *mut f32, chunk: Chunk) -> Result<()> {
     match (w, chunk) {
-        (ProjPin::Bf16(w), Chunk::R8) => unsafe {
+        (ProjWeight::Bf16(w), Chunk::R8) => unsafe {
             launch_gemv_bf16_r8(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
         },
-        (ProjPin::Bf16(w), Chunk::R4) => unsafe {
+        (ProjWeight::Bf16(w), Chunk::R4) => unsafe {
             launch_gemv_bf16_r4(x, w.packed, w.o_dim, w.i_dim, out, NULL_STREAM)
         },
-        (ProjPin::Fp8(w), Chunk::R8) => unsafe {
+        (ProjWeight::Fp8(w), Chunk::R8) => unsafe {
             launch_gemv_fp8_r8(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, out)
         },
-        (ProjPin::Fp8(w), Chunk::R4) => unsafe {
+        (ProjWeight::Fp8(w), Chunk::R4) => unsafe {
             launch_gemv_fp8_r4(x, w.packed, w.scale, w.o_dim, w.i_dim, w.block, out)
         },
     }
@@ -141,12 +99,12 @@ unsafe fn proj_chunk(x: *const f32, w: &ProjPin, out: *mut f32, chunk: Chunk) ->
 /// and both live until the device is next joined.
 pub(super) unsafe fn proj_rows(
     x: *const f32,
-    w: &ProjPin,
+    w: &ProjWeight,
     out: *mut f32,
     (rows, i_dim): (usize, usize),
 ) -> Result<()> {
-    let (o_dim, _) = proj_dims(w);
-    check_width(w, i_dim)?;
+    let (o_dim, _) = w.dims();
+    w.check_width(i_dim)?;
     let mut r = 0;
     for chunk in [Chunk::R8, Chunk::R4] {
         while r + chunk.rows() <= rows {
@@ -161,41 +119,6 @@ pub(super) unsafe fn proj_rows(
         r += 1;
     }
     Ok(())
-}
-
-/// The D2H prefix readback both devices' buffers offer.
-///
-/// One trait rather than two readers: the primary's `DeviceBuf` and the secondary's
-/// `SecondaryBuf` differ only in WHICH device the copy comes from, and the length arithmetic
-/// plus the f32 decode below is one fact written once — a second copy that disagreed would
-/// return a short vector rather than an error, which is the defect jscpd reported against the
-/// two readbacks that lived in `old:`.
-pub(super) trait Readback {
-    fn copy_out_prefix(&self, out: &mut Vec<u8>, len: usize) -> Result<()>;
-}
-
-impl Readback for crate::device::DeviceBuf {
-    fn copy_out_prefix(&self, out: &mut Vec<u8>, len: usize) -> Result<()> {
-        crate::device::DeviceBuf::copy_out_prefix(self, out, len)
-    }
-}
-
-impl Readback for crate::secondary::SecondaryBuf {
-    fn copy_out_prefix(&self, out: &mut Vec<u8>, len: usize) -> Result<()> {
-        crate::secondary::SecondaryBuf::copy_out_prefix(self, out, len)
-    }
-}
-
-/// The first `n` f32 of a device buffer, on the host.
-///
-/// Shared by every readback this arm makes — the logits, the branch, and the tail's own copies
-/// of both — because the `copy_out_prefix` length and the `read_f32` width are one fact
-/// written twice, and a pair that disagreed would return a shorter vector rather than an
-/// error.
-pub(super) fn read_f32(b: &impl Readback, n: usize) -> Result<Vec<f32>> {
-    let mut raw = Vec::new();
-    b.copy_out_prefix(&mut raw, n * 4)?;
-    Ok(rivoli_artifact::quant::read_f32(&raw))
 }
 
 /// One layer's twelve device handles, resolved from the pin ONCE per layer.
@@ -221,14 +144,11 @@ pub(super) struct Handles {
     post_attn_ln: *const f32,
     pre_ffn_ln: *const f32,
     post_ffn_ln: *const f32,
-    q: ProjPin,
-    k: ProjPin,
-    v: ProjPin,
-    o: ProjPin,
-    attn_gate: ProjPin,
-    mlp_gate: ProjPin,
-    mlp_up: ProjPin,
-    mlp_down: ProjPin,
+    attn: AttnProj,
+    attn_gate: ProjWeight,
+    mlp_gate: ProjWeight,
+    mlp_up: ProjWeight,
+    mlp_down: ProjWeight,
 }
 
 impl Handles {
@@ -238,10 +158,12 @@ impl Handles {
             post_attn_ln: p.post_attn_ln,
             pre_ffn_ln: p.pre_ffn_ln,
             post_ffn_ln: p.post_ffn_ln,
-            q: p.q,
-            k: p.k,
-            v: p.v,
-            o: p.o,
+            attn: AttnProj {
+                q: p.q,
+                k: p.k,
+                v: p.v,
+                o: p.o,
+            },
             attn_gate: p.attn_gate,
             mlp_gate: p.mlp_gate,
             mlp_up: p.mlp_up,
@@ -561,9 +483,9 @@ impl LayerWork {
         // `k`/`v` one `hkv·hd` slot of a cache with at least `slot+1` slots. None aliases `xn`
         // or another. All outlive the caller's join.
         unsafe {
-            proj(xn, &h.q, b.q, self.hidden)?;
-            proj(xn, &h.k, kslot, self.hidden)?;
-            proj(xn, &h.v, vslot, self.hidden)?;
+            proj(xn, &h.attn.q, b.q, self.hidden)?;
+            proj(xn, &h.attn.k, kslot, self.hidden)?;
+            proj(xn, &h.attn.v, vslot, self.hidden)?;
             // **The 3.87 is Q's alone**, and it arrives here by NAME — see `qk_scales`, which
             // also records what a swap actually costs (nothing: only the product enters the
             // score). What is NOT free is dropping or doubling the factor.
@@ -578,7 +500,7 @@ impl LayerWork {
             // wrong model.
             proj(xn, &h.attn_gate, b.gate, self.hidden)?;
             launch_sigmoid_gate(b.attn, b.gate, qd, NULL_STREAM)?;
-            proj(b.attn, &h.o, b.br, qd)
+            proj(b.attn, &h.attn.o, b.br, qd)
         }
     }
 
@@ -686,9 +608,9 @@ impl LayerWork {
         // SAFETY: `xn` is `rows · hidden` live f32; `q`/`k`/`v` are `rows · qd` and
         // `rows · kvd` writable; the weights live in the caller's slab for this whole call.
         unsafe {
-            proj_rows(xn, &h.q, b.q, (rows, hidden))?;
-            proj_rows(xn, &h.k, b.k, (rows, hidden))?;
-            proj_rows(xn, &h.v, b.v, (rows, hidden))?;
+            proj_rows(xn, &h.attn.q, b.q, (rows, hidden))?;
+            proj_rows(xn, &h.attn.k, b.k, (rows, hidden))?;
+            proj_rows(xn, &h.attn.v, b.v, (rows, hidden))?;
             self.qk_norm(b.q, b.k, (rows * self.hq, rows * self.hkv))?;
         }
         for r in 0..rows {
@@ -720,7 +642,7 @@ impl LayerWork {
             for r in 0..rows {
                 launch_sigmoid_gate(b.attn.add(r * qd), b.gate.add(r * qd), qd, NULL_STREAM)?;
             }
-            proj_rows(b.attn as *const f32, &h.o, b.br, (rows, qd))
+            proj_rows(b.attn as *const f32, &h.attn.o, b.br, (rows, qd))
         }
     }
 
@@ -760,34 +682,4 @@ impl LayerWork {
             proj_rows(b.mh as *const f32, &h.mlp_down, b.br, (rows, inter))
         }
     }
-}
-
-/// `pick`'s two words, checked. Shared by the primary's head and the secondary tail's.
-///
-/// **The VALUE is the fault detector, and the index is not.** `argmax_reduce` initialises its
-/// index to 0 and only ever assigns one of its two candidate indices, so the result is always
-/// in `[0, n)` — an all-NaN logit vector returns index 0 with no complaint. `old:` read
-/// `ensure!(idx >= 0, "argmax found no finite logit")` for one commit, which is a branch that
-/// cannot be taken carrying the message of one that matters: it deleted the ONLY
-/// post-final-layer fault detector this model has, one launch after `logit_softcap`
-/// deliberately passes non-finite values through to preserve it.
-pub(super) fn check_pick(out: &[u8], vocab: usize) -> Result<u32> {
-    ensure!(
-        out.len() >= 8,
-        "the argmax readback was {} bytes, expected 8",
-        out.len()
-    );
-    let idx = i32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-    let val = f32::from_le_bytes([out[4], out[5], out[6], out[7]]);
-    debug_assert!(idx >= 0, "argmax returned {idx}");
-    ensure!(
-        val.is_finite(),
-        "the head produced a non-finite winning logit ({val}) at token index {idx} — \
-         every candidate was NaN or Inf, and an argmax over those picks index 0 silently"
-    );
-    ensure!(
-        (idx as usize) < vocab,
-        "argmax returned {idx}, past the vocabulary of {vocab}"
-    );
-    Ok(idx as u32)
 }

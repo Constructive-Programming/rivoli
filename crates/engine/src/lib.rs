@@ -24,6 +24,9 @@ pub mod fetch;
 pub mod glimmer;
 #[cfg(feature = "rocm")]
 pub mod glm;
+/// Greedy decoding: the request's admission, the argmax pick and its refusal, and the one
+/// loop every synchronous arm runs.
+pub mod greedy;
 pub mod indexer;
 pub mod inkling;
 /// `--divergence-log`: the (position, layer, quantity) localiser for a run-to-run divergence,

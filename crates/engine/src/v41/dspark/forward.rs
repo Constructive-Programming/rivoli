@@ -21,18 +21,29 @@
 
 use super::DsparkDrafter;
 use crate::device::as_le_bytes;
+use crate::moe_shared::{GateWeight, SharedMlp};
+use crate::v4::engine::{Cores, Fp8Bf16Gemv};
 use crate::v4::forward::{HcExpand, HcMix, SubNorm, hc_post, hc_pre, sub_norm};
 use crate::v41::geometry::FP8_BLOCK;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
     DeviceGuard, ExpertDescF4, NULL_STREAM, launch_act_quant_f8_prefix,
-    launch_embed_bf16_row_bcast, launch_gather_attn_shared_kv, launch_gemv_bf16, launch_gemv_f32,
+    launch_embed_bf16_row_bcast, launch_gather_attn_shared_kv, launch_gemv_bf16,
     launch_gemv_fp8_bf16, launch_hc_head_collapse, launch_moe_acc_drain,
     launch_moe_expert_range_f4_batch, launch_rmsnorm_batch, launch_rope_adjacent,
-    launch_swiglu_clamped_bf16, memcpy_dtod_async,
+    memcpy_dtod_async,
 };
-use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
+use rivoli_core::routing::{
+    Picks, RoutePolicy, RouteScratch, extend_union, route_into, weigh_refusing,
+};
+
+/// The drafter's fp8 GEMV over `m` rows of an already-quantized `[m, k]` input: its block and
+/// the null stream are fixed for every projection it runs, and it projects on the
+/// GEMV ([`Cores::Never`]) at every row count, the prompt's included.
+fn fp8_gemv(x: *const f32, m: usize, k: usize) -> Fp8Bf16Gemv {
+    Fp8Bf16Gemv::on_null(x, (m, k), FP8_BLOCK)
+}
 
 /// Deduplicated expert ids and per-row `(expert_id, weight)` picks for one batched MoE chunk.
 type ChunkRoutes = (Vec<usize>, Vec<Vec<(usize, f32)>>);
@@ -198,18 +209,7 @@ impl DsparkDrafter {
         // SAFETY: `x` is `rows · dim` quantized f32 and `dst` is `rows · head_dim`; `wkv` is a
         // pin placement at `[head_dim, dim]`; the rotary table covers `pos + rows` positions.
         unsafe {
-            launch_gemv_fp8_bf16(
-                x,
-                wkv.packed,
-                wkv.scale,
-                rows,
-                g.head_dim,
-                g.dim,
-                FP8_BLOCK,
-                1,
-                dst,
-                NULL_STREAM,
-            )?;
+            fp8_gemv(x, rows, g.dim).grouped((wkv, Cores::Never), (g.head_dim, 1), dst)?;
             launch_rmsnorm_batch(dst, kv_norm, rows, g.head_dim, g.eps, NULL_STREAM)?;
             launch_rope_adjacent(
                 dst,
@@ -464,32 +464,10 @@ impl DsparkDrafter {
         // stream orders the chain.
         unsafe {
             launch_act_quant_f8_prefix(xw, xq, m, dim, dim, FP8_BLOCK, NULL_STREAM)?;
-            launch_gemv_fp8_bf16(
-                xq,
-                wq_a.packed,
-                wq_a.scale,
-                m,
-                ql,
-                dim,
-                FP8_BLOCK,
-                1,
-                qr,
-                NULL_STREAM,
-            )?;
+            fp8_gemv(xq, m, dim).grouped((wq_a, Cores::Never), (ql, 1), qr)?;
             launch_rmsnorm_batch(qr, q_norm, m, ql, g.eps, NULL_STREAM)?;
             launch_act_quant_f8_prefix(qr, qr, m, ql, ql, FP8_BLOCK, NULL_STREAM)?;
-            launch_gemv_fp8_bf16(
-                qr,
-                wq_b.packed,
-                wq_b.scale,
-                m,
-                nh * hd,
-                ql,
-                FP8_BLOCK,
-                1,
-                q,
-                NULL_STREAM,
-            )?;
+            fp8_gemv(qr, m, ql).grouped((wq_b, Cores::Never), (nh * hd, 1), q)?;
             launch_rope_adjacent(
                 q,
                 freqs,
@@ -626,20 +604,7 @@ impl DsparkDrafter {
         // SAFETY: `xw` is `block · dim` and `xq` the same; `gate_w` is `[n_experts, dim]`;
         // `logits` is `block · n_experts`. `dim % 4 == 0`, so `nrow = 2` is bit-identical to `1`.
         unsafe {
-            let mut t = 0usize;
-            while t < g.block {
-                let r = (g.block - t).min(2);
-                launch_gemv_f32(
-                    xw.add(t * g.dim),
-                    gate_w,
-                    g.n_experts,
-                    g.dim,
-                    r,
-                    logits.add(t * g.n_experts),
-                    NULL_STREAM,
-                )?;
-                t += r;
-            }
+            GateWeight::F32(gate_w).rows((xw, logits), g.block, (g.dim, g.n_experts))?;
             launch_act_quant_f8_prefix(xw, xq, g.block, g.dim, g.dim, FP8_BLOCK, NULL_STREAM)?;
         }
         // The one blocking D2H per layer: routing is host math.
@@ -651,46 +616,19 @@ impl DsparkDrafter {
     }
     /// The always-resident fp8 shared expert over every draft row, into `sub`.
     fn shared_expert(&mut self, shared: crate::resident::Fp8Mlp) -> Result<()> {
-        let g = self.geom;
-        let s = &mut self.scratch;
-        let xq = s.xq.ptr().cast::<f32>();
-        let gate = s.shared_g.ptr_mut().cast::<f32>();
-        let up = s.shared_u.ptr_mut().cast::<f32>();
-        let sub = s.sub.ptr_mut().cast::<f32>();
-        let (m, inter, dim) = (g.block, g.inter, g.dim);
-        // SAFETY: `xq` is `m · dim` quantized f32, `gate`/`up` are `m · inter`, `sub` is
-        // `m · dim`; the three weights are pin placements; one null stream orders the chain.
-        unsafe {
-            for (w, dst) in [(shared.gate, gate), (shared.up, up)] {
-                launch_gemv_fp8_bf16(
-                    xq,
-                    w.packed,
-                    w.scale,
-                    m,
-                    inter,
-                    dim,
-                    FP8_BLOCK,
-                    1,
-                    dst,
-                    NULL_STREAM,
-                )?;
-            }
-            launch_swiglu_clamped_bf16(gate, up, m * g.inter, g.swiglu_limit, gate, NULL_STREAM)?;
-            launch_act_quant_f8_prefix(gate, gate, m, g.inter, g.inter, FP8_BLOCK, NULL_STREAM)?;
-            launch_gemv_fp8_bf16(
-                gate,
-                shared.down.packed,
-                shared.down.scale,
-                m,
-                g.dim,
-                g.inter,
-                FP8_BLOCK,
-                1,
-                sub,
-                NULL_STREAM,
-            )?;
-        }
-        Ok(())
+        let (g, s) = (self.geom, &mut self.scratch);
+        let call = SharedMlp {
+            from_xq: fp8_gemv(s.xq.ptr().cast(), g.block, g.dim),
+            inter: g.inter,
+            limit: g.swiglu_limit,
+            g: s.shared_g.ptr_mut().cast(),
+            u: s.shared_u.ptr_mut().cast(),
+            out: s.sub.ptr_mut().cast(),
+        };
+        // SAFETY: `xq` is `block · dim` quantized f32, `g`/`u` are `block · inter`, `sub` is
+        // `block · dim`; the three weights are pin placements. FP8_BLOCK is 32, so the chain
+        // re-quantizes with the prefix kernel, as this drafter always did.
+        unsafe { call.run(shared) }
     }
 
     /// Route all `g.block` draft rows on host, upload the union's descriptors and weights in
@@ -722,16 +660,16 @@ impl DsparkDrafter {
                 sel: &mut self.sel,
             },
         );
-        let sum: f32 = self.sel.iter().map(|&e| self.scores[e]).sum();
-        ensure!(
-            sum > 0.0 && sum.is_finite(),
-            "layer {layer} row {t}: routing weights sum to {sum}"
-        );
-        let scale = g.route_scale / sum;
+        let picks = Picks {
+            scores: &self.scores,
+            sel: &self.sel,
+        };
+        let w = weigh_refusing(picks, g.route_scale)
+            .map_err(|e| anyhow!("layer {layer} row {t}: {e}"))?;
         Ok(self
             .sel
             .iter()
-            .map(|&e| (e, self.scores[e] * scale))
+            .map(|&e| (e, w.of(self.scores[e])))
             .collect())
     }
 
@@ -757,11 +695,7 @@ impl DsparkDrafter {
         let mut rows_sel = Vec::with_capacity(r);
         for row in 0..r {
             let picks = self.route_one(layer, t0 + row)?;
-            for &(e, _) in &picks {
-                if !union.contains(&e) {
-                    union.push(e);
-                }
-            }
+            extend_union(&mut union, picks.iter().map(|&(e, _)| e));
             rows_sel.push(picks);
         }
         Ok((union, rows_sel))

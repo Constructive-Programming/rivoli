@@ -46,11 +46,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
+use rivoli::convert::RangeFlags;
 use rivoli_artifact::census::qwen::{Census, NgramHash, Role, ngram_hash};
-use rivoli_artifact::format::{
-    ArtifactDirs, Dtype, FormatMeta, SafeWriter, Safetensors, TensorData, finish_artifact,
-    require_aux,
-};
+use rivoli_artifact::format::set::qwen_source;
+use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, ShardIndex, TensorData};
 use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 
@@ -98,36 +97,8 @@ struct Args {
     /// line.
     out_dir: String,
 
-    /// First layer to convert. Every layer is MoE in this model, so this is 0 by default.
-    #[arg(long, value_name = "L", default_value_t = 0)]
-    from: usize,
-
-    /// One past the last layer to convert (default: the whole model). The range is recorded in
-    /// the manifest's `qwen_source`, so a partial artifact can never claim to be whole — and
-    /// only the shards holding these layers are opened.
-    #[arg(long, value_name = "L")]
-    to: Option<usize>,
-}
-
-/// The layer range this run covers, refused before a single tensor is read.
-///
-/// `convert_k3::bounded_range` is the precedent; what that one needs and this one does not is a
-/// dense-prefix floor — MoE runs on EVERY layer here, so the floor is 0. Refused rather than
-/// clamped, for the same reason: `--to 999` silently converting 48 layers would look like it did
-/// what was asked.
-fn bounded_range(
-    cfg: &QwenTextConfig,
-    from: usize,
-    to: Option<usize>,
-) -> Result<std::ops::Range<usize>> {
-    let to = to.unwrap_or(cfg.n_layers);
-    ensure!(
-        from < to && to <= cfg.n_layers,
-        "layer range [{from}, {to}) is not inside this model's [0, {}) — every layer is MoE \
-         here, so there is no dense prefix to skip",
-        cfg.n_layers
-    );
-    Ok(from..to)
+    #[command(flatten)]
+    range: RangeFlags,
 }
 
 /// **The chat template ships TWICE and the two must be the same template.**
@@ -177,25 +148,6 @@ fn confront_chat_template(src_dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Every tensor name the source index declares, plus the `metadata.total_size` it claims.
-///
-/// The index rather than the shard headers, and BEFORE any shard is opened: it is 17.4 MB against
-/// 172.76 GiB, it lists every tensor including the ones in shards this run will never open, and
-/// it is therefore the only place the census closure can be made exhaustive.
-fn index_names(src_dir: &str) -> Result<(Vec<String>, u64)> {
-    let path = format!("{src_dir}/{INDEX}");
-    let doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("read {path}"))?)
-            .with_context(|| format!("parse {path}"))?;
-    let map = doc["weight_map"]
-        .as_object()
-        .with_context(|| format!("{path} has no `weight_map` object"))?;
-    let total = doc["metadata"]["total_size"]
-        .as_u64()
-        .with_context(|| format!("{path} declares no `metadata.total_size`"))?;
-    Ok((map.keys().cloned().collect(), total))
-}
-
 /// One routed expert projection: the fp8 weight verbatim, its BF16 grid widened to F32.
 ///
 /// **The grid is derived from THIS weight's shape, per projection.** `[out/128, in/128]` is [20,
@@ -231,29 +183,6 @@ fn add_fp8_bf16_scaled<'a>(
     w.add(wname, Dtype::F8E4M3, TensorData::new(shape.to_vec(), bytes));
     w.add_widened(src, &sname)?;
     Ok(shape.iter().product::<usize>())
-}
-
-/// `manifest.json` = the source config VERBATIM (wrapper and all) + the `format` section +
-/// `qwen_source` provenance.
-///
-/// Returns the manifest instead of writing it, for `convert_k3::build_manifest`'s reason: ending
-/// this function with `finish_artifact(...)` made its tail token-identical to that file's and
-/// jscpd refused it. `num_hidden_layers` is deliberately left alone — `layer_types`,
-/// `ple_layer_ids` and `full_attention_interval` are all indexed by the REAL layer id, so
-/// renumbering a partial artifact as a small MODEL would mis-key every one of them.
-fn build_manifest(
-    src_dir: &str,
-    layers: &std::ops::Range<usize>,
-    source_fingerprint: &str,
-) -> Result<serde_json::Value> {
-    let mut manifest = FormatMeta::manifest_from_config(src_dir, FP8_BLOCK)?;
-    manifest["qwen_source"] = serde_json::json!({
-        "tool": "convert_qwen",
-        "src": src_dir,
-        "layers": [layers.start, layers.end],
-        "fingerprint": source_fingerprint,
-    });
-    Ok(manifest)
 }
 
 /// Stable FNV-1a fingerprint over the source checkpoint's `config.json` and
@@ -662,90 +591,72 @@ fn write_resident(
     Ok(())
 }
 
+// The preflight runs before anything is read: a missing aux file is otherwise reported at the
+// END, hours and 172.76 GiB later.
 fn main() -> Result<()> {
-    // DESTRUCTURED, following `convert_v4`, `add_indexer` and `fp8_to_i4` rather than inventing a
-    // shape: that file's own comment records `} <blank> fn main() -> Result<()> { let args =
-    // Args::parse();` as a jscpd clone of `convert_glimmer`'s opening, and this converter is the
-    // fifth to arrive at it.
-    let Args {
-        src_dir,
-        out_dir,
-        from,
-        to,
-    } = Args::parse();
-    // ONE `ArtifactDirs`, borrowed for the refusal below and moved into `finish_artifact` at the
-    // end — where the three converters before this one each construct the literal twice (or, in
-    // `convert_v4`, route both sites through a free helper). Same pairing argument that type's own
-    // doc makes; one construction is simply the stronger form of it, and it is also what keeps
-    // this `main` off jscpd's report.
-    let dirs = ArtifactDirs {
-        src: &src_dir,
-        out: &out_dir,
-    };
-    // Before anything is read: out_dir == src_dir is a SIGBUS mid-write, not an error.
-    SafeWriter::refuse_writing_into_source(&dirs)?;
-    // And before the config: a missing aux file is otherwise reported by `finish_artifact` at
-    // the END, hours and 172.76 GiB later.
-    require_aux(&src_dir, AUX)?;
-    confront_chat_template(&src_dir)?;
-    let cfg = QwenConfig::load(&src_dir)?;
-    let t = &cfg.text;
-    let census = Census::load()?;
+    rivoli::convert::run("convert_qwen", AUX, |args: &Args, run| {
+        let (src_dir, out_dir) = (run.dirs.src, run.dirs.out);
+        confront_chat_template(src_dir)?;
+        let cfg = QwenConfig::load(src_dir)?;
+        let t = &cfg.text;
+        let census = Census::load()?;
 
-    confront_index_against_census(&census, t, &src_dir)?;
+        confront_index_against_census(&census, t, src_dir)?;
 
-    let range = bounded_range(t, from, to)?;
-    let host = t.ple_host_layer()?;
-    let hash = ngram_hash(t, 0)?;
-    std::fs::create_dir_all(&out_dir)?;
+        // MoE runs on EVERY layer here, so unlike `convert_k3` there is no dense-prefix floor.
+        let range = args.range.layers(0..t.n_layers)?;
+        let host = t.ple_host_layer()?;
+        let hash = ngram_hash(t, 0)?;
+        std::fs::create_dir_all(out_dir)?;
 
-    // ONE list of layers, driving which shards get opened, what the resident writer emits, and
-    // which expert files are written — the pairing `convert_k3`'s comment insists on. There is
-    // no dense prefix to add: every layer is MoE.
-    let wanted: Vec<String> = range
-        .clone()
-        .map(|l| format!("model.language_model.layers.{l}."))
-        .collect();
-    let in_scope = |n: &str| {
-        // An unclassifiable name is impossible here — `confront_index` refused the whole run
-        // above — so `false` is the safe reading of an `Err` rather than a silent drop.
-        census.family_of(n).is_ok_and(|f| {
-            !f.role.is_excluded()
-                && (!n.contains(".layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
-        })
-    };
-    let fingerprint = SourceFingerprint::compute(&src_dir)?;
-    let can_reuse = fingerprint.matches_manifest(&out_dir);
-    let job = NgramJob {
-        host,
-        hash: &hash,
-        range: range.clone(),
-        parts: t.split_ngram_parts,
-        head_dim: t.ngram_head_dim()?,
-        out_dir: &out_dir,
-        can_reuse,
-    };
-    let src = Safetensors::open_indexed(&src_dir, in_scope)?;
-    print_plan(t, &range, &hash, host);
-
-    write_ngram_tables(&src, &job)?;
-    for layer in range.clone() {
-        write_routed_layer(&RoutedLayerWrite {
-            src: &src,
-            cfg: t,
-            layer,
-            out_dir: &out_dir,
+        // ONE list of layers, driving which shards get opened, what the resident writer emits, and
+        // which expert files are written — the pairing `convert_k3`'s comment insists on. There is
+        // no dense prefix to add: every layer is MoE.
+        let wanted: Vec<String> = range
+            .clone()
+            .map(|l| format!("model.language_model.layers.{l}."))
+            .collect();
+        let in_scope = |n: &str| {
+            // An unclassifiable name is impossible here — `confront_index` refused the whole run
+            // above — so `false` is the safe reading of an `Err` rather than a silent drop.
+            census.family_of(n).is_ok_and(|f| {
+                !f.role.is_excluded()
+                    && (!n.contains(".layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
+            })
+        };
+        let fingerprint = SourceFingerprint::compute(src_dir)?;
+        let can_reuse = fingerprint.matches_manifest(out_dir);
+        let job = NgramJob {
+            host,
+            hash: &hash,
+            range: range.clone(),
+            parts: t.split_ngram_parts,
+            head_dim: t.ngram_head_dim()?,
+            out_dir,
             can_reuse,
-        })?;
-    }
-    write_resident(&src, &census, &in_scope, &out_dir)?;
-    finish_artifact(
-        "convert_qwen",
-        dirs,
-        &build_manifest(&src_dir, &range, fingerprint.as_str())?,
-        AUX,
-    )?;
-    Ok(())
+        };
+        let src = Safetensors::open_indexed(src_dir, in_scope)?;
+        print_plan(t, &range, &hash, host);
+
+        write_ngram_tables(&src, &job)?;
+        for layer in range.clone() {
+            write_routed_layer(&RoutedLayerWrite {
+                src: &src,
+                cfg: t,
+                layer,
+                out_dir,
+                can_reuse,
+            })?;
+        }
+        write_resident(&src, &census, &in_scope, out_dir)?;
+        // `num_hidden_layers` is deliberately left alone — `layer_types`, `ple_layer_ids` and
+        // `full_attention_interval` are all indexed by the REAL layer id, so renumbering a partial
+        // artifact as a small MODEL would mis-key every one of them. The fingerprint is what a
+        // resumed run reads back before it reuses a file (`SourceFingerprint::matches_manifest`).
+        let mut provenance = qwen_source(src_dir, range);
+        provenance["fingerprint"] = fingerprint.as_str().into();
+        run.finish_from_config(FP8_BLOCK, [("qwen_source", provenance)])
+    })
 }
 
 /// The exhaustive census closure, on the INDEX, before a shard is opened. After this, the
@@ -756,8 +667,12 @@ fn confront_index_against_census(census: &Census, t: &QwenTextConfig, src_dir: &
     // confronted, and the `weight_scale_inv` grid orientations are checked family-wide. After
     // this, `in_scope` below can treat an unclassifiable name as out of scope, because there is
     // none.
-    let (names, declared_bytes) = index_names(src_dir)?;
-    let borrowed: Vec<&str> = names.iter().map(String::as_str).collect();
+    // The index rather than the shard headers, and BEFORE any shard is opened: it is 17.4 MB
+    // against 172.76 GiB, it lists every tensor including the ones in shards this run will never
+    // open, and it is therefore the only place the census closure can be made exhaustive.
+    let index = ShardIndex::read(src_dir)?;
+    let declared_bytes = index.total_size()?;
+    let borrowed: Vec<&str> = index.names().collect();
     let summary = census.confront_index(t, &borrowed)?;
     let (_, total_bytes) = summary.total();
     ensure!(

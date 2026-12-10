@@ -10,33 +10,8 @@
 
 use super::*;
 use crate::inkling::geometry::global_weight_bytes;
-use crate::resident::{Fp8Weight, place_fp8};
+use crate::resident::place_fp8;
 use rivoli_artifact::format::FormatMeta;
-
-/// One dense-trunk projection: bf16, or fp8-e4m3 block-scaled.
-///
-/// **The five large attention projections are the only tensors a dense fp8 converter rewrites**
-/// (`self_attn.{q,k,v}_proj.linear`, `o_proj.gate_proj`, `o_proj.linear`). Everything else dense —
-/// the norms, the sink, the relative-bias triple, the router, the message gates, the embedding and
-/// the head — is bf16 on every artifact, so those stay [`Bf16Weight`] and pay no dispatch at all.
-///
-/// Two arms rather than a nullable `Fp8Weight` beside a `Bf16Weight`: a bf16 artifact would then
-/// carry four dead pointers per layer, and the forward would have to test one of them per launch.
-#[derive(Clone, Copy)]
-pub enum DenseWeight {
-    Bf16(Bf16Weight),
-    Fp8(Fp8Weight),
-}
-
-impl DenseWeight {
-    /// The reduction width the activation must match — the one question both arms answer.
-    pub fn i_dim(&self) -> usize {
-        match self {
-            Self::Bf16(w) => w.i_dim,
-            Self::Fp8(w) => w.i_dim,
-        }
-    }
-}
 
 /// The artifact's dense fp8 block size, or `None` on a bf16 trunk.
 ///
@@ -70,14 +45,14 @@ pub(super) fn place_dense_proj(
     st: &Safetensors,
     name: &str,
     fp8_block: Option<usize>,
-) -> Result<DenseWeight> {
+) -> Result<ProjWeight> {
     let Some(block) = fp8_block else {
-        return Ok(DenseWeight::Bf16(place_bf16(tier, st, name)?));
+        return Ok(ProjWeight::Bf16(place_bf16(tier, st, name)?));
     };
     let base = name
         .strip_suffix(".weight")
         .with_context(|| format!("{name} is not a `.weight` tensor"))?;
-    Ok(DenseWeight::Fp8(place_fp8(tier, st, base, block)?))
+    Ok(ProjWeight::Fp8(place_fp8(tier, st, base, block)?))
 }
 
 /// The dense (non-expert) byte total over every layer, read off the artifact's own headers.

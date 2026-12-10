@@ -83,44 +83,30 @@ unsafe fn gemv_fp8_rows<const R: usize>(a: GemvFp8) {
     });
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8(a: GemvFp8) {
-    gemv_fp8_rows::<1>(a);
-}
+kernels! {
+    gemv_fp8(a: GemvFp8) => gemv_fp8_rows::<1>(a);
+    gemv_fp8_r2(a: GemvFp8) => gemv_fp8_rows::<2>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_r2(a: GemvFp8) {
-    gemv_fp8_rows::<2>(a);
-}
+    // R = 3: the k-row speculative verify (no C twin; `kernel_rows_gemv.rs` holds each row
+    // bit-identical to an R = 1 launch on that row alone). `fp8_dot_strided_r` gives every row
+    // its own accumulator over the same columns in the same order, so R moves no value.
+    gemv_fp8_r3(a: GemvFp8) => gemv_fp8_rows::<3>(a);
 
-// R = 3: the k-row speculative verify (no C twin; `kernel_rows_gemv.rs` holds each row
-// bit-identical to an R = 1 launch on that row alone). `fp8_dot_strided_r` gives every row
-// its own accumulator over the same columns in the same order, so R moves no value.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_r3(a: GemvFp8) {
-    gemv_fp8_rows::<3>(a);
-}
+    /// Four token rows through ONE read of the weights — the verify-block shape (Glimmer's
+    /// `block_size` is 16, so four calls cover it). Row `r`'s sum is the same ascending `fmuladd`
+    /// chain `gemv_fp8` runs at `nrow = 1`; `R` only adds independent accumulators, so each row is
+    /// bit-identical to the single-row kernel. The split-K twin is [`gemv_fp8_splitk_r4`]; the
+    /// launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes stay row-for-row identical.
+    gemv_fp8_r4(a: GemvFp8) => gemv_fp8_rows::<4>(a);
 
-/// Four token rows through ONE read of the weights — the verify-block shape (Glimmer's
-/// `block_size` is 16, so four calls cover it). Row `r`'s sum is the same ascending `fmuladd`
-/// chain `gemv_fp8` runs at `nrow = 1`; `R` only adds independent accumulators, so each row is
-/// bit-identical to the single-row kernel. The split-K twin is [`gemv_fp8_splitk_r4`]; the
-/// launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes stay row-for-row identical.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_r4(a: GemvFp8) {
-    gemv_fp8_rows::<4>(a);
-}
-
-/// Eight token rows through ONE read of the weights — the verify-block width a DFlash2 step
-/// now uses (eight rows per step, so 25.8 GB of target weights is read once rather than twice
-/// per step; measured on gfx1151 2026-12-05: ~185 ms for the 52 layers at `R = 8` against two
-/// `R = 4` passes). Row `r`'s sum is the same ascending `fmuladd` chain `gemv_fp8` runs at
-/// `nrow = 1`, so each row is bit-identical to the single-row kernel. The split-K twin is
-/// [`gemv_fp8_splitk_r8`]; the launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes
-/// stay row-for-row identical, exactly as the four-row pair does.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_r8(a: GemvFp8) {
-    gemv_fp8_rows::<8>(a);
+    /// Eight token rows through ONE read of the weights — the verify-block width a DFlash2 step
+    /// now uses (eight rows per step, so 25.8 GB of target weights is read once rather than twice
+    /// per step; measured on gfx1151 2026-12-05: ~185 ms for the 52 layers at `R = 8` against two
+    /// `R = 4` passes). Row `r`'s sum is the same ascending `fmuladd` chain `gemv_fp8` runs at
+    /// `nrow = 1`, so each row is bit-identical to the single-row kernel. The split-K twin is
+    /// [`gemv_fp8_splitk_r8`]; the launcher shares [`gemv_fp8`]'s `i_dim` threshold so both routes
+    /// stay row-for-row identical, exactly as the four-row pair does.
+    gemv_fp8_r8(a: GemvFp8) => gemv_fp8_rows::<8>(a);
 }
 
 /// `gemv_fp8_splitk_impl<R, O>`: `O` output rows per block, every thread striding all of them
@@ -196,32 +182,21 @@ unsafe fn fold_partials(part: *const f32) -> f32 {
 /// multiplies the accumulator count by `R`, so the narrower widths keep the C's `O = 1`.
 const SPLITK_R8_ROWS: usize = splitk_rows_per_block(8) as usize;
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<1, 1>(a);
-}
+kernels! {
+    gemv_fp8_splitk(a: GemvFp8) => gemv_fp8_splitk_rows::<1, 1>(a);
+    gemv_fp8_splitk_r2(a: GemvFp8) => gemv_fp8_splitk_rows::<2, 1>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r2(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<2, 1>(a);
-}
+    /// Split-K at four token rows: one block per output row, every thread striding it, one folded
+    /// partial per row. The fold order is `gemv_fp8_splitk`'s per row, so each row is bit-identical
+    /// to it — the property Glimmer's verify pass needs to reproduce single-token decode exactly.
+    gemv_fp8_splitk_r4(a: GemvFp8) => gemv_fp8_splitk_rows::<4, 1>(a);
 
-/// Split-K at four token rows: one block per output row, every thread striding it, one folded
-/// partial per row. The fold order is `gemv_fp8_splitk`'s per row, so each row is bit-identical
-/// to it — the property Glimmer's verify pass needs to reproduce single-token decode exactly.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r4(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<4, 1>(a);
-}
-
-/// Split-K at eight token rows: [`SPLITK_R8_ROWS`] output rows per block folded through ONE
-/// read of the activations, one folded partial per (output row, token row), the fold order
-/// `gemv_fp8_splitk`'s per row — so each row is bit-identical to it. The LDS carve is
-/// `gemv_fp8_splitk_lds_bytes(8)` (2 KB of a 64 KB budget: the LUT plus `4·8·8` partials),
-/// which the launcher sizes and whose block count divides by the same `O`.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_splitk_r8(a: GemvFp8) {
-    gemv_fp8_splitk_rows::<8, SPLITK_R8_ROWS>(a);
+    /// Split-K at eight token rows: [`SPLITK_R8_ROWS`] output rows per block folded through ONE
+    /// read of the activations, one folded partial per (output row, token row), the fold order
+    /// `gemv_fp8_splitk`'s per row — so each row is bit-identical to it. The LDS carve is
+    /// `gemv_fp8_splitk_lds_bytes(8)` (2 KB of a 64 KB budget: the LUT plus `4·8·8` partials),
+    /// which the launcher sizes and whose block count divides by the same `O`.
+    gemv_fp8_splitk_r8(a: GemvFp8) => gemv_fp8_splitk_rows::<8, SPLITK_R8_ROWS>(a);
 }
 
 /// `dot_vq_wave` is `dot_vq_wave_r<1>` (the C passed stride 0; at R = 1 no stride is read).
@@ -268,22 +243,14 @@ unsafe fn gemv_f32_rows<const R: usize>(a: Gemv<*const f32>) {
     });
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_f32(a: Gemv<*const f32>) {
-    gemv_f32_rows::<1>(a);
-}
+kernels! {
+    gemv_f32(a: Gemv<*const f32>) => gemv_f32_rows::<1>(a);
+    gemv_f32_r2(a: Gemv<*const f32>) => gemv_f32_rows::<2>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_f32_r2(a: Gemv<*const f32>) {
-    gemv_f32_rows::<2>(a);
-}
-
-/// The prefill router's rows (2026-12-09): 8 prompt rows per read of the f32 gate weight, where
-/// `R = 2` took 3804 launches a layer and 73 s of a 287 s V4.1 prefill. Each row's FMA chain is
-/// the `R = 1` one, so its logits (and the routing they drive) are unchanged.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_f32_r8(a: Gemv<*const f32>) {
-    gemv_f32_rows::<8>(a);
+    /// The prefill router's rows (2026-12-09): 8 prompt rows per read of the f32 gate weight,
+    /// where `R = 2` took 3804 launches a layer and 73 s of a 287 s V4.1 prefill. Each row's FMA
+    /// chain is the `R = 1` one, so its logits (and the routing they drive) are unchanged.
+    gemv_f32_r8(a: Gemv<*const f32>) => gemv_f32_rows::<8>(a);
 }
 
 /// The two bf16 weights packed in one dword, in ascending column order.
@@ -468,59 +435,44 @@ unsafe fn gemv_bf16_rows2<const R: usize>(a: Gemv<*const u16>) {
     }
 }
 
-/// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])` — `R` token rows through one read of a
-/// row-major `[o_dim, i_dim]` bf16 weight, the decode projections' shape (no C twin:
-/// `gemm_bf16` stays scalar for bit-identity; scored by `kernel_gemv_bf16.rs`, and each `R > 1`
-/// row against `R = 1` by `kernel_rows_gemv.rs`). See [`dot_bf16_wave_r`] for the wide path.
-///
-/// The grid is the GEMV family's row grid (`ceil(o_dim / ROWS_PER_BLOCK)` blocks of
-/// `GEMV_BLOCK`), and `w` must be `o_dim · i_dim` codes: the launcher's extents are the only
-/// bound the kernel has.
-///
-/// **What the R-generic rewrite did to `gemv_bf16` (R = 1), measured 2026-12-03** (`llvm-objdump
-/// -d` of this crate at HEAD `c030200` against this version, same toolchain and flags,
-/// immediates kept): NOT byte-identical — 327 → 341 instructions: 13 added `s_nop` (padding),
-/// the `i_dim` kernarg `s_load_b64` hoisted into the prologue (`s_clause`), SGPRs renamed in the
-/// integer/branch/exec-mask code, and one `global_load_u16`/`global_load_b32` pair issued with
-/// its address registers swapped. All 45 floating-point instructions (`v_*_f32`, `v_fma*`,
-/// `v_cvt*`, the `wave_sum` ladder's DPP adds) are identical in order, operands and registers,
-/// and the global loads are the same loads in the same order — so the arithmetic is R = 1's;
-/// what moved is the schedule and the integer/SGPR bookkeeping. Every other R = 1 kernel this
-/// change touched (`gemv_fp8`, `_r2`, `_splitk`, `_splitk_r2`, and the six fp4 range kernels
-/// `moe_{gateup,down}_f4`, `moe_gateup_f4_situ{,_f32}`, `moe_down_f4_weighted{,_f32}`) is
-/// byte-identical.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_bf16(a: Gemv<*const u16>) {
-    gemv_bf16_rows::<1>(a);
-}
+kernels! {
+    /// `y[r·o_dim + o] = Σ_i x[r·i_dim + i]·bf16(w[o, i])` — `R` token rows through one read of a
+    /// row-major `[o_dim, i_dim]` bf16 weight, the decode projections' shape (no C twin:
+    /// `gemm_bf16` stays scalar for bit-identity; scored by `kernel_gemv_bf16.rs`, and each `R > 1`
+    /// row against `R = 1` by `kernel_rows_gemv.rs`). See [`dot_bf16_wave_r`] for the wide path.
+    ///
+    /// The grid is the GEMV family's row grid (`ceil(o_dim / ROWS_PER_BLOCK)` blocks of
+    /// `GEMV_BLOCK`), and `w` must be `o_dim · i_dim` codes: the launcher's extents are the only
+    /// bound the kernel has.
+    ///
+    /// **What the R-generic rewrite did to `gemv_bf16` (R = 1), measured 2026-12-03**
+    /// (`llvm-objdump -d` of this crate at HEAD `c030200` against this version, same toolchain and
+    /// flags, immediates kept): NOT byte-identical — 327 → 341 instructions: 13 added `s_nop`
+    /// (padding), the `i_dim` kernarg `s_load_b64` hoisted into the prologue (`s_clause`), SGPRs
+    /// renamed in the integer/branch/exec-mask code, and one `global_load_u16`/`global_load_b32`
+    /// pair issued with its address registers swapped. All 45 floating-point instructions
+    /// (`v_*_f32`, `v_fma*`, `v_cvt*`, the `wave_sum` ladder's DPP adds) are identical in order,
+    /// operands and registers, and the global loads are the same loads in the same order — so the
+    /// arithmetic is R = 1's; what moved is the schedule and the integer/SGPR bookkeeping. Every
+    /// other R = 1 kernel this change touched (`gemv_fp8`, `_r2`, `_splitk`, `_splitk_r2`, and the
+    /// six fp4 range kernels `moe_{gateup,down}_f4`, `moe_gateup_f4_situ{,_f32}`,
+    /// `moe_down_f4_weighted{,_f32}`) is byte-identical.
+    gemv_bf16(a: Gemv<*const u16>) => gemv_bf16_rows::<1>(a);
+    gemv_bf16_r2(a: Gemv<*const u16>) => gemv_bf16_rows::<2>(a);
+    gemv_bf16_r3(a: Gemv<*const u16>) => gemv_bf16_rows::<3>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_bf16_r2(a: Gemv<*const u16>) {
-    gemv_bf16_rows::<2>(a);
-}
+    /// `y[r·o_dim + o]` at FOUR token rows — the verify-block shape, through one read of the
+    /// weights. `lm_head` is the hot call: reading it once per four rows is the whole point, and
+    /// each wave owns two output rows ([`gemv_bf16_rows2`]) so the four rows' activations are read
+    /// once per two weight rows. Each row's chain is [`gemv_bf16`]'s, so every row is bit-identical
+    /// to a single-row launch on that row (see [`dot_bf16_wave_r`] for the `i_dim % 4` condition
+    /// the shared alignment test adds).
+    gemv_bf16_r4(a: Gemv<*const u16>) => gemv_bf16_rows2::<4>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_bf16_r3(a: Gemv<*const u16>) {
-    gemv_bf16_rows::<3>(a);
-}
-
-/// `y[r·o_dim + o]` at FOUR token rows — the verify-block shape, through one read of the
-/// weights. `lm_head` is the hot call: reading it once per four rows is the whole point, and
-/// each wave owns two output rows ([`gemv_bf16_rows2`]) so the four rows' activations are read
-/// once per two weight rows. Each row's chain is [`gemv_bf16`]'s, so every row is bit-identical
-/// to a single-row launch on that row (see [`dot_bf16_wave_r`] for the `i_dim % 4` condition
-/// the shared alignment test adds).
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_bf16_r4(a: Gemv<*const u16>) {
-    gemv_bf16_rows2::<4>(a);
-}
-
-/// The same at EIGHT token rows: a DFlash2 verify step's `lm_head` reads the head once per
-/// step rather than twice (measured 2026-12-05: ~19 ms for all eight rows on gfx1151). Row `r`
-/// is [`gemv_bf16`]'s chain on row `r` alone, under the same `i_dim % 4` condition.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_bf16_r8(a: Gemv<*const u16>) {
-    gemv_bf16_rows::<8>(a);
+    /// The same at EIGHT token rows: a DFlash2 verify step's `lm_head` reads the head once per
+    /// step rather than twice (measured 2026-12-05: ~19 ms for all eight rows on gfx1151). Row `r`
+    /// is [`gemv_bf16`]'s chain on row `r` alone, under the same `i_dim % 4` condition.
+    gemv_bf16_r8(a: Gemv<*const u16>) => gemv_bf16_rows::<8>(a);
 }
 
 /// `gemv_i8_impl<R>`: four columns per lane (one dword of int8 against one `float4` of `x`)
@@ -561,14 +513,9 @@ unsafe fn gemv_i8_rows<const R: usize>(a: Gemv<Scaled>) {
     });
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_i8(a: Gemv<Scaled>) {
-    gemv_i8_rows::<1>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_i8_r2(a: Gemv<Scaled>) {
-    gemv_i8_rows::<2>(a);
+kernels! {
+    gemv_i8(a: Gemv<Scaled>) => gemv_i8_rows::<1>(a);
+    gemv_i8_r2(a: Gemv<Scaled>) => gemv_i8_rows::<2>(a);
 }
 
 /// `dot_i4_wave` is `dot_nib_wave_r::<1, 1, I4>` (the prelude's note: R=1, never unrolled).

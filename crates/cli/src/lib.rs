@@ -5,3 +5,5 @@
 //! `tests/` (docs registry, CodeScene, and later the invariant registry and
 //! kernel census) because cli is the leaf that sees every other crate, and its
 //! `build.rs` arms the jscpd duplication gate on every workspace build.
+
+pub mod convert;

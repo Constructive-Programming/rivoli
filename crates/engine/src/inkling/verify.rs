@@ -36,20 +36,22 @@
 //! [`WindowSnap`] that only a snapshot can produce, so a restore without one does not compile.
 
 use super::attention::{AttnBufs, SmallRows};
-use super::decode::{LoopCtx, joined};
-use super::engine::{InklingEngine, InklingScratch, PICK_BYTES, sconv_states};
-use super::forward::{Shape, copy_dev, p, pc, proj_rows};
+use super::decode::LoopCtx;
+use super::engine::{InklingEngine, InklingScratch, sconv_states};
+use super::forward::{copy_dev, p, pc, proj_rows};
 use super::geometry::{F32, ScratchSizes};
 use super::passes::GateBufs;
-use super::pin::{DenseWeight, InklingLayerPin, LayerSconv};
+use super::pin::{InklingLayerPin, LayerSconv};
 use super::verify_layer::RowRoute;
 use super::verify_tally::{Arm, MAX_ROWS, VerifyRows, check_span};
 use crate::device::DeviceBuf;
+use crate::greedy::{PICK_BYTES, joined, launch_picks, tokens};
+use crate::resident::{ProjWeight, Shape};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::{
-    GEMV_SPLITK_MIN_IDIM, NULL_STREAM, launch_argmax, launch_logit_softcap, launch_rmsnorm_single,
+    GEMV_SPLITK_MIN_IDIM, NULL_STREAM, launch_logit_softcap, launch_rmsnorm_single,
 };
 
 /// Which k-row forward to run.
@@ -349,7 +351,7 @@ impl<'e, 'a> Verifier<'e, 'a> {
         );
         let splitk = eng.pin.layers.iter().any(|l| {
             [&l.q, &l.k, &l.v, &l.attn_gate, &l.o].iter().any(|w| {
-                matches!(w, DenseWeight::Fp8(_)) && w.i_dim() >= GEMV_SPLITK_MIN_IDIM as usize
+                matches!(w, ProjWeight::Fp8(_)) && w.i_dim() >= GEMV_SPLITK_MIN_IDIM as usize
             })
         });
         ensure!(
@@ -438,22 +440,16 @@ impl<'e, 'a> Verifier<'e, 'a> {
                     }
                 }
             }
+            let cap = cfg.final_logit_softcapping as f32;
             for r in 0..k {
-                let row = b.logits.add(r * vocab);
-                let cap = cfg.final_logit_softcapping as f32;
-                launch_logit_softcap(row, vocab, 1.0, cap, NULL_STREAM)?;
-                let pick = b.pick.add(r * PICK_BYTES / F32);
-                launch_argmax(row, vocab, pick as *mut i32, pick.add(1))?;
+                launch_logit_softcap(b.logits.add(r * vocab), vocab, 1.0, cap, NULL_STREAM)?;
             }
+            launch_picks(b.logits, k, vocab, b.pick.cast())?;
             // SAFETY: `pick` holds `MAX_ROWS ≥ k` picks; the blocking D2H joins the null stream.
             DeviceBuf::copy_out_raw(b.pick.cast(), k * PICK_BYTES, &mut self.host)?;
         }
         self.last_k = k;
-        Ok(self
-            .host
-            .chunks_exact(PICK_BYTES)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        tokens(&self.host, vocab)
     }
 }
 

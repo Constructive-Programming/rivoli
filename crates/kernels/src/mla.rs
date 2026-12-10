@@ -163,14 +163,9 @@ unsafe fn absorb<const R: usize>(a: MlaAbsorb) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn mla_absorb_fp8(a: MlaAbsorb) {
-    absorb::<1>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn mla_absorb_fp8_r2(a: MlaAbsorb) {
-    absorb::<2>(a);
+kernels! {
+    mla_absorb_fp8(a: MlaAbsorb) => absorb::<1>(a);
+    mla_absorb_fp8_r2(a: MlaAbsorb) => absorb::<2>(a);
 }
 
 /// One WAVE per `kv_b` value row, `R` token rows (the prelude's R-row fp8 dot, un-unrolled as the
@@ -214,14 +209,9 @@ unsafe fn value<const R: usize>(a: MlaValue) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn mla_value_fp8(a: MlaValue) {
-    value::<1>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn mla_value_fp8_r2(a: MlaValue) {
-    value::<2>(a);
+kernels! {
+    mla_value_fp8(a: MlaValue) => value::<1>(a);
+    mla_value_fp8_r2(a: MlaValue) => value::<2>(a);
 }
 
 /// One thread per `block`-wide group of a row's first `n`; `src` may be `dst`.
@@ -235,7 +225,8 @@ pub unsafe extern "gpu-kernel" fn act_quant_f8_prefix(a: ActQuantPrefix) {
     if id >= a.rows as usize * nb {
         return;
     }
-    let off = unchecked_div(id, nb) * a.row_stride as usize + unchecked_rem(id, nb) * a.block as usize;
+    let off =
+        unchecked_div(id, nb) * a.row_stride as usize + unchecked_rem(id, nb) * a.block as usize;
     let (seg, out) = (a.src.add(off), a.dst.add(off));
     let mut amax = ACT_QUANT_AMAX_FLOOR;
     for i in 0..a.block as usize {
@@ -344,13 +335,6 @@ unsafe fn gemv_fp8_bf16_impl<const R: usize, const U: usize>(a: GemvFp8Bf16) {
     }
 }
 
-/// One WAVE per output; `x`'s row for output `j` is its group's (`groups` query heads sharing a
-/// weight slice); the single-row fp8 dot at its measured unroll; the store bf16-rounded.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<1, FP8_SINGLE_ROW_UNROLL>(a);
-}
-
 /// Unroll depth of the `R`-row `gemv_fp8_bf16`, indexed by `R`. Unrolling only issues more
 /// dword loads before the folds; each lane's chain stays ascending, so every depth is
 /// bit-identical. Measured 2026-12-09 at V4.1's trunk shapes with weights rotated past the
@@ -364,27 +348,19 @@ const FP8_ROWS_UNROLL: [usize; 6] = [0, FP8_SINGLE_ROW_UNROLL, 4, 4, 3, 2];
 #[cfg(feature = "gfx10")]
 const FP8_ROWS_UNROLL: [usize; 6] = [0, FP8_SINGLE_ROW_UNROLL, 1, 1, 1, 1];
 
-/// Multi-row `gemv_fp8_bf16` (`R = 2..=4`): reads each fp8 weight row once for `R` token rows,
-/// at [`FP8_ROWS_UNROLL`]'s depth for `R`.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r2(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<2, { FP8_ROWS_UNROLL[2] }>(a);
-}
+kernels! {
+    /// One WAVE per output; `x`'s row for output `j` is its group's (`groups` query heads sharing a
+    /// weight slice); the single-row fp8 dot at its measured unroll; the store bf16-rounded.
+    gemv_fp8_bf16(a: GemvFp8Bf16) => gemv_fp8_bf16_impl::<1, FP8_SINGLE_ROW_UNROLL>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r3(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<3, { FP8_ROWS_UNROLL[3] }>(a);
-}
+    /// Multi-row `gemv_fp8_bf16` (`R = 2..=4`): reads each fp8 weight row once for `R` token rows,
+    /// at [`FP8_ROWS_UNROLL`]'s depth for `R`.
+    gemv_fp8_bf16_r2(a: GemvFp8Bf16) => gemv_fp8_bf16_impl::<2, { FP8_ROWS_UNROLL[2] }>(a);
+    gemv_fp8_bf16_r3(a: GemvFp8Bf16) => gemv_fp8_bf16_impl::<3, { FP8_ROWS_UNROLL[3] }>(a);
+    gemv_fp8_bf16_r4(a: GemvFp8Bf16) => gemv_fp8_bf16_impl::<4, { FP8_ROWS_UNROLL[4] }>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r4(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<4, { FP8_ROWS_UNROLL[4] }>(a);
-}
-
-/// `R = 5`: the DSpark draft block in one weight read, where `r4` + an `r1` tail read every
-/// weight twice (the tail alone was ~0.64 ms of each 5-6 ms drafter layer on gfx1010,
-/// rocprofv3 2026-12-08).
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn gemv_fp8_bf16_r5(a: GemvFp8Bf16) {
-    gemv_fp8_bf16_impl::<5, { FP8_ROWS_UNROLL[5] }>(a);
+    /// `R = 5`: the DSpark draft block in one weight read, where `r4` + an `r1` tail read every
+    /// weight twice (the tail alone was ~0.64 ms of each 5-6 ms drafter layer on gfx1010,
+    /// rocprofv3 2026-12-08).
+    gemv_fp8_bf16_r5(a: GemvFp8Bf16) => gemv_fp8_bf16_impl::<5, { FP8_ROWS_UNROLL[5] }>(a);
 }

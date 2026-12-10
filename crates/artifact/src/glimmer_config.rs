@@ -19,7 +19,7 @@
 //! `schema.rs` records itself having deleted twice.
 
 use crate::arch::Arch;
-use crate::schema::{ArchConfig, ensure_f32_positive};
+use crate::schema::{self, ArchConfig, ensure_f32_positive};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
@@ -224,13 +224,9 @@ impl ArchConfig for GlimmerConfig {
     const ARCH: Arch = Arch::MuseGlimmer;
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.dtype == "bfloat16",
-            "dtype is {:?}, not \"bfloat16\" — this checkpoint is BF16 throughout (59.553 GB, \
-             reconciled against the index's own total_size). The 4-bit artifacts the model \
-             card advertises are separate GGUF releases and are not what this converter reads",
-            self.dtype
-        );
+        // BF16 throughout (59.553 GB, reconciled against the index's own total_size). The 4-bit
+        // artifacts the model card advertises are separate GGUF releases, not what this reads.
+        schema::ensure_root_bf16(&self.dtype)?;
         // The other half of that claim. `dtype` says how the tensors are TYPED; this says they
         // are not additionally packed. K3 ships both at once, so neither check implies the
         // other and the `dtype` message would otherwise promise more than it delivers.
@@ -255,17 +251,7 @@ impl ArchConfig for GlimmerConfig {
     }
 }
 
-impl GlimmerConfig {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json` for
-    /// reading a raw checkpoint.
-    ///
-    /// An inherent wrapper over [`crate::schema::load_config`] because the converter and its
-    /// gates both spell it, and `GlimmerConfig::load(dir)` is what a reader greps for. GLM's
-    /// `ModelConfig::load` carries the same argument.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config(dir)
-    }
-}
+schema::inherent_load!(GlimmerConfig);
 
 impl GlimmerTextConfig {
     /// True when layer `layer` attends over a sliding window rather than the whole prefix.
@@ -384,9 +370,7 @@ impl GlimmerTextConfig {
     /// below: the reference's `validate` is one 90-line body whose only structure is comment
     /// headings, which is the shape the CodeScene gate refuses. The groups are the headings.
     fn validate_widths(&self) -> Result<()> {
-        // A zero width passes every divisibility check below and then sizes a projection, a
-        // KV row or a GEMV `dim` to nothing.
-        for (what, dim) in [
+        schema::ensure_nonzero(&[
             ("hidden_size", self.hidden),
             ("intermediate_size", self.inter),
             ("vocab_size", self.vocab),
@@ -396,24 +380,14 @@ impl GlimmerTextConfig {
             ("num_hidden_layers", self.n_layers),
             ("sliding_window", self.sliding_window),
             ("max_position_embeddings", self.max_position_embeddings),
-        ] {
-            ensure!(dim > 0, "{what} is 0");
-        }
+        ])?;
         // GQA, and the direction of the broadcast is the trap. 32 query heads share 2 KV
         // heads, so query head j reads KV head `j / 16` — NOT `j % 2`. Both mappings
-        // type-check, both decode fluently, and only one is this model. The divisibility is
-        // what makes `j / groups` well-defined at all.
-        ensure!(
-            // No `kv <= n_heads` conjunct: the zero loop above guarantees both are positive,
-            // and for `0 < n_heads < kv` the multiple test is already false. A conjunct that
-            // can never be the sole cause of a refusal makes the message ambiguous for free.
-            self.n_heads.is_multiple_of(self.num_key_value_heads),
-            "num_attention_heads {} is not a positive multiple of num_key_value_heads {} — \
-             GQA needs a whole number of query heads per KV head",
-            self.n_heads,
-            self.num_key_value_heads
-        );
-        Ok(())
+        // type-check, both decode fluently, and only one is this model.
+        schema::ensure_gqa(
+            ("num_attention_heads", self.n_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+        )
     }
 
     /// The two per-layer arrays: their lengths, and the invariant that binds them.
@@ -483,31 +457,24 @@ impl GlimmerTextConfig {
     /// The four named settings that change arithmetic without changing a shape, so that
     /// nothing downstream would refuse them.
     fn validate_named_settings(&self) -> Result<()> {
-        ensure!(
-            self.rope_parameters.rope_type == "default",
-            "rope_parameters.rope_type is {:?}, not \"default\" — this port builds an \
-             unscaled table, and an unimplemented scaling scheme keeps every frequency \
-             plausible and the text fluent (the V4 port's `Defect::RopeNoYarn`)",
-            self.rope_parameters.rope_type
+        schema::pinned!(
+            "rope_parameters.rope_type",
+            self.rope_parameters.rope_type.as_str(),
+            "default",
+            "this port builds an unscaled table, and an unimplemented scaling scheme keeps \
+             every frequency plausible and the text fluent (the V4 port's `Defect::RopeNoYarn`)"
         );
-        ensure!(
-            !self.tie_word_embeddings,
-            "tie_word_embeddings is true — this port reads `lm_head.weight` and \
-             `embed_tokens.weight` as two separate 2.690 GB tensors, and the shipped \
-             checkpoint declares them untied"
-        );
-        ensure!(
-            !self.attention_bias,
-            "attention_bias is true — no projection in this port's attention block reads a \
-             bias tensor, and none ships in the checkpoint"
-        );
+        // `lm_head.weight` and `embed_tokens.weight` are two separate 2.690 GB tensors here, and
+        // no attention bias tensor ships.
+        schema::ensure_untied(self.tie_word_embeddings)?;
+        schema::ensure_no_attention_bias(self.attention_bias)?;
         // SwiGLU with a different activation changes the arithmetic without changing one
         // shape, so nothing downstream would refuse it.
-        ensure!(
-            self.hidden_activation == "silu",
-            "hidden_activation is {:?}, not \"silu\" — the MLP is SwiGLU and the gate's \
-             activation is not a shape",
-            self.hidden_activation
+        schema::pinned!(
+            "hidden_activation",
+            self.hidden_activation.as_str(),
+            "silu",
+            "the MLP is SwiGLU and the gate's activation is not a shape"
         );
         Ok(())
     }

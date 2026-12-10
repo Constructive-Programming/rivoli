@@ -212,6 +212,163 @@ pub(crate) fn ensure_f32_positive(items: &[(&str, f64)]) -> Result<()> {
     Ok(())
 }
 
+/// Every width is non-zero. A zero passes every divisibility check (0 is a multiple of
+/// anything) and then sizes a projection, an expert row, an arena stride or a GEMV `dim` to
+/// nothing, or counts a layer or loop stack to nothing — no crash, no text.
+///
+/// One message shape for every config, so a refusal row reads `"<key> is 0"` in every gate.
+pub(crate) fn ensure_nonzero(items: &[(&str, usize)]) -> Result<()> {
+    for &(what, dim) in items {
+        ensure!(
+            dim > 0,
+            "{what} is 0 — it sizes or counts a tensor, a stride, a GEMV dim or a loop to nothing"
+        );
+    }
+    Ok(())
+}
+
+/// The query heads group onto the KV heads exactly: `heads % kv == 0`, with `kv > 0` checked
+/// HERE rather than left to a width loop that may or may not run first — `is_multiple_of(0)`
+/// is `self == 0`, so without it a zero KV count passes on zero query heads.
+///
+/// No `kv <= heads` conjunct: for `0 < heads < kv` the multiple test is already false, and a
+/// conjunct that can never be the sole cause of a refusal makes the message ambiguous for free.
+/// `heads == 0` passes (0 is a multiple of anything) — the caller's [`ensure_nonzero`] owns it.
+///
+/// Shared by every GQA-shaped grouping (attention heads onto KV heads, Qwen's GDN value heads
+/// onto key heads): the direction of the broadcast is head `j` -> group `j / (heads/kv)`, NOT
+/// `j % kv`, and the divisibility is what makes that well-defined at all.
+pub(crate) fn ensure_gqa((h_key, h): (&str, usize), (kv_key, k): (&str, usize)) -> Result<()> {
+    ensure!(
+        k > 0 && h.is_multiple_of(k),
+        "{h_key} {h} does not group onto {kv_key} {k} — a ragged grouping silently drops or \
+         duplicates heads, and every mapping of head to group type-checks"
+    );
+    Ok(())
+}
+
+/// The document ROOT's `model_type` / `architectures` pair, asserted as ONE refusal: which half
+/// disagrees is not the interesting fact, "this is not the document we think it is" is, and a
+/// reader holding the file wants both spellings in front of them.
+///
+/// [`arch_of_named`] already refused a root that resolves to another architecture or carries
+/// only one field; what this adds is the exact spelling and the exact one-entry list, so a
+/// manifest whose `architectures` was padded or merged with a second resolving entry is refused
+/// too.
+pub(crate) fn ensure_root_pair(
+    model_type: &str,
+    architectures: &[String],
+    want: (&str, &str),
+) -> Result<()> {
+    ensure!(
+        model_type == want.0 && architectures == [want.1],
+        "the document ROOT declares {model_type:?} / {architectures:?} — this schema's wrapper \
+         is {:?} / [{:?}], exactly one entry: a padded or merged `architectures` list resolves \
+         but is not this document",
+        want.0,
+        want.1
+    );
+    Ok(())
+}
+
+/// Exact-value pin with the field's name in the message: `ensure!(got == want)`, refusing as
+/// `"<what> is <got>, not <want>"` plus the optional reason. EQUALITY only — a bound is a
+/// different claim and is written as its own `ensure!`.
+///
+/// One macro rather than a hand-written `ensure!` per setting, because the claim is always the
+/// same ("this setting selects an arithmetic this port implements in one form only") and the
+/// only part that varies is the reason. `what` is an expression so a table of pins can loop.
+macro_rules! pinned {
+    ($what:expr, $got:expr, $want:expr $(,)?) => {
+        anyhow::ensure!($got == $want, "{} is {:?}, not {:?}", $what, $got, $want)
+    };
+    ($what:expr, $got:expr, $want:expr, $why:expr $(,)?) => {
+        anyhow::ensure!(
+            $got == $want,
+            "{} is {:?}, not {:?} — {}",
+            $what,
+            $got,
+            $want,
+            $why
+        )
+    };
+}
+pub(crate) use pinned;
+
+/// A per-config TABLE of `(key, got, want)` pins that share ONE reason — a config's string
+/// selectors (`dtype`, activation, router) or its boolean architecture switches. A table rather
+/// than one [`pinned!`] per key, so a config states its pins as data and the check exists once.
+/// A pin whose reason is its own stays a [`pinned!`] call.
+pub(crate) fn ensure_pins<T: PartialEq + std::fmt::Debug>(
+    pins: &[(&str, T, T)],
+    why: &str,
+) -> Result<()> {
+    for (what, got, want) in pins {
+        pinned!(what, got, want, why);
+    }
+    Ok(())
+}
+
+/// The document ROOT `dtype` is `"bfloat16"`, the dtype the converter reads the unquantized
+/// tensors as — an fp16 or fp8 export of the same model passes every shape check and decodes as
+/// noise. (Packed weights are a separate claim, made by each config's own quantization check.)
+pub(crate) fn ensure_root_bf16(dtype: &str) -> Result<()> {
+    pinned!(
+        "dtype",
+        dtype,
+        "bfloat16",
+        "the converter reads the unquantized tensors as BF16, and any other export of the same \
+         weights passes every shape check and decodes as noise"
+    );
+    Ok(())
+}
+
+/// `tie_word_embeddings` is false: every model this port reads ships `lm_head.weight` as its own
+/// tensor, and reading the output projection out of the embedding table instead is a different
+/// set of weights at the same shape — fluent wrong text, no error.
+pub(crate) fn ensure_untied(tie_word_embeddings: bool) -> Result<()> {
+    pinned!(
+        "tie_word_embeddings",
+        tie_word_embeddings,
+        false,
+        "this port reads `lm_head.weight` as its own tensor, and the output projection read out \
+         of the embedding table is a different set of weights at the same shape"
+    );
+    Ok(())
+}
+
+/// `attention_bias` is false: no projection in this port's attention reads a bias tensor, so a
+/// config claiming one disagrees with the weights the converter carries.
+pub(crate) fn ensure_no_attention_bias(attention_bias: bool) -> Result<()> {
+    pinned!(
+        "attention_bias",
+        attention_bias,
+        false,
+        "no projection in this port's attention reads a bias tensor, so the flag and the shipped \
+         weights would disagree"
+    );
+    Ok(())
+}
+
+/// The inherent `load(dir)` every [`ArchConfig`] carries: [`load_config`] over the artifact's
+/// `manifest.json`, falling back to a bare `config.json` for reading a raw checkpoint.
+///
+/// Inherent rather than a trait default method because 31 call sites outside this crate's
+/// `src` (the converters, `main.rs`, the engine and the tests; `grep -rnE '\b<Type>::load\('
+/// crates` over the eight types, 2026-12-10) spell `GlimmerConfig::load(dir)` with no
+/// `ArchConfig` import, and that spelling is what a reader greps for.
+macro_rules! inherent_load {
+    ($t:ty) => {
+        impl $t {
+            /// See [`crate::schema::load_config`].
+            pub fn load(dir: &str) -> anyhow::Result<Self> {
+                $crate::schema::load_config(dir)
+            }
+        }
+    };
+}
+pub(crate) use inherent_load;
+
 /// Both of an expert's input widths must divide the group-scale span exactly.
 ///
 /// `vq_row_bytes`/`vq_groups` and their `.f4` counterparts round up with only a

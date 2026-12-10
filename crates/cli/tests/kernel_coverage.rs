@@ -435,7 +435,9 @@ fn every_launcher_is_shipped_or_classified_uncalled() {
 }
 
 /// The shipped gpu-kernels: every `pub unsafe extern "gpu-kernel" fn` under
-/// `crates/kernels/src` except the prelude PROBES (`src/probes`), which are not shipped — the
+/// `crates/kernels/src`, and every `name(a: Args) => body;` row of a `kernels! { … }` block (the
+/// device crate's entry-point macro, `lib.rs`, which expands each row to that declaration) —
+/// except the prelude PROBES (`src/probes`), which are not shipped — the
 /// gate launches them by name from a separate code object, so they owe no host handle and no
 /// gate row; their own census is `every_prelude_probe_has_its_hipcc_twin` below. Excluded by
 /// PATH, so a shipped kernel can never drop out by sharing a probe's name. Sorted.
@@ -443,20 +445,55 @@ fn shipped_kernels() -> Vec<String> {
     let decl = format!("pub unsafe extern {:?} fn ", "gpu-kernel");
     let root = common::repo_root().join("crates/kernels/src");
     let probes = root.join("probes");
-    let shipped: Vec<String> = common::walk(&root, "rs")
+    let shipped: String = common::walk(&root, "rs")
         .iter()
         .filter(|p| !p.starts_with(&probes))
         .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("read {p:?}: {e}")))
-        .collect();
-    let mut device: Vec<String> = shipped
-        .join("\n")
-        .lines()
-        .filter_map(|l| {
-            l.trim_start()
-                .strip_prefix(decl.as_str())?
-                .split('(')
-                .next()
+        .collect::<Vec<_>>()
+        .join("\n");
+    // `$name` is the macro's own expansion template, not a kernel.
+    let declared = shipped.lines().filter_map(|l| {
+        let n = l
+            .trim_start()
+            .strip_prefix(decl.as_str())?
+            .split('(')
+            .next()?;
+        (!n.starts_with('$')).then_some(n)
+    });
+    // Each block's rows. A row spelling this scan stops reading would drop its kernel silently,
+    // so every block must yield exactly one row per `=>` it holds (comment lines aside).
+    let blocks: Vec<(usize, Vec<&str>)> = shipped
+        .split("kernels!")
+        .skip(1)
+        .filter_map(|b| b.trim_start().strip_prefix('{'))
+        .map(|b| {
+            let body = b.split("\n}").next().unwrap_or_default();
+            let lines = body
+                .lines()
+                .map(str::trim_start)
+                .filter(|l| !l.starts_with("//"));
+            let arrows = lines.clone().map(|l| l.matches("=>").count()).sum();
+            let rows = lines
+                .filter_map(|l| l.split_once('(').filter(|(_, r)| r.contains(") => ")))
+                .map(|(name, _)| name)
+                .collect();
+            (arrows, rows)
         })
+        .collect();
+    assert!(
+        blocks
+            .iter()
+            .all(|(arrows, rows)| *arrows > 0 && rows.len() == *arrows),
+        "a `kernels!` block in crates/kernels/src holds a row the scan cannot read (rows read \
+         against `=>` per block: {:?}) — the row scan has drifted from the macro's one-line \
+         `name(a: Args) => body;` form",
+        blocks
+            .iter()
+            .map(|(a, r)| (*a, r.len()))
+            .collect::<Vec<_>>()
+    );
+    let mut device: Vec<String> = declared
+        .chain(blocks.into_iter().flat_map(|(_, rows)| rows))
         .map(String::from)
         .collect();
     device.sort();

@@ -6,7 +6,7 @@
 //! the order of the cache-crossing writes can make a row differ from its serial step: the KV
 //! scatter at `pos` must precede that row's attend, and the k/v windows must advance in row order.
 //! Both happen inside [`attend_row`], which runs per row, in row order, after every projection.
-//! Everything batched across rows — the five `DenseWeight`s, the rel-state/sink/tap bf16
+//! Everything batched across rows — the five `ProjWeight`s, the rel-state/sink/tap bf16
 //! projections (`gemv_bf16` at `nrow`, each row bit-identical to its one-row launch from a
 //! 16-byte-aligned row, `kernel_rows_gemv.rs`) and the rel-logit GEMM — reads only the rows' own
 //! normed inputs or their own clipped states.
@@ -20,11 +20,10 @@
 //! launch on that state computes. The probe checks it end to end.
 
 use super::engine::InklingScratch;
-use super::forward::{
-    AttnCall, AttnDims, LayerCall, LayerDims, RelDims, Shape, p, pc, proj_dense_rows, proj_rows,
-};
+use super::forward::{AttnCall, AttnDims, LayerCall, LayerDims, RelDims, p, pc, proj_rows};
 use super::geometry::{sconv_dynamic_divisor, sconv_static_divisor};
 use super::pin::{InklingLayerPin, LayerSconv};
+use crate::resident::Shape;
 use anyhow::{Result, ensure};
 use rivoli_backend::{
     NULL_STREAM, launch_gemm_bf16, launch_kv_scatter, launch_l2_clip, launch_log_scaled_l2_clip,
@@ -195,7 +194,7 @@ pub(super) unsafe fn attention_rows(b: &AttnBatch<'_>) -> Result<()> {
 }
 
 /// Every projection the sub-block makes from its inputs, `nrow` rows each: the q/k/v
-/// `DenseWeight`s, the rel states and sink logits from input 0, and on a full layer the dynamic
+/// `ProjWeight`s, the rel states and sink logits from input 0, and on a full layer the dynamic
 /// sconv taps from inputs 1 and 2.
 ///
 /// # Safety
@@ -209,9 +208,9 @@ unsafe fn attn_project(pin: &InklingLayerPin, rows: &AttnRows, g: &LayerDims) ->
     };
     // SAFETY: the caller's contract.
     unsafe {
-        proj_dense_rows(xq, &pin.q, b.q, geo)?;
-        proj_dense_rows(xk, &pin.k, b.k, geo)?;
-        proj_dense_rows(xv, &pin.v, b.v, geo)?;
+        pin.q.gemv(xq, b.q, geo)?;
+        pin.k.gemv(xk, b.k, geo)?;
+        pin.v.gemv(xv, b.v, geo)?;
         proj_rows(xq, &pin.rel_linear, s.states, geo)?;
         proj_rows(xq, &pin.sink, s.sink, geo)?;
         if let LayerSconv::Dynamic { k_proj, v_proj, .. } = pin.sconv {
@@ -309,14 +308,14 @@ unsafe fn attn_output(pin: &InklingLayerPin, rows: &AttnRows, g: &LayerDims) -> 
         nrow: rows.nrow,
     };
     // SAFETY: the caller's contract.
-    unsafe { proj_dense_rows(rows.inputs[0], &pin.attn_gate, b.gate, geo(g.hidden)) }?;
+    unsafe { pin.attn_gate.gemv(rows.inputs[0], b.gate, geo(g.hidden)) }?;
     for r in 0..rows.nrow {
         let row = rows.row(r, g);
         // SAFETY: row `r` of `attn`/`gate` is `qd` live f32.
         unsafe { launch_sigmoid_gate(row.attn, row.gate, qd, NULL_STREAM) }?;
     }
     // SAFETY: `attn` is `nrow·qd` f32, `out` is `nrow·hidden` f32; the agreement is checked.
-    unsafe { proj_dense_rows(b.attn, &pin.o, b.out, geo(qd)) }
+    unsafe { pin.o.gemv(b.attn, b.out, geo(qd)) }
 }
 
 /// Batched scaled clip (sliding when `tau` is `None`, full-layer LogScale when `Some`), in place.

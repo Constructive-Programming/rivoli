@@ -9,9 +9,9 @@ use super::qsa::{QsaDeviceState, QsaGeom};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::seam::Fetched;
 use crate::telemetry::Phases;
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
-use rivoli_core::num::{bf16_to_f32, f32_to_bf16, f32s_le};
+use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 use rivoli_core::routing::softmax;
 use rivoli_backend::NULL_STREAM;
 use rivoli_artifact::quant::FP8_BLOCK;
@@ -48,15 +48,13 @@ struct MoeMove {
     shape: MoveShape,
 }
 
-/// Keep the launcher as the helper's first argument: the liveness census intentionally recognizes
-/// this form, and the two call sites stay one line rather than becoming a jscpd clone.
+/// One launch for both pair-list movers. The launcher is the helper's first argument because
+/// the liveness census recognizes that form.
 fn moe_move_with(launch: MoeMoveLaunch, m: MoeMove) -> Result<()> {
     // SAFETY: the caller upholds the selected launcher's buffer and pair-list contract.
     unsafe { launch(m.src, m.dst, m.pairs, m.shape.n, m.shape.hid, m.shape.top_k, NULL_STREAM) }
 }
 
-/// Device argmax result bytes: one i32 index then one f32 value.
-pub(super) const ARGMAX_BYTES: usize = 8;
 
 /// One layer's persistent decode state — mirrors `pin::AttnWeights` so GDN and QSA cannot be
 /// cross-paired.
@@ -267,9 +265,7 @@ pub struct QwenEngine<'a> {
     pub(super) exp_out: DeviceBuf,
 
     // Head & argmax.
-    pub(super) logits: DeviceBuf,
-    pub(super) argmax_out: DeviceBuf,
-    pub(super) argmax_bytes: Vec<u8>,
+    pub(super) head: crate::greedy::HeadOut,
     pub(super) stepped: bool,
     pub(super) prof: Phases,
 
@@ -399,9 +395,7 @@ impl<'a> QwenEngine<'a> {
             exp_up: DeviceBuf::new(d.moe_inter * f)?,
             exp_out: DeviceBuf::new(d.hidden * f)?,
 
-            logits: DeviceBuf::new(cfg.vocab * f)?,
-            argmax_out: DeviceBuf::new(ARGMAX_BYTES)?,
-            argmax_bytes: vec![0u8; ARGMAX_BYTES],
+            head: crate::greedy::HeadOut::new(cfg.vocab)?,
             stepped: false,
             prof: Phases::default(),
             chunk: PrefillBufs::new(&chunk_geom)?,
@@ -443,8 +437,7 @@ impl<'a> QwenEngine<'a> {
     /// Read back the last forward pass's logit row (for `teacher-forcing` scoring).
     pub fn logits(&self) -> Result<Vec<f32>> {
         ensure!(self.stepped, "logits() called before any forward step");
-        let bytes = self.logits.copy_out()?;
-        f32s_le(&bytes).context("ragged logit readback")
+        self.head.read_logits()
     }
 
     /// Route one chunk's `rows` rows for layer `l`: the router GEMM over every row at once, the

@@ -8,7 +8,7 @@
 #   1. `--ctx 1048576` is accepted AND a real 1M-token prompt is prefilled — NEVER accepts a
 #      green that only proves the door accepted the flag. The count comes ONLY from the seam
 #      log's completed-prefill line (`PREFILL (<label>): N tokens in ... s | M expert reads`,
-#      `crates/engine/src/seam/helpers.rs`, label-agnostic here) and is asserted
+#      `crates/engine/src/qwen/decode.rs`, label-agnostic here) and is asserted
 #      `N >= MIN_PREFILL` (default 1,000,000, <= 1,048,576 - NGEN). The CLI's `BENCH ... | N
 #      prompt + M generated` line is NOT accepted: that N is `bench_input`'s framed prompt
 #      length, computed before the engine runs, so it proves what the CLI intended to send, not
@@ -64,13 +64,15 @@
 #   66 GPU lock file missing
 set -euo pipefail
 
-EXPECT_RED=""
-EXPECT_FRAG=""
+HERE=$(cd "$(dirname "$0")" && pwd)
+# The classifier (`red`, `cell`, `ok`, under GATE) and the --expect-red argument are
+# tests/smoke-lib.sh's.
+source "$HERE/smoke-lib.sh"
+GATE=LONGCTX EXPECT_RED="" EXPECT_FRAG=""
 RED_TRUNCATE_BLOCK=""
 while :; do
+    if expect_red_arg "${1:-}"; then shift; continue; fi
     case "${1:-}" in
-        --expect-red=*) EXPECT_RED=1; EXPECT_FRAG=${1#--expect-red=}; shift ;;
-        --expect-red) EXPECT_RED=1; shift ;;
         --red-proof-truncate-block)
             RED_TRUNCATE_BLOCK=1
             EXPECT_RED=1
@@ -81,7 +83,6 @@ while :; do
     esac
 done
 
-HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${LONGCTX_BIN:-${CARGO_TARGET_DIR:-$HERE/../target}/release/rivoli}
 PPL_TOOL=${PPL_TOOL:-${CARGO_TARGET_DIR:-$HERE/../target}/release/ppl}
 ARTIFACT=${1:?usage: qwen-longctx.sh [--expect-red[=FRAGMENT]] [--red-proof-truncate-block] <artifact-dir> [max-mem-GiB]}
@@ -126,20 +127,6 @@ SCRATCH=$(scratch_dir qwen-longctx)
 . "$HERE/gpu-witness.sh"
 
 pass=0
-cell() { echo "== cell: $1"; }
-ok() { pass=$((pass + 1)); echo "   ok: $1"; }
-red() { # $1 cell name, $2 message
-    if [ -n "$EXPECT_RED" ]; then
-        if [ -n "$EXPECT_FRAG" ] && ! printf '%s' "$2" | grep -qF -- "$EXPECT_FRAG"; then
-            echo "RED-PROOF FAILED: '$1' went red on '$2', which does not contain '$EXPECT_FRAG' — a red for the wrong reason is not the proof you planted." >&2
-            exit 4
-        fi
-        echo "   RED (as the proof demanded) in '$1': $2"
-        exit 0
-    fi
-    echo "LONGCTX RED in cell '$1': $2 — see $SCRATCH" >&2
-    exit 1
-}
 
 # Peak GTT sampler: complements gpu-witness.sh's pre-arm GTT check by recording peak GTT during
 # the 1M prefill+decode so memory usage is witnessed rather than inferred.
@@ -262,7 +249,7 @@ fi
 
 # Parse the engine's OWN completed-prefill count from the seam log
 # (`PREFILL (<label>): N tokens in ... s | M expert reads`,
-# `crates/engine/src/seam/helpers.rs`), label-agnostic. The CLI's `BENCH ... | N prompt + M
+# `crates/engine/src/qwen/decode.rs`), label-agnostic. The CLI's `BENCH ... | N prompt + M
 # generated` line is deliberately NOT a fallback: that N is `bench_input`'s framed prompt length,
 # computed before the engine runs, so it reports what the CLI intended rather than what the
 # engine prefilled.

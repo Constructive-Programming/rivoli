@@ -65,8 +65,7 @@ const K3P: &str = "language_model.model.";
 const SHARD: &str = "model-00001-of-00001.safetensors";
 
 /// The binary under test. Everything K3-specific in this gate is the FIXTURE; the
-/// run/convert/refuse plumbing is `common::ConvertBin`'s, factored there when this file
-/// became the fourth converter gate and jscpd reported the quartet.
+/// run/convert/refuse plumbing is `common::ConvertBin`'s.
 const BIN: common::ConvertBin = common::ConvertBin {
     exe: env!("CARGO_BIN_EXE_convert_k3"),
     tool: "convert_k3",
@@ -310,19 +309,22 @@ fn write_fixture(src: &Path) -> Vec<Tensor> {
     //
     // `tiktoken.model` gets a real `<base64> <rank>` line rather than `{}` because the
     // sidecar assertions below compare artifact bytes to source bytes.
-    common::write_aux(
-        src,
-        &[
-            ("tiktoken.model", "IQ== 0\n"),
-            (
-                "tokenizer_config.json",
-                r#"{"tokenizer_class":"TikTokenTokenizer"}"#,
-            ),
-            ("generation_config.json", r#"{"eos_token_id":163586}"#),
-        ],
-    );
+    common::write_aux(src, &AUX_FILES);
     tensors
 }
+
+/// The three aux files and their fixture contents — spelled here, independently of the
+/// converter's own list, so a name dropped from or added to `convert_k3`'s `AUX` reddens the
+/// gates below instead of moving with them.
+const AUX_FILES: [(&str, &str); 3] = [
+    ("tiktoken.model", "IQ== 0\n"),
+    (
+        "tokenizer_config.json",
+        r#"{"tokenizer_class":"TikTokenTokenizer"}"#,
+    ),
+    ("generation_config.json", r#"{"eos_token_id":163586}"#),
+];
+const AUX: [&str; 3] = [AUX_FILES[0].0, AUX_FILES[1].0, AUX_FILES[2].0];
 
 #[test]
 fn convert_k3_writes_an_artifact_that_reopens_as_the_same_model() {
@@ -380,24 +382,16 @@ fn convert_k3_writes_an_artifact_that_reopens_as_the_same_model() {
         .filter(|n| !n.ends_with(".f4") && n != "manifest.json" && n != "resident.safetensors")
         .collect();
     sidecars.sort();
+    let mut shipped = AUX;
+    shipped.sort();
     assert_eq!(
-        sidecars,
-        [
-            "generation_config.json",
-            "tiktoken.model",
-            "tokenizer_config.json"
-        ],
+        sidecars, shipped,
         "the artifact's sidecar set is not the three files Kimi-K3 ships"
     );
     // And each is the SOURCE's bytes. Presence under a right name says nothing about content,
     // and `tiktoken.model` is the one whose content is the whole point — a vocabulary.
-    for aux in &sidecars {
-        assert_eq!(
-            std::fs::read(out.join(aux)).unwrap(),
-            std::fs::read(src.join(aux)).unwrap(),
-            "{aux} reached the artifact with different bytes than the source"
-        );
-    }
+    let sidecars: Vec<&str> = sidecars.iter().map(String::as_str).collect();
+    common::assert_aux_copied(&src, &out, &sidecars);
 
     // READ-ONLY re-verification of the finished artifact — the mode's own gate.
     let relog = BIN.at(&src, &out).convert(&["--verify-only"]);
@@ -451,21 +445,10 @@ fn two_converts_of_one_checkpoint_are_byte_identical() {
     for o in &outs {
         BIN.at(&src, o).convert(&[]);
     }
-    // The file list is built by iterator chain rather than `v4_convert.rs`'s vec+extend —
-    // same claim, different tokens, which is what keeps two four-gate files from being the
-    // clone jscpd reported between the first drafts (2026-08-16).
+    // Only the MoE layers have a `.f4`: the dense prefix is trunk, resident.
     let f4s = (FIRST_DENSE..LAYERS).map(|l| format!("L{l:02}.f4"));
-    for name in ["manifest.json".to_string(), "resident.safetensors".into()]
-        .into_iter()
-        .chain(f4s)
-    {
-        let (x, y) = (outs[0].join(&name), outs[1].join(&name));
-        assert!(
-            std::fs::read(&x).unwrap() == std::fs::read(&y).unwrap(),
-            "two converts disagree at {name} — a nondeterministic converter makes every \
-             artifact an unverifiable snowflake"
-        );
-    }
+    let names = ["manifest.json".into(), "resident.safetensors".into()];
+    common::assert_byte_identical(&outs[0], &outs[1], names.into_iter().chain(f4s));
     common::clean(&root);
 }
 
@@ -522,27 +505,13 @@ fn convert_k3_refuses_before_it_writes() {
     // **Each aux file is refused BEFORE any weight is read.** This is the guard the real
     // 2026-08-16 defect needed and did not have: the list named `tokenizer.json`, Kimi-K3
     // ships none, and `finish_artifact` would have said so only after the whole 1.3 TiB
-    // write. Every name is removed in turn rather than one representative, because a loop
-    // over a list is exactly where one entry silently stops being checked — and each is
-    // restored, so the refusal is attributable to the file named and the fixture survives
-    // for the arms below.
-    for aux in [
-        "tiktoken.model",
-        "tokenizer_config.json",
-        "generation_config.json",
-    ] {
-        let p = src.join(aux);
-        let keep = std::fs::read(&p).unwrap();
-        std::fs::remove_file(&p).unwrap();
-        BIN.at(&src, &out)
-            .refuses(&[], &format!("{aux} is missing"));
-        std::fs::write(&p, &keep).unwrap();
-    }
+    // write.
+    BIN.at(&src, &out).refuses_without_each(&AUX);
     // The dense prefix: `--from 0` would ask `F4Expert` for tensors that do not exist — a
     // confusing "tensor not found" instead of the real answer.
     //
     // It doubles as the aux loop's ANTI-VACUITY row, which is why the ordering is worth
-    // knowing: `require_aux` runs before `K3Config::load` and `bounded_range`, so reaching a
+    // knowing: `ArtifactRun::preflight` runs before `K3Config::load` and the range, so reaching a
     // "dense prefix" refusal proves the fixture's three aux files satisfied the gate. Without
     // that, the three rows above would be green against a converter that refused everything.
     BIN.at(&src, &out).refuses(&["--from", "0"], "dense prefix");

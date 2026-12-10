@@ -48,7 +48,7 @@ pub fn fnv1a_u64s(vals: impl Iterator<Item = u64>) -> u64 {
 /// remove — that one is pinned instead, by scoring the kernel against
 /// `xor_fold` below in `crates/engine/tests/fwd_kernel.rs`.
 // Include the one no_std definition instead of linking `rivoli-abi`: rivoli-core must not depend
-// on a backend crate, and jscpd must not see a second copy of the helper.
+// on a backend crate, and the helper keeps its one definition.
 #[path = "../../abi/src/splitmix.rs"]
 mod splitmix;
 pub use splitmix::splitmix_finalize;

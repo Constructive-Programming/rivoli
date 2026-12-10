@@ -13,7 +13,8 @@
 //! fold skipped the prefix" unwriteable, which is why the schedule below deals only in
 //! COUNTS.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use rivoli_core::routing::{Picks, RouteScale, weigh_into};
 
 /// What the AttnRes machinery does at one layer: the two fold widths and whether a snapshot
 /// is pushed between them (`k3:docs/reference/k3-architecture.md` §3's layer loop, restated
@@ -79,18 +80,7 @@ pub fn combine_weights(
     routed_scale: f32,
     out: &mut [f32],
 ) -> Result<()> {
-    let sum: f32 = sel.iter().map(|&e| scores[e]).sum();
-    ensure!(
-        sum > 0.0 && sum.is_finite(),
-        "routing weights sum to {sum} over {} picks",
-        sel.len()
-    );
-    let scale = routed_scale / sum;
-    out.fill(0.0);
-    for &e in sel {
-        out[e] = scores[e] * scale;
-    }
-    Ok(())
+    weigh_into(Picks { scores, sel }, RouteScale(routed_scale), out)
 }
 
 #[cfg(test)]

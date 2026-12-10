@@ -11,98 +11,68 @@
 
 mod common;
 mod k3;
+mod v4_moe;
 
-use common::{DeviceBuf, assert_rel, moe::desc_buf};
+use common::{assert_rel, moe::words};
 use k3::{Lcg, back, dev, f32b, ok, zeros};
-use rivoli_artifact::quant::{F4_LUT, e8m0};
 use rivoli_backend::hip::{ExpertDescF4, launch_moe_expert_range_f4_situ_f32};
 use rivoli_oracles::inkling::{fixed44, softcap_swiglu};
+use rivoli_oracles::v4oracle::layer::ExpertW;
+use rivoli_oracles::v4oracle::weights::WMat;
+use v4_moe::{F4Experts, Wiring, f4_matrix, f4_row};
 
 const FIXED_SCALE: f32 = 1.0 / (1u64 << 44) as f32;
 const BETAS: (f32, f32) = (4.0, 25.0);
 
-struct F4Mat {
-    packed: Vec<u8>,
-    scales: Vec<u8>,
-}
-
+/// `w1` gate and `w3` up `[inter, hidden]`, `w2` down `[hidden, inter]`: the K3 suite's fixture
+/// type and upload (`v4_moe::F4Experts`), so the descriptor wiring is the one argued there.
 struct F4Case {
-    experts: Vec<[F4Mat; 3]>,
+    experts: Vec<ExpertW>,
     x: Vec<f32>,
     weights: Vec<f32>,
     hidden: usize,
     inter: usize,
 }
 
-fn draw_f4(r: &mut Lcg, rows: usize, cols: usize) -> F4Mat {
-    let packed = (0..rows * (cols / 2))
-        .map(|_| ((r.f() * 0.5 + 0.5) * 255.0) as u8)
-        .collect();
-    let scales = (0..rows * (cols / 32))
-        .map(|_| 0x70u8 + (((r.f() * 0.5 + 0.5) * 10.99) as u8).min(10))
-        .collect();
-    F4Mat { packed, scales }
-}
-
-fn dot_f4_row(m: &F4Mat, row: usize, x: &[f32]) -> f32 {
-    let cols = x.len();
-    let (pbase, sbase) = (row * (cols / 2), row * (cols / 32));
-    let sum: f64 = x
+/// `m[row] · x` in f64 over the oracle crate's own FP4 row decode.
+fn dot_f4_row(m: &WMat, row: usize, x: &[f32]) -> f32 {
+    let sum: f64 = f4_row(m, row)
         .iter()
-        .enumerate()
-        .map(|(c, &xv)| {
-            let nib = ((m.packed[pbase + (c >> 1)] >> (4 * (c & 1))) & 0xF) as usize;
-            let s = e8m0(m.scales[sbase + (c >> 5)]).unwrap();
-            f64::from(F4_LUT[nib]) * f64::from(s) * f64::from(xv)
-        })
+        .zip(x)
+        .map(|(&w, &xv)| w * f64::from(xv))
         .sum();
     sum as f32
 }
 
 fn host_f4_f32(case: &F4Case) -> Vec<f32> {
     let mut acc = vec![0i64; case.hidden];
-    for ([gate, up, down], &w) in case.experts.iter().zip(&case.weights) {
+    for (e, &w) in case.experts.iter().zip(&case.weights) {
         if w == 0.0 {
             continue;
         }
         let mid: Vec<f32> = (0..case.inter)
             .map(|j| {
-                let g = dot_f4_row(gate, j, &case.x);
-                let u = dot_f4_row(up, j, &case.x);
+                let g = dot_f4_row(&e.w1, j, &case.x);
+                let u = dot_f4_row(&e.w3, j, &case.x);
                 softcap_swiglu(g, u, BETAS.0, BETAS.1)
             })
             .collect();
         for (o, slot) in acc.iter_mut().enumerate() {
-            let dv = dot_f4_row(down, o, &mid);
+            let dv = dot_f4_row(&e.w2, o, &mid);
             *slot = slot.wrapping_add(fixed44(f64::from(dv * w)));
         }
     }
+    fixed44_to_f32(acc)
+}
+
+/// A fixed-point accumulator in value units.
+fn fixed44_to_f32(acc: Vec<i64>) -> Vec<f32> {
     acc.into_iter().map(|v| v as f32 * FIXED_SCALE).collect()
 }
 
-fn upload_f4(experts: &[[F4Mat; 3]]) -> (Vec<DeviceBuf>, DeviceBuf) {
-    let mut bufs = Vec::with_capacity(experts.len() * 6);
-    let mut host = Vec::with_capacity(experts.len());
-    for [gate, up, down] in experts {
-        let base = bufs.len();
-        for m in [gate, up, down] {
-            bufs.push(dev(&m.packed));
-            bufs.push(dev(&m.scales));
-        }
-        host.push(ExpertDescF4 {
-            gate_packed: bufs[base].ptr(),
-            gate_scale: bufs[base + 1].ptr(),
-            up_packed: bufs[base + 2].ptr(),
-            up_scale: bufs[base + 3].ptr(),
-            down_packed: bufs[base + 4].ptr(),
-            down_scale: bufs[base + 5].ptr(),
-        });
-    }
-    (bufs, desc_buf(&host))
-}
-
 fn run_device(case: &F4Case) -> Vec<f32> {
-    let (_keep, descs) = upload_f4(&case.experts);
+    let refs: Vec<&ExpertW> = case.experts.iter().collect();
+    let e = F4Experts::upload(&refs, Wiring::Correct);
     let xb = dev(&f32b(&case.x));
     let wb = dev(&f32b(&case.weights));
     let count = case.experts.len();
@@ -118,7 +88,7 @@ fn run_device(case: &F4Case) -> Vec<f32> {
             0,
             count,
             count,
-            descs.ptr() as *const ExpertDescF4,
+            e.descs.ptr() as *const ExpertDescF4,
             wb.ptr() as *const f32,
             BETAS.0,
             BETAS.1,
@@ -130,10 +100,7 @@ fn run_device(case: &F4Case) -> Vec<f32> {
     };
     ok(rc, "moe_expert_range_f4_situ_f32");
     ok(rivoli_backend::device_sync(), "sync");
-    back(&ab)
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as f32 * FIXED_SCALE)
-        .collect()
+    fixed44_to_f32(words(&back(&ab)))
 }
 
 #[test]
@@ -142,11 +109,13 @@ fn f4_situ_f32_matches_fp32_host_oracle_without_bf16_rounding() {
     for &(ne, hidden, inter) in &[(2usize, 512usize, 256usize), (3, 64, 32)] {
         let experts = (0..ne)
             .map(|_| {
-                [
-                    draw_f4(&mut r, inter, hidden),
-                    draw_f4(&mut r, inter, hidden),
-                    draw_f4(&mut r, hidden, inter),
-                ]
+                // gate, up, down: the draw order the fixture has always used.
+                let (w1, w3, w2) = (
+                    f4_matrix(&mut r, inter, hidden),
+                    f4_matrix(&mut r, inter, hidden),
+                    f4_matrix(&mut r, hidden, inter),
+                );
+                ExpertW { w1, w2, w3 }
             })
             .collect();
         let x = (0..hidden).map(|_| r.f()).collect();

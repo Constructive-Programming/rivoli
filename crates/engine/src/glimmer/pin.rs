@@ -46,6 +46,7 @@ use rivoli_artifact::{
     glimmer::{GLIMMER_LAYER_PREFIX, GLIMMER_LAYER_TENSORS},
     glimmer_config::GlimmerTextConfig,
 };
+use rivoli_core::num::bf16_to_f32;
 use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, Unit, UnitId, partition};
 
 /// A bf16 weight matrix resolved to a device address, with the dims the launch site needs.
@@ -57,24 +58,11 @@ use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, Unit, UnitId, par
 /// the shared module holds. The refill path casts to `*const u8` at
 /// [`GlimmerLayerPin::addrs`], where the unit genuinely IS the byte.
 pub use crate::resident::Bf16Weight;
-// The fp8 twin, likewise shared: GLM's attention and V4's shared expert read the same
-// `packed + scale + block` shape, and `place_fp8` carries the scale-grid extent check that
-// was found missing on exactly this arm's fp8 path in `old:`. A plain `use`, unlike
-// `Bf16Weight` above: no pre-M8 `glimmer::pin::Fp8Weight` path ever existed to keep alive.
-use crate::resident::Fp8Weight;
-
-/// One projection, in whichever format the artifact stores — the pin-side spelling of
-/// [`ProjFmt`].
-///
-/// An enum per weight rather than a generic pin, because the two variants genuinely differ in
-/// what a launch needs (the fp8 one carries a scale grid and its block) while EVERYTHING else
-/// about the layer — names, order, the slot lifecycle, the partition — is format-blind. The
-/// launch-site dispatch in `super::layer::proj` is the only consumer that looks inside.
-#[derive(Clone, Copy)]
-pub enum ProjPin {
-    Bf16(Bf16Weight),
-    Fp8(Fp8Weight),
-}
+// The projection enum, likewise shared with Inkling's trunk: its fp8 arm reads the same
+// `packed + scale + block` shape as GLM's attention and V4's shared expert, and `place_fp8`
+// carries the scale-grid extent check that was found missing on exactly this arm's fp8 path
+// in `old:`.
+use crate::resident::ProjWeight;
 
 /// One Muse Glimmer decoder layer's weights, resolved — **whether the budget pinned it or a
 /// slot holds it.**
@@ -107,19 +95,19 @@ pub struct GlimmerLayerPin {
     /// Post-MLP, `post_norm_eps`.
     pub post_ffn_ln: *const f32,
     /// `[n_heads·head_dim, hidden]`. **Not square**, and not derivable from `hidden / n_heads`.
-    pub q: ProjPin,
+    pub q: ProjWeight,
     /// `[kv_heads·head_dim, hidden]`. GQA at 16 query heads per KV head.
-    pub k: ProjPin,
+    pub k: ProjWeight,
     /// Same shape as [`Self::k`], and separable from it only by NAME.
-    pub v: ProjPin,
+    pub v: ProjWeight,
     /// `[hidden, n_heads·head_dim]` — the transposed one.
-    pub o: ProjPin,
+    pub o: ProjWeight,
     /// `self_attn.gate_proj`, same shape as [`Self::q`] and likewise separable only by name.
-    pub attn_gate: ProjPin,
-    pub mlp_gate: ProjPin,
-    pub mlp_up: ProjPin,
+    pub attn_gate: ProjWeight,
+    pub mlp_gate: ProjWeight,
+    pub mlp_up: ProjWeight,
     /// `[hidden, inter]` — the other transposed one.
-    pub mlp_down: ProjPin,
+    pub mlp_down: ProjWeight,
 }
 
 impl GlimmerLayerPin {
@@ -153,8 +141,8 @@ impl GlimmerLayerPin {
             &self.mlp_down,
         ] {
             match p {
-                ProjPin::Bf16(w) => a.push(w.packed as *const u8),
-                ProjPin::Fp8(w) => {
+                ProjWeight::Bf16(w) => a.push(w.packed as *const u8),
+                ProjWeight::Fp8(w) => {
                     a.push(w.packed);
                     a.push(w.scale as *const u8);
                 }
@@ -576,7 +564,7 @@ impl GlimmerPin {
         let start = tok as usize * i_dim * 2;
         Ok(bytes[start..start + i_dim * 2]
             .chunks_exact(2)
-            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
             .collect())
     }
 

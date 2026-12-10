@@ -30,6 +30,7 @@ use rivoli_backend::{
 use rivoli_core::num::f32_to_bf16;
 use rivoli_core::secondary::SECONDARY_HEADROOM;
 use rivoli_engine::device::DeviceBuf;
+use rivoli_engine::greedy::{PICK_BYTES, Pick};
 use rivoli_engine::secondary::{
     Bf16Upload, HeadSpec, Int8Upload, SecondaryBuf, SecondaryHead, SecondaryTier, probe_secondary,
 };
@@ -43,14 +44,13 @@ use common::{Lcg, assert_bits, back, dev, draws, f32b, f32v, u16b};
 const HIDDEN: usize = 256;
 const VOCAB: usize = 1024;
 const EPS: f32 = 1e-5;
-const PICK_BYTES: usize = 8;
 
 /// The primary's own answer for one head configuration, plus the `x` buffer it read — kept
 /// alive so the secondary's peer copy has a source.
 struct PrimaryArm {
     x: DeviceBuf,
     logits: Vec<f32>,
-    token: (u32, f32),
+    token: Pick,
 }
 
 /// The primary's head in the three forms the secondary mirrors. Each arm names its own host
@@ -163,17 +163,8 @@ fn run_primary(x: &[f32], head: PrimaryHead<'_>, spec: HeadSpec) -> PrimaryArm {
     PrimaryArm {
         x: xb,
         logits: logits_host,
-        token: parse_pick(&pick_host),
+        token: Pick::decode(&pick_host).expect("argmax readback"),
     }
-}
-
-/// `(i32 token index, f32 winning logit)` from an argmax readback.
-fn parse_pick(bytes: &[u8]) -> (u32, f32) {
-    let mut idx = [0u8; 4];
-    let mut val = [0u8; 4];
-    idx.copy_from_slice(&bytes[0..4]);
-    val.copy_from_slice(&bytes[4..8]);
-    (i32::from_ne_bytes(idx) as u32, f32::from_ne_bytes(val))
 }
 
 /// A hidden state and a norm weight off one salted stream — the fixture both parity tests
@@ -305,12 +296,13 @@ fn secondary_head_bf16_bit_exact_with_primary() {
             "gemm_bf16 arm"
         };
         assert_eq!(
-            token.0, primary.token.0,
+            token.idx(),
+            primary.token.idx(),
             "{label}: token id diverged (softcap {softcap:?})"
         );
         assert_eq!(
-            token.1.to_bits(),
-            primary.token.1.to_bits(),
+            token.val().to_bits(),
+            primary.token.val().to_bits(),
             "{label}: winning logit diverged"
         );
         assert_bits(&primary.logits, &logits, label);
@@ -363,10 +355,10 @@ fn secondary_int8_head_bit_exact_with_primary() {
     let token = unsafe { secondary.sample_from_primary(primary.x.ptr().cast()) }
         .expect("sample on the secondary");
     let logits = secondary.logits().expect("secondary logits");
-    assert_eq!(token.0, primary.token.0, "int8: token id diverged");
+    assert_eq!(token.idx(), primary.token.idx(), "int8: token id diverged");
     assert_eq!(
-        token.1.to_bits(),
-        primary.token.1.to_bits(),
+        token.val().to_bits(),
+        primary.token.val().to_bits(),
         "int8: winning logit diverged"
     );
     assert_bits(&primary.logits, &logits, "int8 head logits");

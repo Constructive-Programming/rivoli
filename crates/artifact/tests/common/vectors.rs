@@ -3,8 +3,7 @@
 //!
 //! Moved here from `v4_encoding_gold.rs` (2026-12-09) when the V4.1 gold suite became its
 //! second caller — that file's port note had named exactly this trigger ("move it out when …
-//! arrive; a shared helper with one caller is the shape that rots"), and jscpd would have
-//! refused the copy anyway.
+//! arrive; a shared helper with one caller is the shape that rots").
 
 use rivoli_artifact::v4_encoding::{ParsedMessage, ParsedToolCall, ThinkingMode};
 use serde_json::Value;

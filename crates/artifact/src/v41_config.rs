@@ -20,27 +20,13 @@
 //! the sniff — [`crate::arch::from_manifest_str`] recognises the root pair only.
 
 use crate::arch::Arch;
-use crate::schema::{ArchConfig, ensure_f32_positive as check_pos};
+use crate::schema::{self, ArchConfig, ensure_f32_positive as check_pos, pinned};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 /// `quantization_config.weight_block_size`: one e8m0 scale per 32 weights, along the input
 /// dim. V4's `FP8_BLOCK` is 128 and must not be reached for here — the resident fp8 stride
 /// and the FP4 group count both follow it.
 pub const QUANT_BLOCK: usize = 32;
-
-/// Exact-value pin with the field's name in the message. One helper rather than 50
-/// hand-written `ensure!` bodies: the check is always the same claim ("this document is the
-/// shipped checkpoint's"), and the argument lives in the module header.
-macro_rules! pinned {
-    ($what:literal, $got:expr, $want:expr $(,)?) => {
-        ensure!(
-            $got == $want,
-            concat!($what, " is {:?}, the shipped V4.1 config declares {:?}"),
-            $got,
-            $want
-        )
-    };
-}
 
 /// The root `quantization_config` block. Checked rather than ignored: the resident fp8 path
 /// assumes one scheme, and `expert_dtype: "fp4"` is what the routed-repack reads — an fp8
@@ -177,17 +163,16 @@ pub struct V41Config {
 impl ArchConfig for V41Config {
     const ARCH: Arch = Arch::V41;
 
-    /// Root identity, then the two nested blocks. Split so the refusal that fired says which
-    /// LEVEL was wrong: `deepseek_v41_text` promoted to a document would pass serde and fail
-    /// at the root `model_type`, while a vision-only file fails the same line.
+    /// Root identity, then the two nested blocks. A promoted `deepseek_v41_text` block never
+    /// gets here: `parse_config`'s sniff refuses its spelling first. `ensure_root_pair` adds the
+    /// exact spelling and the one-entry `architectures` list.
     fn validate(&self) -> Result<()> {
-        pinned!(
-            "architectures",
-            self.architectures.as_slice(),
-            ["DeepseekV41ForCausalLM"]
-        );
-        pinned!("model_type", self.model_type.as_str(), "deepseek_v41");
-        pinned!("dtype", self.dtype.as_str(), "bfloat16");
+        schema::ensure_root_pair(
+            &self.model_type,
+            &self.architectures,
+            ("deepseek_v41", "DeepseekV41ForCausalLM"),
+        )?;
+        schema::ensure_root_bf16(&self.dtype)?;
         pinned!(
             "transformers_version",
             self.transformers_version.as_str(),
@@ -208,14 +193,9 @@ impl ArchConfig for V41Config {
     }
 }
 
-impl V41Config {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json` for a
-    /// raw checkpoint. An inherent wrapper on [`crate::schema::load_config`] so the converter
-    /// and its gates can spell `V41Config::load(dir)`.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config(dir)
-    }
+schema::inherent_load!(V41Config);
 
+impl V41Config {
     pub fn text(&self) -> &V41TextConfig {
         &self.text_config
     }
@@ -529,11 +509,11 @@ impl V41TextConfig {
         pinned!("hidden_act", self.hidden_act.as_str(), "silu");
         pinned!("swiglu_limit", self.swiglu_limit, 10.0);
         pinned!("rms_norm_eps", self.rms_norm_eps, 1e-20);
-        pinned!("attention_bias", self.attention_bias, false);
+        schema::ensure_no_attention_bias(self.attention_bias)?;
         pinned!("attention_dropout", self.attention_dropout, 0.0);
         pinned!("initializer_range", self.initializer_range, 0.02);
         pinned!("use_cache", self.use_cache, true);
-        pinned!("tie_word_embeddings", self.tie_word_embeddings, false);
+        schema::ensure_untied(self.tie_word_embeddings)?;
         pinned!("scoring_func", self.scoring_func.as_str(), "sqrtsoftplus");
         pinned!("topk_method", self.topk_method.as_str(), "noaux_tc");
         pinned!("norm_topk_prob", self.norm_topk_prob, true);

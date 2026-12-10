@@ -7,7 +7,8 @@
 //! names the Inkling 2 port's dequant oracle, not a reusable engine ABI. NVFP4 is a NEW scale ABI
 //! (e2m1 codes + e4m3 block-16 scale + per-expert amax/denominator), NOT rivoli's `.f4` MX-FP4
 //! (e2m1 + e8m0 block-32, `quant/f4.rs`); MXFP8 here is row-wise `[1,32]` ue8m0, not the
-//! `[128,128]` block of `quant/fp8.rs`. Reusing either existing path would be trap T3/T1.
+//! `[128,128]` block of `quant/fp8.rs`. Reusing either existing path would be trap T3/T1 — only
+//! the e2m1 code table itself (`quant::F4_LUT`) is shared, since the codes are the same format.
 //!
 //! Every function returns `Result` and asserts its input lengths: a wrong-but-plausible dequant
 //! (a scale grid read at the wrong stride) is far worse than a hard failure, the same argument
@@ -23,10 +24,8 @@
 use anyhow::{Result, ensure};
 use rivoli_core::num::{e4m3_to_f32, f32_to_bf16};
 
-/// The E2M1 codebook (LOAD:782). Index is the 4-bit code; even element is the LOW nibble.
-const E2M1: [f32; 16] = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
-];
+// The E2M1 codebook (LOAD:782) is `quant::F4_LUT`; even element is the LOW nibble.
+use crate::quant::F4_LUT;
 
 /// One `[E, rows, cols]` expert plane's row walk: the source weight/scale row strides and the
 /// optional `w13` de-interleave permutation. Both schemes and both output dtypes walk this
@@ -230,18 +229,18 @@ impl Nvfp4<'_> {
                 let byte = self.weight[wrow + sb * 8 + k];
                 emit(
                     (sb * 8 + k) * 2,
-                    (E2M1[(byte & 0xF) as usize] * bs) * factor,
+                    (F4_LUT[(byte & 0xF) as usize] * bs) * factor,
                 );
                 emit(
                     (sb * 8 + k) * 2 + 1,
-                    (E2M1[(byte >> 4) as usize] * bs) * factor,
+                    (F4_LUT[(byte >> 4) as usize] * bs) * factor,
                 );
             }
         }
     }
 
     /// Dequantize to row-major f32 `[E, rows, cols_packed * 2]`, BEFORE the bf16 narrowing the
-    /// artifact stores. `value[e,r,c] = E2M1[code] · e4m3(scale[e,r,c/16]) · (amax[e]/denom)`,
+    /// artifact stores. `value[e,r,c] = F4_LUT[code] · e4m3(scale[e,r,c/16]) · (amax[e]/denom)`,
     /// the code being the low nibble of `weight[e,r,c/2]` for even `c`, the high for odd.
     pub fn dequant(&self) -> Result<Vec<f32>> {
         let plane = self.plane(false)?;

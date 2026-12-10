@@ -20,7 +20,7 @@
 
 use super::{MoeRange, dev, f32b, f32v};
 use rivoli_backend::gpustream::HipStream;
-use rivoli_backend::hip::ExpertDesc;
+use rivoli_backend::hip::{ExpertDesc, ExpertDescF4};
 use rivoli_engine::device::DeviceBuf;
 
 /// The four per-dispatch buffers of one MoE expert range: the token rows, the gate weights,
@@ -133,6 +133,31 @@ pub fn desc_buf<T: Copy>(descs: &[T]) -> DeviceBuf {
     dev(unsafe {
         std::slice::from_raw_parts(descs.as_ptr() as *const u8, std::mem::size_of_val(descs))
     })
+}
+
+/// The `n` FP4 expert descriptors whose six pointers `ptr(e, k)` gives, `k` in field order: gate
+/// packed/scale, up packed/scale, down packed/scale. Host-side, for a caller that routes subsets
+/// of them; [`f4_descs`] is the device table. A descriptor owns nothing — the caller keeps what
+/// the pointers point into alive.
+pub fn f4_desc_table(
+    n: usize,
+    mut ptr: impl FnMut(usize, usize) -> *const u8,
+) -> Vec<ExpertDescF4> {
+    (0..n)
+        .map(|e| ExpertDescF4 {
+            gate_packed: ptr(e, 0),
+            gate_scale: ptr(e, 1),
+            up_packed: ptr(e, 2),
+            up_scale: ptr(e, 3),
+            down_packed: ptr(e, 4),
+            down_scale: ptr(e, 5),
+        })
+        .collect()
+}
+
+/// [`f4_desc_table`] uploaded: the device descriptor table a range launch reads.
+pub fn f4_descs(n: usize, ptr: impl FnMut(usize, usize) -> *const u8) -> DeviceBuf {
+    desc_buf(&f4_desc_table(n, ptr))
 }
 
 /// One MoE expert's two matrix dims. Both are bare `usize` and each is plausible in the

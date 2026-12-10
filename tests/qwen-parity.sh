@@ -21,12 +21,11 @@
 # 3 witness discard, 4 wrong red, 66 no lock.
 set -euo pipefail
 
-EXPECT_RED="" EXPECT_FRAG=""
-case "${1:-}" in
-    --expect-red=*) EXPECT_RED=1 EXPECT_FRAG=${1#--expect-red=}; shift ;;
-    --expect-red) EXPECT_RED=1; shift ;;
-esac
 HERE=$(cd "$(dirname "$0")" && pwd)
+# The classifier (`red`, under GATE) and the --expect-red argument are tests/smoke-lib.sh's.
+source "$HERE/smoke-lib.sh"
+GATE=PARITY EXPECT_RED="" EXPECT_FRAG=""
+if expect_red_arg "${1:-}"; then shift; fi
 BIN=${PARITY_BIN:-${CARGO_TARGET_DIR:-$HERE/../target}/release/rivoli}
 ARTIFACT=${1:?usage: qwen-parity.sh [--expect-red[=FRAGMENT]] <artifact-dir> [max-mem-GiB]}
 MEM=${2:-100}
@@ -41,19 +40,6 @@ SCRATCH=$(scratch_dir qwen-parity)
 [ -d "$ARTIFACT" ] || { echo "FAIL: artifact dir missing: $ARTIFACT" >&2; exit 2; }
 [ "${#WINDOWS[@]}" -gt 0 ] || { echo "FAIL: no parity windows selected" >&2; exit 2; }
 . "$HERE/gpu-witness.sh"
-
-red() {
-    if [ -n "$EXPECT_RED" ]; then
-        if [ -n "$EXPECT_FRAG" ] && ! printf '%s' "$2" | grep -qF -- "$EXPECT_FRAG"; then
-            echo "RED-PROOF FAILED: '$1' went red on '$2', not '$EXPECT_FRAG'" >&2
-            exit 4
-        fi
-        echo "   RED (as the proof demanded) in '$1': $2"
-        exit 0
-    fi
-    echo "PARITY RED in '$1': $2 — see $SCRATCH" >&2
-    exit 1
-}
 
 for name in "${WINDOWS[@]}"; do
     for ext in txt ids nll; do

@@ -99,8 +99,9 @@ pub fn adversarial_row(kind: RowKind, i_dim: usize, m: &mut Mix) -> Vec<f32> {
     x
 }
 
-/// `nrow` (at most four) adversarial rows for one case, row `r` of kind `r + seed`, so every
-/// row has its own kind and seeds permute them.
+/// `nrow` adversarial rows for one case, row `r` of kind `r + seed` (cycling), so any four
+/// consecutive rows have four distinct kinds and seeds rotate them. Past four rows a kind
+/// repeats, with fresh draws (`kernel_rows_gemv.rs`'s eight-row verify widths).
 pub fn token_rows(nrow: usize, i_dim: usize, seed: u64) -> Vec<f32> {
     let mut m = Mix(seed);
     (0..nrow)
@@ -132,8 +133,8 @@ pub fn assert_rows_pairwise_distinct(rows: &[f32], width: usize, label: &str) {
 /// device-only, like `upload`'s buffers it launches through.
 #[cfg(feature = "rocm")]
 mod gemv_rows {
-    use super::super::{assert_bits, back, dev, f32b, f32v, zeros};
-    use super::{assert_rows_pairwise_distinct, token_rows};
+    use super::super::{assert_bits, assert_rel, back, dev, f32b, f32v, zeros};
+    use super::{Mix, assert_rows_pairwise_distinct, token_rows};
 
     /// One launch at a shape: `(x, nrow, y)`, returning the launcher's own result. A case runs it
     /// once at `nrow` and `nrow` times at 1.
@@ -150,11 +151,40 @@ mod gemv_rows {
         pub seed: u64,
     }
 
+    impl RowCase {
+        /// A case whose rows start at the buffer's own (aligned) start.
+        pub fn aligned(o_dim: usize, i_dim: usize, nrow: usize, seed: u64) -> Self {
+            Self {
+                o_dim,
+                i_dim,
+                nrow,
+                x_off: 0,
+                seed,
+            }
+        }
+    }
+
+    /// A case's per-row verdict, which also picks its token rows. `Bits` scores the adversarial
+    /// rows ([`token_rows`]) bit for bit. `Rel` scores uniform rows relative at its floor: a floor
+    /// is measured on uniform draws, and on a `Cancelling` row the residue of the ±2^30 spikes is
+    /// order-dependent rounding that no relative floor of `max |y|` covers.
+    #[derive(Clone, Copy)]
+    pub enum Verdict {
+        Bits,
+        Rel(f32),
+    }
+
     /// The case end to end: the k-row launch once, each row alone through the single-row launch
     /// over the SAME addresses (so row `r`'s alignment is what it is in the k-row buffer), then
-    /// the refusals of vacuity, then the bitwise comparison. Returns the elements compared.
-    pub fn score_rows(c: RowCase, label: &str, launch: RowLaunch<'_>) -> usize {
-        let x = token_rows(c.nrow, c.i_dim, c.seed);
+    /// the refusals of vacuity, then the per-row `verdict`. Returns the elements compared.
+    pub fn score_rows(c: RowCase, label: &str, launch: RowLaunch<'_>, verdict: Verdict) -> usize {
+        let x = match verdict {
+            Verdict::Bits => token_rows(c.nrow, c.i_dim, c.seed),
+            Verdict::Rel(_) => {
+                let mut m = Mix(c.seed);
+                (0..c.nrow * c.i_dim).map(|_| m.unit()).collect()
+            }
+        };
         let mut xh = vec![0f32; c.x_off];
         xh.extend(&x);
         let xb = dev(&f32b(&xh));
@@ -181,12 +211,16 @@ mod gemv_rows {
         assert_rows_pairwise_distinct(&single, c.o_dim, &tag);
         let mut examined = 0;
         for (r, (row, want)) in got.chunks(c.o_dim).zip(single.chunks(c.o_dim)).enumerate() {
-            assert_bits(want, row, &format!("{tag} row {r}"));
+            let at = format!("{tag} row {r}");
+            match verdict {
+                Verdict::Bits => assert_bits(want, row, &at),
+                Verdict::Rel(tol) => assert_rel(want, row, &at, tol),
+            }
             examined += row.len();
         }
         assert!(examined > 0, "{tag}: examined nothing");
         println!(
-            "{label} {c:?}: {examined} outputs over {} rows, bit-identical",
+            "{label} {c:?}: {examined} outputs over {} rows, verdict held",
             c.nrow
         );
         examined

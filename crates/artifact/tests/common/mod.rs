@@ -1,5 +1,5 @@
 //! Shared helpers for the per-architecture load-boundary gates (`glimmer_config.rs`,
-//! `v4_config.rs`).
+//! `v4_config.rs`, `v41_config.rs`, `k3_config.rs`, `qwen_config.rs`, `inkling_config.rs`).
 //!
 //! **It exists because jscpd said so, which is this tree's rule for when a helper is shared.**
 //! `v4_config.rs` arrived at M8 as the second gate built on "mutate the shipped config at a JSON
@@ -9,7 +9,7 @@
 //! the same growth rule and the same trigger.
 //!
 //! Generic over [`ArchConfig`] rather than per-model: the property under test is the *schema*
-//! contract, which is one contract with three implementors, and a per-model copy is exactly the
+//! contract, which is one contract with many implementors, and a per-model copy is exactly the
 //! thing that lets one gate acquire a fix the others silently do not.
 
 // Compiled into EACH including binary; neither uses every helper. The engine tests' common and
@@ -64,4 +64,110 @@ pub fn each_refusal<T: ArchConfig>(shipped: &str, rows: &[(&str, Value, &str)]) 
              wanted the message to contain: {want}\n  got: {err}"
         );
     }
+}
+
+/// `schema::ensure_root_pair`'s refusal for the wrappers that call it (V4.1, both Inkling
+/// members, Qwen): `architectures` padded with a second copy of the shipped entry ALSO resolves,
+/// so it passes `arch_of_named`, and only the exact one-entry check refuses it.
+pub fn padded_architectures_refusal<T: ArchConfig>(root: Object) {
+    let doc: Value = serde_json::from_str(root.shipped).unwrap();
+    let entry = doc["architectures"][0].clone();
+    let padded = Value::Array(vec![entry.clone(), entry]);
+    each_refusal::<T>(
+        root.shipped,
+        &[("/architectures", padded, "the document ROOT declares")],
+    );
+}
+
+/// `schema::ensure_root_bf16`'s refusal for the wrappers whose ROOT carries `dtype` (V4.1,
+/// Inkling-Mini): an fp16 export is refused by name.
+pub fn root_fp16_refusal<T: ArchConfig>(root: Object) {
+    let want = "dtype is \"float16\", not \"bfloat16\"";
+    each_refusal::<T>(root.shipped, &[("/dtype", Value::from("float16"), want)]);
+}
+
+/// One JSON object of a shipped config: the document text and the pointer (such as
+/// `/text_config`) naming the object whose keys a table mutates.
+#[derive(Clone, Copy)]
+pub struct Object<'a> {
+    pub shipped: &'a str,
+    pub path: &'a str,
+}
+
+impl<'a> Object<'a> {
+    /// The document ROOT of `shipped`.
+    pub fn root(shipped: &'a str) -> Self {
+        Self { shipped, path: "" }
+    }
+
+    /// The `text_config` object of `shipped`, where every config keeps its text stack.
+    pub fn text(shipped: &'a str) -> Self {
+        Self {
+            shipped,
+            path: "/text_config",
+        }
+    }
+}
+
+/// One [`each_refusal`] row per width key under `object`: set it to 0 and require `"<key> is 0 —"`, the one message shape
+/// `schema::ensure_nonzero` gives every config — with the em dash, so `pinned!`'s
+/// `"<key> is 0, not …"` cannot satisfy it.
+pub fn each_zero_width<T: ArchConfig>(object: Object, keys: &[&str]) {
+    let rows = keys
+        .iter()
+        .map(|&key| (key, Value::from(0), "is 0 —".to_string()));
+    each_named::<T>(object, rows);
+}
+
+/// One row per `(key, pinned)` boolean switch under `object`: flip it and require
+/// `"<key> is <flipped>, not <pinned>"` — the message `schema::ensure_pins` and `pinned!` give
+/// every config's flags, so deleting a row from a config's table reddens exactly the row that
+/// names it.
+pub fn each_pinned_flag<T: ArchConfig>(object: Object, flags: &[(&str, bool)]) {
+    let rows = flags.iter().map(|&(key, pinned)| {
+        let flipped = !pinned;
+        (
+            key,
+            Value::from(flipped),
+            format!("is {flipped}, not {pinned}"),
+        )
+    });
+    each_named::<T>(object, rows);
+}
+
+/// One [`each_refusal`] row per `(key, value, suffix)` under `object`, wanting
+/// `"<dotted key> <suffix>"`. Refuses an empty table: a generator fed no keys checks nothing and
+/// would otherwise pass.
+fn each_named<'k, T: ArchConfig>(
+    object: Object,
+    rows: impl Iterator<Item = (&'k str, Value, String)>,
+) {
+    let owned: Vec<(String, Value, String)> = rows
+        .map(|(key, value, suffix)| {
+            // A nested object's key is named by its dotted path below `text_config`
+            // (`linear_attn_config.head_dim`), as the refusal names it.
+            let prefix = object
+                .path
+                .strip_prefix("/text_config")
+                .unwrap_or(object.path)
+                .trim_start_matches('/')
+                .replace('/', ".");
+            let dotted = if prefix.is_empty() {
+                key.to_string()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            (
+                format!("{}/{key}", object.path),
+                value,
+                format!("{dotted} {suffix}"),
+            )
+        })
+        .collect();
+    assert!(!owned.is_empty(), "an empty table checks nothing");
+    let rows: Vec<(&str, Value, &str)> = owned
+        .iter()
+        .map(|(pointer, value, want)| (pointer.as_str(), value.clone(), want.as_str()))
+        .collect();
+    each_refusal::<T>(object.shipped, &rows);
 }

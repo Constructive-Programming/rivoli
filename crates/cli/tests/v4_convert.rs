@@ -24,11 +24,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-// One braced `use`, and `common::` qualified at every call site rather than a `use common::{}`
-// list. Both are jscpd's doing, and `glimmer_convert.rs` records reaching for the same two fixes
-// for the same reason: with the flat form, this preamble was a 30-token clone of
-// `glm_convert.rs`'s. Naming the module at each call also says where a fixture helper comes
-// from, which a bare `write_shard(...)` in a converter gate does not.
+// `common::` qualified at every call site rather than a `use common::{}` list: naming the module
+// at each call says where a fixture helper comes from, which a bare `write_shard(...)` does not.
 use std::path::Path;
 
 use rivoli_artifact::format::{Dtype, FormatMeta, Safetensors, f4_layer_range};
@@ -74,11 +71,10 @@ const HASH_LAYERS: usize = 2;
 const SHARD: &str = "model-00001-of-00001.safetensors";
 
 // > **MOVED 2026-08-16.** `f32_bytes`, `opaque_bytes`, `e8m0_bytes` and the dtype-driven
-// > byte policy lived here until `k3_convert.rs` became the fourth converter gate and
-// > `build.rs`'s jscpd reported each as a clone. They are `common::{f32_bytes,
-// > opaque_bytes, e8m0_bytes, tensor}` now, arguments travelling verbatim — including the
-// > measured e8m0 range (`0x76..=0x7e`, zero `0x00`/`0xff` over the shipped 43-layer set)
-// > that [`an_e8m0_nan_scale_byte_is_refused`] relies on.
+// > byte policy lived here until `k3_convert.rs` became the fourth converter gate. They are
+// > `common::{f32_bytes, opaque_bytes, e8m0_bytes, tensor}` now, arguments travelling verbatim —
+// > including the measured e8m0 range (`0x76..=0x7e`, zero `0x00`/`0xff` over the shipped
+// > 43-layer set) that [`an_e8m0_nan_scale_byte_is_refused`] relies on.
 
 /// [`common::tensor`], except `I64`: V4's only I64 tensor is `tid2eid`, whose values must
 /// be LEGAL EXPERT IDS — bounded by this fixture's `EXPERTS` — so its bytes cannot come
@@ -293,10 +289,6 @@ fn all_tensors() -> Vec<Tensor> {
 fn v4_config_json() -> serde_json::Value {
     json!({
         // KEY ORDER is the shipped file's, which is roughly alphabetical — not the struct's.
-        // That is worth a line because it is also what keeps the `num_hidden_layers` /
-        // `hidden_size` / `vocab_size` / `num_attention_heads` run from being a jscpd clone of
-        // `glimmer_convert.rs`'s fixture: two checkpoints declare those four under the same
-        // HuGGingFace names, so only their neighbours differ.
         "architectures": ["DeepseekV4ForCausalLM"],
         "model_type": "deepseek_v4",
         "expert_dtype": "fp4",
@@ -356,20 +348,20 @@ fn write_fixture(src: &Path) -> Vec<Tensor> {
     // The three AUX files `finish_artifact` copies. Stubs: this converter reads none of them —
     // V4's stop tokens reach the engine through the copied `generation_config.json`, and there
     // is deliberately no `chat_template.jinja` (see `rivoli_artifact::v4_encoding`).
-    common::write_aux(
-        src,
-        &[
-            ("tokenizer.json", r#"{"model":{"type":"BPE"}}"#),
-            ("tokenizer_config.json", "{}"),
-            ("generation_config.json", r#"{"eos_token_id": 1}"#),
-        ],
-    );
+    common::write_aux(src, &AUX_FILES);
     tensors
 }
 
-/// The binary under test — the run/convert/refuse plumbing is `common::ConvertBin`'s,
-/// factored there when `k3_convert.rs` became the fourth converter gate and jscpd reported
-/// the free-function quartet the first two gates each carried.
+/// The converter's aux list with each stub's body — what `finish_artifact` copies and, since
+/// 2026-12-10, what `ArtifactRun::preflight` checks before any weight is read.
+const AUX_FILES: [(&str, &str); 3] = [
+    ("tokenizer.json", r#"{"model":{"type":"BPE"}}"#),
+    ("tokenizer_config.json", "{}"),
+    ("generation_config.json", r#"{"eos_token_id": 1}"#),
+];
+const AUX: [&str; 3] = [AUX_FILES[0].0, AUX_FILES[1].0, AUX_FILES[2].0];
+
+/// The binary under test — the run/convert/refuse plumbing is `common::ConvertBin`'s.
 const BIN: common::ConvertBin = common::ConvertBin {
     exe: env!("CARGO_BIN_EXE_convert_v4"),
     tool: "convert_v4",
@@ -406,15 +398,9 @@ fn convert_v4_writes_an_artifact_that_reopens_as_the_same_model() {
 
     assert_resident_matches_source(&out, &tensors);
 
-    // Every aux file reached the artifact. `finish_artifact` refuses a failed copy, so this
-    // asserts the LIST — a file dropped from it would leave the engine with no stop tokens.
-    for aux in [
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "generation_config.json",
-    ] {
-        assert!(out.join(aux).exists(), "{aux} missing from the artifact");
-    }
+    // Every aux file reached the artifact as the source's bytes — a file dropped from the list
+    // would leave the engine with no stop tokens.
+    common::assert_aux_copied(&src, &out, &AUX);
 
     // READ-ONLY re-verification of the finished artifact — the mode's own gate, and a second,
     // independent statement that the `.f4` bytes are the source's.
@@ -486,18 +472,9 @@ fn two_converts_of_one_checkpoint_are_byte_identical() {
     let (a, b) = (root.join("out1"), root.join("out2"));
     BIN.at(&src, &a).convert(&[]);
     BIN.at(&src, &b).convert(&[]);
-    let mut names = vec![
-        "manifest.json".to_string(),
-        "resident.safetensors".to_string(),
-    ];
-    names.extend((0..LAYERS).map(|l| format!("L{l:02}.f4")));
-    for name in &names {
-        assert_eq!(
-            std::fs::read(a.join(name)).unwrap(),
-            std::fs::read(b.join(name)).unwrap(),
-            "{name} differs between two converts of the same checkpoint"
-        );
-    }
+    let f4s = (0..LAYERS).map(|l| format!("L{l:02}.f4"));
+    let names = ["manifest.json".into(), "resident.safetensors".into()];
+    common::assert_byte_identical(&a, &b, names.into_iter().chain(f4s));
     common::clean(&root);
 }
 
@@ -544,11 +521,24 @@ fn convert_v4_refuses_before_it_writes() {
     // guard is now its own; see `SafeWriter::refuse_writing_into_source`.
     BIN.at(&src, &src.join(".")).refuses(&[], "SIGBUS");
 
+    // **Each aux file is refused BEFORE any weight is read.** Until 2026-12-10 this converter
+    // never pre-checked its list at all: a missing tokenizer surfaced at `finish_artifact`, after
+    // every `.f4` and the resident set were written. The range row below is the anti-vacuity
+    // half — it can only be reached past the aux check, so the fixture's three files satisfied it.
+    BIN.at(&src, &out).refuses_without_each(&AUX);
+
     // A range outside the model is REFUSED, not clamped: `--to 999` silently converting 4
     // layers would look like it did what was asked.
     BIN.at(&src, &out).refuses(&["--to", "99"], "is not inside");
     BIN.at(&src, &out)
         .refuses(&["--from", "3", "--to", "3"], "is not inside");
+
+    // `--verify-only` over an artifact nobody converted REFUSES by name rather than converting
+    // it: the read-back policy reaches `RoutedRepack` through `VerifyFlags::apply`, and a flag
+    // group that dropped `write: false` there would silently write every layer it was asked
+    // only to check.
+    BIN.at(&src, &out)
+        .refuses(&["--verify-only"], "has never been converted");
 
     // A checkpoint whose CONFIG disagrees with its TENSORS. Nothing downstream would catch it:
     // every tensor here is copied verbatim and the manifest carries the config verbatim, so a

@@ -12,10 +12,10 @@ use rivoli_backend::{
     launch_row_topk16_f32, launch_swiglu, launch_vadd,
 };
 
-use super::super::layer::{proj_dims, proj_rows};
-use super::super::pin::ProjPin;
+use super::super::layer::proj_rows;
 use super::selector::Candidates;
-use super::{AttnCall, ConvCall, ConvWeights, DraftIo, GlimmerDrafter, NormCall, Proj, TOP_K};
+use super::{AttnCall, ConvCall, ConvWeights, DraftIo, GlimmerDrafter, NormCall, TOP_K};
+use crate::resident::ProjWeight;
 use crate::secondary::SecondaryBuf;
 
 /// One projection over `rows` rows: `out = w · x`, `w` being `[o_dim, i_dim]`.
@@ -28,22 +28,17 @@ use crate::secondary::SecondaryBuf;
 /// bit-identical to the single-row chain, so the draft and the target's verify share one
 /// arithmetic.
 ///
-/// The `Proj` → [`ProjPin`] hop is a field-for-field rename: the drafter keeps its own enum
-/// because it must not import the pin's census, but the two weight views are the same
-/// resident structs, and sharing the launcher is what keeps the two paths from drifting.
+/// The drafter's weights are the same [`ProjWeight`] the target's pin holds, and sharing the
+/// launcher is what keeps the two paths from drifting.
 ///
 /// # Safety
 /// `x` is `rows · w.i_dim` live f32, `out` `rows · w.o_dim` writable f32, the two do not alias,
 /// and both live until the device is next joined.
-unsafe fn project(rows: usize, x: *const f32, w: Proj, out: *mut f32) -> Result<()> {
-    let pin = match w {
-        Proj::Bf16(w) => ProjPin::Bf16(w),
-        Proj::Fp8(w) => ProjPin::Fp8(w),
-    };
-    let (_, i_dim) = proj_dims(&pin);
+unsafe fn project(rows: usize, x: *const f32, w: ProjWeight, out: *mut f32) -> Result<()> {
+    let i_dim = w.i_dim();
     // SAFETY: the caller's contract; the shared chain checks `i_dim` against the weight before
     // any launch.
-    unsafe { proj_rows(x, &pin, out, (rows, i_dim)) }
+    unsafe { proj_rows(x, &w, out, (rows, i_dim)) }
 }
 
 impl GlimmerDrafter {
@@ -170,8 +165,8 @@ impl GlimmerDrafter {
             // each layer allocated; `ctxh` is the encoder's output for exactly `rows` rows.
             let kdst = unsafe { (layer.k_cache.ptr() as *mut f32).add(first_pos * hkv * hd) };
             let vdst = unsafe { (layer.v_cache.ptr() as *mut f32).add(first_pos * hkv * hd) };
-            unsafe { project(rows, ctxh, layer.k, kdst)? };
-            unsafe { project(rows, ctxh, layer.v, vdst)? };
+            unsafe { project(rows, ctxh, layer.attn.k, kdst)? };
+            unsafe { project(rows, ctxh, layer.attn.v, vdst)? };
             unsafe {
                 launch_rmsnorm_batch(kdst, layer.k_norm, rows * hkv, hd, eps, NULL_STREAM)?;
             }
@@ -343,7 +338,7 @@ impl GlimmerDrafter {
         let layer = &self.layers[a.layer];
         let io = a.io;
         let q = self.scratch.q.ptr() as *mut f32;
-        unsafe { project(rows, a.input, layer.q, q)? };
+        unsafe { project(rows, a.input, layer.attn.q, q)? };
 
         let kbase = layer.k_cache.ptr() as *mut f32;
         let vbase = layer.v_cache.ptr() as *mut f32;
@@ -351,12 +346,12 @@ impl GlimmerDrafter {
         let kctx = unsafe { kbase.add(ctx_row * kv_heads * head_dim) };
         let vctx = unsafe { vbase.add(ctx_row * kv_heads * head_dim) };
         let ctxh = self.scratch.ctx.ptr() as *const f32;
-        unsafe { project(io.ctx_rows, ctxh, layer.k, kctx)? };
-        unsafe { project(io.ctx_rows, ctxh, layer.v, vctx)? };
+        unsafe { project(io.ctx_rows, ctxh, layer.attn.k, kctx)? };
+        unsafe { project(io.ctx_rows, ctxh, layer.attn.v, vctx)? };
         let kn = unsafe { kbase.add(io.start_pos * kv_heads * head_dim) };
         let vn = unsafe { vbase.add(io.start_pos * kv_heads * head_dim) };
-        unsafe { project(rows, a.input, layer.k, kn)? };
-        unsafe { project(rows, a.input, layer.v, vn)? };
+        unsafe { project(rows, a.input, layer.attn.k, kn)? };
+        unsafe { project(rows, a.input, layer.attn.v, vn)? };
 
         // The per-head QK-norms are WEIGHTED and batched; the cache rows are contiguous from
         // `ctx_row` through the noise block, so one call covers both.
@@ -428,7 +423,7 @@ impl GlimmerDrafter {
                 NULL_STREAM,
             )?;
         }
-        unsafe { project(rows, ao, layer.o, a.out) }
+        unsafe { project(rows, ao, layer.attn.o, a.out) }
     }
 
     fn mlp(&self, l: usize, (input, out): (*const f32, *mut f32), rows: usize) -> Result<()> {
@@ -468,7 +463,7 @@ impl GlimmerDrafter {
             }
         }
         let logits = self.scratch.logits.ptr() as *mut f32;
-        unsafe { project(rows, dh, Proj::Bf16(io.head), logits)? };
+        unsafe { project(rows, dh, ProjWeight::Bf16(io.head), logits)? };
         if let Some((mult, cap)) = logit_transform(&self.model) {
             unsafe { launch_logit_softcap(logits, rows * vocab, mult, cap, NULL_STREAM)? };
         }
@@ -506,7 +501,7 @@ impl GlimmerDrafter {
         let weight = self
             .hidden_proj
             .context("a selector without its hidden projection weight")?;
-        unsafe { project(rows, dh, Proj::Bf16(weight), hp)? };
+        unsafe { project(rows, dh, ProjWeight::Bf16(weight), hp)? };
         hp_buf.copy_out_prefix(&mut self.host_hp, rows * rank * 4)?;
         let hidden_rows = decode_words(&self.host_hp, f32::from_le_bytes);
         sel.select(

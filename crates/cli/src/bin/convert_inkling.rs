@@ -32,11 +32,11 @@ use clap::Parser;
 use rivoli_artifact::census::inkling::Census;
 use rivoli_artifact::format::{
     Dtype, ExpertFile, ExpertHeader, LAYER_WINDOW, LayerDims, LayerInputs, MXFP8_MAGIC, SafeWriter,
-    Safetensors, TensorData, finish_artifact, write_expert_layer,
+    Safetensors, TensorData, write_expert_layer,
 };
 use rivoli_artifact::inkling_config::{Inkling2LoopConfig, InklingTextConfig};
 use rivoli_artifact::inkling_convert::{
-    INKLING_AUX, VocabRows, copy_tiktoken, emit_lm_head, emit_verbatim_fmt, preflight,
+    TIKTOKEN_NESTED, VocabRows, copy_tiktoken, emit_lm_head, emit_verbatim_fmt, preflight,
     query_target, rename_verbatim,
 };
 use rivoli_artifact::inkling_dequant::{Mxfp8, Nvfp4, merge_message_queries};
@@ -637,10 +637,7 @@ fn main() -> Result<()> {
         fp8: a.fp8,
         nvfp4: a.nvfp4.then_some(a.nvfp4_tail),
     };
-    let dirs = preflight(rivoli_artifact::format::ArtifactDirs {
-        src: &a.src_dir,
-        out: &a.out_dir,
-    })?;
+    let run = preflight("convert_inkling", &a.src_dir, &a.out_dir, TIKTOKEN_NESTED)?;
     let cfg = Inkling2LoopConfig::load(&a.src_dir)?;
     let census = Census::load()?;
     let src = Safetensors::open_file(&format!("{}/{SHARD}", a.src_dir))?;
@@ -652,7 +649,7 @@ fn main() -> Result<()> {
         (&census, &a.out_dir),
         (mode, sum.text_tensors),
     )?;
-    copy_tiktoken(dirs)?;
+    copy_tiktoken(run.dirs)?;
     let all = 0..cfg.text.num_hidden_layers;
     let split = match mode.nvfp4 {
         Some(tail) => Some(
@@ -660,18 +657,13 @@ fn main() -> Result<()> {
                 t: &cfg.text,
                 out_dir: &a.out_dir,
                 tail,
-                tool: "convert_inkling",
+                tool: run.tool,
             }
             .split(&src)?,
         ),
         None => None,
     };
-    finish_artifact(
-        "convert_inkling",
-        dirs,
-        &build_manifest(&a.src_dir, mode, Layers { all, split })?,
-        INKLING_AUX,
-    )?;
+    run.finish(&build_manifest(&a.src_dir, mode, Layers { all, split })?)?;
     eprintln!(
         "convert_inkling: done — {} → {} ({n} TEXT tensors, experts {})",
         a.src_dir,

@@ -3,7 +3,7 @@
 //!
 //! Split from `mod.rs` by lifetime, not by taste: everything here runs once per
 //! [`GlimmerDrafter::open`](super::GlimmerDrafter::open) and reads the file, while `mod.rs` is
-//! the per-block launch chain and never names a tensor. The two share only the `Proj`/`Layer`
+//! the per-block launch chain and never names a tensor. The two share only the `ProjWeight`/`Layer`
 //! types the placement resolves into.
 
 use anyhow::{Context, Result, ensure};
@@ -11,8 +11,9 @@ use rivoli_artifact::drafter_config::{DrafterKind, DrafterModel};
 use rivoli_artifact::format::Safetensors;
 use rivoli_backend::DeviceId;
 
-use super::{ConvWeights, Layer, Proj};
+use super::{ConvWeights, Layer};
 use crate::resident::Bf16Weight;
+use crate::resident::{AttnProj, ProjWeight};
 use crate::secondary::{SecondaryBuf, SecondaryTier};
 
 /// The two globals whose names moved between the generations: v1 spells them under the encoder,
@@ -102,19 +103,19 @@ impl PlaceCtx<'_> {
         self.tier.place_bf16(self.src, name)
     }
 
-    pub(super) fn proj(&mut self, name: &str) -> Result<Proj> {
+    pub(super) fn proj(&mut self, name: &str) -> Result<ProjWeight> {
         let scale = format!("{name}_scale_inv");
         if self.src.has(&scale) {
             let base = name
                 .strip_suffix(".weight")
                 .with_context(|| format!("{name} is fp8 but has no `.weight` tail"))?;
-            Ok(Proj::Fp8(self.tier.place_fp8(
+            Ok(ProjWeight::Fp8(self.tier.place_fp8(
                 self.src,
                 base,
                 self.fp8_block,
             )?))
         } else {
-            Ok(Proj::Bf16(self.tier.place_bf16(self.src, name)?))
+            Ok(ProjWeight::Bf16(self.tier.place_bf16(self.src, name)?))
         }
     }
 
@@ -144,10 +145,12 @@ impl PlaceCtx<'_> {
             post_ln: self.norm(&w("post_attention_layernorm"))?,
             q_norm: self.norm(&w("self_attn.q_norm"))?,
             k_norm: self.norm(&w("self_attn.k_norm"))?,
-            q: self.proj(&w("self_attn.q_proj"))?,
-            k: self.proj(&w("self_attn.k_proj"))?,
-            v: self.proj(&w("self_attn.v_proj"))?,
-            o: self.proj(&w("self_attn.o_proj"))?,
+            attn: AttnProj {
+                q: self.proj(&w("self_attn.q_proj"))?,
+                k: self.proj(&w("self_attn.k_proj"))?,
+                v: self.proj(&w("self_attn.v_proj"))?,
+                o: self.proj(&w("self_attn.o_proj"))?,
+            },
             gate: self.proj(&w("mlp.gate_proj"))?,
             up: self.proj(&w("mlp.up_proj"))?,
             down: self.proj(&w("mlp.down_proj"))?,

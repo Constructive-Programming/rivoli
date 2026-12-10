@@ -23,7 +23,7 @@
 //! that name and the wrong one is the easy reach.
 
 use crate::arch::Arch;
-use crate::schema::{ArchConfig, ensure_f4_group_aligned};
+use crate::schema::{self, ArchConfig, ensure_f4_group_aligned};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
@@ -345,17 +345,9 @@ impl ArchConfig for V4Config {
     }
 }
 
-impl V4Config {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json` for
-    /// reading a raw checkpoint.
-    ///
-    /// An inherent wrapper over [`crate::schema::load_config`] because the converter and its
-    /// gates both spell it, and `V4Config::load(dir)` is what a reader greps for. GLM's
-    /// `ModelConfig::load` and `GlimmerConfig::load` carry the same argument.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config(dir)
-    }
+schema::inherent_load!(V4Config);
 
+impl V4Config {
     /// The two per-layer tables that are indexed by layer id, and the count that bounds one.
     fn validate_layer_tables(&self) -> Result<()> {
         // `compress_ratios` is indexed by layer id in `Attention.__init__`. The shipped
@@ -396,21 +388,18 @@ impl V4Config {
         );
         // `MoE.__init__` asserts this outright; the shared expert is a single always-on
         // FFN in both the reference and rivoli's resident set.
-        ensure!(
-            self.n_shared == 1,
-            "n_shared_experts {} != 1",
-            self.n_shared
-        );
+        schema::pinned!("n_shared_experts", self.n_shared, 1);
         Ok(())
     }
 
     /// The attention geometry — the three relations a wrong value would reshape rather than
     /// refuse.
     fn validate_attention_widths(&self) -> Result<()> {
-        ensure!(
-            self.num_key_value_heads == 1,
-            "num_key_value_heads {} != 1 — this is shared-KV MQA, one entry for all heads",
-            self.num_key_value_heads
+        schema::pinned!(
+            "num_key_value_heads",
+            self.num_key_value_heads,
+            1,
+            "this is shared-KV MQA, one entry for all heads"
         );
         ensure!(
             self.qk_rope_head_dim < self.head_dim,
@@ -457,11 +446,11 @@ impl V4Config {
     /// The named settings that change arithmetic without changing a shape, so that nothing
     /// downstream would refuse them.
     fn validate_named_settings(&self) -> Result<()> {
-        ensure!(
-            self.scoring_func == "sqrtsoftplus",
-            "scoring_func {:?}: V4 is sqrtsoftplus. A wrong router affinity picks \
-             plausible-but-wrong experts and never crashes",
-            self.scoring_func
+        schema::pinned!(
+            "scoring_func",
+            self.scoring_func.as_str(),
+            "sqrtsoftplus",
+            "a wrong router affinity picks plausible-but-wrong experts and never crashes"
         );
         ensure!(
             self.index_topk > 0,
@@ -478,11 +467,12 @@ impl V4Config {
             self.routed_scale
         );
         self.validate_swiglu_limit()?;
-        ensure!(
-            self.expert_dtype == "fp4",
-            "expert_dtype {:?}: the .f4 repack reads e2m1 nibble pairs, and an fp8 export \
-             of the same model would decode as noise",
-            self.expert_dtype
+        schema::pinned!(
+            "expert_dtype",
+            self.expert_dtype.as_str(),
+            "fp4",
+            "the .f4 repack reads e2m1 nibble pairs, and an fp8 export of the same model would \
+             decode as noise"
         );
         self.validate_quantization()?;
         // Both mHC scalars are checked non-zero here rather than left to the kernels, and

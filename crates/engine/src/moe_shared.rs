@@ -1,4 +1,5 @@
-//! The routed-MoE machinery both `.f4` arms run: router, streamed experts, shared expert.
+//! The routed-MoE machinery both `.f4` arms run: router, streamed experts, shared expert. The
+//! pool-free router GEMV and shared expert live in [`dense`], which DSpark's drafter also calls.
 //!
 //! V4 and V4.1 differ in four numbers (384/6 against 256/6, `moe_inter` 2304 against 2048,
 //! fp8 block 32 against 128) and in whether a hash-router branch exists — and in nothing
@@ -11,20 +12,24 @@
 //! duplication gate refused; the alternative it forces — a shared body with per-arm inputs —
 //! is also the one that keeps a fix to the ticket protocol from landing in one arm only.
 
+mod dense;
+pub(crate) use dense::{GateWeight, SharedMlp};
+
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::resident::Fp8Mlp;
 use crate::routed::{ResolvedBatch, RoutedPool, Selection};
 use crate::secondary_moe::{SecondaryMoETier, TierDispatch, TierKernel, TierWeights};
 use crate::v4::engine::Fp8Bf16Gemv;
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow};
 use rivoli_backend::gpustream::{HipStream, stream_signal};
 use rivoli_backend::{
-    ExpertDescF4, NULL_STREAM, block_on, device_sync, launch_act_quant_f8,
-    launch_act_quant_f8_prefix, launch_gemv_f32, launch_moe_acc_drain, launch_moe_expert_range_f4,
-    launch_moe_expert_range_f4_batch, launch_swiglu_clamped_bf16,
+    ExpertDescF4, NULL_STREAM, block_on, device_sync, launch_act_quant_f8_prefix,
+    launch_moe_acc_drain, launch_moe_expert_range_f4, launch_moe_expert_range_f4_batch,
 };
 use rivoli_core::num::Scoring;
-use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
+use rivoli_core::routing::{
+    Picks, RoutePolicy, RouteScale, RouteScratch, extend_union, route_into, weigh_into,
+};
 
 mod prefill;
 
@@ -61,30 +66,11 @@ pub(crate) struct MoeDims {
     pub n_experts: usize,
     pub top_k: usize,
     pub limit: f32,
-    pub route_scale: f32,
+    pub route_scale: RouteScale,
     pub max_m: usize,
     pub rows: usize,
     /// The arm's fp8 activation block: 128 on V4, 32 on V4.1.
     pub fp8_block: usize,
-}
-
-/// The router's weight pointer (`[n_routed_experts, dim]` f32 on both V4 and V4.1).
-#[derive(Clone, Copy)]
-pub(crate) enum GateWeight {
-    F32(*const f32),
-}
-
-impl GateWeight {
-    /// `nrow` router rows (`1` or `2`): `out = x · wᵀ`.
-    ///
-    /// # Safety
-    /// `x` holds `nrow · d.dim` f32, `out` holds `nrow · d.n_experts` f32, and the weight is a
-    /// resident f32 placement; `d.dim % 4 == 0`; none aliases another and all outlive `NULL_STREAM`.
-    unsafe fn rows(self, (x, out): (*const f32, *mut f32), d: &MoeDims, nrow: usize) -> Result<()> {
-        let GateWeight::F32(w) = self;
-        // SAFETY: forwarded verbatim from this function's own contract.
-        unsafe { launch_gemv_f32(x, w, d.n_experts, d.dim, nrow, out, NULL_STREAM) }
-    }
 }
 
 /// The three per-token scratch pointers the routed path reads and writes. Bundled so the
@@ -213,8 +199,6 @@ pub(crate) struct MoeState {
     /// The batched path's deduplicated union of a chunk's picks, in first-seen order — and
     /// the single-row path's copy of `pri_sel`, so one stage reads one list.
     pub union_sel: Vec<usize>,
-    /// Membership test for [`Self::union_sel`], one flag per expert id.
-    pub seen: Vec<bool>,
     /// Per-row routing weights over ABSOLUTE expert ids: row `t`'s weight for expert `e` is
     /// `wexpert_rows[t * n_experts + e]`. Row 0 is also the single-row path's.
     pub wexpert_rows: Vec<f32>,
@@ -251,7 +235,6 @@ impl MoeState {
             sel: Vec::with_capacity(d.top_k),
             pri_sel: Vec::with_capacity(d.top_k),
             union_sel: Vec::with_capacity(max_experts),
-            seen: vec![false; d.n_experts],
             wexpert_rows: vec![0.0; MOE_BATCH_ROWS * d.n_experts],
             wexpert_launch: vec![0.0; max_experts * MOE_BATCH_ROWS],
             wexpert: f32s(max_experts * MOE_BATCH_ROWS)?,
@@ -357,16 +340,7 @@ impl MoeState {
         // SAFETY: `x`/`xq` are `m * dim`; `gate_logits` is `max_m * n_experts`; the gate
         // weight is a resident placement. Every launch is on the null stream.
         unsafe {
-            let mut t = 0usize;
-            while t < io.m {
-                // 8 rows per weight read through a prefill; a verify's 2..=4 rows stay at
-                // `R <= 2` (`gemv_f32_r8`'s note).
-                let r = if io.m - t >= 8 { 8 } else { (io.m - t).min(2) };
-                // The router reads the UNQUANTIZED activation.
-                io.gate
-                    .rows((x.add(t * dim), logits.add(t * n_experts)), d, r)?;
-                t += r;
-            }
+            io.gate.rows((x, logits), io.m, (dim, n_experts))?;
             launch_act_quant_f8_prefix(x, xq, io.m, dim, dim, d.fp8_block, NULL_STREAM)?;
         }
         // The one blocking D2H on the per-layer path: routing is host math, and this is also
@@ -413,18 +387,13 @@ impl MoeState {
 
     /// Renormalise the picked scores into `wexpert_rows` row `slot`, then scale.
     fn weigh_row(&mut self, d: &MoeDims, layer: usize, slot: usize) -> Result<()> {
-        let sum: f32 = self.sel.iter().map(|&e| self.scores[e]).sum();
-        ensure!(
-            sum > 0.0 && sum.is_finite(),
-            "layer {layer}: routing weights sum to {sum}"
-        );
-        let scale = d.route_scale / sum;
+        let picks = Picks {
+            scores: &self.scores,
+            sel: &self.sel,
+        };
         let base = slot * d.n_experts;
-        self.wexpert_rows[base..base + d.n_experts].fill(0.0);
-        for &e in &self.sel {
-            self.wexpert_rows[base + e] = self.scores[e] * scale;
-        }
-        Ok(())
+        let out = &mut self.wexpert_rows[base..base + d.n_experts];
+        weigh_into(picks, d.route_scale, out).map_err(|e| anyhow!("layer {layer}: {e}"))
     }
 
     /// The routed experts for one row, accumulated onto the sublayer buffer's row `t`.
@@ -499,17 +468,11 @@ impl MoeState {
     /// Route every row of a chunk, unioning the picks and keeping each row's weights.
     fn batch_route(&mut self, scope: &mut RowScope<'_, '_>, chunk: BatchChunk) -> Result<()> {
         self.union_sel.clear();
-        self.seen.fill(false);
         for row in 0..chunk.r {
             self.select_row(scope.io, chunk.t0 + row)?;
             scope.pool.record_candidates(&self.choice);
             self.weigh_row(scope.d, scope.io.layer, row)?;
-            for &e in &self.sel {
-                if !self.seen[e] {
-                    self.seen[e] = true;
-                    self.union_sel.push(e);
-                }
-            }
+            extend_union(&mut self.union_sel, self.sel.iter().copied());
         }
         Ok(())
     }
@@ -771,37 +734,22 @@ impl MoeState {
 
     /// The resident fp8 shared expert, batched over all rows, on its own stream.
     fn shared_expert(&mut self, d: &MoeDims, io: &MoeIo<'_>, m: usize) -> Result<()> {
-        let stream = self.shared_stream.raw();
-        let g = self.sh_g.ptr_mut().cast::<f32>();
-        let u = self.sh_u.ptr_mut().cast::<f32>();
-        let from_xq = Fp8Bf16Gemv {
-            x: io.xq,
-            m,
-            k: d.dim,
-            block: d.fp8_block,
-            stream,
+        let call = SharedMlp {
+            from_xq: Fp8Bf16Gemv {
+                x: io.xq,
+                m,
+                k: d.dim,
+                block: d.fp8_block,
+                stream: self.shared_stream.raw(),
+            },
+            inter: d.inter,
+            limit: d.limit,
+            g: self.sh_g.ptr_mut().cast(),
+            u: self.sh_u.ptr_mut().cast(),
+            out: io.sub,
         };
         // SAFETY: `xq` holds `m * dim` fp8-quantized f32; both weights are resident; `g`/`u`
-        // are `max_m * inter`; one stream orders the chain.
-        unsafe {
-            for (w, dst) in [(io.shared.gate, g), (io.shared.up, u)] {
-                from_xq.proj(w, d.inter, dst)?;
-            }
-            launch_swiglu_clamped_bf16(g, u, m * d.inter, d.limit, g, stream)?;
-            if d.fp8_block == crate::v4::geometry::FP8_BLOCK {
-                launch_act_quant_f8(g, m, d.inter, stream)?;
-            } else {
-                launch_act_quant_f8_prefix(g, g, m, d.inter, d.inter, d.fp8_block, stream)?;
-            }
-            Fp8Bf16Gemv {
-                x: g,
-                m,
-                k: d.inter,
-                block: d.fp8_block,
-                stream,
-            }
-            .proj(io.shared.down, d.dim, io.sub)?;
-        }
-        Ok(())
+        // are `max_m * inter` and `sub` is `m * dim`.
+        unsafe { call.run(io.shared) }
     }
 }

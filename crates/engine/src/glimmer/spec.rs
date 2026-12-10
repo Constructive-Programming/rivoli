@@ -48,16 +48,16 @@
 use super::drafter::{DraftIo, GlimmerDrafter, footprint};
 use super::engine::GlimmerEngine;
 use super::geometry::PREFILL_CHUNK;
-use super::layer::{Batch, Handles, LayerWork, check_pick, proj_rows};
-use super::pin::{Bf16Weight, GlimmerPin, ProjPin, scratch};
+use super::layer::{Batch, Handles, LayerWork, proj_rows};
+use super::pin::{Bf16Weight, GlimmerPin, scratch};
 use crate::device::DeviceBuf;
-use crate::seam::Emit;
+use crate::greedy::{Emit, PICK_BYTES, launch_picks, tokens};
+use crate::resident::ProjWeight;
 use crate::secondary::{PeerStage, SecondaryBuf, SecondaryTier, budget_of, probe_secondary};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::glimmer_config::{GlimmerTextConfig, LayerKind};
 use rivoli_backend::{
-    DeviceId, NULL_STREAM, device_sync, device_sync_on, launch_argmax, launch_logit_softcap,
-    launch_rmsnorm_single,
+    DeviceId, NULL_STREAM, device_sync, device_sync_on, launch_logit_softcap, launch_rmsnorm_single,
 };
 
 /// Slack over the head's exact bytes for the secondary tier's 256-byte placement alignment
@@ -90,9 +90,6 @@ pub(super) struct Anchor {
     pub tok: u32,
     pub pos: usize,
 }
-
-/// One argmax result: an `i32` index followed by an `f32` value.
-const PICK_BYTES: usize = 8;
 
 /// The head chain's operands, bundled so [`SpecState::head_rows`] stays at CodeScene's arity
 /// and the two `f32` scalars cannot be read in the wrong order at a call site.
@@ -394,31 +391,19 @@ impl SpecState {
         unsafe {
             proj_rows(
                 b.xn as *const f32,
-                &ProjPin::Bf16(h.head),
+                &ProjWeight::Bf16(h.head),
                 b.logits,
                 (rows, hidden),
             )?;
             launch_logit_softcap(b.logits, rows * h.vocab, h.multiplier, h.cap, NULL_STREAM)?;
         }
-        for r in 0..rows {
-            let pick = unsafe { b.pick.add(r * 2) };
-            // SAFETY: row `r` of `logits` is `vocab` f32 and `pick` has two words per row.
-            unsafe {
-                launch_argmax(
-                    b.logits.add(r * h.vocab) as *const f32,
-                    h.vocab,
-                    pick as *mut i32,
-                    pick.add(1),
-                )?;
-            }
-        }
+        // SAFETY: `logits` is `rows · vocab` f32 and `pick` holds `batch_rows ≥ rows` picks.
+        unsafe { launch_picks(b.logits, rows, h.vocab, b.pick.cast())? };
         device_sync()?;
         self.host_pick.clear();
         self.pick
             .copy_out_prefix(&mut self.host_pick, rows * PICK_BYTES)?;
-        (0..rows)
-            .map(|r| check_pick(&self.host_pick[r * PICK_BYTES..], h.vocab))
-            .collect()
+        tokens(&self.host_pick, h.vocab)
     }
 
     pub(super) fn note(&mut self, accepted: usize, drafted: usize) {

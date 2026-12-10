@@ -113,6 +113,117 @@ pub fn route_into(gate_logits: &[u8], bias: &[f32], policy: RoutePolicy, out: Ro
     topk_into(choice, policy.top_k, sel);
 }
 
+/// The reference implementations' renormalisation guard, `Σ + 1e-20` (Inkling's T5 epsilon,
+/// GLM's `norm_topk_prob` branch). An f32 literal on both arms; the type is part of the bits.
+const REF_GUARD: f32 = 1e-20;
+
+/// How a guarded arm turns its picks' scores into routing weights. The float op order IS the
+/// bits: `s · (scale / Σ)` and `(s / Σ) · scale` differ in the last ulp, so each arm names its
+/// own and [`weigh`] reproduces it exactly. The arms that refuse a dead sum instead of guarding
+/// it (K3, V4, V4.1, DSpark) call [`weigh_refusing`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// `s · (scale / (Σ + 1e-20))`, one factor per row (Inkling).
+    Factor,
+    /// `(s / (Σ + 1e-20)) · scale`, normalise first (GLM with `norm_topk_prob`).
+    Divide,
+    /// `s · scale`, no renormalisation (GLM without `norm_topk_prob`).
+    Off,
+}
+
+/// One row's score-to-weight map, computed once from the picks and applied per expert score.
+#[derive(Debug, Clone, Copy)]
+pub enum Combine {
+    /// `s · factor`.
+    Times(f32),
+    /// `(s / sum) · scale`.
+    DivTimes { sum: f32, scale: f32 },
+}
+
+impl Combine {
+    pub fn of(self, score: f32) -> f32 {
+        match self {
+            Self::Times(f) => score * f,
+            Self::DivTimes { sum, scale } => score / sum * scale,
+        }
+    }
+
+    /// Zero `out` (indexed by absolute expert id), then write each pick's weight. The zeros
+    /// matter: an expert kernel skips a zero weight, so a wrongly-computed launch range adds
+    /// nothing instead of a stale weight.
+    pub fn scatter(self, picks: Picks<'_>, out: &mut [f32]) {
+        out.fill(0.0);
+        for &e in picks.sel {
+            out[e] = self.of(picks.scores[e]);
+        }
+    }
+}
+
+/// One row's routing outcome as the weight math reads it: the affinities and the experts
+/// picked from them. `scores` must be the UNBIASED affinities, never `choice` — the bias
+/// steers selection only — and `sel` keeps pick order, which is part of the bits.
+#[derive(Debug, Clone, Copy)]
+pub struct Picks<'a> {
+    /// Per-expert affinity, indexed by absolute expert id.
+    pub scores: &'a [f32],
+    /// The picked expert ids, in pick order (repeats allowed: a hash table can repeat).
+    pub sel: &'a [usize],
+}
+
+impl Picks<'_> {
+    /// The picks' scores summed in pick order.
+    fn sum(self) -> f32 {
+        self.sel.iter().map(|&e| self.scores[e]).sum()
+    }
+}
+
+/// The model's routed scaling factor (`routed_scaling_factor` / `route_scale` in the configs):
+/// the constant every routed expert weight is multiplied by after any renormalisation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RouteScale(pub f32);
+
+/// A guarded arm's map for `picks`. Total: every guard yields a map.
+pub fn weigh(picks: Picks<'_>, RouteScale(scale): RouteScale, guard: Guard) -> Combine {
+    match guard {
+        Guard::Factor => Combine::Times(scale / (picks.sum() + REF_GUARD)),
+        Guard::Divide => Combine::DivTimes {
+            sum: picks.sum() + REF_GUARD,
+            scale,
+        },
+        Guard::Off => Combine::Times(scale),
+    }
+}
+
+/// `s · (scale / Σ)`, refusing a non-positive or non-finite `Σ`: on real weights it means the
+/// forward pass already produced garbage, and decoding on through a guard division is how that
+/// garbage becomes fluent text. The caller prefixes its coordinates (layer, row).
+pub fn weigh_refusing(picks: Picks<'_>, RouteScale(scale): RouteScale) -> anyhow::Result<Combine> {
+    let sum = picks.sum();
+    anyhow::ensure!(
+        sum > 0.0 && sum.is_finite(),
+        "routing weights sum to {sum} over {} picks",
+        picks.sel.len()
+    );
+    Ok(Combine::Times(scale / sum))
+}
+
+/// [`weigh_refusing`]'s map, [`Combine::scatter`]ed into `out` — the dense per-expert weight
+/// row the `.f4` arms and K3 launch from.
+pub fn weigh_into(picks: Picks<'_>, scale: RouteScale, out: &mut [f32]) -> anyhow::Result<()> {
+    weigh_refusing(picks, scale).map(|w| w.scatter(picks, out))
+}
+
+/// Append each of `picks` not already in `union`, keeping first-occurrence order — the order
+/// the experts are dispatched in. A linear scan: a union holds at most `rows · top_k` ids
+/// (a few dozen on every arm), where a per-expert bitmap would clear `n_experts` flags.
+pub fn extend_union(union: &mut Vec<usize>, picks: impl IntoIterator<Item = usize>) {
+    for e in picks {
+        if !union.contains(&e) {
+            union.push(e);
+        }
+    }
+}
+
 /// Host math, backend-free by construction: top-k determinism, the flash-softmax
 /// recurrence the attention kernel implements, the three narrowing conversions, and the
 /// INV-1 routing-purity property at the bottom.
@@ -485,5 +596,175 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- routing weights: every arm's op order, bit for bit ------------------------------
+
+    /// The old per-arm weight code, transcribed from the engine at 124cd11 so [`weigh`] is
+    /// scored against what each arm computed before the family existed. Refuse: K3's
+    /// `combine_weights` (V4/V4.1's `weigh_row` and DSpark's `route_one` were the same math
+    /// with a different error prefix).
+    fn refuse_old(row: &Row) -> Option<Vec<f32>> {
+        let (scores, sel, routed_scale) = row.parts();
+        let sum: f32 = sel.iter().map(|&e| scores[e]).sum();
+        if !(sum > 0.0 && sum.is_finite()) {
+            return None;
+        }
+        let scale = routed_scale / sum;
+        Some(sel.iter().map(|&e| scores[e] * scale).collect())
+    }
+
+    /// Inkling's `route_host` factor, applied as its three stagers did: `scores[e] * scale`.
+    fn guard_factor_old(row: &Row) -> Vec<f32> {
+        let (scores, sel, route_scale) = row.parts();
+        let sum: f32 = sel.iter().map(|&e| scores[e]).sum::<f32>();
+        let scale = route_scale / (sum + 1e-20);
+        sel.iter().map(|&e| scores[e] * scale).collect()
+    }
+
+    /// GLM's `weigh_row`, verbatim but for `self`.
+    fn glm_old(row: &Row, norm_topk_prob: bool) -> Vec<f32> {
+        let (scores, sel, routed_scale) = row.parts();
+        let mut wr = Vec::new();
+        for &e in sel {
+            wr.push(scores[e]);
+        }
+        let mut sm: f32 = wr.iter().sum();
+        if norm_topk_prob {
+            sm += 1e-20;
+            for wi in wr.iter_mut() {
+                *wi /= sm;
+            }
+        }
+        for wi in wr.iter_mut() {
+            *wi *= routed_scale;
+        }
+        wr
+    }
+
+    impl Rng {
+        /// A score drawn to hit the cases op order is sensitive to: ordinary affinities,
+        /// exact zeros, subnormals, values tied with an earlier draw, and (when `wild`)
+        /// negatives, infinities and NaN for the refusal path.
+        fn score(&mut self, prev: &[f32], wild: bool) -> f32 {
+            match self.next() % 8 {
+                0 => 0.0,
+                1 => f32::from_bits((self.next() % 0x7F_FFFF) as u32 + 1),
+                2 if !prev.is_empty() => prev[(self.next() as usize) % prev.len()],
+                3 if wild => [-1.5, f32::INFINITY, f32::NAN, -0.0][(self.next() % 4) as usize],
+                4 => (self.next() >> 40) as f32 * 1e-30,
+                _ => (self.next() >> 40) as f32 / 16_777_216.0,
+            }
+        }
+    }
+
+    fn bits(v: impl IntoIterator<Item = f32>) -> Vec<u32> {
+        v.into_iter().map(f32::to_bits).collect()
+    }
+
+    /// One routing row as every weight arm receives it: the affinities, the picks, the scale.
+    struct Row {
+        scores: Vec<f32>,
+        sel: Vec<usize>,
+        scale: RouteScale,
+    }
+
+    impl Row {
+        /// The row as the old per-arm code took it: three loose arguments.
+        fn parts(&self) -> (&[f32], &[usize], f32) {
+            (&self.scores, &self.sel, self.scale.0)
+        }
+
+        fn picks(&self) -> Picks<'_> {
+            Picks {
+                scores: &self.scores,
+                sel: &self.sel,
+            }
+        }
+    }
+
+    /// One random row: `n` scores, `k ∈ 1..=8` picks (repeats allowed — a hash layer's table
+    /// can repeat), and a scale from the arms' real `route_scale`s plus a small one.
+    fn random_row(r: &mut Rng, case: usize) -> Row {
+        let n = [4usize, 16, 256][case % 3];
+        let mut scores = Vec::with_capacity(n);
+        for _ in 0..n {
+            let s = r.score(&scores, case.is_multiple_of(4));
+            scores.push(s);
+        }
+        let k = 1 + (r.next() as usize) % 8;
+        let sel = (0..k).map(|_| (r.next() as usize) % n).collect();
+        let scale = RouteScale([1.0f32, 2.5, 2.826, 1.0e-3][(r.next() % 4) as usize]);
+        Row { scores, sel, scale }
+    }
+
+    /// The scatter form equals the per-pick form, with exact zeros everywhere else.
+    fn assert_scatter(w: Combine, Picks { scores, sel }: Picks<'_>, case: usize) {
+        let mut dense = vec![f32::NAN; scores.len()];
+        w.scatter(Picks { scores, sel }, &mut dense);
+        for (e, &d) in dense.iter().enumerate() {
+            let want = if sel.contains(&e) {
+                w.of(scores[e])
+            } else {
+                0.0
+            };
+            assert_eq!(
+                d.to_bits(),
+                want.to_bits(),
+                "scatter case {case} expert {e}"
+            );
+        }
+    }
+
+    /// Every [`Guard`] and [`weigh_refusing`] against its arm's old code over random rows:
+    /// weights equal BIT for bit (NaN included, by bits), refusals at exactly the old
+    /// refusals, and the scatter form equal to the per-pick form.
+    #[test]
+    fn every_combine_reproduces_its_arms_old_bits() {
+        let mut r = Rng(0xD15C_0BA1);
+        let (mut refused, mut accepted) = (0usize, 0usize);
+        for case in 0..20_000 {
+            let row = random_row(&mut r, case);
+            let apply = |w: Combine| bits(row.sel.iter().map(|&e| w.of(row.scores[e])));
+            let got = weigh_refusing(row.picks(), row.scale);
+            match (refuse_old(&row), &got) {
+                (Some(old), Ok(w)) => assert_eq!(bits(old), apply(*w), "refusing case {case}"),
+                (None, Err(_)) => {}
+                (old, got) => panic!("refusing case {case}: old {old:?} vs new {got:?}"),
+            }
+            match got {
+                Ok(w) => {
+                    accepted += 1;
+                    assert_scatter(w, row.picks(), case);
+                }
+                Err(_) => refused += 1,
+            }
+            let want = [
+                (Guard::Factor, guard_factor_old(&row)),
+                (Guard::Divide, glm_old(&row, true)),
+                (Guard::Off, glm_old(&row, false)),
+            ];
+            for (g, old) in want {
+                assert_eq!(
+                    apply(weigh(row.picks(), row.scale, g)),
+                    bits(old),
+                    "{g:?} case {case}"
+                );
+            }
+        }
+        // Both branches of the refusal must have been examined, or the test proved half.
+        assert!(
+            refused > 1_000 && accepted > 10_000,
+            "refused {refused}, accepted {accepted}"
+        );
+    }
+
+    /// The union keeps first-occurrence order and drops repeats, within and across rows.
+    #[test]
+    fn extend_union_keeps_first_occurrence_order() {
+        let mut u = Vec::new();
+        extend_union(&mut u, [5, 2, 5, 9]);
+        extend_union(&mut u, [9, 1, 2, 7]);
+        assert_eq!(u, [5, 2, 9, 1, 7]);
     }
 }

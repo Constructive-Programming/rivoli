@@ -120,44 +120,15 @@ unsafe fn down_f4_f32<const R: usize>(a: &MoeF4Situ) {
     crate::moe_f4::down_f4::<R>(&a.range, routed(a.range.wexpert));
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32(a: MoeF4Situ) {
-    gateup_f4_f32::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32(a: MoeF4Situ) {
-    down_f4_f32::<1>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r2(a: MoeF4Situ) {
-    gateup_f4_f32::<2>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r2(a: MoeF4Situ) {
-    down_f4_f32::<2>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r3(a: MoeF4Situ) {
-    gateup_f4_f32::<3>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r3(a: MoeF4Situ) {
-    down_f4_f32::<3>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ_f32_r4(a: MoeF4Situ) {
-    gateup_f4_f32::<4>(&a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_weighted_f32_r4(a: MoeF4Situ) {
-    down_f4_f32::<4>(&a);
+kernels! {
+    moe_gateup_f4_situ_f32(a: MoeF4Situ) => gateup_f4_f32::<1>(&a);
+    moe_down_f4_weighted_f32(a: MoeF4Situ) => down_f4_f32::<1>(&a);
+    moe_gateup_f4_situ_f32_r2(a: MoeF4Situ) => gateup_f4_f32::<2>(&a);
+    moe_down_f4_weighted_f32_r2(a: MoeF4Situ) => down_f4_f32::<2>(&a);
+    moe_gateup_f4_situ_f32_r3(a: MoeF4Situ) => gateup_f4_f32::<3>(&a);
+    moe_down_f4_weighted_f32_r3(a: MoeF4Situ) => down_f4_f32::<3>(&a);
+    moe_gateup_f4_situ_f32_r4(a: MoeF4Situ) => gateup_f4_f32::<4>(&a);
+    moe_down_f4_weighted_f32_r4(a: MoeF4Situ) => down_f4_f32::<4>(&a);
 }
 
 /// One NVFP4 expert's factors `(w13_amax / w13_denom, w2_amax / w2_denom)`, read from the 16-byte

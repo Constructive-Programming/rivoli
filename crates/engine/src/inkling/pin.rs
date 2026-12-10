@@ -4,7 +4,7 @@
 //! looped layer) the four MessageGates — to device addresses.
 //!
 //! The five large attention projections (`q`, `k`, `v`, the output gate and `o`) are
-//! [`DenseWeight`]s — bf16, or fp8-e4m3 with a per-tile scale grid when the artifact was
+//! [`ProjWeight`]s — bf16, or fp8-e4m3 with a per-tile scale grid when the artifact was
 //! converted that way (the `dense` child module); every other dense tensor is a [`Bf16Weight`] on
 //! every artifact. The routed experts are the STREAMED unit, and WHO streams them is the one
 //! thing the backends differ in
@@ -16,7 +16,7 @@
 use super::geometry::{ScratchSizes, expert_layer_bytes, is_block_end, single_expert_bytes};
 use super::names;
 use crate::device::{DeviceBuf, DeviceTier};
-use crate::resident::{Bf16Weight, place_bf16, place_f32};
+use crate::resident::{Bf16Weight, place_bf16, place_f32, stream_units};
 use crate::routed::RoutedPool;
 use crate::seam::Fetched;
 use crate::secondary::SecondaryHead;
@@ -25,8 +25,7 @@ use anyhow::{Context, Result, bail, ensure};
 use core::ptr;
 use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors};
 use rivoli_artifact::inkling_config::InklingTextConfig;
-use rivoli_core::residency::{Bytes, Floor, Refusal, Unit, UnitId, partition};
-use std::num::NonZeroU64;
+use rivoli_core::residency::{Bytes, Floor, Refusal, Unit, partition};
 
 /// The 256-byte alignment [`DeviceTier`]'s bump cursor rounds every placement up to, paid once as
 /// slack on the floor and on the tier request so the last placement cannot push past the slab.
@@ -50,7 +49,7 @@ mod layer;
 /// private placers and its [`PIN_SLACK`] without widening one visibility.
 mod mxfp8;
 
-pub use dense::DenseWeight;
+use crate::resident::ProjWeight;
 use dense::{measure_resident, sniff};
 use head::plan_head;
 pub use layer::{LayerSpec, place_layer};
@@ -92,19 +91,19 @@ pub struct InklingLayerPin {
     /// `post_attention_layernorm` — the pre-MLP norm.
     pub post_attn_ln: *const f32,
     /// `q_proj.linear` `[num_heads·head_dim, hidden]`.
-    pub q: DenseWeight,
+    pub q: ProjWeight,
     /// `q_proj.norm.scale` `[num_heads·head_dim]` — the learned L2Clip scale.
     pub q_norm_scale: *const f32,
     /// `k_proj.linear` `[kv_heads·head_dim, hidden]`.
-    pub k: DenseWeight,
+    pub k: ProjWeight,
     /// `v_proj.linear`, same shape as [`Self::k`], separable only by name.
-    pub v: DenseWeight,
+    pub v: ProjWeight,
     /// The k/v short convolution in this layer's form — static on sliding, dynamic on full.
     pub sconv: LayerSconv,
     /// `o_proj.gate_proj` `[num_heads·head_dim, hidden]` — the sigmoid output gate.
-    pub attn_gate: DenseWeight,
+    pub attn_gate: ProjWeight,
     /// `o_proj.linear` `[hidden, num_heads·head_dim]`.
-    pub o: DenseWeight,
+    pub o: ProjWeight,
     /// `sink_proj` `[num_heads, hidden]` — one sink logit per head, read on-device by
     /// `sink_attend`.
     pub sink: Bf16Weight,
@@ -268,13 +267,8 @@ fn expert_names(l: usize) -> (String, String) {
 /// The residency units: one whole layer's expert slabs, in layer order. Layer order is the
 /// priority order because decode's access is exactly cyclic over it.
 fn expert_units(n_layers: usize, unit: usize) -> Result<Vec<Unit>> {
-    let bytes = NonZeroU64::new(unit as u64).context("a zero-byte expert layer")?;
-    Ok((0..n_layers)
-        .map(|l| Unit {
-            id: UnitId(l as u32),
-            bytes,
-        })
-        .collect())
+    ensure!(unit > 0, "a zero-byte expert layer");
+    Ok(stream_units(n_layers, unit))
 }
 
 /// Place the six global tensors — or four of them when `offload_head` says the secondary GPU

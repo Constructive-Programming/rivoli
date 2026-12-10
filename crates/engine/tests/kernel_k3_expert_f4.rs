@@ -47,45 +47,13 @@ use rivoli_backend::hip::{ExpertDescF4, launch_moe_expert_range_f4_situ};
 use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 use rivoli_oracles::inkling::fixed44;
 use rivoli_oracles::v4oracle::layer::ExpertW;
-use rivoli_oracles::v4oracle::weights::WMat;
 
 mod common;
 mod k3;
 mod v4_moe;
 
 use k3::*;
-use v4_moe::{F4Experts, Wiring};
-
-/// Packed nibbles and group-32 e8m0 scales for one `[rows][cols]` fp4 matrix, as a
-/// [`WMat::Fp4`] so the host side decodes through the SAME transliteration the V4 oracle is
-/// scored by, and the device side uploads through `F4Experts` unchanged.
-///
-/// Codes are drawn rather than quantized from floats: the fixture's question is what the
-/// kernel does with a given set of codes, and going through an encoder would make a wrong
-/// encoder look like a right kernel. Scales stay in `0x70..=0x7a` — the band the real K3
-/// checkpoint's scale bytes measured in `repack-one-expert.md` actually hold (11 distinct
-/// codes), so this is the shipped range and not a convenient one
-/// (`k3:tests/k3_kernels.rs:1872`).
-fn f4_matrix(r: &mut Lcg, rows: usize, cols: usize) -> WMat {
-    let groups = cols / 32;
-    let w = (0..rows * cols / 2)
-        .map(|_| ((r.f() * 0.5 + 0.5) * 255.0) as u8)
-        .collect();
-    let s = (0..rows * groups)
-        .map(|_| 0x70u8 + (((r.f() * 0.5 + 0.5) * 10.99) as u8).min(10))
-        .collect();
-    WMat::Fp4 { rows, cols, w, s }
-}
-
-/// `w[row][*]` decoded to f64 — [`WMat::Fp4::row`] widened, so the nibble order, the group
-/// stride and the e8m0 decode are the oracle crate's own and not a fourth spelling. The
-/// decode is exact in f32 (e2m1 magnitudes times power-of-two scales), so the widening loses
-/// nothing.
-fn f4_row(m: &WMat, row: usize) -> Vec<f64> {
-    let mut buf = Vec::new();
-    m.row(row, &mut buf);
-    buf.into_iter().map(f64::from).collect()
-}
+use v4_moe::{F4Experts, Wiring, f4_matrix, f4_row};
 
 /// Where the routing weight is applied. **A named enum, not a bool**, because the two are
 /// references rather than settings and a call site has to say which model it is talking
@@ -249,10 +217,7 @@ fn expert_launch(
             s.raw(),
         )
     }?;
-    Ok(back(&ab)
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-        .collect())
+    Ok(common::moe::words(&back(&ab)))
 }
 
 fn device_expert_f4(c: &F4Case, r: std::ops::Range<usize>, wiring: Wiring) -> Vec<i64> {

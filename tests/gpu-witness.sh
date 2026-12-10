@@ -6,9 +6,7 @@
 #   run_arm <name> <stdout-file> <stderr-file> <cmd...>   # returns the arm's rc
 #
 # **Extracted from parity-glm.sh on 2026-08-16, when ppl-gates.sh needed the same three
-# functions.** The alternative was a second copy, and the copy is exactly what the house
-# duplication gate would forbid if jscpd covered shell (`crates/cli/build.rs` scans
-# `crates`, so it does not) — the rule is the repo's, not the tool's.
+# functions.**
 #
 # CONTRACT with the sourcing script: it must have set `LOCK` (the flock path) and
 # `SCRATCH` (a writable dir for the per-arm witness files) before calling `run_arm`, and
@@ -87,21 +85,19 @@ host_load() { # 1-minute loadavg, the HOST-tenant witness.
     awk '{print $1}' /proc/loadavg 2>/dev/null || echo "?"
 }
 
-run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
-    # The arm's streams are redirected HERE, on the flock'd command only, so DISCARD
-    # diagnostics reach the terminal instead of being buried in the arm's log.
-    local wfile="$SCRATCH/witness-$1" wpid apid gtt rc=0
+# The pre-arm refusals every witnessed arm owes, BEFORE the lock is taken so an unarmed box costs
+# no device time. Sets ARM_GTT (bytes) for the caller's report.
+arm_guards() { # $1 = arm name
     # The witness half gets the same refusal the GTT half has, for the same reason: `witness`
     # silences `find`'s failure, so a missing/renamed KFD node records nothing and the arm
     # passes with an empty witness file — an unarmed guard that reads exactly like a clean box
-    # (see `gtt_used`'s note). Checked BEFORE the lock is taken, so an unarmed box costs no
-    # device time.
+    # (see `gtt_used`'s note).
     if [ ! -d /sys/class/kfd/kfd/proc ]; then
         echo "FAIL: /sys/class/kfd/kfd/proc is not a directory — the KFD contention witness is UNARMED, and an unarmed guard reads exactly like a clean box. Find the KFD node before taking any number." >&2
         exit 2
     fi
-    gtt=$(gtt_used)
-    if [ -z "$gtt" ]; then
+    ARM_GTT=$(gtt_used)
+    if [ -z "$ARM_GTT" ]; then
         echo "FAIL: no readable mem_info_gtt_used under /sys/class/drm/card*/device — the ghost-tenant guard is UNARMED, and an unarmed guard reads exactly like a clean box. Find the node (the card index moves) before taking any number." >&2
         exit 2
     fi
@@ -113,10 +109,26 @@ run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
     # loose enough that a just-exited arm's un-reclaimed teardown does not flap the gate
     # into a rerun — and it is below the one ghost tenant on record, which is the bound
     # that matters.
-    if [ "$gtt" -gt $((1 << 30)) ]; then
-        echo "DISCARD arm '$1': $((gtt >> 20)) MiB GTT already held before the arm started — a ghost tenant (Vulkan/llama-swap?) KFD cannot see" >&2
+    if [ "$ARM_GTT" -gt $((1 << 30)) ]; then
+        echo "DISCARD arm '$1': $((ARM_GTT >> 20)) MiB GTT already held before the arm started — a ghost tenant (Vulkan/llama-swap?) KFD cannot see" >&2
         exit 3
     fi
+}
+
+# A foreign tenant at ANY point in the arm's life voids the arm: a rerun (exit 3), not a verdict.
+witness_join() { # $1 = arm name, $2 = witness file
+    if [ -s "$2" ]; then
+        echo "DISCARD arm '$1': foreign GPU tenant witnessed:" >&2
+        sort -u "$2" >&2
+        exit 3
+    fi
+}
+
+run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
+    # The arm's streams are redirected HERE, on the flock'd command only, so DISCARD
+    # diagnostics reach the terminal instead of being buried in the arm's log.
+    local wfile="$SCRATCH/witness-$1" wpid apid rc=0
+    arm_guards "$1"
     : >"$wfile"
     ARM_LOAD_BEFORE=$(host_load)
     # The REAL binary: the agent harness also has an in-process `flock` builtin whose synthetic
@@ -129,11 +141,7 @@ run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
     kill "$wpid" 2>/dev/null || true
     wait "$wpid" 2>/dev/null || true
     ARM_LOAD_AFTER=$(host_load)
-    echo "   arm '$1': host loadavg ${ARM_LOAD_BEFORE} -> ${ARM_LOAD_AFTER} (32 cores), GTT $((gtt >> 20)) MiB pre-arm"
-    if [ -s "$wfile" ]; then
-        echo "DISCARD arm '$1': foreign GPU tenant witnessed:" >&2
-        sort -u "$wfile" >&2
-        exit 3
-    fi
+    echo "   arm '$1': host loadavg ${ARM_LOAD_BEFORE} -> ${ARM_LOAD_AFTER} (32 cores), GTT $((ARM_GTT >> 20)) MiB pre-arm"
+    witness_join "$1" "$wfile"
     return "$rc"
 }

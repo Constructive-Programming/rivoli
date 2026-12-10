@@ -74,9 +74,8 @@
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use rivoli_artifact::drafter_config::{DrafterKind, DrafterModel};
-use rivoli_artifact::format::{
-    ArtifactDirs, Dtype, FormatMeta, SafeWriter, Safetensors, finish_artifact,
-};
+use rivoli_artifact::format::meta::ArtifactRun;
+use rivoli_artifact::format::{Emit, FormatMeta, SafeWriter, Safetensors, ensure_same_names};
 use rivoli_artifact::glimmer_config::GlimmerConfig;
 
 #[derive(Parser)]
@@ -159,39 +158,16 @@ fn refuse_before_writing(
     Ok((cfg, manifest))
 }
 
-/// The checkpoint's tensor set against the census, by exact SET equality — both directions
-/// reported by name. A missing tensor is an incomplete drafter; an EXTRA one is either the
-/// spec's 58-vs-59 discrepancy surfacing (see `DrafterConfig::census`) or a checkpoint this
-/// converter does not understand, and silently copying it would put unaudited bytes in the
-/// artifact while silently dropping it would put a lie in the census.
+/// The checkpoint's tensor set against the census, by exact set equality, then every shape. An
+/// EXTRA name is where the spec's 58-vs-59 discrepancy would surface (see
+/// `DrafterConfig::census`).
 fn ensure_census(src: &Safetensors, census: &[(String, Vec<usize>)]) -> Result<()> {
-    let have: std::collections::BTreeSet<&str> = src.names().iter().copied().collect();
-    let want: std::collections::BTreeSet<&str> = census.iter().map(|(n, _)| n.as_str()).collect();
-    let missing: Vec<&&str> = want.difference(&have).collect();
-    let extra: Vec<&&str> = have.difference(&want).collect();
-    ensure!(
-        missing.is_empty() && extra.is_empty(),
-        "the checkpoint's tensor set is not the drafter census ({} tensors): missing \
-         {missing:?}, unexpected {extra:?}",
-        census.len()
-    );
-    census.iter().try_for_each(|(name, shape)| {
-        let got = src.shape(name)?;
-        ensure!(
-            got == shape.as_slice(),
-            "{name}: checkpoint shape {got:?} != census {shape:?}"
-        );
-        Ok(())
-    })
-}
-
-/// What the write pass produced, one count per path — the drafter's own tally, printed and
-/// checked against what the census implies.
-#[derive(Default)]
-struct Tally {
-    copied: usize,
-    widened: usize,
-    quantized: usize,
+    let have = src.names().into_iter().collect();
+    let want = census.iter().map(|(n, _)| n.as_str()).collect();
+    ensure_same_names("the drafter census", &have, &want)?;
+    census
+        .iter()
+        .try_for_each(|(name, shape)| src.expect_shape(name, shape))
 }
 
 /// The house rank rule: 1-D is a norm held f32, and the conv `base_kernel`s are the one rank-3
@@ -209,48 +185,6 @@ fn should_quantize_fp8(name: &str, shape: &[usize], fp8: bool) -> bool {
     fp8 && shape.len() == 2 && name.starts_with("layers.")
 }
 
-/// The one pass over the census: rank-1 norms widened to f32; under `--fp8`, every per-layer
-/// rank-2 projection quantized; everything else bf16 verbatim.
-///
-/// **The fp8 predicate is `layers.*` + rank 2, not a name list.** That is exactly DFlash2's
-/// seven attention/MLP projections plus both convs' `kernel_projection` — nine per layer, 45 for
-/// the shipped five — and it leaves `fc` (read once per draft block, quality-sensitive) and the
-/// rank-3 `base_kernel`s (tiny) in bf16. Derived from the census so a sixth layer or a changed
-/// conv width moves it, rather than a literal nine that would go stale silently.
-fn write_tensors<'a>(
-    src: &'a Safetensors,
-    census: &[(String, Vec<usize>)],
-    fp8: bool,
-) -> Result<(SafeWriter<'a>, Tally)> {
-    let mut w = SafeWriter::new();
-    let mut tally = Tally::default();
-    for (name, shape) in census {
-        // The house rank rule (`glimmer_anchor/mod.rs::stored` states it for fixtures, the pin
-        // enforces it at load): 1-D is a norm and is held f32, everything else is a projection
-        // and stays bf16 verbatim. The drafter's q/k_norm are rank-1 and take the widened path
-        // with the layernorms.
-        //
-        // **The conv `base_kernel`s are the one rank-3 exception, and it is forced**: the
-        // grouped-conv kernel's arithmetic is f32 and the reference's `base[offset].to(hidden.
-        // dtype)` would be a per-tap cast the port does not make. 2·taps·6656 bf16 words per
-        // conv, 53 KB per layer — widening them is cheaper than a second kernel.
-        if held_f32(name, shape) {
-            w.add_widened(src, name)?;
-            tally.widened += 1;
-        } else if should_quantize_fp8(name, shape, fp8) {
-            let base = name
-                .strip_suffix(".weight")
-                .with_context(|| format!("{name} is a per-layer projection with no `.weight`"))?;
-            w.add_quantized_fp8(src, base, rivoli_artifact::quant::FP8_BLOCK)?;
-            tally.quantized += 1;
-        } else {
-            w.copy_verbatim(src, name, Dtype::Bf16)?;
-            tally.copied += 1;
-        }
-    }
-    Ok((w, tally))
-}
-
 /// How many tensors `--fp8` must quantize — DERIVED from the census, never the literal 45.
 fn expected_quantized(census: &[(String, Vec<usize>)], fp8: bool) -> usize {
     if !fp8 {
@@ -263,24 +197,15 @@ fn expected_quantized(census: &[(String, Vec<usize>)], fp8: bool) -> usize {
 }
 
 fn main() -> Result<()> {
-    // Destructured, as `add_indexer` does — and here that shape is also what keeps this
-    // preamble from being a jscpd clone of `convert_glimmer`'s `let args = ...` form.
-    let Args {
-        src_dir,
-        artifact_dir,
-        fp8,
-    } = Args::parse();
-    let (cfg, manifest) = refuse_before_writing(&src_dir, &artifact_dir, fp8)?;
-    let out_dir = format!("{artifact_dir}/drafter");
-    let dirs = ArtifactDirs {
-        out: &out_dir,
-        src: &src_dir,
-    };
-    SafeWriter::refuse_writing_into_source(&dirs)?;
+    let args = Args::parse();
+    let (cfg, manifest) = refuse_before_writing(&args.src_dir, &args.artifact_dir, args.fp8)?;
+    let out_dir = format!("{}/drafter", args.artifact_dir);
+    // No aux (see the header): the drafter borrows the target's tokenizer.
+    let run = ArtifactRun::preflight("convert_glimmer_drafter", &args.src_dir, &out_dir, &[])?;
 
     // Single-file checkpoint, so `open_dir` (no index exists to select shards through);
     // the census walk below is what makes the whole-directory read a checked one.
-    let src = Safetensors::open_dir(&src_dir)?;
+    let src = Safetensors::open_dir(&args.src_dir)?;
     let census = cfg.census();
     ensure_census(&src, &census)?;
 
@@ -290,16 +215,24 @@ fn main() -> Result<()> {
     // than the directory, which also closes the window between the two writes.
     std::fs::create_dir_all(&out_dir)?;
 
-    let (w, tally) = write_tensors(&src, &census, fp8)?;
+    // The one pass over the census: rank-1 norms and the `base_kernel`s ([`held_f32`]) widened,
+    // the per-layer rank-2 projections quantized under `--fp8` ([`should_quantize_fp8`]),
+    // everything else bf16 — the house rank rule (`glimmer_anchor/mod.rs::stored` states it for
+    // fixtures, the pin enforces it at load).
+    let work = census.iter().map(|(n, s)| {
+        let emit = Emit::for_bf16(held_f32(n, s), should_quantize_fp8(n, s, args.fp8));
+        (n.as_str(), emit)
+    });
+    let (w, tally) = SafeWriter::emit_all(&src, work)?;
     // The count assertion is what makes "nine per layer" an observation rather than a claim: a
     // census that grew a tenth rank-2 projection would otherwise quantize it silently, and one
     // that lost a name would publish a partially-quantized artifact whose pin reads mixed
     // formats. `convert_glimmer` closes the same class the same way.
-    let want_quantized = expected_quantized(&census, fp8);
+    let want_quantized = expected_quantized(&census, args.fp8);
     ensure!(
-        tally.quantized == want_quantized,
+        tally.fp8 == want_quantized,
         "--fp8 quantized {} tensors; the census's per-layer rank-2 entries imply {want_quantized}",
-        tally.quantized
+        tally.fp8
     );
     let out = format!("{out_dir}/resident.safetensors");
     w.write(&out).with_context(|| format!("write {out}"))?;
@@ -307,7 +240,7 @@ fn main() -> Result<()> {
     // The drafter's manifest is ITS OWN config plus the format section — `DrafterConfig::
     // load` reads the sub-artifact exactly as it read the source, the same round-trip rule
     // the target's manifest follows. No aux (see the header).
-    finish_artifact("convert_glimmer_drafter", dirs, &manifest, &[])?;
+    run.finish(&manifest)?;
     // Re-read what was just written AND BIND IT to what shaped the write. Unbound this proved
     // only that the published manifest parses: `DrafterConfig::load` prefers `manifest.json`
     // while `manifest_from_config` reads `config.json`, so a src_dir carrying both could select
@@ -325,9 +258,9 @@ fn main() -> Result<()> {
     eprintln!(
         "convert_glimmer_drafter: {} tensors bf16 verbatim, {} norms widened to f32, {} \
          projections quantized to fp8, {} tensors total, {bytes} B -> {out}",
-        tally.copied,
+        tally.verbatim,
         tally.widened,
-        tally.quantized,
+        tally.fp8,
         census.len()
     );
     Ok(())

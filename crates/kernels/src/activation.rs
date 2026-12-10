@@ -10,17 +10,21 @@
 //! Rust raw pointers make no such promise to the optimizer in the first place.
 
 use crate::gpu::{bid, elementwise, fma, for_i32, fp8_lut, lds, ocml, tid};
+use crate::prelude::activation::tanh_ocml;
 use crate::prelude::actquant::{
     ACT_QUANT_AMAX_FLOOR, FP8_MAX_INV, act_quant_roundtrip, fast_round_scale,
 };
 use crate::prelude::formats::{e2m1f, rbf16};
 use crate::prelude::llvm::{ldexp, maxnum, minnum};
 use crate::prelude::reduce::{block_sum_lds, sync_threads, tree, wave_max};
-use crate::prelude::activation::tanh_ocml;
 use crate::prelude::{situ_glu, swiglu_clamped};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{ACT_QUANT_BLOCK, ACT_QUANT_THREADS, ELEMENTWISE_BLOCK, ROW_BLOCK, WAVE};
-use rivoli_abi::kernarg::{ActQuant, Axpy, Gate, GateClamped, GateSitu, KvScatter, L2Clip, LogScaledL2Clip, MessageGate, Mxfp8Dequant, Nvfp4Dequant, RelBiasGather, Rope, RowNorm, ScaledL2Clip, Sconv, SconvDynamic, SinkAttend, WeightlessNorm};
+// The whole kernarg namespace, globbed. This file takes the activation family, the same 19 names
+// `backend/src/launch/activation.rs` imports, and the family module is `pub(crate)`
+// (`abi/src/kernarg/mod.rs`), so naming the family meant a second 19-name list kept in step with
+// that file by hand. No glob name collides here: every export is a struct but the `MoeI4` alias.
+use rivoli_abi::kernarg::*;
 
 /// The gated combines' shared shape: `h[i] = f(g[i], u[i])` for the thread's one `i < n`.
 #[inline(always)]
@@ -116,7 +120,12 @@ unsafe fn strided_sum_sq_scaled(x: *const f32, scale: *const f32, n: i32) -> f32
 /// and the clamp at 1 keeps the clip scaling DOWN only.
 #[inline(always)]
 unsafe fn clip_factor(local: f32, threshold: f32) -> f32 {
-    let norm = sqrt(block_sum_lds(local, lds(), tid() as usize, ROW_BLOCK as usize));
+    let norm = sqrt(block_sum_lds(
+        local,
+        lds(),
+        tid() as usize,
+        ROW_BLOCK as usize,
+    ));
     minnum(threshold / (norm + 1e-6), 1.0)
 }
 
@@ -127,7 +136,12 @@ unsafe fn scaled_row(a: ScaledL2Clip) -> (f32, *const f32, *const f32, *mut f32)
     let c = a.clip;
     let off = bid() as usize * c.n as usize;
     let (x, y, s) = (c.x.add(off), c.y.add(off), a.scale.add(off));
-    (clip_factor(strided_sum_sq_scaled(x, s, c.n), c.threshold), x, s, y)
+    (
+        clip_factor(strided_sum_sq_scaled(x, s, c.n), c.threshold),
+        x,
+        s,
+        y,
+    )
 }
 
 /// inkling's per-head L2 clip — no C twin (owner direction 2026-11-24), oracle-validated against
@@ -150,7 +164,9 @@ pub unsafe extern "gpu-kernel" fn l2_clip(a: L2Clip) {
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn scaled_l2_clip(a: ScaledL2Clip) {
     let (clip, x, s, y) = scaled_row(a);
-    for_i32(tid(), a.clip.n, ROW_BLOCK, |i| *y.add(i) = (*x.add(i) * *s.add(i)) * clip);
+    for_i32(tid(), a.clip.n, ROW_BLOCK, |i| {
+        *y.add(i) = (*x.add(i) * *s.add(i)) * clip
+    });
 }
 
 /// inkling's full-layer q/k norm — the scaled clip then the position-dependent LogScale `tau`
@@ -275,7 +291,8 @@ pub unsafe extern "gpu-kernel" fn nvfp4_dequant(a: Nvfp4Dequant) {
     };
     let bs = *lut.add(
         *a.scale
-            .add((row * unchecked_div(cols_packed, 8) + unchecked_div(cp, 8)) as usize) as usize,
+            .add((row * unchecked_div(cols_packed, 8) + unchecked_div(cp, 8)) as usize)
+            as usize,
     );
     let factor = *a.amax.add(e) / a.denom;
     *a.out.add(i as usize) = (e2m1f(u32::from(code)) * bs) * factor;
@@ -287,9 +304,28 @@ pub unsafe extern "gpu-kernel" fn nvfp4_dequant(a: Nvfp4Dequant) {
 #[inline(always)]
 unsafe fn shift_sconv_state(state: *mut f32, sb: usize, hist: usize, cur: f32) {
     for j in 0..hist {
-        let nxt = if j + 1 < hist { *state.add(sb + j + 1) } else { cur };
+        let nxt = if j + 1 < hist {
+            *state.add(sb + j + 1)
+        } else {
+            cur
+        };
         *state.add(sb + j) = nxt;
     }
+}
+
+/// [`sconv_step`] over a short-conv kernarg's shared fields, which both kernargs carry under the
+/// same names. A macro because the two kernarg types share no trait to name them through; a
+/// shared `repr(C)` sub-struct would say it in the type, but it changes both kernargs' field
+/// order (and `SconvDynamic`'s padding), so the C-mirroring launchers and size asserts too.
+macro_rules! sconv_step {
+    ($a:ident, $dot:expr) => {
+        sconv_step(
+            ($a.out, $a.state, $a.current),
+            ($a.channels, $a.k),
+            $a.divisor,
+            $dot,
+        )
+    };
 }
 
 /// Shared per-channel driver for `sconv` and `sconv_dynamic`: reads `current[c]`, evaluates the
@@ -319,7 +355,7 @@ unsafe fn sconv_step(
 /// to FMA on the device.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn sconv(a: Sconv) {
-    sconv_step((a.out, a.state, a.current), (a.channels, a.k), a.divisor, |c, cur, hist| {
+    sconv_step!(a, |c, cur, hist| {
         let (wb, sb) = (c * a.k as usize, c * hist);
         let mut acc = 0.0f32;
         for j in 0..hist {
@@ -338,7 +374,7 @@ pub unsafe extern "gpu-kernel" fn sconv(a: Sconv) {
 /// Safe in place (`out == current`): the current tap is read before any write.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn sconv_dynamic(a: SconvDynamic) {
-    sconv_step((a.out, a.state, a.current), (a.channels, a.k), a.divisor, |c, cur, hist| {
+    sconv_step!(a, |c, cur, hist| {
         let (k, ch) = (a.k as usize, a.channels as usize);
         let head = unchecked_div(c as i32, a.head_dim) as usize;
         let mut acc = (*a.static_w.add(c) + *a.dyn_w.add(head * k)) * cur;

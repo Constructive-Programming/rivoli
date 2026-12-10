@@ -428,9 +428,9 @@ mod tests {
             ),
             (
                 r#", "num_key_value_heads": 7"#,
-                "do not divide into KV heads",
+                "does not group onto num_key_value_heads",
             ),
-            (r#", "hidden_size": 0"#, "hidden_size is zero"),
+            (r#", "hidden_size": 0"#, "hidden_size is 0 —"),
             (
                 r#", "dflash_config": {"selector_top_k": 300000}"#,
                 "exceeds vocab_size",

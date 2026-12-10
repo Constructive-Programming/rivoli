@@ -13,7 +13,7 @@
 //! TEXT and [`split_inkling`] needs no `thinking` flag — a flag would be a second authority on a
 //! fact the bytes already carry.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rivoli_artifact::inkling_encoding::{
     CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE, END_SAMPLING, InklingChatOpts, MESSAGE_MODEL,
     MESSAGE_SYSTEM, MESSAGE_TOOL, MESSAGE_USER, render,
@@ -23,7 +23,19 @@ use serde_json::Value;
 /// Every role tag a turn can open with, the model's last. A reply is read as unstructured text
 /// only when no channel marker appeared, and any of these may still lead it — a model echoing
 /// `<|message_system|>` must not leak the raw role marker into the client's screen.
-const ROLE_MARKERS: [&str; 4] = [MESSAGE_SYSTEM, MESSAGE_USER, MESSAGE_TOOL, MESSAGE_MODEL];
+const ROLE_MARKERS: &[&str] = HELD.split_at(4).0; // `HELD`'s first four ARE the role tags
+
+/// Every marker a streamed PREFIX may still be growing into, held back by
+/// [`super::oai::hold_partial_marker`]: the role tags above, then the channel delimiters.
+const HELD: [&str; 7] = [
+    MESSAGE_SYSTEM,
+    MESSAGE_USER,
+    MESSAGE_TOOL,
+    MESSAGE_MODEL,
+    END_MESSAGE,
+    CONTENT_TEXT,
+    CONTENT_THINKING,
+];
 
 /// Inkling 2's prompt STRING for one request — the two decisions serve makes that
 /// `inkling_encoding::render` cannot make for itself.
@@ -32,41 +44,15 @@ const ROLE_MARKERS: [&str; 4] = [MESSAGE_SYSTEM, MESSAGE_USER, MESSAGE_TOOL, MES
 /// map, so an unmapped OpenAI `developer` turn would be a 400 on a body every other endpoint
 /// accepts; the rewrite makes it behave exactly like `system`, which is what the role means.
 ///
-/// **2. `think == false` OUTRANKS an explicit effort**, the same decision — and for the same
-/// reason — as [`super::glimmer::glimmer_prompt`]: a request carrying
-/// `{"enable_thinking": false, "reasoning_effort": "high"}` arrives as `(false, Some("high"))`,
-/// and the instruction is "do not think"; a strength word is what to do IF thinking.
+/// **2. `think == false` OUTRANKS an explicit effort** — argued once, at
+/// [`super::oai::template_input`].
 ///
 /// **`tools` is deliberately not forwarded**: the template's `tool_declare` preamble advertises a
 /// call syntax nothing here can read back, which would turn tool use into prose with
 /// `finish_reason: "stop"`.
-pub fn inkling_prompt(body: &Value, (think, effort): (bool, Option<&str>)) -> Result<String> {
-    let messages: Vec<Value> = body
-        .get("messages")
-        .and_then(Value::as_array)
-        .with_context(|| "an Inkling request needs a `messages` array")?
-        .iter()
-        .map(promote_developer)
-        .collect();
-    render(
-        &messages,
-        &InklingChatOpts {
-            reasoning_effort: if think { effort } else { Some("none") },
-        },
-    )
-}
-
-/// One message with OpenAI's `developer` role rewritten to `system`.
-///
-/// A `map` over the array rather than an in-place loop, so the clone-and-rewrite is one named
-/// step and the framing call below reads as a call rather than a mutation. Shared with
-/// [`super::v41`], whose `encoding.py` has no `developer` role either.
-pub fn promote_developer(message: &Value) -> Value {
-    let mut promoted = message.clone();
-    if promoted.get("role").and_then(Value::as_str) == Some("developer") {
-        promoted["role"] = Value::String("system".to_owned());
-    }
-    promoted
+pub fn inkling_prompt(body: &Value, think_effort: (bool, Option<&str>)) -> Result<String> {
+    let (messages, reasoning_effort) = super::oai::template_input(body, think_effort)?;
+    render(&messages, &InklingChatOpts { reasoning_effort })
 }
 
 /// Which output channel a block belongs to.
@@ -120,15 +106,7 @@ impl<'a> Scan<'a> {
         if self.complete {
             return self.text;
         }
-        let markers =
-            ROLE_MARKERS
-                .iter()
-                .copied()
-                .chain([END_MESSAGE, CONTENT_TEXT, CONTENT_THINKING]);
-        self.text
-            .rfind('<')
-            .filter(|at| markers.clone().any(|m| m.starts_with(&self.text[*at..])))
-            .map_or(self.text, |at| &self.text[..at])
+        super::oai::hold_partial_marker(self.text, &HELD)
     }
 
     fn channel_body(self) -> (&'a str, usize) {
@@ -362,14 +340,5 @@ mod tests {
                 "think={think} effort={effort:?}:\n{got}"
             );
         }
-    }
-
-    #[test]
-    fn a_body_without_messages_is_refused() {
-        let err = inkling_prompt(&json!({"prompt": "hi"}), (true, None)).unwrap_err();
-        assert!(
-            err.to_string().contains("`messages` array"),
-            "unexpected refusal: {err}"
-        );
     }
 }

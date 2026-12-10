@@ -13,7 +13,7 @@
 //! "a profile nothing fills" trap `ProfileSummary`'s doc names, one level up. This is its
 //! first caller.
 
-use crate::{BENCH_PROMPT, args::Args};
+use crate::{BENCH_PROMPT, args::Args, serve};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::tokenizer::Tokenizer;
 use rivoli_core::legality::{ATTNS, Arch, MODES, name_in};
@@ -48,8 +48,6 @@ pub(crate) struct Bench<'a> {
 /// > is its own commit and why no fp8 A/B may straddle it.
 fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
     use rivoli_artifact::glimmer_encoding;
-    use rivoli_artifact::inkling_encoding;
-    use rivoli_artifact::qwen_encoding::{JinjaFlag, QwenChatOpts};
     use rivoli_artifact::v4_encoding::{EncodeOpts, Message, ThinkingMode};
     match arch {
         // `ThinkingMode::Chat` — the same default `ChatOpts::thinking` takes and for the same
@@ -74,24 +72,16 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // is always ten characters), so tok/s is unaffected; what a recorded run must carry is
         // the DATE, which is why this arm logs it. Without that line a recorded Glimmer bench
         // is unreproducible for a reason nothing in its output names.
+        //
+        // **`think == false`, so the effort rendered is `"none"`, not the template's default
+        // `"high"`.** Glimmer's Jinja has no thinking boolean — it always renders `Reasoning
+        // strength: <s>.` — so a bench that said nothing would opt INTO maximal reasoning, and
+        // `--bench N` would spend its whole budget in the `to=self` channel: exactly what
+        // `ThinkingMode::Chat` above exists to avoid (review 2026-08-17).
         Arch::MuseGlimmer => {
             let date = glimmer_encoding::utc_date(std::time::SystemTime::now());
             tracing::info!("glimmer framing: own chat template, current_date {date}");
-            tok.encode(&glimmer_encoding::render(
-                &[serde_json::json!({"role": "user", "content": text})],
-                &glimmer_encoding::GlimmerChatOpts {
-                    // **`"none"`, on the V4 arm's argument two lines up, not the template's
-                    // default `"high"`.** Glimmer's Jinja has no thinking boolean — it always
-                    // renders `Reasoning strength: <s>.` — so a bench that said nothing would
-                    // opt INTO maximal reasoning, and `--bench N` would spend its whole budget
-                    // in the `to=self` channel: a transcript of the model thinking rather than
-                    // answering, which is exactly what `ThinkingMode::Chat` above exists to
-                    // avoid. Review 2026-08-17 found the two arms disagreeing with nothing
-                    // written down; this is the agreement.
-                    reasoning_strength: Some("none"),
-                    ..glimmer_encoding::GlimmerChatOpts::new(&date)
-                },
-            ))
+            tok.encode(&glimmer_text(text, &date)?)
         }
         Arch::GlmMoeDsa => tok.encode_chat(text),
         // RAW, deliberately. This line inherited GLM's `encode_chat` until M9, which would
@@ -109,13 +99,9 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // Qwen's own template, with thinking off: `--bench N` is timing the decode, and a
         // reasoning block would spend the whole budget in the thinking channel — the Glimmer
         // arm above takes `reasoning_effort: Some("none")` for exactly that reason.
-        Arch::QwenFlashNext => tok.encode(&rivoli_artifact::qwen_encoding::render(
-            &[serde_json::json!({"role": "user", "content": text})],
-            &QwenChatOpts {
-                add_generation_prompt: true,
-                enable_thinking: JinjaFlag::False,
-                ..QwenChatOpts::default()
-            },
+        Arch::QwenFlashNext => tok.encode(&serve::qwen_prompt(
+            &one_turn(text),
+            serve::TemplateArgs::default(),
         )?),
         // RAW, on K3's argument: V4.1 ships a chat template (S6 owns its hand-port), but a
         // bench prompt is document continuation and raw encoding is the honest spelling of
@@ -127,7 +113,7 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // markers become single ids is the shipped tokenizer's doing; feeding this checkpoint
         // any other model's turn markers is the failure `frame_prompt`'s header describes.
         //
-        // `reasoning_effort: Some("none")` on the Glimmer arm's argument above, not the
+        // `think == false` (effort `"none"`) on the Glimmer arm's argument above, not the
         // template's default `0.9`: `--bench N` is timing the decode, and a reasoning block
         // would spend the whole budget in the thinking channel.
         //
@@ -135,13 +121,23 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // and the same `chat_template.jinja` — `inkling_pins.rs` asserts the two files are
         // byte-identical — so one arm renders for both and there is no small-only framing to
         // get wrong.
-        Arch::Inkling2Loop | Arch::Inkling2 => tok.encode(&inkling_encoding::render(
-            &[serde_json::json!({"role": "user", "content": text})],
-            &inkling_encoding::InklingChatOpts {
-                reasoning_effort: Some("none"),
-            },
-        )?),
+        Arch::Inkling2Loop | Arch::Inkling2 => tok.encode(&inkling_text(text)?),
     }
+}
+
+/// The bench prompt as the string Glimmer's arm tokenizes: one user turn through the serve
+/// renderer, `think == false`. Split out so the test below pins the bytes without a tokenizer.
+fn glimmer_text(text: &str, date: &str) -> Result<String> {
+    serve::glimmer_prompt(&one_turn(text), (false, None), date)
+}
+
+/// Inkling's twin of [`glimmer_text`].
+fn inkling_text(text: &str) -> Result<String> {
+    serve::inkling_prompt(&one_turn(text), (false, None))
+}
+
+fn one_turn(text: &str) -> serde_json::Value {
+    serde_json::json!({"messages": [{"role": "user", "content": text}]})
 }
 
 pub(crate) fn bench_input<'a>(
@@ -291,4 +287,46 @@ fn write_ids(path: &str, a: &Args, prompt: &[u32], ids: &[u32]) -> Result<()> {
     w.flush().context("flush --dump-ids")?;
     tracing::info!("wrote {} token ids to {path}", ids.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)] // a render that fails on the fixed bench prompt IS the report
+    use super::*;
+
+    /// **The bytes `--bench` hands the tokenizer on the three string-template arms, pinned.**
+    ///
+    /// Routing bench through the serve renderers must not move a byte: the renderers' own bytes
+    /// are pinned to first-party ids elsewhere (`glimmer_template.rs`, `inkling_tokenizer.rs`),
+    /// and this pins what bench hands them. The literals were captured at `124cd11` from the
+    /// then-current bench expressions — `render` with `reasoning_strength: Some("none")` /
+    /// `reasoning_effort: Some("none")` on one user turn — before either arm was rewired
+    /// (2026-12-10).
+    #[test]
+    fn the_bench_prompt_renders_byte_identically_through_the_serve_renderers() {
+        let glimmer = glimmer_text(BENCH_PROMPT, "2026-12-10").expect("glimmer render");
+        assert_eq!(
+            glimmer,
+            "<|begin_of_text|><|start|>system<|message|>You are a helpful AI assistant.\n\
+             Knowledge cutoff: 2026-01-04.\nCurrent date: 2026-12-10.\n\n\
+             Reasoning strength: none.\n\n# Valid recipients: \"self\", \"user\".<|eot|>\
+             <|start|>user<|message|>The sky is blue because<|eot|><|start|>assistant"
+        );
+        // Qwen's, captured 2026-12-10 from `8bd89d4`'s bench expression (`qwen_encoding::render`
+        // with `enable_thinking: False` on one user turn) before it was routed through
+        // `serve::qwen_prompt`.
+        let qwen = serve::qwen_prompt(&one_turn(BENCH_PROMPT), serve::TemplateArgs::default())
+            .expect("qwen render");
+        assert_eq!(
+            qwen,
+            "<|im_start|>user\nThe sky is blue because<|im_end|>\n<|im_start|>assistant\n\
+             <think>\n\n</think>\n\n"
+        );
+        let inkling = inkling_text(BENCH_PROMPT).expect("inkling render");
+        assert_eq!(
+            inkling,
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+             <|message_user|><|content_text|>The sky is blue because<|end_message|>"
+        );
+    }
 }

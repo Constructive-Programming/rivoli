@@ -35,10 +35,9 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use rivoli_artifact::format::{
-    ArtifactDirs, F4_NAMING_V4, FormatMeta, RoutedRepack, SafeWriter, Safetensors, f4_source,
-    finish_artifact, require_aux,
-};
+use rivoli::convert::VerifyFlags;
+use rivoli_artifact::format::meta::ArtifactRun;
+use rivoli_artifact::format::{ExpertShape, F4_NAMING_V4, RoutedRepack, Safetensors, f4_source};
 use rivoli_artifact::quant::v4_expert_base;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41Config};
 
@@ -72,16 +71,8 @@ struct Args {
     /// never trusted.
     out_dir: String,
 
-    /// After writing, read every `.f4` layer and both Engram side files back and
-    /// byte-compare them against the source. The repack is a copy, so any differing byte is
-    /// a writer defect, not a tolerance.
-    #[arg(long)]
-    verify: bool,
-
-    /// Verify and write NOTHING — not the layers, not the Engram files, not the resident set,
-    /// not the manifest. Use this whenever the target artifact must survive the run.
-    #[arg(long)]
-    verify_only: bool,
+    #[command(flatten)]
+    check: VerifyFlags,
 
     /// Do not write or verify `L01.engram`/`L14.engram`. Without this flag an existing file
     /// of exactly `rows × 264` bytes is reused rather than rewritten; this flag is for an
@@ -99,22 +90,71 @@ const AUX: [&str; 3] = [
     "chat_template.jinja",
 ];
 
-/// The two directories an artifact finish reads and writes.
-///
-/// Deliberately NOT `convert_v4`'s `ArtifactDirs { out, src }` spelled with the same
-/// parameter order: a 16-token literal over 5 lines is above jscpd's floor on its own, and
-/// two converters that both hold a `src_dir`/`out_dir` cannot both write it that way.
-fn dirs<'a>(src: &'a str, out: &'a str) -> ArtifactDirs<'a> {
-    ArtifactDirs { out, src }
-}
+// `V41Config::load` validates every pin before a weight is read.
+fn main() -> Result<()> {
+    rivoli::convert::run("convert_v41", &AUX, |args: &Args, run| {
+        let cfg = V41Config::load(run.dirs.src)?;
+        let (src_dir, out_dir, check) = (run.dirs.src, run.dirs.out, &args.check);
+        let text = cfg.text();
 
-/// Everything that must be true before a weight is read: the output is not the source (a
-/// SIGBUS, not an error), the aux files exist (the end-of-convert refusal would land hours
-/// later), and the config is the shipped one (`V41Config::load` validates every pin).
-fn refuse_before_writing(src_dir: &str, out_dir: &str) -> Result<V41Config> {
-    SafeWriter::refuse_writing_into_source(&dirs(src_dir, out_dir))?;
-    require_aux(src_dir, &AUX)?;
-    V41Config::load(src_dir)
+        // The census reads the WHOLE index, not the shards `open_indexed` will map: a name the
+        // filter never asked for would otherwise be invisible, and 266 + 2,401 excluded tensors
+        // are exactly what the filter drops.
+        let census = census::build(src_dir, text)?;
+        eprintln!(
+            "convert_v41: hidden={} moe_inter={} experts={} layers={} trunk={} routed={} \
+             engram={} excluded: vision={} mtp={} (total {})",
+            text.hidden_size,
+            text.moe_intermediate_size,
+            text.n_routed_experts,
+            text.num_hidden_layers,
+            census.counts.trunk,
+            census.counts.routed,
+            census.counts.engram,
+            census.counts.vision,
+            census.counts.mtp,
+            census.counts.total(),
+        );
+        std::fs::create_dir_all(out_dir).with_context(|| format!("create {out_dir}"))?;
+        let src = Safetensors::open_indexed(src_dir, census::is_consumed)?;
+
+        // 1. Routed experts → one `.f4` per layer. Pure repack; the loop lives in
+        // `RoutedRepack`, shared with `convert_v4` and `convert_k3`. V4.1's experts are entered
+        // at `hidden` and are `[moe_inter, hidden]`/`[hidden, moe_inter]`, exactly the shapes
+        // `f4_expert_stride` derives from the two dims.
+        let shape = ExpertShape {
+            expert_in: text.hidden_size,
+            moe_inter: text.moe_intermediate_size,
+            n_experts: text.n_routed_experts,
+        };
+        check
+            .apply(RoutedRepack::for_run(&run, &src, &F4_NAMING_V4, shape))
+            .layers(0..text.num_hidden_layers, |l, e| {
+                v4_expert_base(l, e, text.n_routed_experts)
+            })?;
+
+        // 2. The two Engram tables. 189 GiB: streamed in bounded chunks, resumed by exact length,
+        // and never read at all under `--skip-engram`.
+        engram::run(
+            &src,
+            out_dir,
+            &census.engram,
+            engram::Flags {
+                write: check.write(),
+                verify: check.verify(),
+                skip: args.skip_engram,
+            },
+        )?;
+
+        if check.stop_after_checks(run.tool) {
+            return Ok(());
+        }
+
+        resident::write(&src, &census.resident, out_dir)?;
+        write_manifest(&run, &cfg, &census)?;
+        eprintln!("convert_v41: done — {src_dir} → {out_dir}");
+        Ok(())
+    })
 }
 
 /// The HuggingFace revision the snapshot records, or the pin this converter was written
@@ -139,16 +179,9 @@ fn source_revision(src_dir: &str) -> String {
 /// none of them is recoverable from the artifact's bytes: two `.f4` sets and two Engram
 /// files built from different checkpoints are indistinguishable on disk, and the compressed
 /// vocabulary is the constant every Engram hash multiplier derives from.
-fn write_manifest(
-    src_dir: &str,
-    out_dir: &str,
-    cfg: &V41Config,
-    census: &census::Census,
-) -> Result<()> {
-    let text = cfg.text();
-    let mut manifest = FormatMeta::manifest_from_config(src_dir, QUANT_BLOCK)?;
-    manifest["f4_source"] = f4_source("convert_v41", src_dir, 0..text.num_hidden_layers);
-    manifest["v41_census"] = serde_json::json!({
+fn write_manifest(run: &ArtifactRun<'_>, cfg: &V41Config, census: &census::Census) -> Result<()> {
+    let (text, src_dir) = (cfg.text(), run.dirs.src);
+    let census_block = serde_json::json!({
         "revision": source_revision(src_dir),
         "tensors": {
             "trunk": census.counts.trunk,
@@ -162,85 +195,7 @@ fn write_manifest(
         "engram_compressed_vocab_size": text.engram_compressed_vocab_size,
         "engram_row_bytes": rivoli_artifact::engram::ROW_BYTES,
     });
-    finish_artifact("convert_v41", dirs(src_dir, out_dir), &manifest, &AUX)
-}
-
-fn main() -> Result<()> {
-    let Args {
-        src_dir,
-        out_dir,
-        verify,
-        verify_only,
-        skip_engram,
-    } = Args::parse();
-    // `--verify-only` implies `--verify` — one intent, resolved once, as `--help` says.
-    let verify = verify || verify_only;
-    let cfg = refuse_before_writing(&src_dir, &out_dir)?;
-    let text = cfg.text();
-
-    // The census reads the WHOLE index, not the shards `open_indexed` will map: a name the
-    // filter never asked for would otherwise be invisible, and 266 + 2,401 excluded tensors
-    // are exactly what the filter drops.
-    let census = census::build(&src_dir, text)?;
-    eprintln!(
-        "convert_v41: hidden={} moe_inter={} experts={} layers={} trunk={} routed={} \
-         engram={} excluded: vision={} mtp={} (total {})",
-        text.hidden_size,
-        text.moe_intermediate_size,
-        text.n_routed_experts,
-        text.num_hidden_layers,
-        census.counts.trunk,
-        census.counts.routed,
-        census.counts.engram,
-        census.counts.vision,
-        census.counts.mtp,
-        census.counts.total(),
-    );
-    std::fs::create_dir_all(&out_dir).with_context(|| format!("create {out_dir}"))?;
-    let src = Safetensors::open_indexed(&src_dir, census::is_consumed)?;
-
-    // 1. Routed experts → one `.f4` per layer. Pure repack; the loop lives in
-    // `RoutedRepack`, shared with `convert_v4` and `convert_k3`. V4.1's experts are entered
-    // at `hidden` and are `[moe_inter, hidden]`/`[hidden, moe_inter]`, exactly the shapes
-    // `f4_expert_stride` derives from the two dims.
-    let repack = RoutedRepack {
-        tool: "convert_v41",
-        out_dir: &out_dir,
-        src: &src,
-        naming: &F4_NAMING_V4,
-        expert_in: text.hidden_size,
-        moe_inter: text.moe_intermediate_size,
-        n_experts: text.n_routed_experts,
-        verify,
-        write: !verify_only,
-    };
-    for layer in 0..text.num_hidden_layers {
-        repack.layer(layer, |e| v4_expert_base(layer, e, text.n_routed_experts))?;
-    }
-
-    // 2. The two Engram tables. 189 GiB: streamed in bounded chunks, resumed by exact length,
-    // and never read at all under `--skip-engram`.
-    engram::run(
-        &src,
-        &out_dir,
-        &census.engram,
-        engram::Flags {
-            write: !verify_only,
-            verify,
-            skip: skip_engram,
-        },
-    )?;
-
-    // A verification pass STOPS HERE. `--verify` alone is a flag on a converter, so it still
-    // rewrites the resident set and the manifest — both scoped to the whole model — and
-    // `--verify-only` is the form that leaves a published artifact untouched.
-    if verify_only {
-        eprintln!("convert_v41: verify-only — nothing written");
-        return Ok(());
-    }
-
-    resident::write(&src, &census.resident, &out_dir)?;
-    write_manifest(&src_dir, &out_dir, &cfg, &census)?;
-    eprintln!("convert_v41: done — {src_dir} → {out_dir}");
-    Ok(())
+    let provenance = f4_source(run.tool, src_dir, 0..text.num_hidden_layers);
+    let stamps = [("f4_source", provenance), ("v41_census", census_block)];
+    run.finish_from_config(QUANT_BLOCK, stamps)
 }

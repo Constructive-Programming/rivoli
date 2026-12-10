@@ -200,13 +200,10 @@ fn layer_range(
     // the same way.
     let mtp = src.has(&format!("model.layers.{}.eh_proj.weight", cfg.n_layers));
     let last = cfg.n_layers + usize::from(mtp);
-    let (from, to) = (arg_from.unwrap_or(cfg.dense_layers), arg_to.unwrap_or(last));
-    ensure!(
-        cfg.dense_layers <= from && from < to && to <= last,
-        "layer range {from}..{to} outside the MoE range {}..{last}",
-        cfg.dense_layers,
-    );
-    Ok((from, to))
+    let from = arg_from.unwrap_or(cfg.dense_layers);
+    let range =
+        rivoli_artifact::format::set::requested_layers(from, arg_to, cfg.dense_layers..last)?;
+    Ok((range.start, range.end))
 }
 
 /// Refuse to start a layer that could not complete — a full `/` is far worse than an

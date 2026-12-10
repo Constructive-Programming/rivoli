@@ -114,6 +114,11 @@ the six-argument form scored 9.68 ("Excess Number of Function Arguments", Rust t
 Mini's root-dtype `ensure!` is one line, not the five-line block `glimmer_config.rs:227` writes
 for the same bfloat16 rule: jscpd normalizes the message literal, so the block form clones it.
 
+> **CORRECTED 2026-12-10:** both shapes above were reshaping to satisfy the duplication gate, now
+> refused by CLAUDE.md § Gates → jscpd. `validate_root` became `schema::ensure_root_pair` (shared
+> by Inkling, Qwen and V4.1) and the root-dtype rule is one `schema::ensure_root_bf16` for Glimmer,
+> Inkling Mini and V4.1.
+
 Each S1 gate was shown red, then reverted (logs `inkling-red-{a,b,c,d}-*.log`):
 
 | gate | plant | observed red |

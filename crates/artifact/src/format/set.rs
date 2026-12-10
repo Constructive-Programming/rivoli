@@ -45,20 +45,11 @@ pub struct SetDims {
 impl SetDims {
     /// Build from the layer range and the expert-block dims.
     ///
-    /// Positional, against the "named fields make a transposition visible" argument above: the
-    /// struct literal was character-identical at both engine call sites bar the range, which
-    /// `jscpd` refuses.
-    ///
-    /// **That trade got worse on 2026-08-10 and this is the note saying so.** It used to be
-    /// covered by every call site reading `…hidden, …moe_inter` — argument text matching
-    /// parameter name, so a swap was visible anyway. After `hidden` became `expert_in` the
-    /// callers still pass `cfg.hidden` (`pin.rs`, `tests/f4_loading.rs`), which is correct for
-    /// GLM and V4 because for them the two widths are one number, but the textual match is
-    /// gone. A K3 site written `SetDims::new(range, cfg.n_experts, cfg.hidden, cfg.moe_inter)`
-    /// is exactly the substitution this struct exists to prevent and nothing at the call site
-    /// flags it. The K3 pin is the third call site; once it exists the literals are no longer
-    /// character-identical, so the `jscpd` objection lapses and `new` should go back to taking
-    /// the struct.
+    /// Positional, against the "named fields make a transposition visible" argument above —
+    /// and the callers pass `cfg.hidden` for `expert_in` (`pin.rs`, `tests/f4_loading.rs`),
+    /// correct for GLM and V4, where the two widths are one number. A K3 site written
+    /// `SetDims::new(range, cfg.n_experts, cfg.hidden, cfg.moe_inter)` is exactly the
+    /// substitution this struct exists to prevent, and nothing at the call site flags it.
     pub fn new(
         layers: std::ops::Range<usize>,
         n_experts: usize,
@@ -365,8 +356,8 @@ pub fn load_codebooks(dir: &str) -> Result<[Vec<f32>; 3]> {
 /// the loader's sole source for which layers an artifact holds, and treats the block's absence as
 /// a hard error — so the producer and the consumer of this shape must agree, and the cheapest way
 /// to guarantee that is one function between them. Factored 2026-08-11, when `convert_k3` became
-/// the second producer and the duplication gate refused the copy; before that `convert_k3` omitted
-/// the block entirely and every artifact it wrote was unopenable.
+/// the second producer; before that `convert_k3` omitted the block entirely and every artifact it
+/// wrote was unopenable.
 ///
 /// `tool` and `chain` are for a human reading a manifest six months later — two `.f4` sets built
 /// from different checkpoints are byte-indistinguishable on disk. `src` is the checkpoint path.
@@ -424,6 +415,44 @@ pub fn nvfp4_source(tool: &str, src: &str, layers: std::ops::Range<usize>) -> se
 
 /// The `nvfp4_source` chain: a row permutation and a tail, nothing fit or re-rounded.
 const NVFP4_CHAIN: &str = "nvfp4->nvfp4 (repack: w13 rows de-interleaved, amax/denominator tail)";
+
+/// The `qwen_source` block `convert_qwen` stamps. No engine loader reads it — that converter's
+/// layer files are its own format — so it is provenance, kept in [`source_block`]'s shape so a
+/// reader of any rivoli manifest finds the same four keys; `convert_qwen` adds a fifth, the source
+/// `fingerprint` its own resume reads back before reusing a file. The experts are copied verbatim and
+/// only the BF16 scale grids are widened, which is what the chain says.
+pub fn qwen_source(src: &str, layers: std::ops::Range<usize>) -> serde_json::Value {
+    source_block(
+        (
+            "convert_qwen",
+            "fp8->fp8 (copy; bf16 scale grids widened to f32)",
+        ),
+        src.as_ref(),
+        layers,
+    )
+}
+
+/// The layer range a converter's `--from`/`--to` asked for, inside `allowed` — the layers this
+/// model has that the converter can write, which starts above 0 when a dense prefix carries no
+/// experts. `to` defaults to the end of `allowed`.
+///
+/// **Refused, not clamped:** `--to 999` silently converting every layer would look like it did
+/// what was asked. One message for every converter, because the range is the same question in
+/// each and `qwen_convert.rs` pins this wording whole.
+pub fn requested_layers(
+    from: usize,
+    to: Option<usize>,
+    allowed: std::ops::Range<usize>,
+) -> Result<std::ops::Range<usize>> {
+    let to = to.unwrap_or(allowed.end);
+    ensure!(
+        allowed.start <= from && from < to && to <= allowed.end,
+        "layer range [{from}, {to}) is not inside this model's [{}, {})",
+        allowed.start,
+        allowed.end
+    );
+    Ok(from..to)
+}
 
 /// One `<fmt>_source` provenance block. The PRODUCER half of the shape [`source_layer_range`]
 /// consumes, one function between them so the two cannot disagree — the property that made
@@ -656,7 +685,23 @@ mod tests {
     // a fixture that bypassed the parse would not exercise it. Crate-wide `unwrap`/`expect` are
     // `deny`; a firing one IS the report.
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{RoutedFmt, has_f4_source, has_mxfp8_source, plan_of};
+    use super::{RoutedFmt, has_f4_source, has_mxfp8_source, plan_of, requested_layers};
+
+    /// Every edge of the range check: the default end, both floors, the empty range and the
+    /// overshoot — each refusal naming the range it was asked for.
+    #[test]
+    fn a_requested_layer_range_is_refused_outside_the_model_never_clamped() {
+        assert_eq!(requested_layers(0, None, 0..4).unwrap(), 0..4);
+        assert_eq!(requested_layers(1, Some(3), 1..4).unwrap(), 1..3);
+        for (from, to, want) in [
+            (0, None, "[0, 4) is not inside this model's [1, 4)"),
+            (3, Some(3), "[3, 3)"),
+            (1, Some(5), "[1, 5)"),
+        ] {
+            let err = requested_layers(from, to, 1..4).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+    }
 
     /// **g2: the routed blocks tile the layers exactly.** The native Mini plan and a single-format
     /// plan are accepted in layer order; a gap, an overlap, a short tiling and an empty manifest

@@ -23,7 +23,7 @@
 //! > both of its leaves were covered. `the_reply_is_read_back_with_the_same_template_that_framed_it`
 //! > closes that, and it is in `serve/mod.rs` precisely because nothing stopped it being there.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 /// Muse Glimmer's prompt STRING for one request — the two decisions serve makes that
@@ -48,13 +48,8 @@ use serde_json::Value;
 /// no rendered string can prevent it. Said plainly because a reader comparing this against
 /// `chat_template.jinja` will not find it there.
 ///
-/// **`think == false` OUTRANKS an explicit effort, decided rather than fallen into** (review,
-/// 2026-08-17). `thinking_mode` lets `enable_thinking: false` win over `reasoning_effort`, so
-/// `{"enable_thinking": false, "reasoning_effort": "high"}` arrives as `(false, Some("high"))`.
-/// The first draft read `effort.or(…)`, which rendered `high` — the opposite of what GLM's arm
-/// does with the same body, where `thinking: false` closes `<think>` and the effort is
-/// decoration. The specific instruction is "do not think"; a strength word is what to do IF
-/// thinking. The test pins all five cells so this stays a decision.
+/// **`think == false` OUTRANKS an explicit effort** — argued once, at
+/// [`super::oai::template_input`]; the test below pins all five cells so it stays a decision.
 ///
 /// **What the `developer` rewrite COSTS, stated because it is invisible otherwise.** `render`
 /// emits its synthesised system block — the persona line, `Knowledge cutoff:` and
@@ -74,46 +69,23 @@ use serde_json::Value;
 /// convention beside it; until then a Glimmer tool request gets an honest untooled reply.
 pub fn glimmer_prompt(
     body: &Value,
-    (think, effort): (bool, Option<&str>),
+    think_effort: (bool, Option<&str>),
     date: &str,
 ) -> Result<String> {
     use rivoli_artifact::glimmer_encoding::{GlimmerChatOpts, render};
-    let mut messages = body
-        .get("messages")
-        .and_then(Value::as_array)
-        .context("`messages` must be an array")?
-        .clone();
-    for m in &mut messages {
-        if m.get("role").and_then(Value::as_str) == Some("developer") {
-            m["role"] = Value::String("system".into());
-        }
-    }
+    let (messages, reasoning_strength) = super::oai::template_input(body, think_effort)?;
     Ok(render(
         &messages,
         &GlimmerChatOpts {
-            reasoning_strength: if think { effort } else { Some("none") },
+            reasoning_strength,
             ..GlimmerChatOpts::new(date)
         },
     ))
 }
 
-/// Drop a trailing fragment that could still grow into one of Glimmer's turn markers.
-///
-/// **The streaming twin of [`delta`]'s U+FFFD rule, and found by the same kind of gate.** A
-/// decoded PREFIX can end mid-marker — `"The sky is blue.<"` is three tokens away from
-/// `"The sky is blue.<|eot|>"` — and emitting that `<` puts a character in the stream that the
-/// finished text does not contain, which wedges `delta`'s `strip_prefix` for the rest of the
-/// request exactly as a leaked header would. Holding it back costs one token of latency and
-/// the next decode supersedes it.
-///
-/// Every marker starts `<|`, so the last `'<'` is the only place a fragment can begin.
-fn trim_partial_marker(s: &str) -> &str {
-    const MARKERS: [&str; 4] = ["<|message|>", "<|eot|>", "<|eom|>", "<|start|>"];
-    match s.rfind('<') {
-        Some(i) if MARKERS.iter().any(|m| m.starts_with(&s[i..])) => &s[..i],
-        _ => s,
-    }
-}
+/// Glimmer's turn markers, held back while a streamed prefix may still be growing into one
+/// (see [`super::oai::hold_partial_marker`]).
+const MARKERS: [&str; 4] = ["<|message|>", "<|eot|>", "<|eom|>", "<|start|>"];
 
 /// Split a Muse Glimmer generation into `(reasoning, content)`.
 ///
@@ -174,12 +146,12 @@ pub fn split_glimmer(full: &str, complete: bool) -> (String, String) {
         } else {
             &mut content
         };
-        // On a PREFIX the tail may be a marker still arriving; see `trim_partial_marker`.
+        // On a PREFIX the tail may be a marker still arriving; see `oai::hold_partial_marker`.
         let body = &body[..end];
         into.push_str(if complete {
             body
         } else {
-            trim_partial_marker(body)
+            super::oai::hold_partial_marker(body, &MARKERS)
         });
     }
     if saw_message || !complete {
@@ -255,14 +227,6 @@ mod tests {
         assert!(of(true, None).contains("Reasoning strength: high."));
         // ...off asks for "none", the half no reference renderer would produce.
         assert!(of(false, None).contains("Reasoning strength: none."));
-    }
-
-    /// No `messages` array is a 400, not an empty conversation. `render` would happily emit a
-    /// system block and a bare generation prompt, and the model would answer nobody.
-    #[test]
-    fn a_body_without_messages_is_refused() {
-        assert!(glimmer_prompt(&json!({}), (true, None), "2026-01-02").is_err());
-        assert!(glimmer_prompt(&json!({"messages": 7}), (true, None), "2026-01-02").is_err());
     }
 
     /// **The streaming property, and the gate that would have caught M11b's P0.**

@@ -48,7 +48,8 @@ mod common;
 use common::{
     DeviceBuf, Mix, NROWS, assert_bits, assert_bitwise, assert_guard,
     assert_rows_pairwise_distinct, back, dev, f32b, f32v, moe::TileRow, moe::desc_buf,
-    moe::f4_matrix, moe::routes, moe::tiles, stream, token_rows, zeros,
+    moe::f4_desc_table, moe::f4_matrix, moe::routes, moe::tiles, moe::words, stream, token_rows,
+    zeros,
 };
 
 const HIDDEN: usize = 2304;
@@ -71,28 +72,14 @@ struct Pool {
 
 fn pool(seed: u64) -> Pool {
     let mut m = Mix(seed ^ 0xf4);
-    let mut bufs = Vec::new();
-    let descs = (0..POOL)
-        .map(|_| {
-            let mut ptr = |rows, cols| {
-                let [p, s] = f4_matrix(&mut m, rows, cols);
-                bufs.push(dev(&p));
-                bufs.push(dev(&s));
-                (bufs[bufs.len() - 2].ptr(), bufs[bufs.len() - 1].ptr())
-            };
-            let (gate_packed, gate_scale) = ptr(INTER, HIDDEN);
-            let (up_packed, up_scale) = ptr(INTER, HIDDEN);
-            let (down_packed, down_scale) = ptr(HIDDEN, INTER);
-            ExpertDescF4 {
-                gate_packed,
-                gate_scale,
-                up_packed,
-                up_scale,
-                down_packed,
-                down_scale,
-            }
-        })
+    // Six buffers per expert in descriptor order — gate, up, down, each packed then scales — so
+    // `bufs[6e + k]` is expert `e`'s field `k`.
+    let bufs: Vec<DeviceBuf> = (0..POOL)
+        .flat_map(|_| [(INTER, HIDDEN), (INTER, HIDDEN), (HIDDEN, INTER)])
+        .flat_map(|(rows, cols)| f4_matrix(&mut m, rows, cols))
+        .map(|b| dev(&b))
         .collect();
+    let descs = f4_desc_table(POOL, |e, k| bufs[6 * e + k].ptr());
     Pool { _bufs: bufs, descs }
 }
 
@@ -195,10 +182,7 @@ fn finish(
     st: *mut std::ffi::c_void,
 ) -> Out {
     common::ok(device_sync(), "sync");
-    let words: Vec<i64> = back(acc)
-        .chunks_exact(8)
-        .map(|c| i64::from_le_bytes(c.try_into().expect("8 bytes")))
-        .collect();
+    let words = words(&back(acc));
     let summed = (0..n)
         .map(|o| (0..lanes).fold(0i64, |s, l| s.wrapping_add(words[l * n + o])))
         .collect();

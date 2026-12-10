@@ -1,6 +1,6 @@
 //! Shared helpers for the workspace meta-gates. Grows only when a second test needs the
 //! same helper — the old tree's `tests/common/mod.rs` reached 1050 lines one forced
-//! factoring at a time, and each move was jscpd telling it a copy existed.
+//! factoring at a time.
 
 // Compiled into EACH meta-gate binary; none uses every helper (matrix.rs needs only
 // repo_root) — the engine tests' common carries the same argument.
@@ -48,11 +48,8 @@ pub fn repo_root() -> std::path::PathBuf {
 // ── converter-gate fixtures ─────────────────────────────────────────────────────────────
 //
 // The three below arrived here on 2026-08-16, when `glimmer_convert.rs` became the second
-// converter gate and `build.rs`'s jscpd reported all three as clones of `glm_convert.rs`'s
-// copies. That is this file's stated growth rule working exactly as written — it grows when a
-// second test needs the same helper, and each move is the duplication gate saying a copy
-// exists. They are fixture plumbing, shared by construction rather than by coincidence: a
-// converter gate needs deterministic weights, their bf16 encoding, and a scratch directory.
+// converter gate. They are fixture plumbing, shared by construction rather than by coincidence:
+// a converter gate needs deterministic weights, their bf16 encoding, and a scratch directory.
 
 /// Deterministic pseudo-weights: a cheap hash of (name, index) — no RNG dependency, and values
 /// in a plausible ±0.1 range so fp8 block scales stay finite.
@@ -83,8 +80,7 @@ pub fn bf16_bytes(v: &[f32]) -> Vec<u8> {
 /// would satisfy a refusal test's "the output must not exist" in reverse.
 ///
 /// `tag` carries the caller's own model and arm (`"glm-convert-rt"`), so one helper serves every
-/// gate without the names colliding. Shaped unlike `ppl.rs`'s `tmp()` on purpose — jscpd matched
-/// those two temp-dir helpers at 27 tokens once already.
+/// gate without the names colliding.
 ///
 /// `#[expect(clippy::expect_used)]` rather than a file-level allow: this module is compiled into
 /// the meta-gates too, and a scratch directory that cannot be created is a broken harness that
@@ -102,11 +98,7 @@ pub fn scratch(tag: &str) -> std::path::PathBuf {
 
 // ── converter-gate plumbing ──────────────────────────────────────────────────────────────
 //
-// The five below arrived on 2026-08-16, when `v4_convert.rs` became the THIRD converter gate
-// and `build.rs`'s jscpd reported each of them as a clone against `glimmer_convert.rs`. Same
-// rule as the three above, and the same trigger: this file grows when a second test needs the
-// same helper, and each move is the duplication gate saying a copy exists.
-//
+// The five below arrived on 2026-08-16, when `v4_convert.rs` became the THIRD converter gate.
 // They are plumbing, not judgement. Every one of them writes bytes or reads bytes back; not one
 // of them decides what a converter should have done, which stays in each gate where its
 // argument is.
@@ -161,8 +153,7 @@ pub fn write_weight_map(dir: &std::path::Path, entries: &[(String, &str)]) {
 // ── converter-gate plumbing, second growth ───────────────────────────────────────────────
 //
 // The five below arrived on 2026-08-16, when `k3_convert.rs` became the FOURTH converter
-// gate and `build.rs`'s jscpd reported each of them as a clone against `v4_convert.rs` —
-// eleven regions in one report, all fixture plumbing. Same growth rule, same trigger.
+// gate — all fixture plumbing, same growth rule.
 
 /// Little-endian f32 bytes — the encoding of an F32 fixture tensor.
 pub fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -226,8 +217,7 @@ pub fn write_shard_and_index(src: &std::path::Path, shard: &str, tensors: &[Tens
 
 /// One converter binary under test: its `CARGO_BIN_EXE_*` path and the name its log lines
 /// and refusals speak as. As free functions each gate had its own copy of the
-/// run/convert/refuse triple, differing only in these two strings, and jscpd reported all
-/// of them.
+/// run/convert/refuse triple, differing only in these two strings.
 pub struct ConvertBin {
     pub exe: &'static str,
     pub tool: &'static str,
@@ -276,12 +266,77 @@ impl ConvertRun<'_> {
     pub fn refuses(&self, extra: &[&str], want: &str) {
         expect_refusal(&self.invoke(extra), want);
     }
+
+    /// Each aux file in turn, removed from the source: the run must refuse NAMING it, and the
+    /// file is restored before the next, so every refusal is attributable to the file named.
+    ///
+    /// Every name rather than one representative, because a loop over a list is exactly where
+    /// one entry silently stops being checked — and the caller passes the converter's whole aux
+    /// list, which is the list `ArtifactRun::preflight` checks. A caller that also wants the
+    /// ANTI-VACUITY half (the fixture's files satisfied the gate) follows this with a refusal
+    /// that can only be reached past it; that row is the caller's, because only it knows which
+    /// guard comes next.
+    #[track_caller]
+    pub fn refuses_without_each(&self, aux: &[&str]) {
+        assert!(!aux.is_empty(), "refuses_without_each examined nothing");
+        for name in aux {
+            let path = self.src.join(name);
+            let keep = std::fs::read(&path).unwrap_or_else(|e| panic!("read {name}: {e}"));
+            std::fs::remove_file(&path).unwrap_or_else(|e| panic!("remove {name}: {e}"));
+            self.refuses(&[], &format!("{name} is missing from"));
+            std::fs::write(&path, keep).unwrap_or_else(|e| panic!("restore {name}: {e}"));
+        }
+    }
 }
 
-/// A scratch root plus the `src`/`out` pair every converter arm starts from — factored
-/// because the three-line spelling recurred at every `#[test]` head of the converter gate
-/// files, and the runs between the differing tag literals were themselves over jscpd's
-/// floor.
+/// `dir/name`'s bytes, or a panic naming both — a file missing from either side of a comparison
+/// is a failure, never an empty read that compares equal.
+#[track_caller]
+fn read_in(dir: &std::path::Path, name: &str) -> Vec<u8> {
+    std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name} in {}: {e}", dir.display()))
+}
+
+/// Every aux file reached the artifact AS THE SOURCE'S BYTES.
+///
+/// Bytes rather than presence: `finish_artifact` already refuses a missing or empty copy, so
+/// presence asserts only the LIST, while a copy of the wrong file under the right name — or a
+/// stale one from a previous run — passes a presence check and is caught here.
+#[track_caller]
+pub fn assert_aux_copied(src: &std::path::Path, out: &std::path::Path, aux: &[&str]) {
+    assert!(!aux.is_empty(), "assert_aux_copied examined nothing");
+    for name in aux {
+        assert!(
+            read_in(out, name) == read_in(src, name),
+            "{name} reached the artifact with different bytes than the source"
+        );
+    }
+}
+
+/// Every named file is byte-identical between two artifact directories; returns how many were
+/// compared, for a caller whose list is not fixed to floor.
+///
+/// The claim behind every converter gate's determinism arm: the same checkpoint converted twice
+/// must produce the same bytes, which is what lets a byte pin exist at all — a nondeterministic
+/// converter makes every artifact its own unverifiable snowflake.
+#[track_caller]
+pub fn assert_byte_identical(
+    a: &std::path::Path,
+    b: &std::path::Path,
+    names: impl IntoIterator<Item = String>,
+) -> usize {
+    let mut compared = 0usize;
+    for name in names {
+        assert!(
+            read_in(a, &name) == read_in(b, &name),
+            "{name} differs between two converts of the same checkpoint"
+        );
+        compared += 1;
+    }
+    compared
+}
+
+/// A scratch root plus the `src`/`out` pair every converter arm starts from — the three-line
+/// spelling every `#[test]` head of the converter gate files repeated.
 pub fn scratch_src_out(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let root = scratch(tag);
     let (src, out) = (root.join("src"), root.join("out"));
@@ -336,8 +391,8 @@ pub fn expect_success(o: &std::process::Output, what: &str) -> String {
 
 /// Write the fixture's `config.json`, pretty — the file every converter's `load_config` reads.
 ///
-/// Pretty rather than compact so a failing fixture can be diffed by eye, and shared because both
-/// converter gates do exactly this and jscpd reported the pair.
+/// Pretty rather than compact so a failing fixture can be diffed by eye, and shared because every
+/// converter gate does exactly this.
 pub fn write_config(src: &std::path::Path, config: &serde_json::Value) {
     std::fs::create_dir_all(src).expect("create the fixture directory");
     std::fs::write(
@@ -350,12 +405,8 @@ pub fn write_config(src: &std::path::Path, config: &serde_json::Value) {
 /// Write the fixture's aux sidecars — the files a converter COPIES into the artifact rather
 /// than reads, as `(name, body)` pairs.
 ///
-/// Shared for `write_config`'s reason: jscpd reported the identical `for (name, body) in [...]
-/// { fs::write }` loop the moment K3's list stopped being a different length from V4's
-/// (2026-08-16, when K3's was corrected against the real checkpoint). **THREE gates carried
-/// that loop and all three now call this** — the gate only ever reports a pair, so migrating
-/// the two it named would have left the third to re-create the clone against whichever
-/// converter gate is written next.
+/// Shared for `write_config`'s reason: every converter gate carried the same
+/// `for (name, body) in [...] { fs::write }` loop.
 ///
 /// The LIST stays at each call site and the walk lives here, which is the split that matters:
 /// which sidecars a checkpoint ships is the fact each gate asserts, and a fixture that invents
@@ -429,13 +480,11 @@ pub const GUARD_ROWS_POP: usize = GUARD_ALLOW_POP + GUARD_BLOCK_POP;
 
 /// Assert that a DERIVED count appears in a document exactly once, as this whole phrase.
 ///
-/// The rule both ledger tests in `docs.rs` share, factored because writing it twice is what
-/// jscpd is for: the first two copies were caught by the gate (41 tokens, `minTokens` is 15)
-/// while this file still had one call site each. Matching the phrase whole rather than the
+/// The rule both ledger tests in `docs.rs` share. Matching the phrase whole rather than the
 /// digits is measured behaviour, not taste — `contains` is satisfied by a dated note quoting
 /// the superseded number, and a second copy of the live one is the same transcription defect
-/// one level out. `argument` carries whatever only the calling gate knows: the jscpd one
-/// names the per-file tally, the guard one names the census the table asserts itself against.
+/// one level out. `argument` carries whatever only the calling gate knows: one ledger names the
+/// per-file tally, the guard one names the census the table asserts itself against.
 #[track_caller]
 pub fn assert_count_said_once(text: &str, file: &str, want: &str, argument: &str) {
     let seen = text.matches(want).count();
@@ -450,9 +499,7 @@ pub fn assert_count_said_once(text: &str, file: &str, want: &str, argument: &str
 /// Remove a [`scratch`] root at the end of a passing test.
 ///
 /// Best-effort and infallible on purpose: a failed test should LEAVE its fixture behind to be
-/// looked at, which is what happens automatically since the panic skips this call. Named rather
-/// than spelled inline because the three-line `let _ = remove_dir_all(&root);` tail was itself
-/// what jscpd matched between two gates (2026-08-16).
+/// looked at, which is what happens automatically since the panic skips this call.
 pub fn clean(root: &std::path::Path) {
     let _ = std::fs::remove_dir_all(root);
 }

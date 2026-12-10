@@ -30,9 +30,8 @@
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use rivoli_artifact::format::{
-    ArtifactDirs, Dtype, FormatMeta, SafeWriter, Safetensors, finish_artifact,
-};
+use rivoli_artifact::format::meta::ArtifactRun;
+use rivoli_artifact::format::{Emit, SafeWriter, Safetensors, ShardIndex};
 use rivoli_artifact::glimmer::{GLIMMER_LAYER_PREFIX, GLIMMER_LAYER_TENSORS};
 use rivoli_artifact::glimmer_config::GlimmerConfig;
 use rivoli_artifact::tokenizer::eos_token_ids;
@@ -46,6 +45,12 @@ const GEN: &str = "generation_config.json";
 /// not optional decoration**: it carries `eos_token_id: [200001, 200008]`, and the
 /// `text_config` in `config.json` carries only the scalar `200001` (trap 13). A run that took
 /// EOS from the config would stop on one of the two.
+///
+/// Every entry is refused BEFORE any weight is read (`ArtifactRun::preflight`), not only the two
+/// whose loss has already cost a round (`generation_config.json`'s two-element `eos_token_id`,
+/// trap 13; `chat_template.jinja`, which drifted for months because it lived only upstream).
+/// Until 2026-12-10 this file pre-checked that hand-kept two-of-four subset, so a missing
+/// tokenizer refused only after the 53 GB write.
 const AUX: [&str; 4] = [
     "tokenizer.json",
     "tokenizer_config.json",
@@ -53,35 +58,6 @@ const AUX: [&str; 4] = [
     "chat_template.jinja",
 ];
 
-/// The subset of [`AUX`] whose absence is refused BEFORE any weight is read.
-///
-/// > **PORT NOTE 2026-08-16, and the argument is not the one the reference makes.** There this
-/// > list existed because `finish_artifact` downgraded every aux-copy failure to
-/// > `eprintln!("WARNING: {name} not copied")` and returned `Ok(())`, so a partial clone
-/// > shipped an artifact with no stop tokens announced by one warning line. **This tree's
-/// > `finish_artifact` already refuses a missing or empty aux file** — the old tree's defect
-/// > was fixed at the shared function rather than per-converter — so absence is a hard failure
-/// > either way.
-/// >
-/// > What this list still buys is WHEN. `finish_artifact` runs last; without this check the
-/// > refusal lands after the 53 GB write, hours in, on a checkpoint that could have been
-/// > rejected in milliseconds. Kept for that, and only that — the reference's stronger claim
-/// > would be false here and is not restated.
-///
-/// Both files carry a fact that exists nowhere else in the source tree, and both have already
-/// cost this repo a round: `generation_config.json` is the only file with the two-element
-/// `eos_token_id` (trap 13), and `chat_template.jinja` is the one the memory note
-/// `artifact-drops-the-chat-template` records rivoli drifting away from for months precisely
-/// because it lived only upstream.
-const REQUIRED_AUX: [&str; 2] = [GEN, "chat_template.jinja"];
-
-// The old tree wraps this clap preamble in a `jscpd:ignore` region, on the argument that
-// `<last field>: <ty>, } fn main() -> Result<()> { let args = Args::parse();` is a shape clap
-// prescribes rather than one this file chose. **Here it needs none: measured 2026-08-16, jscpd
-// reports 0 clones over `crates/` with the markers removed.** The nearest twin, `add_indexer.rs`,
-// is a two-positional binary like this one but destructures (`let Args { .. } = Args::parse()`)
-// and `convert.rs` carries six fields, so neither run matches at 15 tokens. Recorded rather than
-// carried over: an exemption that suppresses nothing is a hole in the gate.
 #[derive(Parser)]
 #[command(about = "Build a Muse Glimmer artifact (bf16 verbatim, or --fp8) from an HF checkpoint")]
 struct Args {
@@ -98,7 +74,7 @@ struct Args {
 /// The EOS ids `generation_config.json` carries, refusing a file that exists and says nothing.
 ///
 /// **PRESENCE WAS CHECKED AND CONTENT WAS NOT, and that left trap 13 live in a worse spelling.**
-/// [`REQUIRED_AUX`] refuses a MISSING file — and in the old tree its own Glimmer fixture wrote
+/// The aux pre-check refuses a MISSING file — and in the old tree its own Glimmer fixture wrote
 /// `generation_config.json` as `{}`, which passes that check, copies into the artifact, and
 /// yields the engine's tokenizer **no ids at all**. The whole response there is one
 /// `warn!("decode won't stop on EOS")`, after which `eos.contains(&t)` is false for every token
@@ -124,7 +100,7 @@ fn eos_ids(dir: &str) -> Result<Vec<u32>> {
     let ids = eos_token_ids(dir)?;
     ensure!(
         !ids.is_empty(),
-        "{dir}/{GEN} carries no usable `eos_token_id`. The file exists, so REQUIRED_AUX is \
+        "{dir}/{GEN} carries no usable `eos_token_id`. The file exists, so the aux check is \
          satisfied and the artifact would ship — with NO stop token, which makes every decode \
          run to its token limit (glimmer trap 13). Glimmer's is `[200001, 200008]`",
     );
@@ -133,35 +109,12 @@ fn eos_ids(dir: &str) -> Result<Vec<u32>> {
 
 /// Every guard that must fire before a single tensor is read, in the order it can fire.
 ///
-/// Split out of `main` rather than left inline: the reference's `main` runs the checks, the
-/// tensor walk, the completeness sweep and the manifest in one body, which is the shape the
-/// code-health gate refuses. The split is also the file's own argument made structural — this
-/// function is exactly "what is checked before the 53 GB write".
+/// This function is exactly "what is checked before the 53 GB write"; the directory and aux
+/// checks have already passed in [`rivoli::convert::run`].
 ///
-/// Returns the ids, because `main`'s last act is comparing the artifact's against them.
-///
-/// Takes the parsed [`Args`] whole rather than two bare directory strings: what this guards
-/// is the INVOCATION, and two adjacent `&str` parameters are exactly the pair a caller can
-/// swap without a type saying so — `refuse_writing_into_source` would then be checking the
-/// hazard backwards and reporting it as absent.
-fn refuse_before_writing(args: &Args) -> Result<(GlimmerConfig, Vec<u32>)> {
-    let (src_dir, out_dir) = (args.src_dir.as_str(), args.out_dir.as_str());
-    // **Not into the source directory.** The argument — and the words — moved to
-    // `SafeWriter::refuse_writing_into_source` on 2026-08-16, when `convert_v4` became the
-    // second converter with the same guard and jscpd reported the pair. It is the WRITER's
-    // hazard, not this binary's, so it belongs beside `SafeWriter::write`.
-    SafeWriter::refuse_writing_into_source(&ArtifactDirs {
-        out: out_dir,
-        src: src_dir,
-    })?;
-    for aux in REQUIRED_AUX {
-        let p = std::path::Path::new(src_dir).join(aux);
-        ensure!(
-            p.is_file(),
-            "{aux} is missing from {src_dir}. It is not decoration — see REQUIRED_AUX — and \
-             `finish_artifact` would refuse it only at the END, three hours into the convert"
-        );
-    }
+/// Returns the ids, because the converter's last act is comparing the artifact's against them.
+fn refuse_before_writing(run: &ArtifactRun<'_>) -> Result<(GlimmerConfig, Vec<u32>)> {
+    let src_dir = run.dirs.src;
     // Parsed, and therefore validated, before a single tensor is read: `GlimmerConfig` is
     // where the layer/RoPE pairing invariant and the width checks live, and a checkpoint that
     // fails them must not produce a half-written artifact.
@@ -202,13 +155,8 @@ fn refuse_before_writing(args: &Args) -> Result<(GlimmerConfig, Vec<u32>)> {
 /// The fixture is single-shard so it could not show this; review found it 2026-08-11, and the
 /// count is the whole reason [`is_vision`] exists as a named predicate.
 fn vision_count(src_dir: &str) -> Result<usize> {
-    let path = std::path::Path::new(src_dir).join("model.safetensors.index.json");
-    let idx = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let idx: serde_json::Value = serde_json::from_str(&idx)?;
-    Ok(idx["weight_map"]
-        .as_object()
-        .context("model.safetensors.index.json has no weight_map")?
-        .keys()
+    Ok(ShardIndex::read(src_dir)?
+        .names()
         .filter(|n| is_vision(n))
         .count())
 }
@@ -245,7 +193,7 @@ fn ensure_complete(names: &Names<'_>, n_layers: usize) -> Result<()> {
 }
 
 /// Every tensor name the opened shards hold, in [`Safetensors::names`]' sorted order — which is
-/// the order [`write_tensors`] adds them in, and so the order of the artifact's data offsets.
+/// the order the tensor pass adds them in, and so the order of the artifact's data offsets.
 ///
 /// One value for the three passes that read it (the pre-pass quantization count, the write,
 /// the completeness sweep), borrowed from the source rather than copied into owned `String`s:
@@ -265,14 +213,6 @@ impl<'a> Names<'a> {
     fn has(&self, name: &str) -> bool {
         self.0.contains(&name)
     }
-}
-
-/// What the tensor pass counted — the numbers `main` prints and asserts, travelling as one
-/// value so the print and the check cannot drift onto different tallies.
-struct Counts {
-    verbatim: usize,
-    widened: usize,
-    quantized: usize,
 }
 
 /// **The all-or-nothing check, made BEFORE the pass rather than after it** (review,
@@ -295,132 +235,83 @@ fn refuse_partial_quantization(names: &Names<'_>, cfg: &GlimmerConfig, fp8: bool
     Ok(want_quantized)
 }
 
-/// The one pass over the sorted names: norms widened to f32, projections quantized under
-/// `--fp8`, everything else bf16 verbatim. Split out of `main` on the same argument as
-/// [`refuse_before_writing`] — this function is exactly "what the artifact's tensors are".
-fn write_tensors<'a>(
-    src: &'a Safetensors,
-    names: &Names<'_>,
-    fp8: bool,
-) -> Result<(SafeWriter<'a>, Counts)> {
-    let mut w = SafeWriter::new();
-    let (mut verbatim, mut widened, mut quantized) = (0usize, 0usize, 0usize);
-    for name in names.iter() {
-        if is_vision(name) {
-            continue; // counted from the index, not from whichever shards were opened
-        }
-        if is_norm(name) {
-            w.add_widened(src, name)?;
-            widened += 1;
-        } else if fp8 && is_layer_proj(name) {
-            let base = name
-                .strip_suffix(".weight")
-                .with_context(|| format!("{name} is a layer projection with no `.weight` tail"))?;
-            w.add_quantized_fp8(src, base, rivoli_artifact::quant::FP8_BLOCK)?;
-            quantized += 1;
-        } else {
-            // Verbatim, and asserted BF16 rather than "whatever it is": `copy_verbatim` refuses
-            // any other dtype, so an fp8 or 4-bit export of this model refuses here instead of
-            // being copied into an artifact that claims to be bf16.
-            w.copy_verbatim(src, name, Dtype::Bf16)?;
-            verbatim += 1;
-        }
-    }
-    Ok((
-        w,
-        Counts {
-            verbatim,
-            widened,
-            quantized,
-        },
-    ))
-}
-
 fn main() -> Result<()> {
-    let args = Args::parse();
-    let (cfg, ids) = refuse_before_writing(&args)?;
-    let skipped = vision_count(&args.src_dir)?;
-    std::fs::create_dir_all(&args.out_dir)?;
+    rivoli::convert::run("convert_glimmer", &AUX, |args: &Args, run| {
+        let (cfg, ids) = refuse_before_writing(&run)?;
+        let skipped = vision_count(run.dirs.src)?;
+        std::fs::create_dir_all(run.dirs.out)?;
 
-    // ONE predicate driving both which shards are opened and what is written — the pairing
-    // `convert_k3` records as having broken from the other end, where the resident pass looped
-    // over every tensor in every opened shard and so made the artifact a function of the
-    // checkpoint's shard boundaries rather than of the request.
-    let want = |n: &str| !is_vision(n);
-    let src = Safetensors::open_indexed(&args.src_dir, want)?;
+        // ONE predicate driving both which shards are opened and what is written — the pairing
+        // `convert_k3` records as having broken from the other end, where the resident pass looped
+        // over every tensor in every opened shard and so made the artifact a function of the
+        // checkpoint's shard boundaries rather than of the request.
+        let want = |n: &str| !is_vision(n);
+        let src = Safetensors::open_indexed(run.dirs.src, want)?;
 
-    let names = Names::of(&src);
-    let want_quantized = refuse_partial_quantization(&names, &cfg, args.fp8)?;
-    let (w, counts) = write_tensors(&src, &names, args.fp8)?;
-    // **The count is asserted, not printed and trusted.** `is_layer_proj` is two string
-    // predicates over names this binary does not control; if either ever stopped matching, the
-    // artifact would come out with some projections bf16 and some fp8, and the pin's header
-    // loop would refuse it — correctly, but hours later and with a message about one tensor
-    // rather than about the pass that skipped it.
-    //
-    // **The expected count is DERIVED, not the literal `8`** (review, 2026-08-16) — see
-    // [`expected_quantized`], which is the one spelling of that arithmetic both this check and
-    // [`refuse_partial_quantization`] judge against.
-    //
-    // Guarded on `args.fp8` rather than carrying an `else { 0 }` arm: `quantized` is only
-    // incremented inside `write_tensors`' `fp8 &&` branch, so that arm could never fail — and
-    // its failure message names a flag the run did not pass.
-    if args.fp8 {
-        ensure!(
-            counts.quantized == want_quantized,
-            "--fp8 quantized {} tensors; this checkpoint's {} layers imply {want_quantized}",
-            counts.quantized,
-            cfg.text.n_layers
+        let names = Names::of(&src);
+        let want_quantized = refuse_partial_quantization(&names, &cfg, args.fp8)?;
+        // The one pass over the sorted names, in [`Names`]' order — the order of the artifact's
+        // data offsets: norms widened, projections quantized under `--fp8`, everything else bf16.
+        let work = names.iter().filter(|n| !is_vision(n));
+        let emit = |n| (n, Emit::for_bf16(is_norm(n), args.fp8 && is_layer_proj(n)));
+        let (w, counts) = SafeWriter::emit_all(&src, work.map(emit))?;
+        // **The count is asserted, not printed and trusted.** `is_layer_proj` is two string
+        // predicates over names this binary does not control; if either ever stopped matching, the
+        // artifact would come out with some projections bf16 and some fp8, and the pin's header
+        // loop would refuse it — correctly, but hours later and with a message about one tensor
+        // rather than about the pass that skipped it.
+        //
+        // **The expected count is DERIVED, not the literal `8`** (review, 2026-08-16) — see
+        // [`expected_quantized`], which is the one spelling of that arithmetic both this check and
+        // [`refuse_partial_quantization`] judge against.
+        //
+        // Guarded on `args.fp8` rather than carrying an `else { 0 }` arm: `fp8` is only counted
+        // when the pass's `args.fp8 &&` chose `QuantizeFp8`, so that arm could never fail — and
+        // its failure message names a flag the run did not pass.
+        if args.fp8 {
+            ensure!(
+                counts.fp8 == want_quantized,
+                "--fp8 quantized {} tensors; this checkpoint's {} layers imply {want_quantized}",
+                counts.fp8,
+                cfg.text.n_layers
+            );
+        }
+        ensure_complete(&names, cfg.text.n_layers)?;
+
+        let out = format!("{}/resident.safetensors", run.dirs.out);
+        w.write(&out).with_context(|| format!("write {out}"))?;
+        eprintln!(
+            "convert_glimmer: {} tensors bf16 verbatim, {} projections quantized to fp8, {} norms \
+             widened to f32, {skipped} vision tensors skipped -> {out}",
+            counts.verbatim, counts.fp8, counts.widened
         );
-    }
-    ensure_complete(&names, cfg.text.n_layers)?;
 
-    let out = format!("{}/resident.safetensors", args.out_dir);
-    w.write(&out).with_context(|| format!("write {out}"))?;
-    eprintln!(
-        "convert_glimmer: {} tensors bf16 verbatim, {} projections quantized to fp8, {} norms \
-         widened to f32, {skipped} vision tensors skipped -> {out}",
-        counts.verbatim, counts.quantized, counts.widened
-    );
-
-    // The manifest is the checkpoint's own `config.json` plus the `format` section, so
-    // `GlimmerConfig::load` reads the artifact exactly as it read the source — the wrapper and
-    // its `text_config` intact, which is what `arch::from_manifest_str` needs.
-    //
-    // > **MOVED 2026-08-16.** These two statements were spelled out here, with the `FormatMeta`
-    // > paragraph beside them; `convert_v4` became the second converter to read `config.json`
-    // > and jscpd reported the pair as a clone. They are now
-    // > `FormatMeta::manifest_from_config`, which carries both arguments verbatim.
-    let manifest =
-        FormatMeta::manifest_from_config(&args.src_dir, rivoli_artifact::quant::FP8_BLOCK)?;
-    finish_artifact(
-        "convert_glimmer",
-        ArtifactDirs {
-            out: &args.out_dir,
-            src: &args.src_dir,
-        },
-        &manifest,
-        &AUX,
-    )?;
-    // **AGAIN, against the ARTIFACT, and this tree's `finish_artifact` does NOT already
-    // establish it.** That function now refuses an aux file that is missing or zero-length
-    // after the copy — the old tree's warn-and-continue defect is fixed at the shared function
-    // — so what is left is the gap between "a non-empty file arrived" and "the ids the engine
-    // will read are the ids this run validated". `std::fs::copy` of a source that changed
-    // during a three-hour run reproduces neither, and the engine reads the ARTIFACT's copy and
-    // never the source's. Compared as parsed ids rather than bytes because that is the thing
-    // the decode depends on; the two are the same file in every non-pathological case.
-    //
-    // Found by review 2026-08-13 in the reference, against a version whose test already
-    // asserted the artifact-side property while the shipped binary only asserted the
-    // source-side one.
-    let placed = eos_ids(&args.out_dir)?;
-    ensure!(
-        placed == ids,
-        "the artifact's eos_token_id is {placed:?} but the checkpoint's is {ids:?} — the aux copy \
-         did not reproduce the file the engine will read"
-    );
-    Ok(())
+        // The manifest is the checkpoint's own `config.json` plus the `format` section, so
+        // `GlimmerConfig::load` reads the artifact exactly as it read the source — the wrapper and
+        // its `text_config` intact, which is what `arch::from_manifest_str` needs.
+        //
+        // No provenance stamp: the artifact is the whole checkpoint, and nothing reads a range.
+        run.finish_from_config(rivoli_artifact::quant::FP8_BLOCK, [])?;
+        // **AGAIN, against the ARTIFACT, and this tree's `finish_artifact` does NOT already
+        // establish it.** That function now refuses an aux file that is missing or zero-length
+        // after the copy — the old tree's warn-and-continue defect is fixed at the shared function
+        // — so what is left is the gap between "a non-empty file arrived" and "the ids the engine
+        // will read are the ids this run validated". `std::fs::copy` of a source that changed
+        // during a three-hour run reproduces neither, and the engine reads the ARTIFACT's copy and
+        // never the source's. Compared as parsed ids rather than bytes because that is the thing
+        // the decode depends on; the two are the same file in every non-pathological case.
+        //
+        // Found by review 2026-08-13 in the reference, against a version whose test already
+        // asserted the artifact-side property while the shipped binary only asserted the
+        // source-side one.
+        let placed = eos_ids(run.dirs.out)?;
+        ensure!(
+            placed == ids,
+            "the artifact's eos_token_id is {placed:?} but the checkpoint's is {ids:?} — the aux \
+             copy did not reproduce the file the engine will read"
+        );
+        Ok(())
+    })
 }
 
 /// The vision tower, its adapter and its projector — **out of scope, skipped explicitly.**

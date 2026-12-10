@@ -19,7 +19,9 @@ use rivoli_backend::{
     ExpertDesc, NULL_STREAM, launch_gemv_f32, launch_gemv_fp8, launch_moe_acc_drain,
     launch_moe_expert_range, launch_moe_expert_range_i4, launch_swiglu, launch_vadd, stream_signal,
 };
-use rivoli_core::routing::{RoutePolicy, RouteScratch, route_into};
+use rivoli_core::routing::{
+    Guard, Picks, RoutePolicy, RouteScale, RouteScratch, extend_union, route_into, weigh,
+};
 
 /// One MoE dispatch's per-call operands; everything else comes off the engine.
 #[derive(Clone, Copy)]
@@ -304,32 +306,24 @@ impl GlmEngine<'_> {
     /// selection only), sum-normalized over THIS row's picks, then scaled. Runs while
     /// `scores` still belongs to row `r` — the next `route_into` overwrites it.
     fn weigh_row(&mut self, r: usize) {
+        let (sel, scores) = (&self.sel_row[r], &self.scores);
+        let guard = if self.cfg.norm_topk_prob {
+            Guard::Divide
+        } else {
+            Guard::Off
+        };
+        let scale = RouteScale(self.cfg.routed_scale as f32);
+        let w = weigh(Picks { scores, sel }, scale, guard);
         let wr = &mut self.wrow[r];
         wr.clear();
-        for &e in &self.sel_row[r] {
-            wr.push(self.scores[e]);
-        }
-        let mut sm: f32 = wr.iter().sum();
-        if self.cfg.norm_topk_prob {
-            sm += 1e-20;
-            for wi in wr.iter_mut() {
-                *wi /= sm;
-            }
-        }
-        for wi in wr.iter_mut() {
-            *wi *= self.cfg.routed_scale as f32;
-        }
+        wr.extend(sel.iter().map(|&e| w.of(scores[e])));
     }
 
     /// The deduplicated union of every row's picks, row 0's first and in order.
     fn build_union(&mut self, nrow: usize) {
         self.union.clear();
-        for r in 0..nrow {
-            for &e in &self.sel_row[r] {
-                if !self.union.contains(&e) {
-                    self.union.push(e);
-                }
-            }
+        for sel in &self.sel_row[..nrow] {
+            extend_union(&mut self.union, sel.iter().copied());
         }
     }
 

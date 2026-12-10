@@ -34,14 +34,12 @@
 //! `rivoli-core` (the partition) and `rivoli-backend` (the launchers), which is the seam
 //! the sharing was designed to happen at.
 
-// **`geometry` is NOT gated on the backend, and the other four are.** It is arithmetic over
+// **`geometry` is NOT gated on the backend, and the rest are.** It is arithmetic over
 // a config that touches no device, and CI has no `rocm` job — so anything behind that gate is
 // compiled as often as someone runs it here. Its own header carries the argument and the
 // `old:` finding that produced it.
 pub mod geometry;
 
-#[cfg(feature = "rocm")]
-pub mod decode;
 // The DFlash drafter (v1 and v2) on its own device. Its own file because it owns device state
 // the decode loop does not: a weight slab, five layers' absolute-position KV caches, and the
 // host-resident selector codebooks.
@@ -61,7 +59,7 @@ pub mod pin;
 #[cfg(feature = "rocm")]
 mod place;
 // `spec` is `--mtp`: the drafter's state, the batched target verify and the greedy acceptance
-// rule. Its own module because `decode.rs` and `forward.rs` are both near their soft caps and
+// rule. Its own module because `forward.rs` is near its soft cap and
 // because the acceptance protocol is one author, not a branch inside the autoregressive loop.
 #[cfg(feature = "rocm")]
 mod spec;

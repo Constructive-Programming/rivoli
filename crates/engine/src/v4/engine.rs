@@ -35,15 +35,6 @@ use rivoli_backend::gpustream::HipStream;
 /// `u32` and the defect is a `0` there.
 pub(crate) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
 
-/// Device argmax result bytes: one i32 index then one f32 value.
-///
-/// V4 decodes one row ([`super::ROWS`]), so unlike GLM's there is no per-row array here —
-/// and no non-finite tag either. GLM's tag localises a NaN to a `(pos, layer)` by riding a
-/// D2H the tail already pays; V4's equivalent would need a `launch_flag_nonfinite` per layer,
-/// which is a diagnostic this arm has not needed yet and would be a one-line addition beside
-/// the end-of-layer join if it ever does.
-pub(crate) const ARGMAX_BYTES: usize = 8;
-
 /// Both rotary tables, device-resident, with the per-layer selection happening at exactly ONE
 /// site.
 ///
@@ -277,9 +268,12 @@ pub struct V4Engine<'a> {
     pub(super) moe: MoeState,
 
     pub(super) head_x: DeviceBuf,
-    pub(super) logits: DeviceBuf,
-    pub(super) argmax_dev: DeviceBuf,
-    pub(super) argmax_host: Vec<u8>,
+    /// The logit row and one [`crate::greedy::Pick`]: V4 decodes one row ([`super::ROWS`]), so
+    /// unlike GLM's there is no per-row array here — and no non-finite tag either. GLM's tag
+    /// localises a NaN to a `(pos, layer)` by riding a D2H the tail already pays; V4's equivalent
+    /// would need a `launch_flag_nonfinite` per layer, which is a diagnostic this arm has not
+    /// needed yet and would be a one-line addition beside the end-of-layer join if it ever does.
+    pub(super) head: crate::greedy::HeadOut,
 
     /// Resident experts' partials run here, concurrently with the fetch stream's loads.
     #[allow(dead_code)]
@@ -320,7 +314,7 @@ struct Admitted {
 impl Admitted {
     fn of(pin: &V4Pin, cfg: &V4Config, max_ctx: usize) -> Result<Self> {
         let range = pin.range();
-        let ceil = admit(&range, cfg, max_ctx)?;
+        let ceil = admit(&range, cfg.n_layers, max_ctx)?;
         let (max_m, idx_cols, a_kv_rows) = (ceil.max_m(), ceil.idx_cols(cfg), ceil.a_kv_rows());
         let dims = Dims::from_config(cfg).context("v4 attention dims from the artifact")?;
         let (dim, hc, hd) = (cfg.hidden, cfg.hc_mult, cfg.head_dim);
@@ -395,15 +389,13 @@ impl<'a> V4Engine<'a> {
                 n_experts: a.n_desc,
                 top_k: cfg.top_k,
                 limit: cfg.swiglu_limit as f32,
-                route_scale: cfg.routed_scale as f32,
+                route_scale: rivoli_core::routing::RouteScale(cfg.routed_scale as f32),
                 max_m: a.max_m,
                 rows: ROWS,
                 fp8_block: super::geometry::FP8_BLOCK,
             })?,
             head_x: f32s(a.dim)?,
-            logits: f32s(cfg.vocab)?,
-            argmax_dev: DeviceBuf::new(ARGMAX_BYTES)?,
-            argmax_host: Vec::new(),
+            head: crate::greedy::HeadOut::new(cfg.vocab)?,
             compute_stream: HipStream::compute()?,
             miss_stream: HipStream::miss()?,
             shared_stream: HipStream::shared()?,
@@ -458,18 +450,6 @@ impl<'a> V4Engine<'a> {
     pub fn max_ctx(&self) -> usize {
         self.max_ctx
     }
-
-    /// The pool's fetch counters plus the secondary tier's hits — totals; the arm rebases with
-    /// `Fetched::since`.
-    ///
-    /// An expert the tier owns is a HIT in the pool's vocabulary: the demand access was served
-    /// without an NVMe read. Counting only the pool's own numbers would under-report every tier
-    /// hit and make a run with Option 2's expert tier look like it missed more than it did.
-    pub(super) fn fetched(&self) -> crate::seam::Fetched {
-        let mut f = self.pin.routed.fetched();
-        f.hits += self.pin.secondary_moe.as_ref().map_or(0, |t| t.hits());
-        f
-    }
 }
 
 /// The run's KV ceiling and the whole-prompt row bound it implies — what `DeviceLayer::new`
@@ -523,14 +503,19 @@ impl Ceiling {
     }
 }
 
-/// [`V4Engine::new`]'s startup refusals, in the order they have always run: the layer range,
-/// then the ceiling, then the partial-artifact warning — so a run that fails two of them
-/// reports the same one it always did, and the warning never precedes a refusal.
-fn admit(range: &std::ops::Range<usize>, cfg: &V4Config, max_ctx: usize) -> Result<Ceiling> {
-    // **A decode has to start at layer 0.** `V4Pin::build` deliberately does not enforce
-    // this — which layers a file holds is a property of the LOADER, and refusing a partial
+/// Both V4-family engines' startup refusals, in V4's order (V4.1 adopted it when the two
+/// shared): the layer range, then the ceiling, then the partial-artifact warning — so a run
+/// that fails two of them reports the same one it always did, and the warning never precedes
+/// a refusal.
+pub(crate) fn admit(
+    range: &std::ops::Range<usize>,
+    n_layers: usize,
+    max_ctx: usize,
+) -> Result<Ceiling> {
+    // **A decode has to start at layer 0.** The pin (`F4Pin::assemble`) deliberately does not
+    // enforce this — which layers a file holds is a property of the LOADER, and refusing a partial
     // artifact there made every one but the first unloadable — but a forward pass has no
-    // residual stream to enter at layer 3. `V4Pin::layer` takes ABSOLUTE ids, so a pin
+    // residual stream to enter at layer 3. `F4Pin::layer` takes ABSOLUTE ids, so a pin
     // over 3..6 answers every lookup correctly and the arithmetic is a different model's,
     // with nothing anywhere to notice.
     ensure!(
@@ -542,7 +527,7 @@ fn admit(range: &std::ops::Range<usize>, cfg: &V4Config, max_ctx: usize) -> Resu
         range.start
     );
     let ceil = Ceiling::new(max_ctx)?;
-    if range.end < cfg.n_layers {
+    if range.end < n_layers {
         // Not refused: a short prefix IS what a per-layer golden comparison is for. But
         // three layers of a 43-layer model is not a decode, and calling it one is a
         // reading the reference had to retract twice — so it says so, loudly, once.
@@ -550,7 +535,7 @@ fn admit(range: &std::ops::Range<usize>, cfg: &V4Config, max_ctx: usize) -> Resu
             "PARTIAL ARTIFACT: layers [0, {}) of {}. This is NOT the model — the logits \
              are a {}-layer prefix's, and any text decoded from them is meaningless.",
             range.end,
-            cfg.n_layers,
+            n_layers,
             range.end
         );
     }
@@ -659,7 +644,27 @@ pub(crate) struct Fp8Bf16Gemv {
     pub(crate) stream: *mut std::ffi::c_void,
 }
 
+/// Whether a projection may take the matrix cores ([`Fp8Bf16Gemv::grouped`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Cores {
+    /// At a prefill's row count, where the shape tiles.
+    May,
+    /// The GEMV at every row count — the DSpark drafter, whose rows were always the GEMV's.
+    Never,
+}
+
 impl Fp8Bf16Gemv {
+    /// The null-stream form every arm's single-stream projections use.
+    pub(crate) fn on_null(x: *const f32, (m, k): (usize, usize), block: usize) -> Self {
+        Self {
+            x,
+            m,
+            k,
+            block,
+            stream: rivoli_backend::NULL_STREAM,
+        }
+    }
+
     /// `out = x · wᵀ` with `w` read as `[n_out, k]`.
     ///
     /// # Safety
@@ -667,27 +672,28 @@ impl Fp8Bf16Gemv {
     /// `m * n_out` f32, none aliasing another, all live until `stream` completes.
     pub(crate) unsafe fn proj(self, w: Fp8Weight, n_out: usize, out: *mut f32) -> Result<()> {
         // SAFETY: forwarded verbatim from this function's own contract.
-        unsafe { self.grouped(w, (n_out, 1), out) }
+        unsafe { self.grouped((w, Cores::May), (n_out, 1), out) }
     }
 
     /// [`Self::proj`] with `x` read as `m` rows of `groups` `k`-wide slices, output `j` reading
     /// slice `j / (n_out / groups)` (the grouped `wo_a`). A prefill (`m >=` [`W16_MIN_ROWS`])
-    /// runs on the matrix cores, one weight read per 16 rows, where the shape tiles; that output
-    /// is within the measured accumulator bound of the GEMV's, not bit-identical
-    /// (`kernel_gemm_fp8_w16.rs`). Decode and verify (`m <= 5`) stay on the GEMV, whose rows are
-    /// bit-identical at every `m` (the speculative verify's contract).
+    /// runs on the matrix cores, one weight read per 16 rows, where the shape tiles and `cores`
+    /// allows it for `w`; that output is within the measured accumulator bound of the GEMV's, not
+    /// bit-identical (`kernel_gemm_fp8_w16.rs`). Decode and verify (`m <= 5`) stay on the GEMV,
+    /// whose rows are bit-identical at every `m` (the speculative verify's contract).
     ///
     /// # Safety
     /// [`Self::proj`]'s, with `x` holding `m * groups * k` f32.
     pub(crate) unsafe fn grouped(
         self,
-        w: Fp8Weight,
+        (w, cores): (Fp8Weight, Cores),
         (n_out, groups): (usize, usize),
         out: *mut f32,
     ) -> Result<()> {
-        let w16 = self.m >= W16_MIN_ROWS
-            && rivoli_backend::gemm_fp8_w16_fits(n_out, self.k, self.block, groups);
         let (x, m, k, block, stream) = (self.x, self.m, self.k, self.block, self.stream);
+        let w16 = matches!(cores, Cores::May)
+            && m >= W16_MIN_ROWS
+            && rivoli_backend::gemm_fp8_w16_fits(n_out, k, block, groups);
         let (pw, ps) = (w.packed, w.scale);
         use rivoli_backend::{launch_gemm_fp8_bf16_w16, launch_gemv_fp8_bf16};
         // SAFETY: forwarded verbatim from this function's own contract; both launchers share it.

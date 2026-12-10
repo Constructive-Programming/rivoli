@@ -123,35 +123,20 @@ unsafe fn moe_down_f4_impl<const R: usize>(a: MoeF4) {
     down_f4::<R>(&a.range, |_, dv| Some(rbf16(dv)));
 }
 
-/// V4's pass 1 at one token row: the shipping decode path and the C twin
-/// (`launch_moe_expert_range_f4`).
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4(a: MoeF4) {
-    moe_gateup_f4_impl::<1>(a);
-}
+kernels! {
+    /// V4's pass 1 at one token row: the shipping decode path and the C twin
+    /// (`launch_moe_expert_range_f4`).
+    moe_gateup_f4(a: MoeF4) => moe_gateup_f4_impl::<1>(a);
 
-/// V4's pass 1 at `R` token rows, `R = 2..=4` (the k-row speculative verify). Reached only
-/// through `launch_moe_expert_range_f4_batch`; the C twin has no row above `R = 1`.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r2(a: MoeF4) {
-    moe_gateup_f4_impl::<2>(a);
-}
+    /// V4's pass 1 at `R` token rows, `R = 2..=4` (the k-row speculative verify). Reached only
+    /// through `launch_moe_expert_range_f4_batch`; the C twin has no row above `R = 1`.
+    moe_gateup_f4_r2(a: MoeF4) => moe_gateup_f4_impl::<2>(a);
+    moe_gateup_f4_r3(a: MoeF4) => moe_gateup_f4_impl::<3>(a);
+    moe_gateup_f4_r4(a: MoeF4) => moe_gateup_f4_impl::<4>(a);
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r3(a: MoeF4) {
-    moe_gateup_f4_impl::<3>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r4(a: MoeF4) {
-    moe_gateup_f4_impl::<4>(a);
-}
-
-/// `R = 5`: the DSpark drafter's whole `block = 5` in one dispatch (was `r = 4` + a tail
-/// `r = 1`, re-reading every tail expert's weights). V4.1-only, like `r2..=r4`.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_gateup_f4_r5(a: MoeF4) {
-    moe_gateup_f4_impl::<5>(a);
+    /// `R = 5`: the DSpark drafter's whole `block = 5` in one dispatch (was `r = 4` + a tail
+    /// `r = 1`, re-reading every tail expert's weights). V4.1-only, like `r2..=r4`.
+    moe_gateup_f4_r5(a: MoeF4) => moe_gateup_f4_impl::<5>(a);
 }
 
 /// K3's pass 1: `bf16(situ_glu(g, u))`, every expert in the range, no routing weight.
@@ -160,31 +145,15 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_f4_situ(a: MoeF4Situ) {
     gateup_f4::<1>(&a.range, |_, g, u| rbf16(situ_glu(g, u, a.b1, a.b2)));
 }
 
-/// V4's pass 2 at one token row: the shipping decode path and the C twin.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4(a: MoeF4) {
-    moe_down_f4_impl::<1>(a);
-}
+kernels! {
+    /// V4's pass 2 at one token row: the shipping decode path and the C twin.
+    moe_down_f4(a: MoeF4) => moe_down_f4_impl::<1>(a);
 
-/// V4's pass 2 at `R` token rows, `R = 2..=4` (the k-row speculative verify).
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_r2(a: MoeF4) {
-    moe_down_f4_impl::<2>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_r3(a: MoeF4) {
-    moe_down_f4_impl::<3>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_r4(a: MoeF4) {
-    moe_down_f4_impl::<4>(a);
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn moe_down_f4_r5(a: MoeF4) {
-    moe_down_f4_impl::<5>(a);
+    /// V4's pass 2 at `R` token rows, `R = 2..=4` (the k-row speculative verify).
+    moe_down_f4_r2(a: MoeF4) => moe_down_f4_impl::<2>(a);
+    moe_down_f4_r3(a: MoeF4) => moe_down_f4_impl::<3>(a);
+    moe_down_f4_r4(a: MoeF4) => moe_down_f4_impl::<4>(a);
+    moe_down_f4_r5(a: MoeF4) => moe_down_f4_impl::<5>(a);
 }
 
 /// K3's pass 2: `fixed(bf16(dv) · w)`, skipped where `w == 0` (`moe_f4.hip` argues why the

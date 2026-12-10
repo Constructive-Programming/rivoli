@@ -30,9 +30,6 @@ use rivoli_backend::{ExpertDescF4, fill_u32, gpustream::HipStream};
 /// when a tier exists; a row that received nothing contributes integer zero, which is exact.
 pub(super) const MOE_ACC_ROWS: usize = crate::secondary_moe::MOE_ACC_ROWS;
 
-/// `argmax`'s two outputs, one i32 then one f32 — the pick a step reads back.
-pub(super) const PICK_BYTES: usize = 8;
-
 /// The Inkling decode path's activation scratch and caches. Weights live in the pin.
 pub struct InklingScratch {
     /// The residual stream for one position (`hidden` f32).
@@ -243,7 +240,7 @@ impl InklingScratch {
             moe_h: DeviceBuf::new(s.moe_h)?,
             moe_out: DeviceBuf::new(s.residual)?,
             moe_acc: DeviceBuf::new(s.residual)?,
-            pick: DeviceBuf::new(PICK_BYTES)?,
+            pick: DeviceBuf::new(crate::greedy::PICK_BYTES)?,
             sconv_len: [s.sconv_kv, s.sconv_kv, s.sconv_h, s.sconv_h],
         })
     }
@@ -524,7 +521,7 @@ impl<'a> InklingEngine<'a> {
             route_pri: Vec::with_capacity(cfg.num_experts_per_tok),
             router_host: vec![0u8; n_experts * 4],
             row_host: vec![0u8; cfg.unpadded_vocab_size * 4],
-            pick_host: vec![0u8; PICK_BYTES],
+            pick_host: Vec::new(),
             moe8,
             visits: visit_schedule(
                 cfg.num_hidden_layers,

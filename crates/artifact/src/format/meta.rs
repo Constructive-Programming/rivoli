@@ -49,13 +49,11 @@ impl FormatMeta {
     /// The checkpoint's own `config.json`, with this build's `format` section stamped in —
     /// the manifest a converter publishes, before any per-tool provenance is added.
     ///
-    /// **Shared because jscpd said so, which is this tree's rule for when a helper is shared.**
-    /// `convert_v4` arrived at M8 as the second converter that READS `config.json` (rather than
-    /// re-serializing an already-parsed value, which is what `convert` does), and `build.rs`
-    /// reported this exact pair of statements as a clone against `convert_glimmer` on the first
-    /// compile. The contract it names is the one all three converters honour: *the manifest is
-    /// the source config plus `format`*, so `<Arch>Config::load` reads the artifact exactly as
-    /// it read the source and `arch::from_manifest_str` finds the same discriminant.
+    /// One function because the contract it names is the one every converter that READS
+    /// `config.json` honours (rather than re-serializing an already-parsed value, which is what
+    /// `convert` does): *the manifest is the source config plus `format`*, so `<Arch>Config::load`
+    /// reads the artifact exactly as it read the source and `arch::from_manifest_str` finds the
+    /// same discriminant.
     ///
     /// `FormatMeta::current` stamps the compiled-in VQ parameters even on an artifact that has
     /// no VQ tensors. That is inert rather than a lie: [`Self::load`] compares them against the
@@ -136,6 +134,67 @@ pub struct ArtifactDirs<'a> {
     pub src: &'a str,
 }
 
+/// One converter run's two ends: which tool writes, into where, and the aux list that is
+/// checked FIRST ([`Self::preflight`]) and copied LAST ([`Self::finish`]).
+///
+/// **One value because the aux list is what drifts when it is spelled twice.** [`require_aux`]
+/// and [`finish_artifact`] must see the same slice; a run that holds one slice cannot hand them
+/// different ones. Both drifts were live when this landed (2026-12-10): `convert_v4` passed its
+/// list to `finish_artifact` and never to `require_aux`, so a missing tokenizer refused only after
+/// the whole convert, and `convert_glimmer` pre-checked a hand-kept two-of-four subset — the
+/// "checked but not copied, or copied but not checked" shape [`require_aux`]'s doc forbids.
+///
+/// `non_exhaustive` so no other crate can build one by literal: [`Self::preflight`] is the only
+/// way in.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct ArtifactRun<'a> {
+    pub tool: &'a str,
+    pub dirs: ArtifactDirs<'a>,
+    pub aux: &'a [&'a str],
+}
+
+impl<'a> ArtifactRun<'a> {
+    /// The refusals every converter owes before a weight is read, cheapest and most dangerous
+    /// first: a `src` that does not resolve, or an `out` that is the `src` — a SIGBUS mid-write
+    /// rather than an error ([`super::SafeWriter::refuse_writing_into_source`]) — and a missing
+    /// aux file, which would otherwise surface at [`Self::finish`], hours later. The only
+    /// constructor, so holding an `ArtifactRun` is holding the proof that these refusals ran. `src` before `out`, the order
+    /// every converter's command line takes them in.
+    pub fn preflight(
+        tool: &'a str,
+        src: &'a str,
+        out: &'a str,
+        aux: &'a [&'a str],
+    ) -> Result<Self> {
+        let dirs = ArtifactDirs { out, src };
+        super::SafeWriter::refuse_writing_into_source(&dirs)?;
+        require_aux(src, aux)?;
+        Ok(Self { tool, dirs, aux })
+    }
+
+    /// [`finish_artifact`] with this run's tool, dirs and aux list.
+    pub fn finish(&self, manifest: &serde_json::Value) -> Result<()> {
+        finish_artifact(self.tool, self.dirs, manifest, self.aux)
+    }
+
+    /// The manifest most converters publish — the source `config.json`
+    /// ([`FormatMeta::manifest_from_config`]) plus each `(key, block)` provenance stamp — then
+    /// [`Self::finish`]. A stamp overwrites rather than merges: the converter rewrote the files
+    /// the block describes on this run, so a prior claim is stale by construction.
+    pub fn finish_from_config<const N: usize>(
+        &self,
+        fp8_block: usize,
+        stamps: [(&str, serde_json::Value); N],
+    ) -> Result<()> {
+        let mut manifest = FormatMeta::manifest_from_config(self.dirs.src, fp8_block)?;
+        for (key, block) in stamps {
+            manifest[key] = block;
+        }
+        self.finish(&manifest)
+    }
+}
+
 /// Refuse a converter's `aux` list against the SOURCE before any weight is read.
 ///
 /// [`finish_artifact`] already refuses a missing aux file — this buys **when**. That function
@@ -173,7 +232,7 @@ pub fn require_aux(src_dir: impl AsRef<Path>, aux: &[&str]) -> Result<()> {
 /// > worse trade", and it was wrong twice over. The code below `?`s the copy and `ensure!`s
 /// > the result — absence has been a hard error in this tree since the shared function was
 /// > fixed — and the block was attached to [`ArtifactDirs`] rather than to this function, so
-/// > the false claim was invisible from here. `convert_glimmer`'s `REQUIRED_AUX` note already
+/// > the false claim was invisible from here. `convert_glimmer`'s aux-list note already
 /// > recorded the true behaviour, which is how the two came to disagree in writing.
 /// >
 /// > The trade it describes is real and is answered by [`require_aux`], not by a warning: run

@@ -23,23 +23,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-// Module alias rather than a second flat `use` list. `glm_convert.rs` opens with the same names
-// from the same modules followed by the same `mod common;` pair, and jscpd — which normalizes
-// identifiers — reported the two import blocks as a 36-token clone. The reference's own
-// `glimmer_convert.rs` records reaching for this exact fix for this exact reason; aliasing is the
-// smaller change and reads fine in a test.
-use rivoli_artifact::format as fmt;
+use rivoli_artifact::format::{Dtype, FormatMeta, Safetensors};
 use rivoli_artifact::glimmer::{GLIMMER_LAYER_PREFIX, GLIMMER_LAYER_TENSORS};
 use rivoli_artifact::glimmer_config::GlimmerConfig;
 use rivoli_artifact::schema::parse_config;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Command;
 
-// Qualified `common::` calls rather than a `use common::{...}` list, for the same tokenizer
-// reason as the alias above: with the list, the trailing four lines of this preamble were
-// themselves the clone. Naming the module at each call site also says where a fixture helper
-// comes from, which is the half a bare `weights(...)` in a converter gate does not.
+// Qualified `common::` calls rather than a `use common::{...}` list: naming the module at each
+// call site says where a fixture helper comes from, which a bare `weights(...)` does not.
 mod common;
 
 /// Tiny but structurally faithful: every distinction the real config makes survives the shrink.
@@ -76,18 +68,21 @@ const TEXT_SHARD: &str = "model-00001-of-00002.safetensors";
 const VISION_SHARD: &str = "model-00002-of-00002.safetensors";
 const GEN: &str = "generation_config.json";
 
-/// One tensor of the fixture. `common::Tensor` carries a dtype, which this model does not need
-/// — every tensor here is bf16 — but the type moved to `common` on 2026-08-16 when
-/// `v4_convert.rs` became the third converter gate and jscpd reported the shard writer as a
-/// clone. The dtype is spelled once, here.
+/// Three of the four files the converter copies, with their stub bodies. The fourth is [`GEN`],
+/// written by [`write_eos`] because its ids are the one thing the converter reads rather than
+/// copies.
+const STUBS: [(&str, &str); 3] = [
+    ("tokenizer.json", "{\"model\":{\"type\":\"BPE\"}}"),
+    ("tokenizer_config.json", "{}"),
+    ("chat_template.jinja", "{{ messages }}"),
+];
+
+/// All four, every one of them checked before a weight is read.
+const AUX: [&str; 4] = [STUBS[0].0, STUBS[1].0, GEN, STUBS[2].0];
+
+/// One tensor of the fixture: every tensor of this model is bf16, so the dtype is spelled once.
 fn tensor(name: &str, shape: Vec<usize>) -> common::Tensor {
-    let n: usize = shape.iter().product();
-    (
-        name.to_string(),
-        fmt::Dtype::Bf16,
-        shape,
-        common::bf16_bytes(&common::weights(name, n)),
-    )
+    common::tensor(name, Dtype::Bf16, shape)
 }
 
 /// The text half, every shape taken from the config's own table.
@@ -218,29 +213,15 @@ fn write_fixture(src: &Path) -> Vec<common::Tensor> {
     // The four AUX files. Stub contents except `generation_config.json`, whose ids are the one
     // thing the converter reads rather than copies — and both are inside VOCAB, since an id past
     // it is a stop token no argmax can return and is its own refusal below.
-    common::write_aux(
-        src,
-        &[
-            ("tokenizer.json", "{\"model\":{\"type\":\"BPE\"}}"),
-            ("tokenizer_config.json", "{}"),
-            ("chat_template.jinja", "{{ messages }}"),
-        ],
-    );
+    common::write_aux(src, &STUBS);
     write_eos(src, &[(VOCAB - 3) as u32, (VOCAB - 1) as u32]);
     text
 }
 
-fn run_with(src: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_convert_glimmer"))
-        .args([src.to_str().unwrap(), out.to_str().unwrap()])
-        .args(extra)
-        .output()
-        .expect("run convert_glimmer")
-}
-
-fn run(src: &Path, out: &Path) -> std::process::Output {
-    run_with(src, out, &[])
-}
+const BIN: common::ConvertBin = common::ConvertBin {
+    exe: env!("CARGO_BIN_EXE_convert_glimmer"),
+    tool: "convert_glimmer",
+};
 
 /// Assert every formatted count fragment reached the log. The counts are the OBSERVATION that
 /// each tensor class took its intended path; both converter arms make the same kind of claim,
@@ -261,20 +242,12 @@ fn expect_counts(log: &str, wants: &[&str]) {
     }
 }
 
-/// `run`, expecting a refusal whose message names `want`.
-///
-/// The `want` check is the point: a refusal test that only asserts non-zero exit passes when the
-/// binary fails for an unrelated reason, which is how a guard gets deleted without a red test.
-fn refuses(src: &Path, out: &Path, want: &str) {
-    common::expect_refusal(&run(src, out), want);
-}
-
 #[test]
 fn convert_glimmer_writes_a_bf16_artifact_that_reopens_as_the_same_model() {
     let (root, src, out) = common::scratch_src_out("glimmer-convert-rt");
     let tensors = write_fixture(&src);
 
-    let log = common::expect_success(&run(&src, &out), "convert_glimmer");
+    let log = BIN.at(&src, &out).convert(&[]);
 
     // The vision count is the OBSERVATION that that half was excluded, rather than the
     // assumption — and the 3 comes from the index, since the shard holding them was never
@@ -298,10 +271,9 @@ fn convert_glimmer_writes_a_bf16_artifact_that_reopens_as_the_same_model() {
     let cfg = GlimmerConfig::load(out.to_str().unwrap()).unwrap();
     assert_eq!(cfg.text.n_layers, LAYERS);
     assert_eq!(cfg.text.layer_types.len(), LAYERS);
-    fmt::FormatMeta::load(out.to_str().unwrap()).unwrap();
+    FormatMeta::load(out.to_str().unwrap()).unwrap();
 
-    let art =
-        fmt::Safetensors::open_file(out.join("resident.safetensors").to_str().unwrap()).unwrap();
+    let art = Safetensors::open_file(out.join("resident.safetensors").to_str().unwrap()).unwrap();
     for name in VISION {
         assert!(
             art.raw(name).is_err(),
@@ -318,17 +290,9 @@ fn convert_glimmer_writes_a_bf16_artifact_that_reopens_as_the_same_model() {
             common::assert_verbatim(&art, t);
         }
     }
-    // Every aux file reached the artifact. `finish_artifact` refuses a failed copy, so this is
-    // asserting the LIST rather than the mechanism — a file dropped from AUX would leave the
-    // engine reading an artifact that is missing its template or its stop tokens.
-    for aux in [
-        "tokenizer.json",
-        "tokenizer_config.json",
-        GEN,
-        "chat_template.jinja",
-    ] {
-        assert!(out.join(aux).exists(), "{aux} missing from the artifact");
-    }
+    // Every aux file reached the artifact as the source's bytes — a file dropped from AUX would
+    // leave the engine reading an artifact that is missing its template or its stop tokens.
+    common::assert_aux_copied(&src, &out, &AUX);
     common::clean(&root);
 }
 
@@ -358,7 +322,7 @@ fn convert_glimmer_fp8_quantizes_the_projections_and_nothing_else() {
     let (root, src, out) = common::scratch_src_out("glimmer-convert-fp8");
     let tensors = write_fixture(&src);
 
-    let log = common::expect_success(&run_with(&src, &out, &["--fp8"]), "convert_glimmer --fp8");
+    let log = BIN.at(&src, &out).convert(&["--fp8"]);
     // 8 projections per layer quantized; the norms widen exactly as in the bf16 arm.
     expect_counts(
         &log,
@@ -377,14 +341,11 @@ fn convert_glimmer_fp8_quantizes_the_projections_and_nothing_else() {
     // happen to give the same grid shape. Added 2026-08-16: the fp8 arm had dropped the load
     // its bf16 sibling makes, leaving the one seam `meta.rs`'s doc claims unchecked.
     assert_eq!(
-        fmt::FormatMeta::load(out.to_str().unwrap())
-            .unwrap()
-            .fp8_block,
+        FormatMeta::load(out.to_str().unwrap()).unwrap().fp8_block,
         block,
         "the artifact's stamped fp8_block is not the block it was quantized at"
     );
-    let art =
-        fmt::Safetensors::open_file(out.join("resident.safetensors").to_str().unwrap()).unwrap();
+    let art = Safetensors::open_file(out.join("resident.safetensors").to_str().unwrap()).unwrap();
     for t @ (name, _, shape, _) in &tensors {
         if name.ends_with("norm.weight") {
             common::assert_widened(&art, t);
@@ -399,7 +360,7 @@ fn convert_glimmer_fp8_quantizes_the_projections_and_nothing_else() {
             let (want_p, want_s) =
                 rivoli_artifact::quant::quantize_fp8_block(&vals, [shape[0], shape[1]], block)
                     .unwrap();
-            let (got_p, pshape) = art.typed(name, fmt::Dtype::F8E4M3).unwrap();
+            let (got_p, pshape) = art.typed(name, Dtype::F8E4M3).unwrap();
             assert_eq!(pshape, &shape[..], "{name}: packed shape");
             assert_eq!(
                 got_p,
@@ -407,7 +368,7 @@ fn convert_glimmer_fp8_quantizes_the_projections_and_nothing_else() {
                 "{name}: packed bytes are not the quantizer's"
             );
             let sname = name.replace(".weight", ".weight_scale_inv");
-            let (got_s, sshape) = art.typed(&sname, fmt::Dtype::F32).unwrap();
+            let (got_s, sshape) = art.typed(&sname, Dtype::F32).unwrap();
             let want_grid = [shape[0].div_ceil(block), shape[1].div_ceil(block)];
             assert_eq!(sshape, want_grid, "{sname}: grid shape");
             let want_sb: Vec<u8> = want_s.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -434,16 +395,13 @@ fn convert_glimmer_refuses_before_it_writes() {
 
     // Writing into the source directory is a SIGBUS risk, not an error — the writer maps the
     // shards while it writes. Refused by path identity, so `src/.` must refuse too.
-    refuses(&src, &src.join("."), "SIGBUS");
+    BIN.at(&src, &src.join(".")).refuses(&[], "SIGBUS");
 
-    // A REQUIRED_AUX file missing refuses EARLY — before the config is even parsed, and long
-    // before `finish_artifact` would refuse the same absence at the end of a three-hour run.
-    for aux in [GEN, "chat_template.jinja"] {
-        let body = std::fs::read(src.join(aux)).unwrap();
-        std::fs::remove_file(src.join(aux)).unwrap();
-        refuses(&src, &out, &format!("{aux} is missing"));
-        std::fs::write(src.join(aux), body).unwrap();
-    }
+    // Every AUX file missing refuses EARLY — before the config is even parsed, and long before
+    // `finish_artifact` would refuse the same absence at the end of a three-hour run. All four,
+    // where this arm checked two until 2026-12-10: the converter pre-checked a hand-kept subset,
+    // so a missing tokenizer refused only at the end.
+    BIN.at(&src, &out).refuses_without_each(&AUX);
 
     // A checkpoint missing one per-layer tensor refuses by NAME, before the write. Dropped from
     // the shard AND from the index, since the index is what selects the shards.
@@ -455,7 +413,7 @@ fn convert_glimmer_refuses_before_it_writes() {
         .collect();
     common::write_shard(&src.join(TEXT_SHARD), &kept);
     write_index(&src, &kept);
-    refuses(&src, &out, &dropped);
+    BIN.at(&src, &out).refuses(&[], &dropped);
     assert!(
         !out.join("resident.safetensors").exists(),
         "the artifact must not exist after a refusal"
@@ -467,7 +425,7 @@ fn convert_glimmer_refuses_before_it_writes() {
 ///
 /// The engine half is safe by construction: `eos_token_ids` reads both the array and the bare-int
 /// spellings and the engine stops on `contains`. What is NOT safe is one step worse than the trap
-/// the plan names — `REQUIRED_AUX` checks that `generation_config.json` EXISTS, and `{}` passes
+/// the plan names — the aux check confirms `generation_config.json` EXISTS, and `{}` passes
 /// that check, copies into the artifact, and yields **zero** stop tokens. So the port does not
 /// stop on one of the two, it stops on NONE, announced by one `warn!` at load. That signature is
 /// the one behind the old tree's benchmark retraction: 56 runs, not one terminating naturally.
@@ -487,7 +445,7 @@ fn both_eos_ids_reach_the_artifact_and_an_unusable_generation_config_is_refused(
     let ids = [1u32, (VOCAB - 2) as u32];
     write_eos(&src, &ids);
     let want = std::fs::read(src.join(GEN)).unwrap();
-    common::expect_success(&run(&src, &out), "convert_glimmer");
+    BIN.at(&src, &out).convert(&[]);
     assert_eq!(
         std::fs::read(out.join(GEN)).expect("generation_config in the artifact"),
         want,
@@ -498,11 +456,8 @@ fn both_eos_ids_reach_the_artifact_and_an_unusable_generation_config_is_refused(
     // An id past the vocabulary is refused: it is a stop token no argmax can return, which is
     // the same unstoppable decode as having none.
     write_eos(&src, &[VOCAB as u32]);
-    refuses(
-        &src,
-        &root.join("out-vocab"),
-        "past this model's vocabulary",
-    );
+    BIN.at(&src, &root.join("out-vocab"))
+        .refuses(&[], "past this model's vocabulary");
 
     // Red proof, and the case that was live: a file that satisfies the presence check and
     // carries no ids. `{}` first, then the two shapes a hand-edit produces.
@@ -513,7 +468,7 @@ fn both_eos_ids_reach_the_artifact_and_an_unusable_generation_config_is_refused(
     ] {
         let dst = root.join("out-red");
         std::fs::write(src.join(GEN), bytes).unwrap();
-        refuses(&src, &dst, "no usable `eos_token_id`");
+        BIN.at(&src, &dst).refuses(&[], "no usable `eos_token_id`");
         // Refused BEFORE any tensor is read, and before `create_dir_all` — the whole argument
         // for checking here rather than at load is that a three-hour convert must not end in
         // this. The DIRECTORY, not the artifact inside it: the converter creates it at the point

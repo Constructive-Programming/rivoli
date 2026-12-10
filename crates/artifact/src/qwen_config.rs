@@ -42,7 +42,7 @@ pub mod geometry;
 
 use crate::arch::Arch;
 use crate::quant::FP8_BLOCK;
-use crate::schema::{ArchConfig, ensure_f32_positive};
+use crate::schema::{self, ArchConfig, ensure_f32_positive};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
@@ -300,41 +300,16 @@ impl ArchConfig for QwenConfig {
     const ARCH: Arch = Arch::QwenFlashNext;
 
     fn validate(&self) -> Result<()> {
-        // The WRAPPER pair, asserted as one `ensure!` for `K3TextConfig::validate_descent`'s
-        // reason: which half disagrees is not the interesting fact, "this is not the document we
-        // think it is" is, and a reader holding the file wants both spellings in front of them.
-        ensure!(
-            self.model_type == "qwen4_exp"
-                && self.architectures == ["Qwen4ExpForConditionalGeneration".to_string()],
-            "the document ROOT declares {:?} / {:?} — Qwen3.8-Flash-Next's wrapper is \
-             \"qwen4_exp\" / [\"Qwen4ExpForConditionalGeneration\"]. Note that \
-             `vision_config.model_type` is the root string VERBATIM, so a promoted vision block \
-             is the shape this refusal is written to catch",
-            self.model_type,
-            self.architectures
-        );
+        schema::ensure_root_pair(
+            &self.model_type,
+            &self.architectures,
+            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
+        )?;
         self.text.validate()
     }
 }
 
-impl QwenConfig {
-    /// Load from the artifact's `manifest.json`, falling back to a bare `config.json` for reading
-    /// a raw checkpoint.
-    ///
-    /// An inherent wrapper over [`crate::schema::load_config`] because the converter and its gates
-    /// both spell it, and `QwenConfig::load(dir)` is what a reader greps for.
-    ///
-    /// **The type parameter is spelled `QwenConfig` rather than `Self`, and that is gate work.**
-    /// This is the FIFTH identical `load` wrapper in the crate; `K3Config::load`'s note records
-    /// growing a `::<Self>` turbofish for exactly this reason in 2026-08-16 ("1 clone reported
-    /// without it, 0 with"), and copying that spelling here made jscpd report the K3/V4 pair
-    /// instead — three regions in one group, so breaking two of the three is what it takes. The
-    /// concrete name also reads better at the one place it matters, which is a reader deciding
-    /// which of five configs a directory is being loaded as.
-    pub fn load(dir: &str) -> Result<Self> {
-        crate::schema::load_config::<QwenConfig>(dir)
-    }
-}
+schema::inherent_load!(QwenConfig);
 
 impl QwenTextConfig {
     /// Cross-field checks. Split into named groups for `V4Config`/`K3TextConfig`'s reason: one
@@ -377,10 +352,9 @@ impl QwenTextConfig {
         Ok(())
     }
 
-    /// Every width is positive. A zero passes every divisibility check below (0 is a multiple of
-    /// anything) and then sizes an expert row, an arena stride and a GEMV `dim` to nothing.
+    /// Every width is positive: the 31 that `every_width_of_zero_is_refused` counts, one row each.
     fn validate_widths(&self) -> Result<()> {
-        for (what, dim) in [
+        schema::ensure_nonzero(&[
             ("vocab_size", self.vocab),
             ("hidden_size", self.hidden),
             ("num_hidden_layers", self.n_layers),
@@ -418,17 +392,7 @@ impl QwenTextConfig {
             ("ple_conv_kernel_size", self.ple_conv_kernel_size),
             ("max_position_embeddings", self.max_position_embeddings),
             ("mtp_num_hidden_layers", self.mtp_num_hidden_layers),
-        ] {
-            // The message names the CONSEQUENCE rather than restating the value, for
-            // `K3TextConfig::validate_widths`'s mechanical reason as well as its argued one: an
-            // identical (pointer, message) row in two gate files is a token run jscpd reports.
-            ensure!(
-                dim > 0,
-                "{what} = 0 would size an expert row, a hyper-connection stride or a GEMV dim \
-                 to nothing"
-            );
-        }
-        Ok(())
+        ])
     }
 
     /// **`layer_types` against `full_attention_interval`, which is the check the ALIAS makes
@@ -502,13 +466,10 @@ impl QwenTextConfig {
         // rather than as `num_key_value_heads == 2`, so a re-sharded checkpoint is admitted and
         // a ragged grouping is not — and note this is neither V4's `== 1` MQA nor K3's
         // per-query-head MLA, both of which would pass a copied check from those files.
-        ensure!(
-            self.num_key_value_heads > 0 && self.n_heads.is_multiple_of(self.num_key_value_heads),
-            "num_attention_heads {} does not group onto num_key_value_heads {} — QSA is GQA \
-             here, and a ragged grouping silently drops or duplicates heads",
-            self.n_heads,
-            self.num_key_value_heads
-        );
+        schema::ensure_gqa(
+            ("num_attention_heads", self.n_heads),
+            ("num_key_value_heads", self.num_key_value_heads),
+        )?;
         // The two independent statements of the partial-rotary factor. The file carries it twice
         // and nothing upstream compares them; the arm reads one of the two.
         ensure!(
@@ -569,14 +530,11 @@ impl QwenTextConfig {
             self.linear_key_head_dim,
             self.linear_value_head_dim
         );
-        ensure!(
-            self.linear_num_value_heads
-                .is_multiple_of(self.linear_num_key_heads),
-            "linear_num_value_heads {} does not group onto linear_num_key_heads {} — GDN shares \
-             each QK head across a whole group of V heads",
-            self.linear_num_value_heads,
-            self.linear_num_key_heads
-        );
+        // GDN shares each QK head across a whole group of V heads.
+        schema::ensure_gqa(
+            ("linear_num_value_heads", self.linear_num_value_heads),
+            ("linear_num_key_heads", self.linear_num_key_heads),
+        )?;
         Ok(())
     }
 
@@ -690,55 +648,42 @@ impl QwenTextConfig {
         Ok(())
     }
 
-    /// Five strings, each of which selects an ARITHMETIC while every shape stays right — the
-    /// class of defect nothing downstream refuses.
-    ///
-    /// Spelled with `as_str()` triples rather than `&self.field` ones, which is `k3_config.rs`'s
-    /// width-gate deviation applied here for its mechanical co-benefit: the two files' settings
-    /// loops were a 40-token clone the moment this one existed, and the response this repo
-    /// prescribes is to change the code, never to exempt it.
+    /// The settings that select an ARITHMETIC while every shape stays right — the class of
+    /// defect nothing downstream refuses.
     fn validate_named_settings(&self) -> Result<()> {
-        for (key, got, want) in [
-            ("dtype", self.dtype.as_str(), "bfloat16"),
-            ("hidden_act", self.hidden_act.as_str(), "silu"),
-            (
-                "output_gate_type",
-                self.output_gate_type.as_str(),
-                "sigmoid",
-            ),
-            ("mamba_ssm_dtype", self.mamba_ssm_dtype.as_str(), "float32"),
-            // `default`, never `yarn`: YaRN changes `inv_freq` AND puts a non-unit
-            // `attention_factor` on cos/sin, and it is absent from every released config.
-            (
-                "rope_parameters.rope_type",
-                self.rope_parameters.rope_type.as_str(),
-                "default",
-            ),
-        ] {
-            ensure!(
-                got == want,
-                "{key} is {got:?} where this port implements {want:?} only — every one of these \
-                 five selects an arithmetic and leaves the shapes alone, so no length, count or \
-                 dtype check downstream would refuse it"
-            );
-        }
-        ensure!(
+        schema::ensure_pins(
+            &[
+                ("dtype", self.dtype.as_str(), "bfloat16"),
+                ("hidden_act", self.hidden_act.as_str(), "silu"),
+                (
+                    "output_gate_type",
+                    self.output_gate_type.as_str(),
+                    "sigmoid",
+                ),
+                ("mamba_ssm_dtype", self.mamba_ssm_dtype.as_str(), "float32"),
+                // `default`, never `yarn`: YaRN changes `inv_freq` AND puts a non-unit
+                // `attention_factor` on cos/sin, and it is absent from every released config.
+                (
+                    "rope_parameters.rope_type",
+                    self.rope_parameters.rope_type.as_str(),
+                    "default",
+                ),
+            ],
+            "this port implements only the pinned value: the setting selects an arithmetic and \
+             leaves the shapes alone, so no length, count or dtype check downstream would \
+             refuse it",
+        )?;
+        schema::pinned!(
+            "rope_parameters.mrope_interleaved",
             self.rope_parameters.mrope_interleaved,
-            "rope_parameters.mrope_interleaved is false — it is inert for text-only v1 (2-D \
-             position_ids expand to three identical grids) and a different rotary layout the \
-             day vision lands, so the flag is asserted rather than ignored"
+            true,
+            "it is inert for text-only v1 (2-D position_ids expand to three identical grids) and \
+             a different rotary layout the day vision lands, so the flag is asserted rather than \
+             ignored"
         );
-        ensure!(
-            !self.attention_bias,
-            "attention_bias is true, but no `*_proj.bias` family exists on the text side of \
-             this checkpoint's 109-family census — the weights and the flag would disagree"
-        );
-        ensure!(
-            !self.tie_word_embeddings,
-            "tie_word_embeddings is true — this checkpoint ships a separate lm_head, and \
-             reading the output projection out of the embedding table is a different set of \
-             weights at the same shape"
-        );
+        // No `*_proj.bias` family exists on the text side of the 109-family census.
+        schema::ensure_no_attention_bias(self.attention_bias)?;
+        schema::ensure_untied(self.tie_word_embeddings)?;
         ensure!(
             self.eos_token_id < self.vocab && self.bos_token_id < self.vocab,
             "eos_token_id {} / bos_token_id {} must index the {}-row vocabulary: the n-gram \
