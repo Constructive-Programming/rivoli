@@ -23,12 +23,13 @@ In each mixture-of-experts layer:
 2. **CPU, `route`:** reads the gate logits and picks the top-k experts for each token
    (sigmoid, bias, top-k), then merges the picks across tokens.
 3. **CPU, `submit`:** looks up each chosen expert in the cache. A hit gets a ticket that is
-   already satisfied. A miss gets a slot and an NVMe read, and a ticket that the read will
-   satisfy.
-4. **GPU, `hits`:** runs the resident experts immediately, while the misses stream in.
-5. **CPU, `reap`:** collects completed reads and releases their tickets.
-6. **GPU, `misses`:** runs the experts that just arrived. Every expert launch waits on its
-   ticket, so there is no "is it resident?" branch.
+   already satisfied. An expert that is not in memory gets a slot, an expert load from
+   NVMe, and a ticket that the load will satisfy.
+4. **GPU, `hits`:** runs the resident experts immediately, while the expert loads stream
+   in.
+5. **CPU, `reap`:** collects completed loads and releases their tickets.
+6. **GPU, streamed experts:** runs the experts that just arrived. Every expert launch
+   waits on its ticket, so there is no "is it resident?" branch.
 
 **The overlap is the whole design.** A model that fits in memory is not a separate mode.
 It is the trivial case of the streaming path, where everything happens to be resident.
