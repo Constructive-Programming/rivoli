@@ -10,10 +10,10 @@ table, not something encoded in code names.
 | model | params[^aa] | experts[^exp] | attention | formats | tok/s[^box] | Intelligence Index[^aa] |
 |---|---|---|---|---|---|---|
 | GLM-5.2 | 753B / 40B | 256 (8) | MLA[^mla] | VQ3, INT4[^vq] | 3.0[^glm-tps] | [N/A](https://artificialanalysis.ai/models/glm-5-2)[^na] |
-| DeepSeek-V4-flash | 284B / 13B | 256+1 (6) | MQA, SWA + blocks[^v4] | FP4 | 9.2[^v4-tps] | [N/A](https://artificialanalysis.ai/models/deepseek-v4-flash)[^na] |
-| DeepSeek-V4.1-Flash | 579B / 15B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 4.4[^v41-tps] | — |
+| DeepSeek-V4-flash | 284B / 13B | 256+1 (6) | MQA, SWA + blocks[^v4] | FP4 | 4.5[^v4-tps] | [N/A](https://artificialanalysis.ai/models/deepseek-v4-flash)[^na] |
+| DeepSeek-V4.1-Flash | 763B / 16B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 6.4 / 11.7[^v41-tps] | — |
 | Kimi-K3 | 2.8T / 104B | 896+2 (16) | KDA + MLA[^k3] | MXFP4[^mx] | —[^none] | [17](https://artificialanalysis.ai/models/kimi-k3)[^k3-ii] |
-| Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | —[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
+| Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
 | Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | —[^none] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
@@ -23,19 +23,21 @@ table, not something encoded in code names.
 | model | convert | decode | serve | PPL[^ppl] | vs. reference | smoke | open |
 |---|---|---|---|---|---|---|---|
 | GLM-5.2 | ✓ | ✓ | ✓ | ✓ | 32/32 ids | 12/12 | stale-read defect[^det] |
-| DeepSeek-V4-flash | ✓ | ✓ | ✓[^v4-serve] | — | 30/32 ids[^tie] | 3/3 | NLL-by-position gate |
-| DeepSeek-V4.1-Flash | ✓ | ✓ | ✓[^v4-serve] | — | Engram 12/12 | — | device HC blend, Engram map, parity |
+| DeepSeek-V4-flash | ✓ | ✓ | ✓[^v4-serve] | — | 30/32 ids[^tie] | 3/3 | gates retired[^v4-ret] |
+| DeepSeek-V4.1-Flash | ✓ | ✓[^dspark] | ✓[^v41-serve] | — | Engram 12/12 | 5/5 | first-party parity, PPL |
 | Kimi-K3 | ✓ | ✓[^k3-dec] | ✗[^k3-serve] | — | KDA 2.3e-7[^k3-ref] | — | context alloc. vs. floor[^k3-ctx] |
-| Muse Glimmer | ✓ | ✓ | ✓ | ✓ | goldens 3/3 | halves[^halves] | drafter[^dflash] |
+| Muse Glimmer | ✓ | ✓[^dflash] | ✓ | ✓ | goldens 3/3 | halves[^halves] | — |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ | 8/8 ids | 16/16 | — |
 | Inkling 2 Small | ✓ | ✓ | ✓ | ✓ | logits 1.5e-5[^small-ref] | 17/17 | F4 paired-dNLL bar[^small-f4] |
-| Qwen3.8-Flash-Next | ✓ | ✗ | ✗ | — | anchors vendored | — | decode arm (S6–S8) |
+| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref] | 14/14 | parity red[^qw-par] |
 
 ✓ built and passing · ✗ refused at startup with the reason · — not built or not measured.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
-Every model runs text only: multi-token-prediction heads and vision towers are refused or
-left out of the artifact. The repository's `docs/` hold the evidence for every row; see the
-[docs index](https://github.com/Constructive-Programming/rivoli/blob/main/docs/00-orientation/INDEX.md).
+Every model runs text only: vision towers are left out of the artifact. Speculative decoding
+runs only where its drafter is converted as a separate artifact and verified to emit the
+target's own greedy ids: Muse Glimmer's DFlash drafter and DeepSeek-V4.1's three DSpark draft
+layers. Every other model's multi-token-prediction head is refused at startup with the
+reason. The repository's `docs/` hold the evidence for every row; see the [docs index](https://github.com/Constructive-Programming/rivoli/blob/main/docs/00-orientation/INDEX.md).
 
 [^aa]: Parameter counts (total / active per token) and Intelligence Index scores as
     published by [Artificial Analysis](https://artificialanalysis.ai/) on its v5.0.2 index,
@@ -56,18 +58,32 @@ left out of the artifact. The repository's `docs/` hold the evidence for every r
 [^glm-tps]: 3.03 tok/s, mean of three arms, 512 tokens, `--max-mem 115`, 3-bit VQ,
     2026-11-20. About 2.1 GB of expert slots streamed per token.
 
-[^v4-tps]: 9.17 tok/s, 512 tokens, `--max-mem 100`, 2026-08-16. Its prompt was not
-    recorded, so the arm has not been reproduced.
-[^v41-p]: 40 text layers (9.37 GiB resident + 268.95 GiB routed FP4 + 188.8 GiB Engram tables on NVMe).
+[^v4-tps]: 4.54 tok/s with secondary-GPU offload (4.19 on the primary alone), 32 tokens,
+    `--max-mem 100 --ctx 2048`, 2026-12-05. An earlier 9.17 tok/s arm (512 tokens,
+    2026-08-16) recorded no prompt and has not been reproduced.
+[^v41-p]: Total and decode-active parameters as recorded in the repository's frontier plan
+    from the model card, not from Artificial Analysis. 40 text layers plus 3 DSpark draft
+    layers; the converted artifact is 9.37 GiB resident + 268.95 GiB routed FP4 + 188.8 GiB
+    Engram tables on NVMe, and the DSpark drafter is a separate 7.4 GiB artifact.
 
-[^v41-tps]: 4.40 tok/s (227.2 ms/tok), 64 tokens, `--max-mem 100 --ctx 2048 --no-secondary-gpu`, 2026-12-07 (5,168 / 15,360 routed experts pinned = 33.6%; 12,148 hits / 2,972 misses; includes a per-sublayer host HC `pre_mix` round-trip not yet moved to device).
+[^v41-tps]: Greedy: 6.44 tok/s on a code prompt and 6.29 on the default prompt, 64 tokens,
+    2026-12-08. With `--dspark` (drafter on the secondary GPU, `--dspark-min-conf 0.85`):
+    9.01 / 9.03 tok/s on the code prompt and 11.70 / 11.65 on the default prompt, 256 tokens,
+    two arms each, 2026-12-08, ids identical to greedy. All at `--max-mem 108 --ctx 2048`.
+    Speculative speed depends on how many drafts the prompt lets the target accept. The first
+    witnessed figure, 4.40 tok/s on 2026-12-07 (`--max-mem 100 --no-secondary-gpu`), predates
+    the device-side HC blend and the secondary-GPU expert tier.
 
 [^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two 188.8 GiB Engram n-gram tables streamed from NVMe via `pread`.
 
 
 [^none]: No witnessed decode speed yet.
 
-[^gl-tps]: A bf16 figure from 2026-08-16 (2.56 tok/s) is superseded; the re-take is owed.
+[^gl-tps]: FP8, `--max-mem 64`, 64 tokens, default prompt, 2026-12-05: 6.69 tok/s on the
+    primary alone, 7.23 with `lm_head` on the secondary GPU, 7.49 with DFlash speculative
+    decoding (`--mtp`, drafter on the secondary GPU), ids byte-identical to greedy. The
+    drafter's gain depends on the prompt: 12.15 tok/s on a GSM8K math prompt against 6.89
+    without it.
 
 [^mini-tps]: 24.2 tok/s with FP8 dense trunk + MXFP8 experts (paired-dNLL PASS @ 5,471 tok: −0.013% PPL) and 21.8 tok/s lossless BF16 + MXFP8, both at 64 GiB with all 3,072 experts preloaded (0 decode misses); 12.6 tok/s streaming at 12 GiB (BF16+MXFP8, pre-Wave-1). 64 tokens on `"The sky is blue because"`, 2026-11-26.
 
@@ -103,9 +119,35 @@ left out of the artifact. The repository's `docs/` hold the evidence for every r
 
 [^det]: Under some timing, a GPU read of memory the NVMe has just written can return stale
     data, so long stock runs have not always reproduced their own output. `--copy-via-cpu`
-    is a validated fix candidate; `--arena-refresh` is a lighter mitigation.
+    is a validated fix candidate; `--arena-refresh` is a lighter mitigation. On 2026-11-27
+    the investigation was retired as an accepted operational limit, not resolved.
 
 [^v4-serve]: Uses GLM's chat framing, a known gap.
+
+[^v4-ret]: The two owed gates (NLL by position across the 2,052-token boundary, and a
+    CodeScene score for the block selector) were retired unpaid on 2026-11-27, when the
+    frontier plan took DeepSeek-V4.1 as the new intake.
+
+[^v41-serve]: Its own chat encoding (byte-identical to the checkpoint's five reference
+    vectors), tool calls, and end-of-sequence handling. Under `--dspark`, a request whose
+    prompt extends the previous one resumes from its saved state instead of prefilling
+    again, and `--prompt-store` keeps those states in Postgres across restarts.
+
+[^dspark]: Lossless speculative decoding with `--dspark`: a 3-layer drafter on the secondary
+    GPU drafts a block and the target verifies it. `tests/dspark-lossless.sh` compares the
+    ids against plain greedy decoding: 232 ids identical across four arms on the current
+    tree.
+
+[^qw-ppl]: The perplexity profile and P4 cells pass (773 of 773 NLLs byte-identical between
+    115 GiB and 70 GiB budgets), and two scoring runs are byte-identical.
+
+[^qw-ref]: A 45-token prompt that crosses the layer-1 n-gram injection reproduces the
+    first-party ids 8/8. The smoke's 32-token bench cell matches ids the tree recorded itself,
+    so it is a regression pin, not a parity claim.
+
+[^qw-par]: The first-party parity gate pools four 256-token windows and requires the paired
+    dNLL 95% interval to lie inside ±ln(1.01). It is red: mean +0.0111, interval
+    [+0.0001, +0.0222]. Parity is not claimed.
 
 [^tie]: Both differing positions are near-ties between the top two tokens.
 
@@ -116,7 +158,8 @@ left out of the artifact. The repository's `docs/` hold the evidence for every r
 [^k3-ref]: Linear-attention (KDA) layer outputs match the reference captures to 2.3e-7.
 
 [^k3-ctx]: At `--ctx 4096` an allocation that grows with context is not yet charged to the
-    memory floor, so the run can fail after the pin is placed.
+    memory floor, so the run can fail after the pin is placed. The open K3 items were
+    retired on 2026-11-27; Kimi K3.1 is the next intake.
 
 [^k3-ii]: Low reasoning effort; the max-effort score is not listed.
 
@@ -124,7 +167,9 @@ left out of the artifact. The repository's `docs/` hold the evidence for every r
 
 [^halves]: Covered by the device-halves gate rather than an end-to-end smoke script.
 
-[^dflash]: The DFlash speculative drafter has a converter and an oracle so far.
+[^dflash]: DFlash speculative decoding with `--mtp`: the vendor's 5-layer drafter, converted
+    to FP8, runs on the secondary GPU and the target verifies up to 8 rows in one weight
+    read. Measured ids are byte-identical to greedy (64/64 and 128/128).
 
 [^small-ref]: MXFP8 logits within 1.5e-5 (relative) of the bf16 reference.
 

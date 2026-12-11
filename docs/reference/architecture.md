@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: The rewrite's architecture as built so far — the six-crate layering and what it precludes, the P6 residency contract, and the §8b invariant registry, which grows a section per milestone rather than being written ahead of the code.
+verdict: The rewrite's architecture as built so far — the crate layering and what it precludes, the P6 residency contract, and the §8b invariant registry, which grows a section per milestone rather than being written ahead of the code.
 ---
 
 # Architecture
@@ -14,7 +14,9 @@ in CLAUDE.md.
 ## 1. The workspace
 
 Six crates whose dependency DAG is the layering — see TOUR.md's table and the root
-`Cargo.toml`'s rationale comment. The two structural consequences worth restating: core
+`Cargo.toml`'s rationale comment. (**CORRECTED 2026-12-11:** the workspace now holds eight crates —
+`rivoli-abi`, the kernel-argument structs shared by host and device, and `rivoli-kernels`,
+the Rust device crate, which is not a workspace member and builds on its own pinned nightly.) The two structural consequences worth restating: core
 cannot name a weight format (the old tree's format-follows-residency defect is
 un-writeable here), and the featureless workspace is the default, CI-tested build.
 

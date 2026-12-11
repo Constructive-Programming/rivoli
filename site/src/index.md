@@ -36,8 +36,9 @@ It is the trivial case of the streaming path, where everything happens to be res
 ## What makes it different
 
 - **Built for unified memory.** rivoli targets ROCm systems where the GPU reads system
-  RAM directly, so there is no separate VRAM copy to manage. When a hardware-specific
-  path is faster, it wins over portability
+  RAM directly, so there is no separate VRAM copy to manage. A discrete ROCm card beside
+  the APU is optional: it can hold `lm_head`, pinned experts or a speculative drafter.
+  When a hardware-specific path is faster, it wins over portability
   ([P3](principles.md#p3--maximize-hardware-features)).
 - **Bytes per token is the currency.** Decode speed is traffic divided by bandwidth.
   Quantization, residency, prefetch and speculative decode are all ways to cut traffic.
@@ -45,6 +46,9 @@ It is the trivial case of the streaming path, where everything happens to be res
   ([P5](principles.md#p5--bytes-per-token-are-the-currency)).
 - **The memory knob trades speed, never text.** `--max-mem` changes tok/s and hit rate.
   It does not change the output ([P4](principles.md#p4--the-memory-knob-trades-speed-never-text)).
+- **Speculation is lossless or it is wrong.** Speculative decoding must emit the same token
+  ids as plain greedy decoding; for DeepSeek-V4.1's DSpark drafter a standing gate compares
+  the two.
 - **Every claim is a gate that can go red.** Each test is shown failing on purpose before
   its pass counts ([Quality gates](quality.md)).
 
@@ -52,6 +56,6 @@ It is the trivial case of the streaming path, where everything happens to be res
 
 - [The overlap](overlap.md): how streaming, residency and caching fit together.
 - [Principles](principles.md): the seven rules every change is checked against.
-- [Architecture](architecture.md): six crates whose dependency graph *is* the layering.
+- [Architecture](architecture.md): eight crates whose dependency graph *is* the layering.
 - [Models](models.md): the model families in the tree.
 - [Building](building.md): toolchain, build and test commands.

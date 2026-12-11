@@ -1,16 +1,20 @@
 # Architecture
 
-rivoli is a Rust workspace with one backend, HIP/ROCm. Its six crates are the layering:
-crate edges are the only layering Rust enforces, so the boundaries that matter are crates.
+rivoli is a Rust workspace with one backend, HIP/ROCm. Its crates are the layering: crate
+edges are the only layering Rust enforces, so the boundaries that matter are crates. Seven
+crates are workspace members; the eighth, the device kernels, builds on its own pinned
+nightly toolchain and is compiled by the backend's build script.
 
-| crate | is | may depend on |
+| crate | is | depends on |
 |---|---|---|
 | `rivoli-core` | pure planning: residency, spans, legality, gates, tolerances | nothing |
 | `rivoli-artifact` | formats, per-model configs, sniffing, tokenizer, converters | core |
-| `rivoli-oracles` | frozen references, golden container, anchor readers | core |
-| `rivoli-backend` | the waist: HIP streams, launchers, kernels; owns `rocm` | nothing |
-| `rivoli-engine` | the interpreter: fetch, executors, per-architecture loops | all above |
-| `rivoli` (cli) | thin `main`, `serve` and tool binaries | engine |
+| `rivoli-oracles` | frozen references, golden container, anchor readers | core, artifact |
+| `rivoli-abi` | the types and launch geometry that cross the kernel boundary; `no_std`, no dependencies | nothing |
+| `rivoli-kernels` | the GPU kernels in Rust, for `amdgcn-amd-amdhsa`; not a workspace member | abi |
+| `rivoli-backend` | the waist: HIP streams and launchers, with the kernels embedded as one code object; owns `rocm` | abi |
+| `rivoli-engine` | the interpreter: fetch, executors, per-architecture loops | core, artifact, oracles, backend |
+| `rivoli` (cli) | thin `main`, `serve` and tool binaries | engine (plus core, artifact, backend) |
 
 ## Pure core, imperative shell
 
@@ -30,8 +34,13 @@ to write here, rather than merely tested against.
 ## Kernels in Rust
 
 The device kernels are written in Rust (`crates/kernels`) and built with a pinned nightly
-toolchain against ROCm's device bitcode. hipcc is not a build input. Every kernel is checked
-bit-for-bit against the original HIP C++ implementation it replaced, at a pinned tag.
+toolchain against ROCm's device bitcode. hipcc is not a build input. Both sides of the
+kernel boundary compile the same `rivoli-abi` crate, so a struct or a launch constant has
+one definition rather than a host copy and a device copy that can drift. Every kernel
+ported from the original HIP C++ is checked bit-for-bit against it at a pinned tag. Kernels
+written since have no C++ twin and are scored by oracles instead: multi-row kernels must
+match their single-row launches bit for bit, and the matrix-core (WMMA) prefill kernels must
+stay within a measured accumulator bound of an f64 reference.
 
 ## The artifact is the model
 
@@ -41,9 +50,15 @@ CLI flags are checked against it at startup, and an illegal one is refused with 
 
 ## Heterogeneous secondary-GPU offload
 
-When a second supported ROCm GPU is present (such as a discrete RX 5700 `gfx1010` over USB4
-paired with a unified-memory `gfx1151` APU), `rivoli-core::secondary::plan_tail` extends the
-pin onto its VRAM: `lm_head` (and, on dense models, a contiguous tail of trailing layers)
-runs on the secondary GPU with one peer transfer per token, freeing primary memory for
-additional pinned MoE experts. Both architectures are compiled into the same Rust kernel
-binary and dispatched per device; `--no-secondary-gpu` disables offload.
+The primary GPU is always the unified-memory APU. When a second supported ROCm GPU is
+present (such as a discrete RX 5700 `gfx1010` over USB4 beside a `gfx1151` APU), rivoli
+finds it at startup and uses its VRAM as extra pin space. `rivoli-core::secondary::plan_tail`
+places `lm_head` there (and, on dense models, a contiguous tail of trailing layers), with
+one peer transfer per token. On DeepSeek-V4, V4.1 and Inkling 2 Small the remaining VRAM can
+also pin routed experts, merged back bit-exactly. Both architectures are compiled into the
+same Rust kernel binary and dispatched per device; `--no-secondary-gpu` keeps a run on the
+primary alone.
+
+The secondary card also hosts speculative drafters: Muse Glimmer's DFlash drafter
+(`--mtp`) and DeepSeek-V4.1's DSpark drafter (`--dspark`). A DSpark run reserves the card's
+memory for the drafter, so the target's own secondary offload is off for that run.

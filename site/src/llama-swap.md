@@ -3,7 +3,9 @@
 [llama-swap](https://github.com/mostlygeek/llama-swap) puts one OpenAI-compatible port in
 front of several backends and starts them on demand. rivoli is one of those backends: it
 speaks `/v1/models`, `/v1/chat/completions` (with or without `stream`) and `/health`, and it
-does nothing front-door-shaped itself.
+does nothing front-door-shaped itself. Request bodies may be sent with `Content-Length` or
+with `Transfer-Encoding: chunked`, which llama-swap forwards unchanged from clients such as
+ollama-router.
 
 This page is the configuration that was run on a Strix Halo box on 2026-11-26 (llama-swap
 v276, gfx1151), with the numbers it produced.
@@ -97,7 +99,18 @@ From a clean GPU (18 MiB of GTT used, no `/dev/kfd` holders):
 
 Direct `SIGTERM` to the child exits in **108 ms**. rivoli installs no signal handler; the
 default disposition is the whole shutdown path, which is right for a server that answers one
-request at a time and owns no durable state.
+request at a time and keeps no durable state of its own.
+
+## Surviving eviction (DeepSeek-V4.1)
+
+An unload throws away the prompt state, so the next request re-prefills the whole
+conversation: a 7,831-token conversation spent about 5.5 minutes in prefill. On
+DeepSeek-V4.1 with `--dspark`, `--prompt-store FILE` keeps prompt states in Postgres. `FILE`
+holds the `postgres://` URL, so the password stays out of the command line. A restarted
+server looks up the longest stored prefix of the incoming prompt and resumes from it;
+`--prompt-store-keep N` (default 32) bounds the states kept per model, least recently used
+first. If the database is unreachable, the cost is only the prefill it would have saved. Any
+other model refuses the flag.
 
 ## Thinking is not switchable off on Inkling 2
 
@@ -116,7 +129,8 @@ namespace but llama-swap cannot execute a binary it does not have.
 
 Two workable shapes:
 
-- **Unified image.** Derive from `ghcr.io/constructive-programming/rivoli`, copy the
+- **Unified image.** Derive from the rivoli image (built from the repository's
+  `Dockerfile`; see [Building](building.md#container-image)), copy the
   `llama-swap` binary in, and make llama-swap the entrypoint. llama-swap owns the lifecycle,
   so `ttl`, `unload`, `/running` and the group policy all apply.
 - **Proxy-only.** Give the model a `proxy:` and no `cmd` and run rivoli elsewhere in the pod.
@@ -131,8 +145,12 @@ Kubernetes specifics, from the deployment this was verified against:
   reads with `O_DIRECT` and 4 KiB alignment. NVMe with ext4/xfs/btrfs is fine; NFS and most
   overlayfs layers are not, which is the usual reason a containerised run is far slower than
   the same binary on the host.
-- No `mlock` or `RLIMIT_MEMLOCK` tuning: the 125 MiB bounce arena is `hipHostMalloc`, which
-  the ROCm runtime pins itself and which counts as GPU memory.
+- The bounce arena is `hipHostMalloc` memory, which counts as GPU memory. rivoli also
+  `mlock`s it, so that kernel memory compaction cannot migrate its pages: each migration
+  suspends every GPU queue of the process, and those stalls measured 150 ms to 2.9 s. The
+  lock protects only when the host sets `vm.compact_unevictable_allowed = 0` and
+  `RLIMIT_MEMLOCK` covers the arena (its size depends on the model). Otherwise rivoli logs a
+  warning and runs unprotected.
 - The container's memory limit is not the budget. `--max-mem` is a GPU-memory claim; weights
   are streamed from NVMe rather than held in the container's resident set.
 

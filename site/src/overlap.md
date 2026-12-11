@@ -14,7 +14,8 @@ busy while the missing bytes arrive.
 
 On a unified memory system the GPU reads system RAM directly, so "resident" just means
 "already in RAM", with no separate VRAM copy. The NVMe-to-RAM leg is what has to hide
-behind compute.
+behind compute. When a secondary discrete GPU is present, its VRAM extends the pin (see
+[Architecture](architecture.md#heterogeneous-secondary-gpu-offload)).
 
 ## The pin is a function of free memory
 
@@ -47,6 +48,14 @@ all take the same path. The loop has nothing to branch on, so it cannot branch w
 
 Waits can be enqueued on the device before their producer exists, and any wait can be
 released from the host. So a fetch that fails returns an error instead of hanging the GPU.
+
+## Prefill overlaps too
+
+A long prompt on DeepSeek-V4 and V4.1 takes a grouped path: every row is routed first,
+rows are grouped by expert, and each batch of experts is fetched once for the whole
+prompt. The next batch's NVMe reads are issued before the current batch's kernels run, so
+the reads hide behind compute here as well. On a 7,608-token V4.1 prompt that cut the
+exposed fetch wait from 19.0 s to 1.5 s, with greedy ids unchanged.
 
 ## Row-addressed side tables (Engram)
 

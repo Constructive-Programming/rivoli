@@ -22,16 +22,27 @@ silently examine zero items is not a check.
 
 | gate | checks |
 |---|---|
-| duplication (jscpd) | zero clones, on every build |
+| duplication (jscpd) | zero clones of five lines or more, in the Rust and the shell gate scripts, on every build |
 | CodeScene | 10/10 across the whole tree |
 | line caps | 1200 lines hard, 800 soft |
 | clippy, warnings | denied as errors workspace-wide |
-| parity | greedy token ids identical to the pinned reference |
+| feature matrix | each build cell has its pinned feature set, and the deviceless build pulls in no device code |
+| parity | greedy token ids identical to the pinned first-party reference |
 | perplexity gates | paired per-token NLL inside a pre-registered equivalence band |
-| bit-identity | every Rust kernel byte-identical to its HIP C++ predecessor |
+| smoke | per model, the CLI end to end: refusals, pinned decode ids, a live serve round trip with streaming |
+| lossless speculation | `--dspark` emits exactly the ids of plain greedy decoding |
+| prompt store | a prompt state restored from Postgres continues exactly as the in-memory one |
+| bit-identity | every kernel ported from HIP C++ byte-identical to its predecessor |
 | kernel census | every launcher has an oracle and a production caller |
 | invariant registry | every documented invariant has a test, and the reverse |
 | docs registry | every doc carries status, scope and verdict |
+
+A duplication finding is fixed by factoring the code, and by nothing else. Renaming,
+rewording or reordering code until the match breaks is a defect even when the build is
+green, and an exemption marker is a project decision, not an author's: the number of
+exempt regions is counted by a test. So is the number of comments that mention the
+duplication gate. That count may only fall, because factored code needs no comment
+explaining itself to the gate.
 
 ## Measurement discipline
 

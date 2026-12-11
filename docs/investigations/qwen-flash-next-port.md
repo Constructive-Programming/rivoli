@@ -415,6 +415,11 @@ readiness, `/v1/models`, non-stream completion, ordered SSE with terminal `finis
 and `[DONE]`, and clean shutdown. Evidence: `/var/cache/rivoli/scratch/smoke-qwen.9xofSG`.
 This does not close the separate parity failure above.
 
+**2026-12-11 — smoke re-run GREEN on the deduplicated tree (b1bc2f5).** `tests/smoke-qwen.sh`
+now sources `tests/smoke-lib.sh` and runs 14 cells; all 14 passed on `/var/db/rivoli/qwen38-flash-next-rivoli`, including 32/32 bench ids
+against `tests/qwen-bench32.ids`. Evidence: `/var/cache/rivoli/scratch/smoke-qwen.ooQjPS`.
+Parity is still the open failure above.
+
 **2026-12-03 — determinism floor GREEN.** Two native release scoring runs over all 774 corpus
 tokens produced byte-identical ids, NLLs and top-2 rows at all 773 scored positions
 (`/var/cache/rivoli/scratch/qwen-determinism.3445Rr`, `cmp` exit 0 for all three files).

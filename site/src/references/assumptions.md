@@ -6,8 +6,10 @@ silently wrong.
 
 ## The machine
 
-- **Unified memory.** The GPU reads system RAM directly through ROCm. A discrete GPU with
-  its own VRAM is not a target: the design has no host-to-device copy to hide.
+- **Unified memory.** The primary GPU reads system RAM directly through ROCm. A discrete
+  GPU with its own VRAM is not a target on its own: the design has no host-to-device copy
+  to hide. It is supported only as a secondary device beside the APU, where its VRAM holds
+  part of the pin or a speculative drafter.
 - **ROCm and HIP.** There is one backend. Other vendors and APIs are out of scope by
   choice ([P3](../principles.md#p3--maximize-hardware-features)).
 - **Fast local NVMe.** Streamed weights are read from local NVMe. An artifact on a network
@@ -38,5 +40,7 @@ silently wrong.
 - **The artifact decides.** Each model is converted once into a rivoli artifact, which
   names its architecture. Flags that the architecture does not support are refused at
   startup with the reason.
-- **Text only.** Vision towers and multi-token-prediction heads are not run, even when the
-  checkpoint includes them.
+- **Text only.** Vision towers are not run, even when the checkpoint includes them.
+  Multi-token-prediction heads are refused, except where a drafter is converted as its own
+  artifact and verified to emit the target's greedy ids (Muse Glimmer's DFlash, DeepSeek-V4.1's
+  DSpark).
