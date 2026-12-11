@@ -19,7 +19,7 @@
 
 use super::ROWS;
 use super::compress::Compressor;
-use super::engram::EngramTables;
+use super::engram_state::EngramState;
 use super::geometry::{FP8_BLOCK, Geom};
 use crate::device::DeviceBuf;
 use crate::moe_shared::{MoeDims, MoeState};
@@ -28,12 +28,9 @@ use crate::v4::geometry::LayerKind;
 use crate::v4::rope::Params;
 use crate::v41::pin::V41Pin;
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::quant::read_f32;
 use rivoli_artifact::v41_config::V41TextConfig;
 use rivoli_backend::fill_u32;
-use rivoli_core::v41_schedule::{
-    ENGRAM_LAYERS, INDEX_SOURCES, KV_SOURCES, LayerId, compress_ratio,
-};
+use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES, LayerId, compress_ratio};
 
 /// One index-source layer's persistent scored-selection state.
 ///
@@ -189,15 +186,7 @@ pub struct V41Engine<'a> {
     pub(super) ix_score_host: Vec<u8>,
 
     /// The two Engram tables and the device/host staging one apply needs.
-    pub(super) engram: EngramTables,
-    pub(super) eng_rows: DeviceBuf,
-    pub(super) eng_kv: DeviceBuf,
-    pub(super) eng_rows_host: Vec<f32>,
-    pub(super) eng_h_host: Vec<u8>,
-    /// In-flight background prefetch of layers 1 and 14 Engram rows (launched at layer 0).
-    pub(super) eng_prefetch: [Option<std::thread::JoinHandle<Result<Vec<f32>>>>; 2],
-    /// `q_weight · k_weight` resident on device (`[hc · dim]` f32 per Engram slot).
-    pub(super) eng_weight: Vec<DeviceBuf>,
+    pub(super) engram: EngramState,
     /// `hc_pre_mix` carries `pre_mix` (`[max_m, hc]`) across sublayers: `make_identity_pre_mix`
     /// at layer 0, then each sublayer's `hc_mixes` produces `pre_mix` for the *next* sublayer.
     pub(super) head_pre: DeviceBuf,
@@ -219,10 +208,10 @@ pub struct V41Engine<'a> {
     pub(super) hits0: u64,
     pub(super) misses0: u64,
     pub(super) prof: crate::telemetry::Phases,
+    /// `--route-probe`'s state while armed ([`super::route_probe`]).
+    #[cfg(feature = "pred-probe")]
+    pub(super) route_probe: Option<super::route_probe::RouteProbe>,
 }
-
-const ENGRAM_ROW_F32: usize =
-    rivoli_artifact::engram::HASH_COLS * rivoli_artifact::engram::HEAD_DIM;
 
 impl<'a> V41Engine<'a> {
     /// The KV ceiling this engine allocated for, in tokens.
@@ -280,13 +269,7 @@ impl<'a> V41Engine<'a> {
             ix_w: f32s(max_m * geom.index_n_heads)?,
             ix_score: f32s(max_m * max_ctx)?,
             ix_score_host: Vec::new(),
-            engram: EngramTables::open(dir)?,
-            eng_rows: f32s(max_m * ENGRAM_ROW_F32)?,
-            eng_kv: f32s(max_m * (geom.hc_dim() + geom.dim))?,
-            eng_rows_host: vec![0.0; max_m * ENGRAM_ROW_F32],
-            eng_h_host: Vec::new(),
-            eng_prefetch: [None, None],
-            eng_weight: engram_weights(&pin, geom.hc_dim())?,
+            engram: EngramState::new(dir, &pin, &geom, max_m)?,
             head_x: f32s(geom.dim)?,
             head: crate::greedy::HeadOut::new(cfg.vocab_size)?,
             verify_head_x: f32s(4 * geom.dim)?,
@@ -298,6 +281,8 @@ impl<'a> V41Engine<'a> {
             hits0: 0,
             misses0: 0,
             prof: crate::telemetry::Phases::default(),
+            #[cfg(feature = "pred-probe")]
+            route_probe: None,
             pin,
             cfg,
             geom,
@@ -533,34 +518,4 @@ fn build_indexer(
         k_cache,
         k_rows,
     }))
-}
-
-/// `q_weight · k_weight` per Engram slot, computed once at construction and uploaded to device
-/// so `launch_engram_gate_f32` runs without host round-trips.
-fn engram_weights(pin: &V41Pin, width: usize) -> Result<Vec<DeviceBuf>> {
-    let mut out = Vec::with_capacity(ENGRAM_LAYERS.len());
-    for &l in ENGRAM_LAYERS.iter() {
-        let ew = pin
-            .layer(l)?
-            .engram
-            .as_ref()
-            .with_context(|| format!("Engram layer {l} has no block in this artifact"))?;
-        let mut q = Vec::new();
-        let mut k = Vec::new();
-        // SAFETY: `q`/`k` are the pin's `[hc, dim]` f32 placements, outliving this call;
-        // no kernel is in flight at construction.
-        unsafe {
-            DeviceBuf::copy_out_raw(ew.q.cast(), width * size_of::<f32>(), &mut q)?;
-            DeviceBuf::copy_out_raw(ew.k.cast(), width * size_of::<f32>(), &mut k)?;
-        }
-        let prod: Vec<f32> = read_f32(&q)
-            .iter()
-            .zip(read_f32(&k).iter())
-            .map(|(a, b)| a * b)
-            .collect();
-        let mut dev = DeviceBuf::new(width * size_of::<f32>())?;
-        dev.copy_in_at(0, crate::device::as_le_bytes(&prod))?;
-        out.push(dev);
-    }
-    Ok(out)
 }

@@ -184,6 +184,10 @@ pub(crate) fn run_bench(
         tracing::info!("divergence probe: folds = {}", folds.label());
         eng.arm_divergence_log(folds)?;
     }
+    #[cfg(all(feature = "rocm", feature = "pred-probe"))]
+    if a.route_probe.is_some() {
+        eng.arm_route_probe()?;
+    }
     let out = eng.generate(
         GenSpec {
             prompt: &b.ids,
@@ -233,6 +237,10 @@ pub(crate) fn run_bench(
     #[cfg(all(feature = "rocm", feature = "corruption-probe"))]
     if let Some(path) = &a.divergence_log {
         eng.write_divergence_log(path)?;
+    }
+    #[cfg(all(feature = "rocm", feature = "pred-probe"))]
+    if let Some(path) = &a.route_probe {
+        eng.write_route_probe(path)?;
     }
     match &a.dump_ids {
         Some(path) => write_ids(path, a, &b.ids, &out.ids),

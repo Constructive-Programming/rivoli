@@ -319,6 +319,16 @@ pub(crate) struct Args {
     #[arg(long, value_name = "PATH", conflicts_with = "port")]
     pub(crate) divergence_log: Option<String>,
 
+    /// DIAGNOSTIC: write, per decode step and layer, the routed experts the layer chose, which of
+    /// them missed the pool, and the top-16 a router PREDICTED for that layer before it ran — from
+    /// the pre-attention stream (`pre`) and from one and two layers earlier (`next1`, `next2`) —
+    /// plus `own`, the real input re-ranked, which must match the choice exactly. One JSON object
+    /// per line. V4.1 only. It adds a blocking read-back per prediction, so the run's tok/s is
+    /// not a measurement; the ids are unchanged.
+    #[cfg(all(feature = "rocm", feature = "pred-probe"))]
+    #[arg(long, value_name = "PATH", conflicts_with = "port")]
+    pub(crate) route_probe: Option<String>,
+
     /// DIAGNOSTIC: which OPTIONAL folds `--divergence-log` enables, comma-separated —
     /// `xa`, `ac`, `bh`, `sc`, `sc-nop`, `sc-decoy`, `sc-line`, `se`. Default: none (the light
     /// probe).

@@ -108,10 +108,16 @@ impl V41Engine<'_> {
                 NULL_STREAM,
             )?;
         }
+        #[cfg(feature = "pred-probe")]
+        self.route_probe_at(layer, m, ffn)?;
         self.collapse_with_pre_mix(m, sn.norm)?;
         match ffn {
             true => self.moe_sublayer(layer, m)?,
             false => self.attention_block(layer, at)?,
+        }
+        #[cfg(feature = "pred-probe")]
+        if ffn {
+            self.route_probe_record(layer, m)?;
         }
         self.cur = self.hc().expand(&mut self.h, self.cur, m)?;
         std::mem::swap(&mut self.hc_pre_mix, &mut self.head_pre);
@@ -183,13 +189,13 @@ impl V41Engine<'_> {
         (0..at.seqlen)
             .map(|t| {
                 let pos = at.start_pos + t;
-                let mut toks = [self.engram.compressed_pad_id(); MAX_NGRAM_SIZE];
+                let mut toks = [self.engram.tables.compressed_pad_id(); MAX_NGRAM_SIZE];
                 for (back, slot_tok) in toks.iter_mut().enumerate() {
                     if pos >= back {
-                        *slot_tok = self.engram.compress_id(self.history[pos - back]);
+                        *slot_tok = self.engram.tables.compress_id(self.history[pos - back]);
                     }
                 }
-                self.engram.layout().hash_position(slot, &toks)
+                self.engram.tables.layout().hash_position(slot, &toks)
             })
             .collect()
     }
@@ -197,11 +203,11 @@ impl V41Engine<'_> {
     /// Launch background prefetch of `slot`'s Engram rows (`0` = layer 1, `1` = layer 14) at layer 0.
     fn start_engram_prefetch(&mut self, at: Extent, slot: usize) -> Result<()> {
         let ids = self.engram_hash_ids(at, slot);
-        self.eng_prefetch[slot] = Some(self.engram.prefetch_batch(slot, ids)?);
+        self.engram.prefetch[slot] = Some(self.engram.tables.prefetch_batch(slot, ids)?);
         Ok(())
     }
 
-    /// Copy `rows` contiguous rows of `h[cur]` (`[rows, hc, dim]` f32) into `eng_h_host`.
+    /// Copy `rows` contiguous rows of `h[cur]` (`[rows, hc, dim]` f32) into `engram.h_host`.
     fn read_hc_rows(&mut self, rows: usize) -> Result<()> {
         let width = self.geom.hc * self.geom.dim;
         // SAFETY: `rows <= m`; `h[cur]` holds `m * hc * dim` f32 on primary.
@@ -209,7 +215,7 @@ impl V41Engine<'_> {
             DeviceBuf::copy_out_raw(
                 self.h[self.cur].ptr().cast(),
                 rows * width * size_of::<f32>(),
-                &mut self.eng_h_host,
+                &mut self.engram.h_host,
             )
         }
     }
@@ -223,7 +229,7 @@ impl V41Engine<'_> {
         let row_stride = n_slots * dim;
         self.dspark_hidden.resize(rows * row_stride, 0.0);
         self.read_hc_rows(rows)?;
-        let h_all = read_f32(&self.eng_h_host);
+        let h_all = read_f32(&self.engram.h_host);
         let inv = (hc as f32).recip();
         for row in 0..rows {
             let h = &h_all[row * width..(row + 1) * width];
@@ -237,7 +243,7 @@ impl V41Engine<'_> {
 
     /// Gather `m` Engram rows for `slot`, reusing the layer-0 background prefetch for both slots.
     fn take_engram_rows(&mut self, at: Extent, slot: usize) -> Result<Vec<f32>> {
-        if let Some(handle) = self.eng_prefetch.get_mut(slot).and_then(Option::take) {
+        if let Some(handle) = self.engram.prefetch.get_mut(slot).and_then(Option::take) {
             return handle
                 .join()
                 .map_err(|_| anyhow::anyhow!("Engram prefetch thread panicked"))?;
@@ -245,13 +251,13 @@ impl V41Engine<'_> {
         let stride = HASH_COLS * HEAD_DIM;
         let ids = self.engram_hash_ids(at, slot);
         for (t, row_ids) in ids.iter().enumerate() {
-            self.engram.fetch_rows(
+            self.engram.tables.fetch_rows(
                 slot,
                 row_ids,
-                &mut self.eng_rows_host[t * stride..(t + 1) * stride],
+                &mut self.engram.rows_host[t * stride..(t + 1) * stride],
             )?;
         }
-        Ok(self.eng_rows_host[..at.seqlen * stride].to_vec())
+        Ok(self.engram.rows_host[..at.seqlen * stride].to_vec())
     }
     /// The final collapse (`layer.hc_pre(h, pre_mix)` using the last layer's `ffn_pre`),
     /// the model norm, and the head projection.
@@ -431,18 +437,18 @@ impl V41Engine<'_> {
             .context("an Engram layer without its resident block")?
             .wkv;
         anyhow::ensure!(
-            slot < self.eng_weight.len(),
+            slot < self.engram.weight.len(),
             "an Engram slot without its gate weight"
         );
         let stride = HASH_COLS * HEAD_DIM;
         let rows_f32 = self.take_engram_rows(at, slot)?;
-        self.eng_rows.copy_in_at(0, as_le_bytes(&rows_f32))?;
-        // SAFETY: `eng_rows` is `m · stride` f32; `eng_kv` is `m · out_len` f32; batched
+        self.engram.rows.copy_in_at(0, as_le_bytes(&rows_f32))?;
+        // SAFETY: `engram.rows` is `m · stride` f32; `engram.kv` is `m · out_len` f32; batched
         // `Fp8Bf16Gemv::proj` reads the weight once per 4 rows (16 on the matrix cores).
         unsafe {
             launch_act_quant_f8_prefix(
-                self.eng_rows.ptr_mut().cast(),
-                self.eng_rows.ptr_mut().cast(),
+                self.engram.rows.ptr_mut().cast(),
+                self.engram.rows.ptr_mut().cast(),
                 m,
                 stride,
                 stride,
@@ -450,17 +456,17 @@ impl V41Engine<'_> {
                 NULL_STREAM,
             )?;
             crate::v4::engine::Fp8Bf16Gemv {
-                x: self.eng_rows.ptr().cast(),
+                x: self.engram.rows.ptr().cast(),
                 m,
                 k: stride,
                 block: crate::v41::geometry::FP8_BLOCK,
                 stream: NULL_STREAM,
             }
-            .proj(wkv, out_len, self.eng_kv.ptr_mut().cast())?;
+            .proj(wkv, out_len, self.engram.kv.ptr_mut().cast())?;
             launch_engram_gate_f32(
                 self.h[self.cur].ptr_mut().cast(),
-                self.eng_kv.ptr().cast(),
-                self.eng_weight[slot].ptr().cast(),
+                self.engram.kv.ptr().cast(),
+                self.engram.weight[slot].ptr().cast(),
                 m,
                 hc,
                 dim,

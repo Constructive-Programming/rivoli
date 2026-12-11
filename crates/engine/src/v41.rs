@@ -43,12 +43,15 @@ pub mod decode;
 pub mod dspark;
 pub mod engine;
 pub mod engram;
+mod engram_state;
 pub mod forward;
 pub mod geometry;
 pub mod moe;
 pub mod persist;
 pub mod pin;
 pub mod resume;
+#[cfg(feature = "pred-probe")]
+pub mod route_probe;
 
 /// Rows one routed-expert submit carries.
 ///
