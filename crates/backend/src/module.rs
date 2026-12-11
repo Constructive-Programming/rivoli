@@ -47,6 +47,18 @@ fn device_slot(dev: i32) -> Result<usize, HipError> {
 /// actually passed to the device build, so the lookup key and the image cannot drift.
 const PRIMARY_ARCH: &str = env!("RIVOLI_PRIMARY_ARCH");
 
+/// Every architecture this build embeds a code object for, primary first — what
+/// `rivoli --version` prints, and what the release checks before it ships a binary: the
+/// secondary image is skipped without error when ROCm lacks that arch's device libraries.
+#[cfg(has_secondary_kernels)]
+pub const KERNEL_ARCHS: &str = concat!(
+    env!("RIVOLI_PRIMARY_ARCH"),
+    ", ",
+    env!("RIVOLI_SECONDARY_ARCH")
+);
+#[cfg(not(has_secondary_kernels))]
+pub const KERNEL_ARCHS: &str = env!("RIVOLI_PRIMARY_ARCH");
+
 /// The code object, 8-aligned: `hipModuleLoadData` reads it as an ELF image in place.
 #[repr(C, align(8))]
 struct Image<const N: usize>([u8; N]);

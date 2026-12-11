@@ -54,19 +54,25 @@ Artifacts are built from Hugging Face checkpoints with the per-model `convert_*`
 
 ## Container image
 
-The release workflow builds a ROCm (`gfx1151`) image containing `rivoli` and the offline
-converters, and publishes it to GitHub Packages as
-`ghcr.io/constructive-programming/rivoli:<tag>` when a version tag (`vX.Y.Z`) is pushed. No
-release has been published through it yet, so for now build the image from the repository's
-`Dockerfile`. The image does not yet include the DeepSeek-V4.1 converters (`convert_v41`,
-`convert_v41_dspark`).
+Each release publishes a ROCm image with `rivoli` and every offline converter to GitHub
+Packages, and a binary tarball of the same programs on the
+[releases page](https://github.com/Constructive-Programming/rivoli/releases). Both embed
+kernels for the unified-memory APU (`gfx1151`) and an optional secondary card (`gfx1010`);
+`rivoli --version` names them.
 
 ```bash
-docker build -t rivoli .
+docker pull ghcr.io/constructive-programming/rivoli:latest
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \
-  -v /var/db/rivoli:/models:ro rivoli \
+  --security-opt seccomp=unconfined \
+  -v /var/db/rivoli:/models:ro ghcr.io/constructive-programming/rivoli:latest \
   /models/inkling-2-small-fp8-f4-art --max-mem 100 --bench 64
 ```
+
+`--security-opt seccomp=unconfined` is required: the NVMe streamer uses io_uring, which
+Docker's default seccomp profile denies. Converters run from the same image with `--entrypoint`, for example
+`--entrypoint convert_v41`. The tarball needs glibc 2.39 or newer and a ROCm 7 runtime
+(`libamdhip64.so.7`) on the host. To build the image yourself, `docker build -t rivoli .`
+from the repository root.
 
 To put several models behind one OpenAI endpoint, with swapping, idle unload and a clean
 SIGTERM path, run rivoli as a llama-swap backend: see

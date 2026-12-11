@@ -26,6 +26,16 @@ use anyhow::Result;
 use rivoli_core::legality::{ATTNS, AttnKind, Flag, MODES, Mode};
 use std::collections::HashSet;
 
+/// `--version`: the crate version plus the GPU architectures whose kernels this binary
+/// embeds, so a build that silently lost its secondary image is visible before it runs.
+static LONG_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{} (kernels: {})",
+        env!("CARGO_PKG_VERSION"),
+        rivoli_backend::KERNEL_ARCHS
+    )
+});
+
 // NOTE: doc comments on this struct and its fields are USER-FACING — clap renders them as
 // `--help`. Rationale for the code goes in `//` comments like this one, which clap ignores.
 //
@@ -37,6 +47,7 @@ use std::collections::HashSet;
 #[command(
     name = "rivoli",
     version,
+    long_version = LONG_VERSION.as_str(),
     // Architecture-neutral: the artifact decides which model this is, and a flag that is
     // legal here may be refused on the next artifact. `rivoli_core::legality` is the one
     // place that knows which, and it says so at startup with the reason.

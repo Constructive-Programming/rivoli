@@ -261,10 +261,15 @@ fn verdict(p: &Paired, bar: f64) -> String {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: ppl <baseline.nll> <cell.nll>...";
+    const USAGE: &str = "usage: ppl <baseline.nll> <cell.nll>...\n\
+                         (the first file is the baseline every other cell is paired against)";
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     if args.len() < 2 {
-        bail!("{USAGE}\n(the first file is the baseline every other cell is paired against)");
+        bail!("{USAGE}");
     }
     let runs: Vec<Run> = args.iter().map(|p| load(p)).collect::<Result<_>>()?;
     let base = &runs[0];

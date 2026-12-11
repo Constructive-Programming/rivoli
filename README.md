@@ -38,15 +38,22 @@ gates, `PROFILE/tok` breakdowns, and caveats.
 
 ## Install from GitHub Packages (GHCR) or Releases
 
-Every semver tag push (`vX.Y.Z` matching `workspace.package.version` in `Cargo.toml`)
-builds and publishes both:
+Every version tag (`vX.Y.Z`, equal to `workspace.package.version` in `Cargo.toml`, on
+`main`) publishes, from one image build:
 
-1. **GitHub Container Package (GHCR)**: `ghcr.io/constructive-programming/rivoli:<tag>`
-   (and `:latest` on stable semver releases), built on `rocm/dev-ubuntu-24.04:7.2.4`
-   containing `rivoli` plus all offline converters and `ppl` under `/usr/local/bin/`.
-2. **GitHub Release tarball**: `rivoli-<tag>-linux-x86_64-gfx1151.tar.gz` + `.sha256`
-   extracted from the published image (requires a host ROCm runtime providing
-   `libamdhip64.so`).
+1. **Container image**: `ghcr.io/constructive-programming/rivoli:<tag>` (plus the bare
+   version, `sha-<short>`, and `:latest` on stable releases), built on
+   `rocm/dev-ubuntu-24.04:7.2.4`, with `rivoli` and every offline converter under
+   `/usr/local/bin/`.
+2. **Binary tarball** on the GitHub Release:
+   `rivoli-<tag>-linux-x86_64-gfx1151-gfx1010.tar.gz`, copied out of that image, with
+   `SHA256SUMS`. Outside the container it needs glibc 2.39 or newer and a ROCm 7 runtime
+   (`libamdhip64.so.7`).
+3. **Build-provenance attestations** for both (`gh attestation verify`).
+
+Every binary embeds kernels for two architectures: the unified-memory APU (`gfx1151`) and
+an optional secondary discrete card (`gfx1010`). `rivoli --version` names them, and the
+release refuses a build that embeds fewer.
 
 ### Run the container image
 
@@ -55,7 +62,7 @@ docker pull ghcr.io/constructive-programming/rivoli:latest
 
 # Benchmark 64 tokens from a local NVMe artifact
 docker run --rm \
-  --device=/dev/kfd --device=/dev/dri \
+  --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   --group-add video --group-add render \
   -v /var/db/rivoli:/models:ro \
   ghcr.io/constructive-programming/rivoli:latest \
@@ -63,7 +70,7 @@ docker run --rm \
 
 # Serve an OpenAI-compatible HTTP API on loopback
 docker run --rm \
-  --device=/dev/kfd --device=/dev/dri \
+  --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined \
   --group-add video --group-add render \
   -v /var/db/rivoli:/models:ro \
   --network host \
@@ -71,25 +78,29 @@ docker run --rm \
   /models/inkling-2-small-fp8-f4-art --max-mem 100 --port 8080
 ```
 
+> `--security-opt seccomp=unconfined` is required: the NVMe streamer uses io_uring, which
+> Docker's default seccomp profile denies (rivoli then stops with "io_uring setup failed").
+>
 > Mount artifacts from a filesystem that supports **O_DIRECT** (local NVMe with
 > ext4/xfs/btrfs). Avoid NFS or container overlayfs for `.f4` / `.mxfp8` / `.vq3`
 > streaming files.
 
-### Cutting a new GitHub Package release
+### Cutting a release
 
-1. Bump `version` under `[workspace.package]` in `Cargo.toml` and update `Cargo.lock`
-   (`cargo update --workspace --offline` or `cargo check --no-default-features`).
-2. Commit to `main`, tag, and push:
+1. Bump `version` under `[workspace.package]` in `Cargo.toml`, then refresh both lock files
+   (`cargo update --workspace --offline` at the root and in `crates/kernels`, whose lock
+   records `rivoli-abi`'s version).
+2. Commit to `main`, tag that commit, and push:
    ```bash
-   git tag v0.2.0
+   git tag -a v0.2.0 -m "rivoli v0.2.0"
    git push origin main v0.2.0
    ```
-3. `.github/workflows/release.yml` automatically validates the tag against `Cargo.toml`,
-   builds `Dockerfile` for `gfx1151`, pushes `ghcr.io/constructive-programming/rivoli:v0.2.0`
-   (plus `0.2.0`, `v0.2.0-gfx1151`, `sha-<short>`, and `latest`), smoke-tests the published
-   image, and publishes the GitHub Release tarball.
-4. You can also trigger a package build manually via **Actions → release → Run workflow**
-   (`workflow_dispatch`, with optional `offload_arch` and `device_verify` inputs).
+3. `.github/workflows/release.yml` checks the tag against `Cargo.toml` and `main`, builds
+   and pushes the image, checks `rivoli --version` and every binary's `--help` in the
+   pushed image, packs and attests the tarball, and publishes the GitHub Release.
+4. **Actions → release → Run workflow** (`workflow_dispatch`) is a dry run: it builds,
+   pushes only `sha-<short>`, runs every check and keeps the tarball as a workflow
+   artifact, without creating a release.
 
 ## Running behind `llama-swap`
 

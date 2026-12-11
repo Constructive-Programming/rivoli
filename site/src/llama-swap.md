@@ -129,8 +129,8 @@ namespace but llama-swap cannot execute a binary it does not have.
 
 Two workable shapes:
 
-- **Unified image.** Derive from the rivoli image (built from the repository's
-  `Dockerfile`; see [Building](building.md#container-image)), copy the
+- **Unified image.** Derive from the rivoli image
+  (`ghcr.io/constructive-programming/rivoli`; see [Building](building.md#container-image)), copy the
   `llama-swap` binary in, and make llama-swap the entrypoint. llama-swap owns the lifecycle,
   so `ttl`, `unload`, `/running` and the group policy all apply.
 - **Proxy-only.** Give the model a `proxy:` and no `cmd` and run rivoli elsewhere in the pod.
@@ -139,7 +139,9 @@ Two workable shapes:
 Kubernetes specifics, from the deployment this was verified against:
 
 - `privileged: true` (or `/dev/kfd` and `/dev/dri` as explicit devices) plus
-  `supplementalGroups: [27, 28]` for the `video` and `render` groups.
+  `supplementalGroups: [27, 28]` for the `video` and `render` groups. The streamer uses
+  io_uring, which the runtime's default seccomp profile denies: `privileged` already lifts
+  it, and the explicit-devices form also needs `seccompProfile: {type: Unconfined}`.
 - `-listen 0.0.0.0:8080` on llama-swap so a Service can reach it; rivoli stays on loopback.
 - The artifact must sit on a filesystem that supports **O_DIRECT** — the cold-expert streamer
   reads with `O_DIRECT` and 4 KiB alignment. NVMe with ext4/xfs/btrfs is fine; NFS and most

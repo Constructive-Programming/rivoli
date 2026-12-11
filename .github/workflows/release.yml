@@ -1,20 +1,21 @@
 name: release
 
-# Automated GitHub Packages (GHCR) + GitHub Release packaging on every version tag push.
+# A version tag publishes rivoli three ways, all from ONE image build:
 #
-# Two jobs run on `v*` tags (e.g. `v0.1.0`, `v0.1.0-rc1`) or manual `workflow_dispatch`:
+#   - the container image on GHCR, `ghcr.io/constructive-programming/rivoli:<tag>` (plus the
+#     bare version, `sha-<short>`, and `latest` on a stable tag);
+#   - a binary tarball of every `[[bin]]` (`rivoli` and the offline converters) copied out of
+#     that exact image, with LICENSE, README and BUILD-INFO;
+#   - a GitHub Release carrying the tarball, SHA256SUMS and build-provenance attestations.
 #
-#   1. `container` (GitHub-hosted `ubuntu-24.04` — runs immediately, no self-hosted runner
-#      required): builds the multi-stage ROCm (gfx1151) Docker image from `Dockerfile`
-#      (all GPU kernels are compiled in Rust via `crates/kernels` against ROCm bitcode —
-#      no GPU hardware is needed to compile or link) and publishes:
-#        - Container image to GHCR: `ghcr.io/constructive-programming/rivoli:<tag>`
-#          (plus `latest` on stable semver tags, and `sha-<short>`),
-#        - Binary tarball + SHA-256 extracted from the exact built image to the GitHub Release.
+# All kernels are Rust compiled for amdgcn against ROCm bitcode, so the GitHub-hosted runner
+# builds everything with no GPU. Every binary embeds two code objects: the primary arch (the
+# unified-memory APU, gfx1151) and the secondary arch (an optional discrete card, gfx1010);
+# the Dockerfile refuses a build that would embed fewer, and this job re-checks the pushed
+# image before anything is released.
 #
-#   2. `device-verify` (optional self-hosted `[self-hosted, linux, rocm, gfx1151]`): only
-#      runs when explicitly requested via `workflow_dispatch` with `device_verify=true` (so a
-#      repo with no self-hosted runner registered never hangs a tag release in Queued state).
+# `workflow_dispatch` is a dry run: it builds, pushes only `sha-<short>`, runs every check and
+# keeps the tarball as a workflow artifact, but creates no release and moves no tag.
 
 on:
   push:
@@ -24,14 +25,14 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+-*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag / version label (e.g. v0.1.0); defaults to Cargo.toml version"
-        required: false
-        default: ""
       offload_arch:
-        description: "AMDGPU target arch"
+        description: "Primary AMDGPU arch (the unified-memory APU)"
         required: false
         default: "gfx1151"
+      secondary_arch:
+        description: "Secondary AMDGPU arch (an optional discrete card), or none"
+        required: false
+        default: "gfx1010"
       device_verify:
         description: "Also run the self-hosted gfx1151 hardware test job"
         type: boolean
@@ -39,90 +40,95 @@ on:
         default: false
 
 permissions:
-  contents: write  # create GitHub Releases and attach tarballs
-  packages: write  # push container packages to ghcr.io
+  contents: write      # create the GitHub Release
+  packages: write      # push to ghcr.io
+  id-token: write      # sign build-provenance attestations
+  attestations: write  # store them
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  container:
-    name: build, push GHCR package & publish release
+  release:
+    name: build image, check, publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the tag-on-main check below needs history
 
-      - name: Resolve version and validate tag against Cargo.toml
+      - name: Resolve version; check the tag against Cargo.toml and main
         id: meta
         run: |
           set -euo pipefail
-          crate=$(python3 - <<'EOF'
-          import tomllib
-          with open("Cargo.toml", "rb") as f:
-              print(tomllib.load(f)["workspace"]["package"]["version"])
-          EOF
-          )
+          crate=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          short_sha="${GITHUB_SHA:0:7}"
           if [ "${{ github.event_name }}" = "push" ]; then
             tag="${GITHUB_REF_NAME}"
-            bare="${tag#v}"
-            if [ "$crate" != "$bare" ]; then
-              echo "tag ${tag} says ${bare}, Cargo.toml says ${crate}" >&2
-              echo "Bump workspace.package.version in Cargo.toml (and Cargo.lock) to match the tag." >&2
+            if [ "${tag#v}" != "$crate" ]; then
+              echo "tag ${tag} says ${tag#v}, Cargo.toml says ${crate}: bump workspace.package.version (and Cargo.lock)" >&2
               exit 1
             fi
-            is_release="true"
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "tag ${tag} points at ${GITHUB_SHA}, which is not on main" >&2
+              exit 1
+            fi
+            is_release=true
           else
-            raw="${{ inputs.tag }}"
-            tag="${raw:-v${crate}}"
-            is_release="false"
+            tag="v${crate}-dryrun.${short_sha}"
+            is_release=false
           fi
-          arch="${{ inputs.offload_arch || 'gfx1151' }}"
-          short_sha="${GITHUB_SHA:0:7}"
-          is_prerelease="false"
-          if [[ "$tag" == *-* ]]; then
-            is_prerelease="true"
+          primary="${{ inputs.offload_arch || 'gfx1151' }}"
+          secondary="${{ inputs.secondary_arch || 'gfx1010' }}"
+          archs="$primary"
+          if [ "$secondary" != none ] && [ "$secondary" != "$primary" ]; then
+            archs="${primary}-${secondary}"
           fi
+          prerelease=false
+          [[ "$tag" == *-* ]] && prerelease=true
           {
             echo "tag=${tag}"
+            echo "crate=${crate}"
             echo "version=${tag#v}"
-            echo "arch=${arch}"
+            echo "primary=${primary}"
+            echo "secondary=${secondary}"
+            echo "archs=${archs}"
             echo "short_sha=${short_sha}"
             echo "is_release=${is_release}"
-            echo "is_prerelease=${is_prerelease}"
+            echo "prerelease=${prerelease}"
+            echo "name=rivoli-${tag}-linux-x86_64-${archs}"
           } >> "$GITHUB_OUTPUT"
-          echo "tag=${tag} arch=${arch} sha=${short_sha} release=${is_release} prerelease=${is_prerelease}"
+          cat "$GITHUB_OUTPUT"
 
-      # Free disk space on ubuntu-24.04 before pulling the 1.2 GB ROCm base + Rust build cache.
+      # The ROCm base is ~1.2 GB and the Rust build cache several more.
       - name: Reclaim runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute OCI image metadata and tags
+      - name: Image tags
         id: oci
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=${{ steps.meta.outputs.tag }}
-            type=raw,value=${{ steps.meta.outputs.version }}
-            type=raw,value=${{ steps.meta.outputs.tag }}-${{ steps.meta.outputs.arch }}
             type=raw,value=sha-${{ steps.meta.outputs.short_sha }}
-            type=raw,value=latest,enable=${{ steps.meta.outputs.is_release == 'true' && steps.meta.outputs.is_prerelease == 'false' }}
+            type=raw,value=${{ steps.meta.outputs.tag }},enable=${{ steps.meta.outputs.is_release }}
+            type=raw,value=${{ steps.meta.outputs.version }},enable=${{ steps.meta.outputs.is_release }}
+            type=raw,value=latest,enable=${{ steps.meta.outputs.is_release == 'true' && steps.meta.outputs.prerelease == 'false' }}
 
-      - name: Build and push GHCR container package
+      - name: Build and push the image
         id: push
         uses: docker/build-push-action@v6
         with:
@@ -132,67 +138,121 @@ jobs:
           tags: ${{ steps.oci.outputs.tags }}
           labels: ${{ steps.oci.outputs.labels }}
           build-args: |
-            RIVOLI_OFFLOAD_ARCH=${{ steps.meta.outputs.arch }}
+            RIVOLI_OFFLOAD_ARCH=${{ steps.meta.outputs.primary }}
+            RIVOLI_SECONDARY_ARCH=${{ steps.meta.outputs.secondary }}
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke-test published GHCR image and extract release tarball
+      - name: Check the pushed image and copy the binaries out of it
         id: pack
         run: |
           set -euo pipefail
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.tag }}"
-          IMAGE="${IMAGE,,}"
-          docker pull "${IMAGE}"
-          docker run --rm "${IMAGE}" --version
-          docker run --rm "${IMAGE}" --help > /dev/null
+          IMAGE="${REGISTRY}/${IMAGE_NAME,,}@${{ steps.push.outputs.digest }}"
+          NAME="${{ steps.meta.outputs.name }}"
+          docker pull "$IMAGE"
 
-          NAME="rivoli-${{ steps.meta.outputs.tag }}-linux-x86_64-${{ steps.meta.outputs.arch }}"
-          mkdir -p "dist/${NAME}"
-          cid=$(docker create "${IMAGE}")
+          # The kernels this binary embeds, and its version, are what the tag promises.
+          want="${{ steps.meta.outputs.archs }}"; want="${want/-/, }"
+          got="$(docker run --rm "$IMAGE" --version)"
+          echo "$got"
+          expect="rivoli ${{ steps.meta.outputs.crate }} (kernels: ${want})"
+          [ "$got" = "$expect" ] || { echo "expected: ${expect}" >&2; exit 1; }
+
+          cid=$(docker create "$IMAGE")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
-          for b in rivoli convert convert_v4 convert_glimmer convert_glimmer_drafter \
-                   convert_k3 convert_qwen convert_inkling convert_inkling_small \
-                   fp8_to_i4 add_indexer ppl; do
+          mkdir -p "dist/${NAME}"
+          docker cp "${cid}:/usr/local/share/rivoli/BINARIES" "dist/${NAME}/BINARIES"
+          while read -r b; do
             docker cp "${cid}:/usr/local/bin/${b}" "dist/${NAME}/${b}"
-            chmod 755 "dist/${NAME}/${b}"
-          done
+            # Every shipped binary starts and prints its usage without a GPU.
+            docker run --rm --entrypoint "/usr/local/bin/${b}" "$IMAGE" --help > /dev/null
+          done < "dist/${NAME}/BINARIES"
+          docker cp "${cid}:/usr/local/share/doc/rivoli/LICENSE" "dist/${NAME}/LICENSE"
+          docker cp "${cid}:/usr/local/share/doc/rivoli/README.md" "dist/${NAME}/README.md"
           {
             echo "rivoli ${{ steps.meta.outputs.tag }}"
-            echo "commit:  ${GITHUB_SHA}"
-            echo "built:   $(date -uIseconds)"
-            echo "arch:    ${{ steps.meta.outputs.arch }}"
-            echo "image:   ${IMAGE}@${{ steps.push.outputs.digest }}"
-          } > "dist/${NAME}/BUILD-INFO.txt"
-          install -m644 README.md "dist/${NAME}/README.txt"
+            echo "commit:   ${GITHUB_SHA}"
+            echo "built:    $(date -uIseconds)"
+            echo "kernels:  ${want}"
+            echo "image:    ${IMAGE}"
+            echo "glibc:    $(docker run --rm --entrypoint ldd "$IMAGE" --version | head -1)"
+            echo "rocm:     $(docker run --rm --entrypoint cat "$IMAGE" /opt/rocm/.info/version 2>/dev/null || echo unknown)"
+          } > "dist/${NAME}/BUILD-INFO"
+          cat "dist/${NAME}/BUILD-INFO"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
-          ( cd dist && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" )
-          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          ( cd dist && sha256sum "${NAME}.tar.gz" > SHA256SUMS && cat SHA256SUMS )
           echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
-          ls -lh dist/
+          echo "rocm=$(docker run --rm --entrypoint cat "$IMAGE" /opt/rocm/.info/version 2>/dev/null || echo 7)" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the tarball
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/${{ steps.meta.outputs.name }}.tar.gz
+
+      - name: Attest the image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.pack.outputs.name }}
-          path: dist/*.tar.gz*
+          name: ${{ steps.meta.outputs.name }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Publish the GitHub Release
         if: steps.meta.outputs.is_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          NAME: ${{ steps.meta.outputs.name }}
+          IMAGE: ${{ steps.pack.outputs.image }}
+          ROCM: ${{ steps.pack.outputs.rocm }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
         run: |
           set -euo pipefail
+          repo="${IMAGE_NAME,,}"
+          cat > notes.md <<EOF
+          ## Container image
+
+          \`\`\`bash
+          docker pull ${REGISTRY}/${repo}:${TAG}
+          docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --group-add render \\
+            --security-opt seccomp=unconfined \\
+            -v /path/to/artifacts:/models:ro ${REGISTRY}/${repo}:${TAG} /models/<artifact> --bench 64
+          \`\`\`
+
+          Digest: \`${IMAGE#*@}\`. The image also holds every converter (\`--entrypoint convert_...\`).
+
+          ## Binaries
+
+          \`${NAME}.tar.gz\` holds \`rivoli\` and every offline converter (listed in \`BINARIES\`),
+          built in the image above. Kernels are embedded for **${ARCHS/-/ and }**: the
+          unified-memory APU first, then the optional secondary discrete card.
+
+          Runtime requirements outside the container: Linux x86_64 with glibc 2.39 or newer
+          (built on Ubuntu 24.04) and a ROCm ${ROCM} runtime (\`libamdhip64.so.7\` on the loader path).
+
+          ## Verify
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          gh attestation verify ${NAME}.tar.gz --repo ${GITHUB_REPOSITORY}
+          gh attestation verify oci://${REGISTRY}/${repo}:${TAG} --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          EOF
           PRE=""
-          if [ "${{ steps.meta.outputs.is_prerelease }}" = "true" ]; then
-            PRE="--prerelease"
-          fi
-          gh release create "${{ steps.meta.outputs.tag }}" \
-            ${PRE} \
-            --title "rivoli ${{ steps.meta.outputs.tag }}" \
-            --generate-notes \
-            --notes "Container package: \`${{ steps.pack.outputs.image }}\` (\`${{ steps.push.outputs.digest }}\`). Built for \`${{ steps.meta.outputs.arch }}\` (AMD Strix Halo) with Rust amdgcn kernels. Requires a ROCm runtime (\`libamdhip64.so\`) when running the standalone tarball outside the container." \
-            "dist/${{ steps.pack.outputs.name }}.tar.gz" \
-            "dist/${{ steps.pack.outputs.name }}.tar.gz.sha256"
+          [ "${{ steps.meta.outputs.prerelease }}" = true ] && PRE="--prerelease"
+          gh release create "$TAG" ${PRE} --verify-tag \
+            --title "rivoli ${TAG}" \
+            --notes-file notes.md --generate-notes \
+            "dist/${NAME}.tar.gz" dist/SHA256SUMS
 
   device-verify:
     name: verify on gfx1151 hardware (opt-in self-hosted)

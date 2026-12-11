@@ -248,7 +248,19 @@ impl Streamer {
         let ring = IoUring::builder()
             .setup_sqpoll(2000)
             .build(entries)
-            .or_else(|_| IoUring::new(entries))?;
+            .or_else(|_| IoUring::new(entries))
+            .map_err(|e| {
+                // Docker's default seccomp profile refuses io_uring_setup with EPERM, which
+                // otherwise surfaces as a bare "Operation not permitted" mid-load (measured
+                // 2026-12-11 on the release image; `seccomp=unconfined` cleared it).
+                let hint = if e.kind() == io::ErrorKind::PermissionDenied {
+                    " — io_uring is blocked here; in a container, run with \
+                     `--security-opt seccomp=unconfined` (Docker's default profile denies it)"
+                } else {
+                    ""
+                };
+                anyhow::anyhow!("io_uring setup failed: {e}{hint}")
+            })?;
 
         // `--copy-via-cpu` IS the copy path and it leaves no GPU-side reader of the arena, so
         // the refresh arm loses its subject. A silently-ignored knob is how an arm gets

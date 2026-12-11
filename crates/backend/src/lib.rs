@@ -47,7 +47,10 @@ pub mod hiprt;
 mod module;
 // The gate's module-load reference (and the geometry it launches at) — see `module.rs`.
 #[cfg(feature = "rocm")]
-pub use module::{CodeObject, Geometry, LdsBytes};
+pub use module::{CodeObject, Geometry, KERNEL_ARCHS, LdsBytes};
+/// The deviceless build embeds no code object.
+#[cfg(not(feature = "rocm"))]
+pub const KERNEL_ARCHS: &str = "none (deviceless build)";
 // The Rust kernels' host halves — guards, geometry, launch — wrapped by `launchers!` rows,
 // one module per kernel family.
 #[cfg(feature = "rocm")]
