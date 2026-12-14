@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: THE KEEP-UP PLAN (owner goal 2026-11-27) — the five open Flash-tier families are tracked at pinned revisions: DeepSeek-V4.1-Flash-1017 (763B, CED + CSA2 + Engram + DSpark, FP8/FP4), GLM-5.3-Flash (320B/18B, KDA + Gated DSA + mHC, FP8, MIT), Kimi K3.1 Pro (2.8T/104B, 69 KDA + 24 Gated DSA, MXFP4), Qwen3.8-Flash-Next (125B/6B + 51B n-gram, GDN + QSA, fp8) and Inkling 2 Small/Mini (594B/17B and 26.4B/3.4B), ALREADY SHIPPED text-only on MXFP8 and FP8+MXFP4 at 7182854 (vision and MTP refused by owner scope). A standard intake ladder I0-I7 (pin, anchor, kernels, artifact, doors, arm, gates, closeout) is the reusable seam; milestones F0-F8 run it in expected-speed order — Qwen first (S0-S5 already landed), then GLM-5.3-Flash, DeepSeek-V4.1-Flash and Kimi K3.1 Pro — with FP8/MXFP4, KDA, Gated DSA, mHC and the sparse-indexer scaffold built once and shared. No model is claimed until greedy ids are token-identical to its first-party reference, every model passes a 1M-context prefill/decode gate, ppl sits inside a pre-registered band, A-vs-A determinism is measured, and every gate has a recorded red proof. Targets: 5/5 at 1M and a measured time-to-first-decode baseline; no tok/s is claimed from a third-party number.
+verdict: THE KEEP-UP PLAN (owner goal 2026-11-27) — the five open Flash-tier families are tracked at pinned revisions: DeepSeek-V4.1-Flash-1017 (763B, CED + CSA2 + Engram + DSpark, FP8/FP4), GLM-5.3-Flash (320B/18B, KDA + Gated DSA + mHC, FP8, MIT), Kimi K3.1 Pro (2.8T/104B, 69 KDA + 24 Gated DSA, MXFP4), Qwen3.8-Flash-Next (125B/6B + 51B n-gram, GDN + QSA, fp8) and Inkling 2 Small/Mini (594B/17B and 26.4B/3.4B), ALREADY SHIPPED text-only on MXFP8 and FP8+MXFP4 at 7182854 (vision and MTP refused by owner scope). A standard intake ladder I0-I7 (pin, anchor, kernels, artifact, doors, arm, gates, closeout) is the reusable seam; milestones F0-F8 run it in expected-speed order — Qwen first (S0-S5 already landed), then GLM-5.3-Flash, DeepSeek-V4.1-Flash and Kimi K3.1 Pro — with FP8/MXFP4, KDA, Gated DSA, mHC and the sparse-indexer scaffold built once and shared. No model is claimed until greedy ids are token-identical to its first-party reference, every model passes a 1M-context prefill/decode gate, ppl sits inside a pre-registered band, A-vs-A determinism is measured, and every gate has a recorded red proof. Targets: 5/5 at 1M and a measured time-to-first-decode baseline; no tok/s is claimed from a third-party number. UPDATED 2026-12-10 -- owner direction 2026-12-09 makes Qwen4-35B-A3B (qwen4_moe, FP8, Apache-2.0, native 1M) the next model: the Qwen family's second checkpoint, planned as a member of the Qwen3.8 arm under milestone F9; its plan of record is qwen4-35b-a3b-port.md.
 ---
 
 # Frontier flash models: the keep-up plan
@@ -45,7 +45,8 @@ artifact byte count are pinned at each model's I0, never here.
 | DeepSeek | `deepseek-ai/DeepSeek-V4.1-Flash-1017` | V4-Flash fp4 arm; V4.1 not | 2026-10-17 | 763B / 8B prefill, 16B decode | 1M | FP8 block 32×32 ue8m0, FP4 routed experts | CED 20+20, CSA2 Full/Reindex/Reuse, SWA 128, hierarchical indexer | MIT |
 | GLM | `zai-org/GLM-5.3-Flash` | GLM-5.2 arm; 5.3-Flash not | 2026-08-26 | 320B / 18B | 1M | FP8 e4m3 | 45 layers: 34 KDA linear + 11 Gated DSA, mHC, no RoPE | MIT |
 | Kimi | `moonshotai/Kimi-K3.1-Pro` | K3 arm; K3.1 not | 2026-11-04 | 2.8T / 104B | 1M | MXFP4 weights, MXFP8 activations | 93 layers: 69 KDA + 24 Gated DSA (replaces K3's Gated MLA) | custom |
-| Qwen | `Qwen/Qwen3.8-Flash-Next` | S0–S5; no arm | 2026-08-26 | 125B / 6B, plus 51B n-gram and 4B MTP | 262K native, 1M extended | fp8 (measured 185,502,232,570 B in tree) | 48 layers: 12 × (3 GDN + 1 QSA), gated residual | Qwen community, gated |
+| Qwen | `Qwen/Qwen3.8-Flash-Next` | S0–S6 built, the arm included; S7 parity red (CORRECTED 2026-12-10 from `qwen-flash-next-port.md`'s verdict, which dates S6 2026-12-01: this cell read "S0–S5; no arm") | 2026-08-26 | 125B / 6B, plus 51B n-gram and 4B MTP | 262K native, 1M extended | fp8 (measured 185,502,232,570 B in tree) | 48 layers: 12 × (3 GDN + 1 QSA), gated residual | Qwen community, gated |
+| Qwen | `Qwen/Qwen4-35B-A3B-FP8` (**added 2026-12-10**, owner direction 2026-12-09) | no member; the Qwen3.8 arm's code is reusable, plus new expert-activation kernels (owner decision D2, 2026-12-10) | not recorded; revision pinned 2026-12-09 | 35.0B (32.2B routed experts + 2.8B trunk, from header bytes) / 3B nominal, plus 20.5B n-gram | 1M native, no YaRN | FP8 e4m3 experts and n-gram table, bf16 trunk (60,156,564,986 B from the headers) | 40 layers: 10 × (3 GDN + 1 QSA) | Apache-2.0, ungated |
 | Thinking Machines | `thinkingmachines/Inkling-2-Small` and `Inkling-2-Mini` | **shipped + Waves 1–3 at 16,128; 1M pending (F7)** (text-only; vision/MTP refused) | 2026-11-12 / 2026-11-20 | 594B / 17B and 26.4B / 3.4B | 1M | Small: MXFP8 (first-party). Mini: NVFP4/MXFP8/bf16. Both now support FP8 trunk + MXFP4 experts | Small: 48 layers, 8 of 384 experts, hybrid local/global; Mini: 24 looped layers | Apache 2.0 |
 
 Notes that change the intake:
@@ -65,10 +66,20 @@ Notes that change the intake:
   a refresh plus one new layer family, not a full port. `K3.1 Pro Highspeed` is API-only.
   Kimi has no separately named open Flash checkpoint as of 2026-11-27; K3.1 Pro (104B
   active) is the open K3.1 entry, and any Flash variant goes on the watchlist.
-- **Qwen** is the checkpoint the tree already has through S5. The 51B n-gram table is
+- **Qwen** is the checkpoint the tree already has through S5 (CORRECTED 2026-12-10: through
+  S6, the arm included; `qwen-flash-next-port.md`). The 51B n-gram table is
   explicitly offload-friendly; the QSA indexer works on 512 micro-blocks / 2048 tokens.
-- **Inkling 2 Mini is the newest Thinking Machines release** (2026-11-20) and the only
-  target that can be fully resident on this box. Small is the streaming tier. Both are
+- **Qwen4-35B-A3B** (added 2026-12-10) is the Qwen3.8 architecture at new widths, not a new
+  one: the same config key set, the same 109 tensor families and the same first-party model
+  code after a rename (`qwen4_moe` for `qwen4_exp`). It is the second target that fits
+  resident (54.3 GiB of text weights against 124.9 GiB of system RAM; `qwen4-35b-a3b-port.md`
+  §4). What is new is the doors — a tiktoken rank-BPE vocabulary, a segment-wise chat encoder
+  and its reply parser — native 1M positions without YaRN, and, by the owner's decision of
+  2026-12-10, the first-party W8A8 activation rule for the routed experts, with new kernels.
+  `qwen4-35b-a3b-port.md` is its plan.
+- **Inkling 2 Mini is the newest Thinking Machines release** (2026-11-20) and, until
+  2026-12-10, the only target that can be fully resident on this box (CORRECTED 2026-12-10:
+  Qwen4-35B-A3B is the second). Small is the streaming tier. Both are
   already supported and benchmarked at 7182854: Small on MXFP8, Mini on NVFP4/MXFP8/bf16,
   plus the FP8 trunk and MXFP4 experts from Waves 1–3. F7 is regression/watch only.
 
@@ -77,7 +88,7 @@ Notes that change the intake:
 | family | item | why not a target |
 |---|---|---|
 | GLM | GLM-5.4 (loop transformer) | no open weights as of 2026-11-27 |
-| Qwen | Qwen4-Max, Qwen4 Plus/Flash/27B | Max is closed; open Qwen4 models have no date |
+| Qwen | Qwen4-Max, Qwen4 Plus/Flash/27B | Max is closed; open Qwen4 models have no date. **Moved 2026-12-10:** Qwen4-35B-A3B has open weights under Apache-2.0 and is in the target table at a pinned revision (owner direction 2026-12-09); the names left in this row stay watched |
 | Kimi | K3.1 Pro Highspeed | API-only; no weights |
 | DeepSeek | V4.1-Pro | announced, not launched |
 | Thinking Machines | Inkling 2 Medium/Large | not released |
@@ -124,7 +135,9 @@ Build each part once, with an oracle and a recorded red proof, before its first 
 Why this order:
 
 - **Qwen first, immediately.** It is the only target whose kernels, anchor, converter and
-  chat encoding already exist (S0–S5). The critical path is `crates/engine/src/qwen/**`, the
+  chat encoding already exist (S0–S5). (CORRECTED 2026-12-10: the arm and its smoke are
+  built, S6 in `qwen-flash-next-port.md`; what remains is the S7 battery, whose parity is
+  red.) The critical path is `crates/engine/src/qwen/**`, the
   smoke and the S7 battery; no shared work gates it. It is also the fastest expected, so the
   first working new model is also the cheapest.
 - **GLM second.** Its new surface is the smallest of the three new architectures: KDA is
@@ -146,7 +159,8 @@ not a claim.
 
 | model | 1M path | KV at 1M | kernel work |
 |---|---|---|---|
-| Qwen3.8-Flash-Next | YaRN extension from 262K native; QSA long-context kernel | ~23 GiB f32 (12 QSA layers, 2 KV heads × 256) | chunked/blocked QSA; the indexer budget already bounds top-k |
+| Qwen3.8-Flash-Next | YaRN extension from 262K native; QSA long-context kernel | ~23 GiB f32 (12 QSA layers, 2 KV heads × 256) (CORRECTED 2026-12-10: that figure counts one of K and V; together they are about 48 GiB, the 49,152 MiB derived KV floor `qwen-flash-next-port.md` records, which is why the row below, counting both, shows fewer layers at a larger figure) | chunked/blocked QSA; the indexer budget already bounds top-k |
+| Qwen4-35B-A3B | native 1M (`max_position_embeddings` 1,048,576, default RoPE); the Qwen3.8 QSA long-context path without YaRN | 46.26 GiB of persistent QSA state, f32, derived (`qwen4-35b-a3b-port.md` §4): K and V 40.0 GiB (10 QSA layers, 2 KV heads × 256) plus the index keys and indexer score buffers. It sits inside a device need of 83.2 GiB with every expert pinned; the 19.07 GiB n-gram table is page cache on top | none new; the device RoPE kernels run above 262,144 for the first time. The long-context script has no "YaRN activates" assertion to replace: what changes for this member is its reference-context rationale, the haystack sizing for this tokenizer and the bench framing, and the context ceiling becomes member data (refused above 1,048,576, never YaRN-promoted) |
 | GLM-5.3-Flash | native 1M; 11 DSA + 34 KDA | ~7 GiB fp8 + 16 GiB residual | chunked prefill; DSA top-k 2048 |
 | DeepSeek V4.1-Flash | native 1M; CED + CSA2 + FP4 KV | ~2 GiB (890 B/token plus indexer/SWA) + 20 GiB residual | chunked prefill; CSA2 modes |
 | Kimi K3.1 Pro | native 1M; 24 Gated DSA + 69 KDA | ~33 GiB bf16 + 28 GiB residual | chunked Gated DSA; KV dtype chosen by the quality gate |
@@ -174,7 +188,7 @@ layers at `ctx`. The gate records prefill and decode time; it does not claim a t
 | Gated DSA | Kimi K3.1, GLM-5.3 | Kimi, GLM | sparse selection with an output gate; new kernel and census row |
 | mHC residual mixing | DeepSeek V4.1, GLM-5.3 | DeepSeek, GLM | 4 residual streams; fusion changes activation traffic |
 | QSA block-sparse attention | Qwen3.8 | Qwen | block-level selection; indexer budget 512 blocks / 2048 tokens |
-| GDN hybrid + gated residual | Qwen3.8 | Qwen | already shipped through S3; arm is the gap |
+| GDN hybrid + gated residual | Qwen3.8 | Qwen | already shipped through S3; arm is the gap (CORRECTED 2026-12-10: the arm is built, S6 in `qwen-flash-next-port.md`, and its parity is red; Qwen4-35B-A3B reuses it) |
 | n-gram embeddings | Qwen3.8 | Qwen | 51B table, deterministic hash addressing, offload candidate |
 | NVFP4 / MXFP8 / FP8 + MXFP4 | Inkling 2 | Inkling | shipped: Small is MXFP8 (first-party), Mini NVFP4/MXFP8, both now support FP8 trunk + MXFP4 experts |
 | looped layers | Inkling 2 Mini | Inkling | the same block runs multiple passes with a message gate |
@@ -239,7 +253,7 @@ the read.
 ### 3.5 Streaming and memory
 
 The box has 128 GB of unified LPDDR5X and NVMe behind it. Every target except Inkling 2 Mini
-is bigger than memory, so the existing design — expert-granular streaming overlapped with
+and Qwen4-35B-A3B (added 2026-12-10) is bigger than memory, so the existing design — expert-granular streaming overlapped with
 compute — remains the only viable one. Two new offload surfaces are deterministic and
 therefore prefetchable: Qwen's n-gram table and DeepSeek's Engram table. Both are indexed by
 token identity, so their reads can be issued before the layer that consumes them.
@@ -396,6 +410,43 @@ release labels from the retired v3 plan are either claimed with evidence or expl
 dropped; the docs registry, jscpd, CodeScene and line caps are green. The first measured TTFD
 becomes the baseline for the cadence target.
 
+### F9 — Qwen4-35B-A3B (added 2026-12-10; owner direction 2026-12-09, outside the speed order)
+
+A member admission on the Qwen3.8 arm, not a port of a new architecture. The member shape is
+decided by house rule (code is named for behaviour and ABI, membership is data; the owner is
+informed and may veto): a second `Arch` variant that shares the Qwen legality row, with a
+per-member config spelling, census and converter contract, a tiktoken vocabulary shape, a
+segment-wise chat encoder and reply parser ported from the checkpoint's own encoder, the
+first-party W8A8 activation rule for the routed experts with its new kernels, and first-party
+anchors rebuilt at the pinned reference tag, at this model's head ratios, and, for the routed
+experts, at the pinned Hub kernel commit on the device. The ladder table with its argument per
+stage is `qwen4-35b-a3b-port.md` §6. No ladder stage is skipped: the owner's decision D2
+(2026-12-10) selected the first-party W8A8 activation rule, so I2 carries new kernels.
+
+Exit: this doc's §6 acceptance battery. Its parity row is met by greedy ids equal to
+first-party reference ids generated at real weights by the pinned reference tag's GPU W8A8
+path, once on the device, and vendored; its ppl row by a paired dNLL band on those windows,
+with N pre-registered from a pilot arm's sd before the scored run. The plan's §10 maps every
+battery row to its gate. The milestone does not close until the 1M gate is green at native
+positions, and by the owner's decision D7 (2026-12-10) the member is not offered for merge
+while its dNLL parity is red. It does not share the Qwen3.8 activation rule, and so not the
+Qwen3.8 parity status (F2): whether it is red is the plan's G3 measurement, and the sibling's
+bytes are held unmoved by the plan's sibling-regression arms. The owner decided D2 (first-party
+W8A8), D3b (the checkpoint's encoder executed sandboxed, hash-pinned) and D7 on 2026-12-10;
+the owner items still open are the plan's §14 list.
+
+Red proofs: a wrong smoke fragment; one changed vocabulary character; a transposed scale
+grid; an `Arch` variant kept with its match arms but absent from `Arch::ALL` and the count,
+which must stop the build on the new guard's own message or, where the single-list
+declaration makes that plant unwritable, a duplicate ordinal that reddens the guard's const
+assertion, with the unwritable plant recorded as a kept failed plant (plan Q1) (a variant
+merely dropped from the list is already refused by the array length and proves nothing
+about the guard); the block that holds the needle dropped from the positional index, planted
+above the sparse-selection horizon and below the ceiling so the proof does not cost a second
+ceiling-length prefill (plan §10); the sibling's activation rule planted in the new kernel;
+one byte of the pinned Hub kernel changed, which the oracle's preflight must refuse; and the
+oracle run with its W8A8 path forced off, which its path gate must refuse (plan §10).
+
 ## 6. Acceptance battery, per model
 
 | gate | what green means | red proof |
@@ -423,6 +474,7 @@ Planning envelope only; every number is replaced at I0 by a header-derived byte 
 | GLM-5.3-Flash | ~320 GB at FP8 plus scales | no | experts |
 | Kimi K3.1 Pro | ~1.4 TB at MXFP4 | no | experts |
 | Qwen3.8-Flash-Next | 185,502,232,570 B measured in tree | no | n-gram table, experts |
+| Qwen4-35B-A3B | 58,351,282,714 B of text weights, from the headers | **yes**: 54.3 GiB of text weights against 124.9 GiB of system RAM, and a device need of 37.2 GiB at ctx 4,096 against a 116 GiB GTT ceiling. At 1M the device need, the n-gram page cache and the OS reserve come to 118.3 GiB, so system RAM is the tight budget there (`qwen4-35b-a3b-port.md` §4) | none required; P4 is gated at a budget that streams, and P6 is the plan's pin-floor row |
 | Inkling 2 Small | ~600 GB MXFP8 source; FP8+MXFP4 variants measured on hot NVMe | no | experts |
 | Inkling 2 Mini | 19,526,019,168 B source (19.5 GB); fits | **yes** | none |
 
@@ -454,8 +506,11 @@ cannot honour is a defect, not a warning.
   measured. The Apple Silicon and Pareto Atlas results are the reason.
 - **FP4 KV is per-checkpoint**, only where QAT trained it, and only behind an exactness or
   pre-registered quality gate.
-- **Licenses matter.** Kimi is custom and Qwen is gated; weights are not vendored, only
-  headers and configs.
+- **Licenses matter.** Kimi is custom and Qwen3.8 is gated; Qwen4-35B-A3B is Apache-2.0,
+  ungated (CORRECTED 2026-12-10: this read "Qwen is gated"); weights are not vendored, only
+  headers and configs (CORRECTED 2026-12-10: for Qwen4-35B-A3B the vendored set is configs,
+  the vocabulary, the upstream encoder sources as data with the upstream LICENSE, and a
+  header digest instead of headers; `qwen4-35b-a3b-port.md` §2).
 - **Churn is the default.** Targets are pinned revisions, never "latest". A new release can
   invalidate a target; the watch table is how that becomes a visible edit.
 - **GLM nondeterminism remains an accepted operational limit**, carried as a release label
@@ -479,3 +534,23 @@ cannot honour is a defect, not a warning.
   shipped text-only (Mini bf16/MXFP8/NVFP4, Small MXFP8, FP8 trunk + MXFP4 experts, 17/17
   Small smoke), so F6 is a regression-and-watch row and the target table carries a
   `tree today` column. The fresh commit is not merged into this branch.
+- **2026-12-10 (Qwen4-35B-A3B)** — owner direction 2026-12-09: Qwen4-35B-A3B is the next
+  model. Moved off the watchlist into the target table at
+  `Qwen/Qwen4-35B-A3B-FP8@96ea0a8503cae69ab63ba4710bce595e50d2998e`; milestone F9, the 1M
+  row, the fit row and the verdict clause added. Plan: `qwen4-35b-a3b-port.md`. No model
+  code written. The same change was reviewed before it was committed and these additions were
+  corrected: the verdict clause no longer carries the "sixth checkpoint" ordinal and says
+  "planned"; the 1M row carries the KV-class figure; F9 states the member shape as decided by
+  house rule, names the three open owner decisions and a red proof for the `Arch::ALL` guard
+  that reddens the guard (with the duplicate-ordinal plant where the single-list declaration
+  makes the first one unwritable); and eight standing sentences or cells the additions
+  contradicted carry notes dated 2026-12-10 (the Qwen3.8 "no arm" cell and "arm is the gap"
+  cell, "the tree already has through S5", the "Qwen first" critical-path sentence, "the only target that can be fully resident",
+  "every target except Inkling 2 Mini", "Qwen is gated" with "only headers and configs", and
+  the Qwen3.8 1M KV cell, which counted one of K and V).
+- **2026-12-14 (Qwen4-35B-A3B)** — the owner's decisions of 2026-12-10 folded into F9 and the
+  Qwen4-35B-A3B notes: D2 selected the first-party W8A8 activation rule, so the member adds
+  new expert kernels and I2 is no longer skipped; its reference ids are generated on the
+  device by the GPU W8A8 path, not on CPU; D7 holds the member back from merge while its dNLL
+  parity is red; it does not share the Qwen3.8 parity status; no owner decision of the plan is
+  open. Three red proofs added to F9's list.
