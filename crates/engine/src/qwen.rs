@@ -5,11 +5,11 @@
 //! `geometry`, `ngram`, `indexer`, and `qsa` are ungated at the module level so the deviceless
 //! CI arm compiles and tests the config-derived widths, YaRN schedules, residency floor
 //! arithmetic, QSA/indexer host oracles, and n-gram hash state machine. The device-only modules
-//! (`pin`, `pool`, `gdn`, `engine`, `forward`, `decode`) are `rocm`-gated.
+//! (`pin`, `pool`, `gdn`, `engine`, `expert`, `forward`, `decode`) are `rocm`-gated.
 
 pub mod geometry;
 pub mod indexer;
 pub mod ngram;
 pub mod qsa;
 
-rocm_mods!(decode, engine, forward, gdn, pin, pool, probe);
+rocm_mods!(decode, engine, expert, forward, gdn, pin, pool, probe);

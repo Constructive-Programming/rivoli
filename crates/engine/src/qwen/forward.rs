@@ -9,15 +9,13 @@ use super::geometry::{Dims, PREFILL_ROWS};
 use super::pin::{AttnWeights, FinalMixerWeights, GatedResidualWeights};
 use super::qsa::{QsaTileCall, QsaTileIo, QsaTokenIo};
 use crate::device::as_le_bytes;
-use crate::resident::{Bf16Weight, CenteredRows, Fp8Weight, bproj};
+use crate::resident::{Bf16Weight, CenteredRows, bproj};
 use anyhow::{Context as _, Result, bail, ensure};
-use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
-    GdnBufs, HeadCount, HeadDim, device_sync, fill_u32, launch_act_quant_f8_prefix,
-    launch_embed_bf16_row_bcast, launch_gated_residual_collapse_f32,
-    launch_gated_residual_collapse_rows_f32, launch_gated_residual_write_rows,
-    launch_gdn_recurrent_f32, launch_gemm_bf16_rows, launch_gemv_fp8_bf16,
+    GdnBufs, HeadCount, HeadDim, device_sync, fill_u32, launch_embed_bf16_row_bcast,
+    launch_gated_residual_collapse_f32, launch_gated_residual_collapse_rows_f32,
+    launch_gated_residual_write_rows, launch_gdn_recurrent_f32, launch_gemm_bf16_rows,
     launch_moe_combine_rows, launch_rmsnorm_centered_cycle_rows,
     launch_rmsnorm_gate_heads_f32,
     launch_short_conv_silu_f32, launch_swiglu, launch_vadd, launch_vaxpy, launch_vaxpy_rows,
@@ -25,26 +23,6 @@ use rivoli_backend::hip::{
 use rivoli_core::num::{f32s_le, silu};
 use rivoli_core::routing::{softmax, topk_into};
 
-/// Single-row FP8 block-128 GEMV on the null stream: `out = w · x`.
-///
-/// # Safety
-/// `x` holds `w.i_dim` live f32, `out` holds `w.o_dim` writable f32, non-aliasing.
-unsafe fn fp8_proj(x: *const u8, w: Fp8Weight, out: *mut u8) -> Result<()> {
-    unsafe {
-        launch_gemv_fp8_bf16(
-            x.cast(),
-            w.packed,
-            w.scale,
-            1,
-            w.o_dim,
-            w.i_dim,
-            w.block,
-            1,
-            out.cast(),
-            NULL_STREAM,
-        )
-    }
-}
 /// One row tile of a chunk: its first row and its row count.
 #[derive(Clone, Copy)]
 pub(super) struct Tile {
@@ -101,24 +79,6 @@ pub(super) fn ple_gate_into(gate: PleGate<'_>, n_r: usize, v_host: &mut [f32]) {
         for j in 0..dim {
             v_host[base + j] = gate * val[j];
         }
-    }
-}
-
-/// In-place FP8 block-128 activation quantization on the null stream.
-///
-/// # Safety
-/// `buf` holds `len` live readable/writable f32 on device.
-unsafe fn act_quant_f8_inplace(buf: *mut u8, len: usize) -> Result<()> {
-    unsafe {
-        launch_act_quant_f8_prefix(
-            buf.cast(),
-            buf.cast(),
-            1,
-            len,
-            len,
-            FP8_BLOCK,
-            NULL_STREAM,
-        )
     }
 }
 
@@ -499,43 +459,6 @@ impl QwenEngine<'_> {
         let sum: f32 = self.sel.iter().map(|&e| self.scores[e]).sum();
         super::engine::check_router_sum(l, top_k, sum)?;
         Ok(sum)
-    }
-
-    /// Stream & execute each selected FP8 block-128 routed expert.
-    /// `launch_gemv_fp8_bf16` does not quantize its activation; quantize `x_in` once in place
-    /// AFTER the bf16 shared expert and router have finished reading it, and quantize each
-    /// expert's SwiGLU output before `slot.down`.
-    fn moe_routed_experts(&mut self, l: usize, sum: f32) -> Result<()> {
-        let (hid, moe_inter) = (self.d.hidden, self.d.moe_inter);
-        unsafe {
-            act_quant_f8_inplace(self.x_in.ptr_mut(), hid)?;
-        }
-        for idx in 0..self.sel.len() {
-            let e = self.sel[idx];
-            let weight = super::engine::normalized_weight(self.scores[e], sum);
-            let slot = self.pin.pool.resolve(l, e)?;
-            unsafe {
-                fp8_proj(self.x_in.ptr(), slot.gate, self.exp_gate.ptr_mut())?;
-                fp8_proj(self.x_in.ptr(), slot.up, self.exp_up.ptr_mut())?;
-                launch_swiglu(
-                    self.exp_gate.ptr().cast(),
-                    self.exp_up.ptr().cast(),
-                    moe_inter,
-                    self.exp_gate.ptr_mut().cast(),
-                    NULL_STREAM,
-                )?;
-                act_quant_f8_inplace(self.exp_gate.ptr_mut(), moe_inter)?;
-                fp8_proj(self.exp_gate.ptr(), slot.down, self.exp_out.ptr_mut())?;
-                launch_vaxpy(
-                    self.sub.ptr_mut().cast(),
-                    self.exp_out.ptr().cast(),
-                    weight,
-                    hid,
-                    NULL_STREAM,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     /// Final 4→1 `hyper_connection_mixer` collapse (no `model.norm`) followed by `lm_head`.
@@ -1064,18 +987,9 @@ impl QwenEngine<'_> {
         // SAFETY: `x_in` holds `rows` live `hidden`-wide rows, quantized in place AFTER the
         // shared expert and the router have read them — decode's own order, so each routed
         // expert reads the value decode's single `act_quant` produces for that token.
-        let x_src = self.chunk.x_in.ptr();
-        let x_dst = self.chunk.x_in.ptr_mut();
+        let x_in = self.chunk.x_in.ptr_mut();
         unsafe {
-            launch_act_quant_f8_prefix(
-                x_src.cast(),
-                x_dst.cast(),
-                rows,
-                hid,
-                hid,
-                FP8_BLOCK,
-                NULL_STREAM,
-            )?;
+            self.expert_quantise(x_in, rows, hid)?;
         }
         self.moe_experts_chunk(l, base, rows)?;
         #[cfg(feature = "pred-probe")]

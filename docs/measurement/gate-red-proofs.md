@@ -3426,6 +3426,12 @@ Not covered, accepted:
 - **CodeScene** was not scored for this gate with evidence in the logs: `codescene.log` shows
   `2 passed` and exit 0, but the output does not say whether the score ran or the test skipped
   for want of `CS_ACCESS_TOKEN`, so the 10/10 claim for these files is unproven here.
+  (CORRECTED 2026-12-14: the gate does score locally on this box. The `cs` CLI is licensed and
+  no `CS_ACCESS_TOKEN` is needed for it to run. The full deviceless run (`cargo test --workspace
+  --no-default-features`, exit 0) passed `every_workspace_rust_file_scores_ten` with the Q0b
+  files in the tree at 10/10, and the same day the gate went red on a new file at 9.68
+  ("Excess Number of Function Arguments"), which shows it was scoring and not skipping. The
+  bullet above is kept as written; its doubt is resolved.)
 - **The plant script's pass is a record, not a standing fixture**: the plants are in
   `redproofs.sh` under scratch, not in the tree, so a regression in the gate is caught only by
   someone re-running them.

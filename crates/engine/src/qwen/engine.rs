@@ -14,10 +14,9 @@ use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 use rivoli_core::routing::softmax;
 use rivoli_backend::NULL_STREAM;
-use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_backend::hip::{
-    device_sync, launch_act_quant_f8_prefix, launch_gemm_bf16_rows, launch_gemm_fp8_bf16_rows,
-    launch_moe_gather_rows, launch_moe_scatter_rows, launch_swiglu, launch_topk_rows_i32,
+    device_sync, launch_gemm_bf16_rows, launch_moe_gather_rows, launch_moe_scatter_rows,
+    launch_topk_rows_i32,
 };
 
 /// One expert's selected rows in a chunk: `(row, rank)` pairs, in the order they were routed.
@@ -548,82 +547,9 @@ impl<'a> QwenEngine<'a> {
         Ok(())
     }
 
-    /// One expert's selected rows: gather, quantize, `gate`/`up` SwiGLU, quantize, `down`, scatter.
-    fn run_expert_group(&mut self, l: usize, _base: usize, group: (usize, &[(u32, u32)])) -> Result<()> {
-        let (e, pairs) = group;
-        let (hid, inter) = (self.d.hidden, self.d.moe_inter);
-        let n = pairs.len();
-        self.chunk.sel_idx.copy_in_at(0, as_le_bytes(pairs))?;
-        self.moe_move(true, n)?;
-        #[cfg(feature = "pred-probe")]
-        if let Some(probe) = &mut self.prefill_probe {
-            probe.capture_group_input(super::probe::GroupInput {
-                layer: l,
-                expert: e,
-                base: _base,
-                pairs,
-                sel_x: &self.chunk.sel_x,
-                hidden: hid,
-            })?;
-        }
-        let slot = self.pin.pool.resolve(l, e)?;
-        let gate_src = self.chunk.sel_gate.ptr();
-        let gate_dst = self.chunk.sel_gate.ptr_mut();
-        // SAFETY: `sel_x` holds `n` gathered `hidden`-wide rows. `moe_tail` has already
-        // quantized the source `x_in` once for the whole chunk, exactly as decode does before
-        // its expert loop; this gather must NOT quantize a second time. The weight grids are
-        // the pool's resident slot.
-        unsafe {
-            for (w, out) in [
-                (slot.gate, self.chunk.sel_gate.ptr_mut()),
-                (slot.up, self.chunk.sel_up.ptr_mut()),
-            ] {
-                launch_gemm_fp8_bf16_rows(
-                    self.chunk.sel_x.ptr().cast(),
-                    w.packed,
-                    w.scale,
-                    out.cast(),
-                    n,
-                    inter,
-                    hid,
-                    FP8_BLOCK,
-                    NULL_STREAM,
-                )?;
-            }
-            launch_swiglu(
-                gate_src.cast(),
-                self.chunk.sel_up.ptr().cast(),
-                n * inter,
-                gate_dst.cast(),
-                NULL_STREAM,
-            )?;
-            launch_act_quant_f8_prefix(
-                gate_src.cast(),
-                gate_dst.cast(),
-                n,
-                inter,
-                inter,
-                FP8_BLOCK,
-                NULL_STREAM,
-            )?;
-            launch_gemm_fp8_bf16_rows(
-                gate_src.cast(),
-                slot.down.packed,
-                slot.down.scale,
-                self.chunk.sel_down.ptr_mut().cast(),
-                n,
-                hid,
-                inter,
-                FP8_BLOCK,
-                NULL_STREAM,
-            )?;
-        }
-        self.moe_move(false, n)
-    }
-
     /// Gather selected activations or scatter one expert's down rows: the same uploaded pairs
     /// drive both indexed copies, so there is no per-pair host launch loop.
-    fn moe_move(&mut self, gather: bool, n: usize) -> Result<()> {
+    pub(super) fn moe_move(&mut self, gather: bool, n: usize) -> Result<()> {
         let (src, dst) = if gather {
             (self.chunk.x_in.ptr(), self.chunk.sel_x.ptr_mut())
         } else {

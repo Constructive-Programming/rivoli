@@ -162,7 +162,7 @@ column is a query, and a query can be wrong.
 | `sconv_dynamic` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `sink_attend` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: attend_gqa, block_res_attend |
 | `message_gate` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: message_gate |
-| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | inkling/decode :: moe; qwen/forward :: hc_write, moe_routed_experts, moe_shared_and_router |
+| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | inkling/decode :: moe; qwen/expert :: moe_routed_experts; qwen/forward :: hc_write, moe_shared_and_router |
 | `kv_scatter` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `rel_bias_gather` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: rel_bias_path |
 | `grouped_dyn_conv_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: conv_prepare, conv_finish |
@@ -170,7 +170,7 @@ column is a query, and a query can be wrong.
 | `rope_interleave` | `rope_interleave` | activation.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/indexer :: apply_device_heads_at |
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
-| `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/forward :: moe_routed_experts, moe_shared_and_router |
+| `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/expert :: expert_swiglu; qwen/forward :: moe_shared_and_router |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | moe_shared/dense :: run |
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v41/attn; v41/dspark/forward :: attend_launch, attend_project |
@@ -203,11 +203,11 @@ column is a query, and a query can be wrong.
 | `kv_compress_prefill` | `kv_compress_prefill` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: finish_prefill |
 | `gemv_bf16` | *(no C twin)* | linalg.rs | · | · | · | · | · | inkling/forward :: proj |
 | `gemm_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: gr_read, gdn_tile, moe_shared_tile; qwen/decode :: ple_project; qwen/qsa/device :: project_tile |
-| `gemm_fp8_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `gemm_fp8_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/expert :: run_expert_group |
 | `gemm_fp8_bf16_w16` | *(no C twin)* | gemm_fp8_wmma.rs | · | **✓** | · | · | · | v4/engine :: grouped |
 | `moe_combine_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | qwen/forward :: moe_tail |
-| `moe_gather_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
-| `moe_scatter_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: run_expert_group |
+| `moe_gather_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: moe_move |
+| `moe_scatter_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: moe_move |
 | `gated_residual_collapse_rows_f32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/forward :: gr_collapse |
 | `gated_residual_write_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_write |
 | `rmsnorm_centered_cycle_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_norm; qwen/decode :: ple_norm_tile |
@@ -227,8 +227,8 @@ column is a query, and a query can be wrong.
 | `gemv_i8` | `gemv_i8` | linalg.rs | **✓** | · | · | · | · | glm/forward :: tail |
 | `gemv_vq` | `gemv_vq` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `vq_encode` | `vq_encode` | linalg.rs | · | · | · | · | · | *(no production reference)* |
-| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/forward :: act_quant_f8_inplace |
-| `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/engine; v41/dspark/forward; v41/dspark/prefill :: attend_project, grouped, main_embed_chain; qwen/forward :: fp8_proj |
+| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/expert :: expert_quantise |
+| `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/engine; v41/dspark/forward; v41/dspark/prefill :: attend_project, grouped, main_embed_chain; qwen/expert :: fp8_proj |
 | `mla_absorb_fp8` | `mla_absorb_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `mla_value_fp8` | `mla_value_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: output_project |
 | `qk_norm` | `qk_norm` | mla.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |

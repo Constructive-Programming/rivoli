@@ -1144,7 +1144,7 @@ near the hard cap go in a new sibling file.
 
 | file | lines | owner | rule |
 |---|---:|---|---|
-| `crates/engine/src/qwen/forward.rs` | 1,168 | E | split first |
+| `crates/engine/src/qwen/forward.rs` | 1,168 | E | split first (CORRECTED 2026-12-14: the §14 E3 pre-work is implemented in the working tree, device check and commit pending; now 1,082) |
 | `crates/cli/src/bin/convert_qwen.rs` | 1,002 | A | split first |
 | `crates/cli/tests/qwen_convert.rs` | 1,059 | A | new rows in a new file |
 | `crates/engine/tests/qwen_qsa.rs` | 1,048 | E | new tests in a new file |
@@ -1161,7 +1161,7 @@ near the hard cap go in a new sibling file.
 | `crates/artifact/src/tiktoken.rs` | 795 | D | the shape data goes in a new module |
 | `crates/artifact/src/qwen_encoding.rs` | 787 | D | no growth |
 | `crates/artifact/src/qwen_config.rs` | 706 | A | the member wrapper and the member-rule table must not cross the soft cap |
-| `crates/engine/src/qwen/engine.rs` | 752 | E | the expert pre-work moves `run_expert_group` out (§14 E3) |
+| `crates/engine/src/qwen/engine.rs` | 752 | E | the expert pre-work moves `run_expert_group` out (§14 E3) (CORRECTED 2026-12-14: done in the working tree, device check and commit pending; now 678, with `crates/engine/src/qwen/expert.rs` at 154) |
 | `crates/backend/src/hip_activation.rs` | 796 | none | not edited: the new launcher rows go in `hip_prefill_gemm.rs` (249) |
 
 Lane C's other files are all under 520 lines (`activation.rs` 514, `launch/activation.rs`
@@ -1670,7 +1670,7 @@ A proof that refuses to go red is kept as a failed plant with its reason.
 
 First-party, batched form: hidden states bf16; router weights renormalised in fp32 then cast to bf16; per routed row and 128-wide K tile `a_s = amax/448`, `q = (a / max(a_s, 1e-12))` cast RNE to e4m3 (hub `utils.py:440-441`), `acc += dot(q, b) · a_s · b_s` in fp32 (`batched.py:149-160`), the dot being eight chained `v_wmma_f32_16x16x16_f16` per tile at BLOCK_SIZE_M = 16 (P1; the batched entry's BLOCK_SIZE_M = 1 lowering is read from the golden arm's IR); output bf16; SwiGLU in bf16 by `_apply_gate` (`finegrained_fp8.py:799-821`); the down projection re-quantises that bf16 tensor; `down · w.bf16` in bf16; bf16 `sum(dim=1)` over the slots; shared expert added in bf16.
 
-Engine today: decode `moe_routed_experts` (`crates/engine/src/qwen/forward.rs:508-539`) quantises x in place with the power-of-two rule, runs `gemv_fp8_bf16` (bf16 store, `crates/kernels/src/mla.rs:333`), an unrounded f32 `swiglu`, the quantiser again, the down GEMV, then folds into `sub` in f32. Prefill uses the same kernels row-batched (`gemm_fp8_bf16_rows` is bitwise the GEMV at m = 1; `moe_combine_rows` is bitwise the f32 fold).
+Engine today: decode `moe_routed_experts` (`crates/engine/src/qwen/forward.rs:508-539`; CORRECTED 2026-12-14: moved by the E3 pre-work, now `crates/engine/src/qwen/expert.rs:62-89`, called from `forward.rs:408`) quantises x in place with the power-of-two rule, runs `gemv_fp8_bf16` (bf16 store, `crates/kernels/src/mla.rs:333`), an unrounded f32 `swiglu`, the quantiser again, the down GEMV, then folds into `sub` in f32. Prefill uses the same kernels row-batched (`gemm_fp8_bf16_rows` is bitwise the GEMV at m = 1; `moe_combine_rows` is bitwise the f32 fold).
 
 | # | item | first-party | engine today | status | needed for |
 |---|---|---|---|---|---|
@@ -1705,9 +1705,9 @@ The fused-projection candidate is not built. An IEEE-order emulation grid is not
 
 **Selecting data.** `expert_arith: ExpertArith` on the Qwen arm's `Dims` (`crates/engine/src/qwen/geometry.rs:18-42`), variants named for behaviour: `Pow2Prescaled` (today's rule) and `AmaxDivBf16`. The source cannot be `quantization_config`: both members' config.json declare the identical block (fp8, dynamic, [128, 128]; read from `/var/db/rivoli/qwen38-flash-next-art/config.json` and `/var/db/rivoli/qwen4-35b-a3b-fp8-src/config.json`). It is member identity through one checked table in `crates/artifact/src/qwen_config.rs` keyed on the validated (root, text) model_type pair, whose validation is at `qwen_config.rs:303-307` and `:344-345`. The new member's pair is not admitted there yet, so the census "every admitted model_type has a row, every row is admitted" is vacuous for the member until Q1 admission lands; until then it holds the sibling's row only, and says so in its printed count.
 
-**Sites.** Exactly two helpers read the field: `expert_quantise(buf, rows, n)` selects `launch_act_quant_f8_prefix` or `launch_act_quant_f8_amax_prefix` (same signature, one `match` yielding a fn item), and `expert_swiglu(g, u, n, h)` selects `launch_swiglu` or `launch_silu_mul_bf16`. The four quantise sites (decode via `act_quant_f8_inplace`, `forward.rs:111-123`, at `:511` and `:527`; prefill open-coded at `forward.rs:1070` and in `run_expert_group`, `engine.rs:551-622`) and the two routed SwiGLU sites (`forward.rs:520`, `engine.rs:593`) go through them.
+**Sites.** Exactly two helpers read the field: `expert_quantise(buf, rows, n)` selects `launch_act_quant_f8_prefix` or `launch_act_quant_f8_amax_prefix` (same signature, one `match` yielding a fn item), and `expert_swiglu(g, u, n, h)` selects `launch_swiglu` or `launch_silu_mul_bf16`. The four quantise sites (decode via `act_quant_f8_inplace`, `forward.rs:111-123`, at `:511` and `:527`; prefill open-coded at `forward.rs:1070` and in `run_expert_group`, `engine.rs:551-622`) and the two routed SwiGLU sites (`forward.rs:520`, `engine.rs:593`) go through them. (CORRECTED 2026-12-14: implemented in the working tree, device check and commit pending. `act_quant_f8_inplace` no longer exists; it is `expert_quantise`, `expert.rs:42-46`. Current sites: decode `moe_routed_experts` calls `expert_quantise` at `expert.rs:66` and `:77` and `expert_swiglu` at `:76`; `run_expert_group` (`expert.rs:92-153`, no longer in `engine.rs`) calls `expert_swiglu` at `:138` and `expert_quantise` at `:139`; prefill `moe_tail` calls `expert_quantise` once at `forward.rs:992`. `expert_swiglu` (`expert.rs:54-56`) takes three arguments `(g, u, n)`, in place with the gate buffer as output, not the four of the sentence above: a fourth pointer parameter scored below 10 in CodeScene, and both routed sites were already in place.)
 
-**Pre-work, one commit, byte-neutral.** Move `fp8_proj`, `act_quant_f8_inplace`, `moe_routed_experts` and `run_expert_group` into a new `crates/engine/src/qwen/expert.rs` (`forward.rs` is at 1,168 of the 1,200 cap, `engine.rs` at 752), and route the six sites through the two helpers with one rule each. Same kernels, same arguments.
+**Pre-work, one commit, byte-neutral.** Move `fp8_proj`, `act_quant_f8_inplace`, `moe_routed_experts` and `run_expert_group` into a new `crates/engine/src/qwen/expert.rs` (`forward.rs` is at 1,168 of the 1,200 cap, `engine.rs` at 752), and route the six sites through the two helpers with one rule each. Same kernels, same arguments. (CORRECTED 2026-12-14: implemented in the working tree, device check and commit pending; `expert.rs` is 154 lines, `forward.rs` 1,082, `engine.rs` 678. `expert_swiglu` takes `(g, u, n)`, three arguments, in place, because a fourth pointer parameter scored below 10 in CodeScene and both routed sites were already in place.)
 
 **Nothing else moves.** `act_quant_f8_prefix`'s body (`mla.rs:217-239`) is factored generic over the scale rule, since a copy would be a duplication finding; its emitted code is held by bit-identity row `act_quant_f8_prefix` and `tests/bit-identity.sh --census`, and by `kernel_v4_quant.rs`'s bitwise prefix test. `fast_round_scale`, `act_quant_roundtrip`, `act_quant_f8`, `gemv_fp8_bf16` and `gemm_fp8_bf16_rows` are not edited. The sibling is held by `tests/smoke-qwen.sh` (bench32 and n-gram ids), `crates/engine/tests/qwen_prefill.rs` (chunked equals sequential) and `tests/qwen-parity.sh`; V4, V4.1 and DSpark never construct the Qwen `Dims` and are held by their bit-identity rows, `smoke-v4.sh`, `smoke-v41.sh` and `tests/dspark-lossless.sh`.
 
@@ -1916,4 +1916,19 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - Q0b's deviceless battery on the same tree: `cargo fmt --all -- --check` 0; `cargo build -p
     rivoli --no-default-features` 0; `cargo test --workspace --no-default-features` 0 (166 `test
     result: ok` lines); clippy `--workspace --all-targets` 0 on both feature arms. CodeScene was not
-    scored locally (no `CS_ACCESS_TOKEN` in this shell; the gate warns and skips).
+    scored locally (no `CS_ACCESS_TOKEN` in this shell; the gate warns and skips). (CORRECTED
+    2026-12-14: it was scored. The `cs` CLI is licensed on this box and the gate needs no
+    `CS_ACCESS_TOKEN` to run; `every_workspace_rust_file_scores_ten` passed in that same
+    `cargo test --workspace --no-default-features` run, so the tree including the Q0b files
+    scored 10/10, and the same day the gate went red on a new file at 9.68 ("Excess Number of
+    Function Arguments"), proving it scores rather than skips.)
+- **2026-12-14, expert pre-work (§14 X1 commit 1).** The routed-expert chain moved into
+  `crates/engine/src/qwen/expert.rs` with the two helpers `expert_quantise` and `expert_swiglu`;
+  `forward.rs` 1168 to 1082 lines, `engine.rs` 752 to 678. Deviceless: fmt 0, clippy both arms
+  0, `cargo build -p rivoli` 0 (no clones), `cargo test --workspace --no-default-features` 0
+  after `expert_swiglu` lost a pointer argument (CodeScene 9.68 before, 10 after). Device, dev
+  profile, sibling artifact `/var/db/rivoli/qwen38-flash-next-rivoli`: `qwen_prefill`
+  (`chunked_prefill_is_bitwise_the_sequential_walk_on_the_shipped_artifact`) rc 0, witness clean,
+  4459 s; `tests/smoke-qwen.sh` rc 0, `SMOKE GREEN: 14 cells`, bench32 32/32 ids and n-gram 8/8
+  ids against the recorded references (GTT 579 MiB pre-arm, under the script's 1 GiB discard
+  line). Receipts: `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/prework/`.
