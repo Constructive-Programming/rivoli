@@ -268,7 +268,7 @@ no batched forward:
   D1(a) and the rest of D1(b) still need a batched forward: new row-batched expert, fp8 and bf16
   kernels, each owing bit-identity rows, plus k-row scratch. That is kernel-lane plus engine-lane
   work on the scale of D4's verify pass, which it would become. The legality text
-  `INKLING_MTP_NOT_LOADED` (`legality.rs:512`) still states claim (2); rewriting it is owed to D5,
+  `INKLING_MTP_NOT_LOADED` (`legality/messages.rs:178`) still states claim (2); rewriting it is owed to D5,
   gated by whatever measurement closes D1.
 
 **Measured (2026-12-01, coordinator window 12, five runs, each witness-clean): the expert union.**

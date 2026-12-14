@@ -308,7 +308,7 @@ standing plan decision, or is a coordinator choice settled in a stage's review.
 | D5 | v1 is text-only. `--mtp` refuses on the `QWEN_MTP_NOT_LOADED` precedent. Image, video and audio parts are refused by name in the encoder: a deliberate, argued departure from the first-party encoder, which renders `<\|vision_start\|><\|image_pad\|><\|vision_end\|>` (`encoding_qwen4.py:702-708`) into what is here a text-only engine; the sibling does render it (`qwen_encoding.rs:450`) and that is not inherited. Speculative decode stays off (`frontier-flash-models.md` §3.3). | Decided by standing plan decisions. |
 | D6 | Names. Variant `Arch::Qwen4Moe`. Reference directory `docs/measurement/qwen4-35b-a3b-reference/`. Hot: `/var/db/rivoli/qwen4-35b-a3b-fp8-src` and `/var/db/rivoli/qwen4-35b-a3b-fp8-art`. Cold: `/swarm/storage/ai/rivoli/qwen4-35b-a3b-fp8-src` and `/swarm/storage/ai/rivoli/qwen4-35b-a3b-fp8-art`. Pin gate `crates/artifact/tests/qwen4_moe_pins.rs`. Scripts `tests/smoke-qwen4-moe.sh`, `tests/qwen4-moe-parity.sh`, `tests/qwen4-moe-longctx.sh`, `tests/determinism-qwen.sh`. Arming switches `RIVOLI_QWEN4_MOE_CKPT[_REQUIRED]` (source headers) and `RIVOLI_QWEN4_MOE_ARTIFACT` / `RIVOLI_QWEN4_MOE_REQUIRED` (converted artifact), the sibling's spellings per member. | Coordinator's choice. `qwen` and `qwen4` are both taken (`qwen4_exp` is Qwen3.8). The variant, the pin test and the encoder module are the argued port-boundary exception to behaviour-and-ABI naming (precedents `Arch::V41`, `inkling_pins.rs`, `inkling_encoding.rs`). |
 | D7 | **Merge while this member's dNLL parity is red.** | **DECIDED 2026-12-10 (owner): keep working until parity is green.** The member is not offered for merge while its dNLL parity is red or INCONCLUSIVE; there is no PARITY RED label and no merge candidate that restores the door bail. The work continues through Q7's fix loop until G3 is green, and the acceptance is §14 E5. |
-| D8 | **Reply parsing: by control id or by text.** Id-level is the first-party shape (`parse_assistant_response_ids`, `encoding_qwen4.py:743`). Text-level is what serve's `read_back` takes today (`crates/cli/src/serve/mod.rs:551`) and is a declared reduced-fidelity carry-over: a reply holding a literal `<tool_call>` as plain tokens is indistinguishable from a real one. The checkpoint also ships a text-level tool-call parser for SGLang (`qwen4_detector.py`), so text-level tool-call parsing is first-party as well; only the id-level parser has the control-id boundary. If text-level is chosen, a case pins the conflation (a reply holding a literal `<tool_call>` as plain tokens is asserted to parse as a call, labelled KNOWN DEVIATION), so §9 row 12 is met. | Coordinator, settled in Q1's review before the `read_back` arm is written, and recorded here. Not an owner decision. |
+| D8 | **Reply parsing: by control id or by text.** Id-level is the first-party shape (`parse_assistant_response_ids`, `encoding_qwen4.py:743`). Text-level is what serve's `read_back` takes today (`crates/cli/src/serve/mod.rs:518`) and is a declared reduced-fidelity carry-over: a reply holding a literal `<tool_call>` as plain tokens is indistinguishable from a real one. The checkpoint also ships a text-level tool-call parser for SGLang (`qwen4_detector.py`), so text-level tool-call parsing is first-party as well; only the id-level parser has the control-id boundary. If text-level is chosen, a case pins the conflation (a reply holding a literal `<tool_call>` as plain tokens is asserted to parse as a call, labelled KNOWN DEVIATION), so §9 row 12 is met. | Coordinator, settled in Q1's review before the `read_back` arm is written, and recorded here. Not an owner decision. |
 
 ### D1: why a second variant, and which sub-shape
 
@@ -319,11 +319,11 @@ matches are exhaustive today and will refuse to compile until the new variant is
 `ordinal`, `name`, `summary` and `decide` in `crates/core/src/legality.rs`;
 `crates/oracles/src/golden.rs:127`; `crates/cli/src/main.rs:154` (Qwen arm `:191`);
 `crates/cli/src/bench.rs:52` (Qwen arm `:102`); and `Framing::of` at
-`crates/cli/src/serve/mod.rs:340` (Qwen arm `:350`). Serve's framing, channel split and reply
+`crates/cli/src/serve/mod.rs:343` (Qwen arm `:354`). Serve's framing, channel split and reply
 read-back no longer match on `Arch`: they match exhaustively on the private `enum Framing`
-(`serve/mod.rs:325`), so the new variant either maps to an existing `Framing` in `Framing::of`
-or adds a `Framing` variant, which then compile-forces `frame_prompt` (`:278`),
-`split_channels` (`:379`) and `read_back` (`:551`). Two sites are not compile-forced and Q1
+(`serve/mod.rs:329`), so the new variant either maps to an existing `Framing` in `Framing::of`
+or adds a `Framing` variant, which then compile-forces `frame_prompt` (`:282`),
+`split_channels` (`:383`) and `read_back` (`:518`). Two sites are not compile-forced and Q1
 edits them by hand: the recogniser at `crates/artifact/src/arch.rs:84` and the list at
 `main.rs:603`. The `read_back` wildcard is gone (it is exhaustive over `Framing`); the
 remaining hazard is choosing an existing `Framing` for the new variant in `Framing::of`, which
@@ -333,9 +333,9 @@ member gets its own `Framing` variant. `ArchConfig::ARCH` is also one constant p
 
 | shape | what it costs |
 |---|---|
-| (a) one variant, member as data | loses the per-variant `summary()` (`legality.rs:153`) and every compile-forced door match |
-| (b) second variant sharing the legality row with `\|` (precedent: `Arch::DeepseekV4 \| Arch::V41 => deepseek_v4(flag)`, `legality.rs:594`), the four `QWEN_*` refusal strings made member-neutral | shrinks a file that is over the soft cap (§8); must keep every fragment that `legality/tests.rs:374-377` and `tests/smoke-qwen.sh:53-55` pin |
-| (c) `qwen_row(flag, members)` with per-member strings (the text-only `format` cell at `legality.rs:787` is the precedent; the struct is named distinctly from the existing `Members` at `:786`) | grows the file |
+| (a) one variant, member as data | loses the per-variant `summary()` (`legality.rs:147`) and every compile-forced door match |
+| (b) second variant sharing the legality row with `\|` (precedent: `Arch::DeepseekV4 \| Arch::V41 => deepseek_v4(flag)`, `legality.rs:388`), the four `QWEN_*` refusal strings made member-neutral | shrinks a file that is over the soft cap (§8); must keep every fragment that `legality/tests.rs:374-377` and `tests/smoke-qwen.sh:53-55` pin |
+| (c) `qwen_row(flag, members)` with per-member strings (the text-only `format` cell at `legality.rs:581` is the precedent; the struct is named distinctly from the existing `Members` at `:580`) | grows the file |
 
 Coordinator's recommendation: (b). The sub-shape is settled in Q1's review, not by the owner.
 If the review finds a neutral wording cannot keep the pinned fragments, the fallback is (c).
@@ -614,7 +614,9 @@ own refusals are the path-gate plants of §14 O3 (the capability patched to (8, 
 eager implementations), shown red once in the golden arm before any golden is written.
 
 **Q1 — the admission commit (integration).** Pre-work first: `legality.rs` (813) and
-`serve/mod.rs` (849) are over the soft cap (§8) and the next edit must shrink them;
+`serve/mod.rs` (849) are over the soft cap (§8) and the next edit must shrink them
+(shrunk 2026-12-14 to 607 and 720 lines by the two pure moves, into `legality/messages.rs`
+(218) and `serve/reply.rs` (152));
 `seam.rs` (769) is under it and only has to stay there; the two shrinks are pure moves with
 no member code, reviewed and committed to the branch with their own battery receipt. They are
 not offered for an early merge (coordinator ruling 4, 2026-12-14); they reach `main` with the
@@ -630,7 +632,7 @@ member. Then, in one change:
    from one list; `crates/core/src/hybrid.rs:93` shows only that `rivoli-core` already uses
    `macro_rules!`; `variant_count` is nightly-only), plus a `const` assertion
    with its own message that ordinals are unique and dense. `ordinal()` is `#[cfg(test)]`
-   today (`legality.rs:106-107`); Q1 lifts the cfg so every build stops, or the receipt names
+   today (`legality.rs:107-108`); Q1 lifts the cfg so every build stops, or the receipt names
    the build that does.
 2. `Arch::Qwen4Moe`, the recogniser arm (root pair only), the golden magic and the member
    anchor reader. `load` in `crates/oracles/tests/common/qwen_anchor_read.rs:99-100`
@@ -639,16 +641,16 @@ member. Then, in one change:
    `qwen_anchor*.rs` tests, `kernel_qwen_harness.rs`, `qwen_ngram.rs`) changes.
 3. The shared Qwen row (D1). Refusal text names none of the sibling's counts, its name, its
    census path, its draft-layer parameter figure or its "widened" grid wording (today: "all
-   512 experts" at `legality.rs:472` and "widened F32 weight_scale_inv" at `:473`, which is
-   false of this member's F32-at-source grids; "36 of its 48 layers" at `:486`;
-   `QWEN_TRACE_NOT_AVAILABLE` at `:491`; and in `QWEN_MTP_NOT_LOADED`, `:504-516`, the
-   parameter figure at `:507` and `docs/measurement/qwen-reference/tensor-families.tsv` at
-   `:508`); it is count-free or per member. The stale clauses of `QWEN_MTP_NOT_LOADED` ("no
+   512 experts" at `legality/messages.rs:104` and "widened F32 weight_scale_inv" at `:105`, which is
+   false of this member's F32-at-source grids; "36 of its 48 layers" at `:118`;
+   `QWEN_TRACE_NOT_AVAILABLE` at `:123`; and in `QWEN_MTP_NOT_LOADED`, `:138-150`, the
+   parameter figure at `:141` and `docs/measurement/qwen-reference/tensor-families.tsv` at
+   `:142`); it is count-free or per member. The stale clauses of `QWEN_MTP_NOT_LOADED` ("no
    converter exists yet", "no decode arm at all"), already false for the sibling, are removed
    in the same edit.
 4. A named bail at the three doors (`main.rs:191`, bench's `frame_prompt` (`bench.rs:102`
    neighbourhood, match at `:52`) and serve's `frame_prompt` on the member's new `Framing` arm
-   (`serve/mod.rs:278`; `Framing::of` maps the variant and cannot bail, it returns `Self`))
+   (`serve/mod.rs:282`; `Framing::of` maps the variant and cannot bail, it returns `Self`))
    with a test that asserts it. The test calls each door, asserts it visited three,
    and holds its own literal copy of the fragment, so it is not a self-compare against the
    constant. From Q1 to Q6 that test carries the premise of the two
@@ -867,7 +869,7 @@ sit just under the soft cap (§8), so the new data and the segment door go in ne
   module in the artifact crate (lane D), its cases in lane D's case file. The sibling's and
   GLM's reply parsers are in `crates/cli/src/serve/tool_calls.rs` (integration), so the test
   that GLM's parser fails the member's reply case is integration's, in `crates/cli/src/serve/`
-  beside `read_back_dispatches_qwen_tool_calls_to_the_qwen_parser` (`serve/mod.rs:749`).
+  beside `read_back_dispatches_qwen_tool_calls_to_the_qwen_parser` (`serve/mod.rs:620`).
 - **Case files** carry, by class: each effort level; the mapping with at least one refusing
   conflict row; the `off` framing the 1M cell uses; the README conversation parsed from its
   vendored bytes; tools; tool calls and results; turn reordering; assistant history and
@@ -1154,9 +1156,9 @@ near the hard cap go in a new sibling file.
 | `crates/artifact/tests/qwen_names.rs` | 901 | A | member cells in a new file |
 | `crates/engine/tests/kernel_qwen_indexer.rs` | 891 | integration | an edit shrinks it |
 | `crates/engine/src/qwen/indexer.rs` | 848 | E | an edit shrinks it (`YARN_1M_MAX_CTX` is defined here) |
-| `crates/cli/src/serve/mod.rs` | 849 | integration | shrink in Q1's pre-work (the Qwen render already left for `serve/qwen.rs`; the pre-work must move something else, e.g. `Framing` with its two readers, or the test module) |
+| `crates/cli/src/serve/mod.rs` | 849 (2026-12-14: 720 after the pure move of the reply writers to `serve/reply.rs`, 152) | integration | shrink in Q1's pre-work (the Qwen render already left for `serve/qwen.rs`; the pre-work must move something else, e.g. `Framing` with its two readers, or the test module) |
 | `crates/engine/src/seam.rs` | 769 | integration | under the soft cap; Q1's edit must not cross 800 (`open_qwen` extracted, net-negative) |
-| `crates/core/src/legality.rs` | 813 | integration | shrink in Q1's pre-work |
+| `crates/core/src/legality.rs` | 813 (2026-12-14: 607 after the pure move of the refusal consts to `legality/messages.rs`, 218) | integration | shrink in Q1's pre-work |
 | `crates/artifact/src/tokenizer.rs` | 798 | D | the segment door goes in a new module |
 | `crates/artifact/src/tiktoken.rs` | 795 | D | the shape data goes in a new module |
 | `crates/artifact/src/qwen_encoding.rs` | 787 | D | no growth |
@@ -1190,7 +1192,7 @@ dates between the two shas named; each rule names the §10 row or the stage that
 | 10 | A side table is charged in the pin floor or declared at the pin | V4.1's Engram: "No mmap, deliberately" (`crates/engine/src/v41/engram.rs:10`); the Qwen n-gram table is mmap outside the floor | "pin floor" |
 | 11 | Never import checkpoint Python in place, and never execute downloaded code that is not hash-pinned first | V4.1's `encoding.py` was imported on cold storage and left a `__pycache__` in the archive (`/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1017/encoding/__pycache__/encoding.cpython-314.pyc`, 2026-12-09 16:54) | D3b's form (`-B`, a working directory that is not the checkpoint); for the Hub kernel, §14 O1 (hash preflight before every arm, offline and network-unshared, a scratch venv, the flock) |
 | 12 | A declared deviation or interim gate merges only with its red-capable gate in the same change, or behind a door refusal; a comment may not name a gate that does not exist | V4.1 merged declared numeric deviations under comments promising a parity gate that never came (`crates/engine/src/v41/compress.rs:15-20`, `attn.rs:12-15`) and a serve "KNOWN GAP" (`c0276ea`) | the door-bail test; the chat door refusing until the D3b cases pass; the member-rule table census (§14 E3) |
-| 13 | A door bail is asserted by a test, and deleted with its doc comment at the flip | V4.1's bail was never asserted; its const `V41_ARM_NOT_BUILT` survives at HEAD as dead text behind a stale doc comment (`legality.rs:47-50`, `476-482`) | "doors"; Q6 |
+| 13 | A door bail is asserted by a test, and deleted with its doc comment at the flip | V4.1's bail was never asserted; its const `V41_ARM_NOT_BUILT` survives at HEAD as dead text behind a stale doc comment (`legality.rs:47-50`, `legality/messages.rs:108-113`) | "doors"; Q6 |
 | 14 | A skipped stage is refused by a receipt, not noticed by a reader | `v41-port.md` set out its stages with closing files and red proofs, and five were skipped with nothing noticing | Q6's closing condition; §11's receipt |
 | 15 | Docs move with the code | see rows 1 and 7 | §11: every stage-closing commit updates this doc's verdict, its INDEX row and the worklog |
 | 16 | Keep the speed levers | census from the index on day one; reuse by extraction under jscpd pressure; every perf commit from 2026-12-08 on names a witness and an id comparison in its body, and all but `e47487a` and `98a7675` (one before/after prefill time each) record interleaved or reversed pairs; the six of 2026-12-07 have empty bodies | Q7: the id check compares with the pin file |
@@ -1223,7 +1225,7 @@ when the tree is right.
 | tokenizer (Q5) | ids equal the first-party engine's on text the wrong shape gets wrong; against the D3a driver and the README ids | K3's pattern; K3's inner cap; K3's outer cap → the id rows, one per alternative, each cap its own row; K3's slot count → the id-count gate of §2 and the row holding a special at slot 256 or above | a per-alternative floor, and scored rows equal to parsed rows | pattern, slots, caps, specials off | K3's gate armed and Inkling's unconditional, ids unchanged |
 | chat encode (Q5) | segment-wise ids equal first-party; against the README conversation, and the D3b cases (granted 2026-12-10) once vendored | a flat encoder; one mis-framed turn → the control-string-in-user-text case | at least one scored case per class listed in Q5, and scored cases equal to parsed cases | segment framing | thin until the D3b cases are vendored (§5), and says so |
 | chat effort and thinking table (Q5) | every mapping row and both validation refusals; against the vendored encoder's table | one conflict row made to pass; one effort remapped → that row's case | rows parsed from the vendored table equal rows scored | the conflict and validation errors | every mapping row |
-| reply parser (Q5, G2) | reasoning split and tool calls per D8; against the detector read as data and D3b's cases | GLM's parser on a Qwen reply (the sibling's own row, `serve/mod.rs:749`); a reply holding a literal `<tool_call>` as plain tokens: if id-level it must not parse as a call, if text-level the KNOWN DEVIATION case asserts that it does (D8) → those cases | at least one scored case per reply class, and scored cases equal to parsed cases | read-back, not wiring | the sibling's reply cases |
+| reply parser (Q5, G2) | reasoning split and tool calls per D8; against the detector read as data and D3b's cases | GLM's parser on a Qwen reply (the sibling's own row, `serve/mod.rs:620`); a reply holding a literal `<tool_call>` as plain tokens: if id-level it must not parse as a call, if text-level the KNOWN DEVIATION case asserts that it does (D8) → those cases | at least one scored case per reply class, and scored cases equal to parsed cases | read-back, not wiring | the sibling's reply cases |
 | media refusal (Q5, G2) | image, video and audio parts refuse by name | the placeholder branch restored → the refusal cases; the smoke's image-part serve cell | one scored case per media kind (image, video, audio), and scored cases equal to parsed cases | the refusal | text parts |
 | context ceiling (Q6) | the ceiling is member data; against both vendored configs | the new member promoted instead of refused → the test one position above the ceiling | the two members | schedule kind and refusal | the sibling's ceiling and its YaRN schedule |
 | pin floor (Q6) | every term charged or declared, by name; the sum against the device need of §4 recomputed in the test | `chunk_scratch` removed from the sum in the deviceless floor function → the floor test, naming the term (no `ensure!` in the partition can see it: dropping a term lowers the bound) | the named terms the function returns, each asserted non-zero | a memory floor that omits nothing ctx-scaled | the full list, at the smallest context and at the ceiling |
@@ -1932,3 +1934,12 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   4459 s; `tests/smoke-qwen.sh` rc 0, `SMOKE GREEN: 14 cells`, bench32 32/32 ids and n-gram 8/8
   ids against the recorded references (GTT 579 MiB pre-arm, under the script's 1 GiB discard
   line). Receipts: `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/prework/`.
+- **2026-12-14, Q1 pre-work shrinks.** `legality.rs` 813 to 607 lines (the 26 message consts
+  moved verbatim to `legality/messages.rs`, 24 widened to `pub(super)`, the two public ones
+  re-exported) and `serve/mod.rs` 849 to 720 (the reply writers moved to `serve/reply.rs` behind
+  one entry, `finish`; `hung_up` is true only on the streaming arm, so the two-armed call equals
+  the old three-armed match). Line anchors in this doc, two Inkling docs, the kernel inventory
+  and the smoke scripts' comments follow the move. Battery: fmt 0, clippy both arms 0,
+  `cargo build -p rivoli` 0, `cargo test --workspace --no-default-features` 0 (166 `test result:
+  ok` lines). No device arm: no file on a device path changed. Receipts:
+  `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/shrinks/`.

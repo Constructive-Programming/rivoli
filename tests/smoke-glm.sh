@@ -18,8 +18,8 @@ set -euo pipefail
 source "$(dirname "$0")/smoke-lib.sh"
 smoke_setup smoke-glm 18173 "$@"
 
-# --- refusal cells: the legality cells quote fragments of core/legality.rs's message consts;
-# the two clap-exclusivity cells quote clap's own "cannot be used with".
+# --- refusal cells: the legality cells quote fragments of core/src/legality/messages.rs's
+# message consts; the two clap-exclusivity cells quote clap's own "cannot be used with".
 refuse hybrid "FormatPlan" --mode hybrid --bench 1
 refuse dsa "only --attn dense decodes today" --attn dsa --bench 1
 refuse streaming "only --attn dense decodes today" --attn streaming --bench 1

@@ -43,8 +43,8 @@ smoke_setup smoke-inkling-small 18175 "$@"
 # absolute pin on top without editing the file.
 PINNED_IDS=${SMOKE_PIN_IDS:-}
 
-# --- refusal cells: the fragments quote crates/core/legality.rs's message consts (Small's row)
-# and clap's own "cannot be used with".
+# --- refusal cells: the fragments quote core/src/legality/messages.rs's message consts
+# (Small's row) and clap's own "cannot be used with".
 # Small's attention is the text stack's hybrid of sliding-window and full layers — not a row
 # selection — so the three sparse values refuse while `dense` is what its full layers genuinely do.
 refuse dsa "does not offer the choice" --attn dsa --bench 1

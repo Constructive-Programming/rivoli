@@ -26,7 +26,7 @@ smoke_setup smoke-inkling 18174 "$@"
 # `SMOKE_PIN_IDS` overrides without editing the file.
 PINNED_IDS=${SMOKE_PIN_IDS:-"200001 200008 371 150409"}
 
-# --- refusal cells: the fragments quote crates/core/legality.rs's message consts (Mini's row)
+# --- refusal cells: the fragments quote core/src/legality/messages.rs's message consts (Mini's row)
 # and clap's own "cannot be used with".
 # Mini's attention is hybrid sliding/full with relative bias and sinks — not a row selection,
 # so the three sparse values refuse while `dense` is what its full layers genuinely do.

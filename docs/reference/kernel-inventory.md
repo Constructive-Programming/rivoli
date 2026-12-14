@@ -282,7 +282,7 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 |---|---|---|---|
 | `gemv_vq` | linalg.rs | **superseded** | GLM's int3-vq experts run through `moe_expert_range` + `gemv_f32`/`gemv_fp8` (`glm/mlp.rs:558`, `RoutedFmt::Vq3`) |
 | `gemv_i4` | linalg.rs | **superseded** | same shape: `RoutedFmt::I4 => launch_moe_expert_range_i4` (`glm/mlp.rs:555`) |
-| `index_score` | indexer.rs | **pending M13** | `indexer.hip`'s header (tag `archive/hip-kernels`): "device port of the old int4 tree's indexer, adapted to the fp8 checkpoint… fed straight into the sparse `mla_attend` gather" — and sparse is refused: `SPARSE_ATTN_DEFERRED` at `core/src/legality.rs:360` ("only `--attn dense` decodes today"), with M13's chain deferred wholesale (`wave/m12-glm-chain`, §4) |
+| `index_score` | indexer.rs | **pending M13** | `indexer.hip`'s header (tag `archive/hip-kernels`): "device port of the old int4 tree's indexer, adapted to the fp8 checkpoint… fed straight into the sparse `mla_attend` gather" — and sparse is refused: `SPARSE_ATTN_DEFERRED` at `core/src/legality/messages.rs:28` ("only `--attn dense` decodes today"), with M13's chain deferred wholesale (`wave/m12-glm-chain`, §4) |
 | `index_append` | indexer.rs | **pending M13** | as above |
 | `index_head_route` | indexer.rs | **pending M13** | as above |
 | `index_pool_push` | indexer.rs | **pending M13** | as above |

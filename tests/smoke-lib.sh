@@ -75,9 +75,9 @@ red() { # $1 cell name, $2 message
 }
 
 # A refusal cell: no GPU, the legality check runs before any weight is placed. The fragment
-# quotes the source's own message (core/legality.rs's consts, or clap's "cannot be used with");
-# if a message is reworded at its source, reword the cell — a fragment match keeps a cell from
-# passing on some unrelated error.
+# quotes the source's own message (core/src/legality/messages.rs's consts, or clap's
+# "cannot be used with"); if a message is reworded at its source, reword the cell — a fragment
+# match keeps a cell from passing on some unrelated error.
 refuse() { refuse_by run_unlocked "$@"; } # $1 cell name, $2 expected stderr fragment, rest = args
 # The same cell for a refusal the engine reaches only after opening the device (budget discovery,
 # the pin's geometry): run through `decode`, so under the flock and the contention witness.

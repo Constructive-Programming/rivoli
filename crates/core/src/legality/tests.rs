@@ -431,7 +431,7 @@ fn assert_fragments(pairs: &[(&str, &str)]) {
 /// `--mtp`. `--trace` is `Support` on both members since 2026-12-01: the artifact decides, and a
 /// pool-less one is refused at open with [`INKLING_TRACE_NEEDS_POOL`]. The fragment pins at the
 /// end are what `tests/smoke-inkling.sh` asserts the CLI's own stderr against, so a reworded const
-/// in `legality.rs` reddens here before it can silently stop matching there.
+/// in `legality/messages.rs` reddens here before it can silently stop matching there.
 #[test]
 fn inkling2_loop_row_is_the_s5_truth() {
     let mini = |f| decide(Arch::Inkling2Loop, f);

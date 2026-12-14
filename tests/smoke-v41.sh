@@ -24,7 +24,7 @@ ARTIFACT_DEFAULT=$V41_SNAPSHOT
 smoke_setup smoke-v41 18176 "$@"
 [ -f "$ARTIFACT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $ARTIFACT/model.safetensors.index.json — set RIVOLI_V41_ART" >&2; exit 66; }
 
-# --- refusal cells: the `mtp` fragment quotes crates/core/legality.rs's
+# --- refusal cells: the `mtp` fragment quotes core/src/legality/messages.rs's
 # MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL. The two clap cells quote clap's own "cannot be used with"
 # and watch the conflicts_with replacement stay alive.
 refuse mtp "missing KERNEL" --mtp --bench 1

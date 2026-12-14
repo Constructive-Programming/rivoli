@@ -46,7 +46,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 IDS_REF=${QWEN_BENCH32_IDS:-$HERE/qwen-bench32.ids}
 NGRAM_IDS_REF=${QWEN_NGRAM_IDS:-$HERE/qwen-ngram.ids}
 
-# Expected stderr fragments from `crates/core/src/legality.rs` for Qwen's post-S6 row.
+# Expected stderr fragments from `crates/core/src/legality/messages.rs` for Qwen's post-S6 row.
 # Default quotes `QWEN_MTP_NOT_LOADED`, `QWEN_TRACE_NOT_AVAILABLE`, and `QWEN_ATTN_IS_GDN_PLUS_QSA`
 # ("toggles nothing"). Override via env only if testing a pre-flip or reworded const; a wrong
 # fragment MUST redden the gate.
@@ -71,7 +71,7 @@ pinned_ids_cell() { # $1 cell, $2 reference file, $3 n, rest = rivoli args befor
     [ "$got" = "$want" ] || red "$name" "ids [$got] != reference [$want]"
 }
 
-# --- refusal cells: the fragments quote `crates/core/src/legality.rs`'s message consts, so a
+# --- refusal cells: the fragments quote `core/src/legality/messages.rs`'s message consts, so a
 # pre-S6 `QWEN_ARM_NOT_BUILT` refusal will NOT match `DRAFT LAYER IS NOT IN THE ARTIFACT`.
 # Qwen's draft layer (`mtp.*`, 2.607 B params) is excluded by name in `tensor-families.tsv` and
 # `convert_qwen`. Post-S6 `--mode` falls back loudly so `--mtp` and `--trace` are reached directly.
