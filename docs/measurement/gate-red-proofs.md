@@ -3349,3 +3349,83 @@ it green, and only the 512-token gate is predicted to redden. The two red arms m
 things if they stay green: the plant arm staying green means the shape has no power on this
 device (the 512-token gate is then the only red proof); the `hipMemcpy` arm staying green
 FALSIFIES the inferred cause, because the old copy then blocked the host.
+
+## 34. The Qwen4-MoE pin gate, `qwen4_moe_pins.rs` (added 2026-12-14, deviceless; live half armed)
+
+`crates/artifact/tests/qwen4_moe_pins.rs` has three tests. Two are always armed: an 11-row `PINS`
+table over the 9 vendored upstream files plus the two TSVs in `qwen4-35b-a3b-reference/` (a
+both-ends directory walk, then an FNV-1a 64 recompute of every file), and the compiled-in
+vocabulary. The third, the live half, runs when `RIVOLI_QWEN4_MOE_CKPT` names the source
+checkpoint: it byte-compares the 9 upstream files and compares the 33 shard headers by length,
+FNV and tensor count; `RIVOLI_QWEN4_MOE_CKPT_REQUIRED=1` turns a skip into a failure. The pin
+arithmetic and the skip/required probe are shared helpers (`tests/common/pins.rs`,
+`tests/common/live.rs`) that two older gates now also route through. Each plant below was run
+alone, with a backup taken first and the restore verified by sha256, through
+`cargo test -p rivoli-artifact --no-default-features --test <bin> -- --nocapture` with the
+checkpoint variables stripped from the environment and a per-checkout `CARGO_TARGET_DIR`; the
+exit code was written to the log by the script, unpiped. Armed means
+`RIVOLI_QWEN4_MOE_CKPT=<dir> RIVOLI_QWEN4_MOE_CKPT_REQUIRED=1`. Logs:
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/q0b/fix/` (`redproofs.log`, `redproofs.sh`,
+`red_*.log`).
+
+Every red row below is exit 101 on the named assertion, and in each the test that should stay
+green did (`2 passed; 1 failed`, or `1 passed; 2 failed` where the vocabulary test shares the
+pin).
+
+| # | arm | plant | decisive message | restore |
+|---|---|---|---|---|
+| i | unarmed | one digit of the `config.json` pin, `...83b2` to `...83b3` | `config.json: FNV-1a over the live bytes does not match the pin` | test file, sha256 equal |
+| ii | unarmed | one base64 character of `tiktoken.model` (offset 2000000, `e` to `f`) | the same message for `tiktoken.model`, in the directory test AND the vocabulary test | file, sha256 equal |
+| iii | unarmed | `generation_config.json` moved out | `the vendored directory's names (left) against PINS (right), one row per file` | moved back, sha256 equal |
+| iv | unarmed | an unpinned `unpinned-plant.txt` added | the same names assertion, the extra name on the left | removed |
+| iv-b | unarmed | the `generation_config.json` PINS row written twice | the names assertion again, one line later (`:132` against `:131`) | test file, sha256 equal |
+| v | armed | one byte of a COPY of the source `config.json` | `config.json: the vendored bytes differ from the source's` | scratch source only, nothing to restore |
+| vi | armed | one digest line's tensor count 12 to 13, the TSV's own pin updated | `model-00002-of-00033.safetensors: tensor count`, left 12, right 13 | both files, sha256 equal |
+| vii | armed | the `model-00003` digest line replaced by a second copy of `model-00002`'s, pin updated | `the source's .safetensors names (left) against the digest's lines (right)` | both files, sha256 equal |
+| viii | armed | a `.safetensors` in the source that no digest line names | the same names assertion | scratch source only |
+| ix | armed | one header byte of a header-only COPY of `model-00002` flipped, same length | `model-00002-of-00033.safetensors: FNV-1a over the live bytes does not match the pin` | scratch source only |
+| x | armed | the same copy with its 8-byte length prefix one larger | `model-00002-of-00033.safetensors: length`, left 1977, right 1976 | scratch source only |
+| xi | armed | a shard whose first 8 bytes claim a 2^60-byte header | `header length 1152921504606846976 exceeds the file (10 B)` | scratch source only |
+| xii | armed | the digest with no data line (pin updated) against a source with no shard | `the live half examined nothing: 9 upstream files, 0 shard headers` | both files, sha256 equal |
+| xiii | REQUIRED, no source | `RIVOLI_QWEN4_MOE_CKPT_REQUIRED=1` only | `live source half REQUIRED ... but did not run: ... 9 upstream files and 33 shard headers were NOT examined` | env only |
+| xiv | armed | the switch names a directory with no `config.json` | `has no config.json — refusing to pass by skipping` | env only |
+| xv | sibling | `RIVOLI_QWEN_REQUIRED=1`, `RIVOLI_QWEN_ARTIFACT` unset, binary `qwen_template` | `qwen id pin REQUIRED ... but did not run: ... 65 id-bearing cases were NOT examined` | env only |
+| xvi | sibling | `RIVOLI_V4_SRC` naming a directory without the gold-vector checkpoint, binary `v4_encoding_gold` | `has no encoding/encoding_dsv4.py — refusing to pass by skipping` (5 of 5 tests red) | env only |
+
+Rows xv and xvi prove the shared `live.rs` helper from the two older gates that now call it, not
+the new gate. Two controls were expected GREEN and were: **iv-c** (`anchor.md` present in the
+vendored directory, the argued exemption: exit 0, 3 passed, then removed) and **vi unarmed** (the
+tensor-count plant with the TSV re-pinned, the checkpoint variables unset: exit 0, 3 passed — the
+pins are self-consistent, so only the live half can see the lie, and it did in the armed run of
+the same plant). Rows v, viii, ix, x and xi were planted on copies or symlink-farms under
+`.../fix/plants/src`, never on the hot source; its `config.json` sha256 and the shard size were
+re-read afterwards (`fd8c81...`, 1920044992 B). The sequence ended with the gate green on the
+restored tree, unarmed (3 passed, with the SKIP line printing that 9 files and 33 headers were NOT
+examined) and armed against `/var/db/rivoli/qwen4-35b-a3b-fp8-src` (3 passed, `live: 9 upstream
+files and 33 shard headers identical`), the test file at the pre-plant sha256 `c1b66ebf...`.
+
+An earlier verification pass, run on a copy of the tree (`.../verify/`, red logs `red_A`, `red_B`,
+`red_C`), recorded three more reds with the same exit code: **A** one byte of the vendored
+`tokenizer_config.json` (`tokenizer_config.json: FNV-1a over the live bytes does not match the
+pin`, unarmed); **B** the last digit of the `tiktoken.model` pin (red in both the directory and
+the vocabulary test, as ii); **C** a forgery that leaves the pin table self-consistent
+(unarmed GREEN, `C_forgery_unarmed.log`) but is caught armed:
+`LICENSE.upstream: the vendored bytes differ from the source's`. C is the reason the live half
+exists: the always-armed half alone cannot see a file and its pin changed together.
+
+Not covered, accepted:
+
+- **The live half has no deviceless-CI arm.** Without the variable it prints a SKIP and passes;
+  only `..._REQUIRED=1` with a source on disk examines the 9 files and 33 headers, and that was
+  run on this box against the hot copy only.
+- **The shards' tensor payloads are never read.** The gate compares headers (length, FNV, tensor
+  count); a payload change that leaves the header alone is invisible to it.
+- **Only two sibling consumers of the shared helpers were planted** (xv and xvi, and only their
+  skip/required probe); the pin arithmetic in `pins.rs` was reddened here through this gate's
+  rows alone.
+- **CodeScene** was not scored for this gate with evidence in the logs: `codescene.log` shows
+  `2 passed` and exit 0, but the output does not say whether the score ran or the test skipped
+  for want of `CS_ACCESS_TOKEN`, so the 10/10 claim for these files is unproven here.
+- **The plant script's pass is a record, not a standing fixture**: the plants are in
+  `redproofs.sh` under scratch, not in the tree, so a regression in the gate is caught only by
+  someone re-running them.

@@ -18,8 +18,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
+mod common;
+
 use rivoli_artifact::census::Tsv;
-use rivoli_core::hash::fnv1a;
 
 const FAMILIES: Tsv = Tsv::new(
     "docs/measurement/inkling2-reference/mini/tensor-families.tsv",
@@ -87,21 +88,7 @@ const PINS: &[(&str, &[u8])] = &[
 /// is deliberately NOT recomputed: `core/src/hash.rs` declined a `sha2` dependency to pin a
 /// fixture, and the sha is there for a human re-fetching with `curl` and `sha256sum`.
 fn assert_pin(anchor: &str, bytes: &[u8]) {
-    let want_len: usize = FAMILIES
-        .header_token(anchor, "bytes ")
-        .expect("header bytes pin")
-        .parse()
-        .expect("declared bytes is an integer");
-    assert_eq!(bytes.len(), want_len, "{anchor}: length");
-    let want_hash = FAMILIES
-        .header_token(anchor, "fnv1a64 ")
-        .expect("header fnv1a64 pin");
-    assert_eq!(
-        format!("{:016x}", fnv1a(bytes)),
-        want_hash,
-        "{anchor}: FNV-1a over the live bytes does not match the pin. Recompute it — do NOT \
-         retype a hash out of a report"
-    );
+    common::pins::assert_header_pin(&FAMILIES, anchor, bytes);
 }
 
 #[test]
@@ -199,7 +186,6 @@ fn the_census_closure_recomputes_from_its_own_rows() {
 /// file-size identity `8 + header_len + payload == file size`. Reads ONLY the header.
 #[test]
 fn the_live_shard_header_matches_the_census() {
-    use std::io::Read;
     let path = "/swarm/storage/ai/rivoli/inkling-2-mini-src/model-00001-of-00001.safetensors";
     let Ok(meta) = std::fs::metadata(path) else {
         assert!(
@@ -209,12 +195,8 @@ fn the_live_shard_header_matches_the_census() {
         eprintln!("skip live shard header: {path} absent (set RIVOLI_INKLING_REQUIRED=1 to force)");
         return;
     };
-    let mut f = std::fs::File::open(path).expect("open shard");
-    let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf).expect("8-byte header length");
-    let header_len = u64::from_le_bytes(len_buf);
-    let mut header = vec![0u8; header_len as usize];
-    f.read_exact(&mut header).expect("header JSON");
+    let header = common::pins::safetensors_header(std::path::Path::new(path));
+    let header_len = header.len() as u64;
     let json: serde_json::Value = serde_json::from_slice(&header).expect("header is JSON");
     let obj = json.as_object().expect("header is an object");
 

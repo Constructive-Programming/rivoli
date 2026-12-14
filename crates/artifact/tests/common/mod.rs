@@ -18,6 +18,10 @@
 // Meta-gate: a mutation that is wrongly ACCEPTED must panic loudly and name itself.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// The arming switches of the live cells: what an absent source and a mis-pointed one each do.
+pub mod live;
+/// The pin gates' recompute and the header-only safetensors read.
+pub mod pins;
 /// The encoding gold-vector plumbing (`v41_encoding_gold.rs`).
 pub mod vectors;
 

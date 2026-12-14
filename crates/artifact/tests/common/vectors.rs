@@ -31,16 +31,14 @@ impl Checkpoint {
     /// so a directory holding half a checkpoint fails on the half that is missing rather than
     /// later and elsewhere.
     pub fn dir(&self, probe: &str) -> Option<String> {
-        let named = std::env::var(self.var).ok();
-        let dir = named.clone().unwrap_or_else(|| self.default.into());
-        if std::fs::metadata(format!("{dir}/{probe}")).is_ok() {
+        if let Ok(dir) = std::env::var(self.var) {
+            super::live::require_probe(self.var, std::path::Path::new(&dir), probe);
             return Some(dir);
         }
-        assert!(
-            named.is_none(),
-            "{}={dir} has no {probe} — refusing to pass by skipping",
-            self.var
-        );
+        let dir = self.default;
+        if std::fs::metadata(format!("{dir}/{probe}")).is_ok() {
+            return Some(dir.into());
+        }
         eprintln!("SKIP: no checkpoint at {dir} (set {})", self.var);
         None
     }

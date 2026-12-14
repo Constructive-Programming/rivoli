@@ -34,11 +34,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
+mod common;
+
 use rivoli_artifact::census::qwen::{Census, FAMILIES, Role, collapse, ngram_hash};
 use rivoli_artifact::format::Dtype;
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 use rivoli_artifact::schema::parse_config;
-use rivoli_core::hash::fnv1a;
 
 const DIR: &str = "docs/measurement/qwen-reference";
 // Bytes, not `&str`, for all three: the pins below are over the FILE, and a `&str` would
@@ -459,21 +460,7 @@ fn the_vendored_files_hash_as_the_header_records() {
         ("linear_attn_norm_l0.bin", NORM_L0),
         ("chat_template.jinja", CHAT_TEMPLATE),
     ] {
-        let want_len: usize = FAMILIES
-            .header_token(name, "bytes ")
-            .unwrap_or_else(|e| panic!("{e:#}"))
-            .parse()
-            .expect("declared bytes");
-        assert_eq!(bytes.len(), want_len, "{name}: length");
-        assert_eq!(
-            format!("{:016x}", fnv1a(bytes)),
-            FAMILIES
-                .header_token(name, "fnv1a64 ")
-                .unwrap_or_else(|e| panic!("{e:#}")),
-            "{name}: FNV-1a over the live bytes does not match the pin the header records. \
-             Recompute it — do NOT retype a hash out of a report, which is how the S0 \
-             hand-off came to carry `84a8e18f0f2b02b5` for this file"
-        );
+        common::pins::assert_header_pin(&FAMILIES, name, bytes);
     }
 }
 

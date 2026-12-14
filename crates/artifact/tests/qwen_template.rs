@@ -42,7 +42,9 @@
 //! No GPU, no lock, no network, no Python — the fixture and the template are bytes in the tree.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-use std::{collections::BTreeSet, io::Write};
+mod common;
+
+use std::collections::BTreeSet;
 
 use rivoli_artifact::qwen_encoding::{
     IM_END, IM_START, JinjaFlag, QwenChatOpts, THINK_CLOSE, THINK_OPEN, render,
@@ -348,29 +350,14 @@ fn rendered_prompts_tokenize_to_the_vendored_ids() {
 /// The id pin's skip path: no tokenizer on this machine, so state the size of the hole and
 /// refuse to be quiet about it when the caller said the pin was required.
 ///
-/// **`RIVOLI_QWEN_REQUIRED` is read by VALUE, not by existence.** `crates/cli/tests/codescene.rs`
-/// became `is_some_and(|v| !v.is_empty())` in commit `051a291` for exactly this: a GitHub Actions
-/// `env:` expression that evaluates to `''` still SETS the variable, and run 33383324860 armed a
-/// REQUIRED mode nobody had configured. This is the same contract, two commits later.
-///
-/// **The notice is written to the `Stderr` HANDLE, not through `eprintln!`.** libtest's output
-/// capture is consulted by the print macros and not by a direct handle write, so this line is
-/// visible in a plain `cargo test` run where the macro's is not. Measured 2026-09-01 on rustc
-/// 1.96.0, one passing test emitting both forms: without `--nocapture` the macro line appears 0
-/// times and the handle line once; with it, both. That is the half the `libtest-captures-SKIP-
-/// lines` note says a printed skip cannot do — and the asserted count above is the half that
-/// does not depend on anyone reading the run at all.
+/// The value-read of the switch and the handle-write of the notice are argued, with their
+/// measurements, on the shared helper.
 fn skipped_id_pin(not_examined: usize) {
-    let required = std::env::var_os("RIVOLI_QWEN_REQUIRED").is_some_and(|v| !v.is_empty());
-    assert!(
-        !required,
-        "qwen id pin REQUIRED but did not run: RIVOLI_QWEN_ARTIFACT is unset, so {not_examined} \
-         id-bearing cases were NOT examined"
-    );
-    let _ = writeln!(
-        std::io::stderr(),
-        "SKIP qwen id pin: RIVOLI_QWEN_ARTIFACT unset — {not_examined} id-bearing cases NOT \
-         examined (set RIVOLI_QWEN_REQUIRED=1 to make this a failure)"
+    common::live::skip_unless_required(
+        "qwen id pin",
+        "RIVOLI_QWEN_ARTIFACT",
+        "RIVOLI_QWEN_REQUIRED",
+        &format!("{not_examined} id-bearing cases"),
     );
 }
 
