@@ -96,8 +96,15 @@ pub fn all() -> Vec<&'static Vendored> {
     DECODE.iter().chain([&PREFILL, &NGRAM_REAL]).collect()
 }
 
+/// A vendored golden read as `arch`'s anchor; the magic `arch` demands is `golden.rs`'s table.
+pub fn load_member(arch: Arch, v: &Vendored) -> anyhow::Result<GoldenSet> {
+    GoldenSet::read_anchor_for(arch, &mut &v.bytes[..])
+}
+
+/// The sibling's goldens. Kept as the one-argument form so the sibling's consumers do not name
+/// an `Arch` they would only ever pass one value of.
 pub fn load(v: &Vendored) -> GoldenSet {
-    GoldenSet::read_anchor_for(Arch::QwenFlashNext, &mut &v.bytes[..])
+    load_member(Arch::QwenFlashNext, v)
         .unwrap_or_else(|e| panic!("the vendored {} golden must load: {e:#}", v.name))
 }
 

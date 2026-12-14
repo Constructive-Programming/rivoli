@@ -100,20 +100,30 @@ pub(super) const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this ar
      fixtures. There is no draft head loaded either, but the kernels are what would have to \
      arrive first";
 
+/// `--mode` on either Qwen member. The four `QWEN_*` texts are the SHARED row's, so they name no
+/// member, no count and no census path: each must stay true of both checkpoints.
+///
+/// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** The four texts named Qwen3.8-Flash-Next, its
+/// > 512 experts, 36-of-48 layer split, draft-layer parameter figure and census path, and called
+/// > its scale grids "widened" — false of Qwen4-35B-A3B, whose grids are F32 at the source.
+/// > `QWEN_MTP_NOT_LOADED` also lost two clauses already false of the sibling ("no converter
+/// > exists yet", "no decode arm at all").
 pub(super) const QWEN_FORMAT_IS_FP8: &str = "--mode names how ROUTED EXPERTS are stored, and on \
-     Qwen3.8-Flash-Next the checkpoint decides: all 512 experts per layer ship as fine-grained \
-     block-128 FP8 (F8_E4M3 + widened F32 weight_scale_inv) and there is no second container to \
-     choose between. The flag is ignored, and nothing in the run is stored in the format you \
-     named. What moves residency here is --max-mem, which decides how many FP8 experts stay pinned";
+     this architecture the checkpoint decides: every routed expert ships as fine-grained \
+     block-128 FP8 (F8_E4M3 weights, one weight_scale_inv per 128x128 block) and there is no \
+     second container to choose between. The flag is ignored, and nothing in the run is stored \
+     in the format you named. What moves residency here is --max-mem, which decides how many \
+     FP8 experts stay pinned";
 
 pub(super) const QWEN_ATTN_IS_GDN_PLUS_QSA: &str = "--attn names how attention SELECTS the rows it reads, \
-     and Qwen3.8-Flash-Next does not offer the choice: 36 of its 48 layers are GatedDeltaNet \
-     recurrences with no KV rows, and the 12 QSA layers run their trained-in lightning indexer \
-     natively (provably dense at or below 2051 tokens, top-512 blocks above it). The flag toggles \
-     nothing; the run proceeds with the checkpoint's native selection";
+     and this architecture does not offer the choice: three of every four layers are \
+     GatedDeltaNet recurrences with no KV rows, and the QSA layer that closes each group runs its \
+     trained-in lightning indexer natively (provably dense while the causal prefix fits the \
+     indexer's block budget, a top-k block selection beyond it). The flag toggles nothing; the \
+     run proceeds with the checkpoint's native selection";
 
 pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binary routed-expert pool stream, \
-     and Qwen3.8-Flash-Next streams its FP8 experts directly from safetensors shards rather than \
+     and this architecture streams its FP8 experts directly from safetensors shards rather than \
      through the v2 binary pool. Accepting it would write an empty file whose emptiness reads as \
      a measurement";
 
@@ -127,17 +137,14 @@ pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binar
 /// ordering is honest: the draft layer's absence is what blocks the run.
 pub(super) const QWEN_MTP_NOT_LOADED: &str = "speculative decode on this architecture is blocked THREE \
      deep, and which blocker arrives first is the useful half: the DRAFT LAYER IS NOT IN THE \
-     ARTIFACT at all — the `mtp.*` tensors (a draft layer carrying its own full 512-expert MoE \
-     block, 2.607 B parameters, tabulated as the EXCLUDED-v1-MTP rows of \
-     docs/measurement/qwen-reference/tensor-families.tsv) are excluded BY NAME under the v1 \
-     scope decision. There is no head to load, rather than a head loaded and left unspent, \
-     which is what every other arm's --mtp refusal describes; the S4 converter is where that \
-     exclusion becomes an assert against the census, and no converter exists yet. \
-     Behind that, a verify pass needs a MULTI-TOKEN gated-delta step: 36 of the 48 layers fold \
-     their history into a recurrent state, and pushing two rows through a single-token \
+     ARTIFACT at all — the `mtp.*` tensors (a draft layer carrying its own full routed-expert MoE \
+     block, the EXCLUDED-v1-MTP rows of the checkpoint's tensor census) are excluded BY NAME \
+     from the conversion under the v1 scope decision. There is no head to load, rather than a \
+     head loaded and left unspent, which is what every other arm's --mtp refusal describes. \
+     Behind that, a verify pass needs a MULTI-TOKEN gated-delta step: three of every four layers \
+     fold their history into a recurrent state, and pushing two rows through a single-token \
      recurrence is not a batched decode, it is two different states. Behind THAT, a \
-     routed-expert range would be instantiated at one row only, as on every arm here. And in \
-     front of all three, this architecture has no decode arm at all — see its other refusals";
+     routed-expert range would be instantiated at one row only, as on every arm here";
 
 /// `--mode` on Small: a loud fallback on [`INKLING_MINI_FORMAT_IS_BF16`]'s argument — the
 /// checkpoint ships MXFP8, repacked byte for byte into `.mxfp8`, and `Refuse` would kill the

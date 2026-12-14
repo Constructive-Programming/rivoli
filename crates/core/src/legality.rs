@@ -20,20 +20,54 @@
 //! pool stores; the CLI is the one place one becomes the other, and `Mode::Hybrid` has no
 //! `RoutedFmt` at all — which is why it refuses here rather than resolving to a real format.
 
-/// The architectures the engine has, or will have, a decode path for. Parsed from the
-/// artifact manifest's `architectures` / `model_type` by
-/// `rivoli_artifact::arch::from_manifest_str`; an unrecognised value must REFUSE at
-/// startup rather than fall back to a default. Falling back to GLM is the specific
-/// mistake worth naming: it is the only value that would look like it worked.
+/// Declares [`Arch`], [`Arch::ALL`], `ARCH_COUNT` and [`Arch::ordinal`] from ONE list, the
+/// shape of `defects!` in `crates/oracles/src/v4oracle/breakages.rs`.
 ///
-/// There is deliberately **no `--model`/`--arch` flag**: the artifact IS the model, and a
-/// flag naming the architecture is a flag that can disagree with the weights it describes.
-/// Disagreeing is not a crash — it launches the wrong decode path and produces fluent
-/// wrong text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arch {
+/// With `ALL` and the count written out beside the enum, a variant could land with its
+/// `ordinal`, `name` and `decide` arms while `ALL` and the count left it out: that compiled,
+/// and the variant escaped every legality product test (reproduced while scouting the
+/// qwen4-35b-a3b port, `docs/investigations/qwen4-35b-a3b-port.md` Q1). Generated from one
+/// list, a variant outside it does not exist, and one inside it reaches `ALL` and the count
+/// by construction.
+///
+/// List order is `ALL` order. The ordinal is still written per entry rather than taken from
+/// the position, because the ordinals predate the list (`V41` is declared third and is `6`)
+/// and are the dense index the completeness checks score; the `const` assertion after the
+/// invocation holds them dense in every build.
+macro_rules! arches {
+    ($( $(#[$m:meta])* $v:ident => $o:literal ),+ $(,)?) => {
+        /// The architectures the engine has, or will have, a decode path for. Parsed from the
+        /// artifact manifest's `architectures` / `model_type` by
+        /// `rivoli_artifact::arch::from_manifest_str`; an unrecognised value must REFUSE at
+        /// startup rather than fall back to a default. Falling back to GLM is the specific
+        /// mistake worth naming: it is the only value that would look like it worked.
+        ///
+        /// There is deliberately **no `--model`/`--arch` flag**: the artifact IS the model, and
+        /// a flag naming the architecture is a flag that can disagree with the weights it
+        /// describes. Disagreeing is not a crash — it launches the wrong decode path and
+        /// produces fluent wrong text.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Arch { $( $(#[$m])* $v ),+ }
+
+        /// How many architectures [`Arch::ALL`] carries, counted from the same list.
+        const ARCH_COUNT: usize = [$( Arch::$v ),+].len();
+
+        impl Arch {
+            /// Every architecture, exactly once — the legality product test's first axis.
+            pub const ALL: [Arch; ARCH_COUNT] = [$( Arch::$v ),+];
+
+            /// Dense index into `0..ARCH_COUNT`. Not `cfg(test)`: the `const` assertion
+            /// after the invocation reads it, so every build checks the ordinals.
+            const fn ordinal(self) -> usize {
+                match self { $( Arch::$v => $o ),+ }
+            }
+        }
+    };
+}
+
+arches! {
     /// GLM-5.2: MLA (multi-head latent attention) + q-LoRA, with the DSA lightning indexer.
-    GlmMoeDsa,
+    GlmMoeDsa => 0,
     /// DeepSeek-V4.1-Flash (the 1214 snapshot): a NEW architecture, not a V4-0731 revision.
     /// Shared-K=V MQA whose compressed KV and index keys come from 4 and 8 source layers, 384
     /// routed FP4 experts top-6, two streamed Engram n-gram tables, and — unlike V4 — no
@@ -43,14 +77,14 @@ pub enum Arch {
     /// path, the shape [`Arch::Inkling2`] and Qwen already establish.
     ///
     /// Its legality row is [`deepseek_v41`]. The port plan is `docs/investigations/v41-port.md`.
-    V41,
+    V41 => 6,
     /// Kimi-K3: 69 KDA (linear-attention) layers interleaved with 24 gated MLA layers, and
     /// routed experts that run in a 3584-wide LATENT rather than at `hidden_size` 7168.
-    KimiK3,
+    KimiK3 => 1,
     /// Muse Glimmer-30B: the first DENSE model here — no experts, no routing, nothing
     /// streamed. 52 layers of GQA 32Q/2KV with a sigmoid output gate, three sliding-window
     /// (2048) layers to every full one, and RoPE on the sliding layers only.
-    MuseGlimmer,
+    MuseGlimmer => 2,
     /// Qwen3.8-Flash-Next (`qwen4_exp`): 36 gated-delta linear layers interleaved 3:1 with 12
     /// indexed sparse-attention layers, MoE on EVERY layer, a 4-wide hyper-connected residual
     /// stream in place of pre-norms, and a hashed n-gram table injected at one layer.
@@ -59,58 +93,48 @@ pub enum Arch {
     /// artifact and everything past it is owed. `docs/investigations/qwen-flash-next-port.md` is
     /// the plan of record and `docs/reference/qwen-architecture.md` the math; landing before any
     /// of it is the point — a surface that would have to refuse cannot be added quietly later.
-    QwenFlashNext,
+    QwenFlashNext => 3,
     /// Inkling 2 Mini — Thinking Machines Lab, `inkling2_loop`: the looped member. 24 layers
     /// whose middle 12 run three passes over a block-residual stream, MoE every layer, NVFP4
     /// experts on layers 0–19 and MXFP8 on 20–23 in the CHECKPOINT — the converted artifact
     /// stores them dequantized bf16, which is why `--mode` falls back loudly here. **Armed
     /// since S5 (2026-11-24)**; the port plan is `docs/investigations/inkling2-port.md` and the
     /// math `docs/reference/inkling2-architecture.md`.
-    Inkling2Loop,
+    Inkling2Loop => 4,
     /// Inkling 2 Small — 48 layers, no loop, MXFP8 experts; the P1 bigger-than-memory case,
     /// sharing Mini's text stack. **Armed since S6 (2026-11-25)** on native `.mxfp8` slots.
-    Inkling2,
+    Inkling2 => 5,
+    /// Qwen4-35B-A3B (`qwen4_moe`): Qwen3.8-Flash-Next's architecture at new config values, a
+    /// second MEMBER rather than a new shape — 40 layers as 10 × (3 gated-delta linear + 1
+    /// indexed sparse), 256 routed FP8 experts top-8 on every layer, F32 scale grids at the
+    /// source, and native positions to the ceiling with no YaRN. A variant of its own because
+    /// the members differ at the doors (vocabulary, chat encoder, reply parser, converter aux
+    /// contract), and a variant makes each door match compile-forced instead of silently
+    /// handing this member the sibling's encoder; the legality row is SHARED (see [`decide`]).
+    /// Recognised at the ROOT pair only; the nested `qwen4_moe_text` and `qwen4_moe_vision`
+    /// are refused. The port plan is `docs/investigations/qwen4-35b-a3b-port.md`.
+    Qwen4Moe => 7,
 }
 
-/// How many architectures [`Arch::ALL`] must carry. Hand-written on purpose: it is what
-/// turns "someone added a variant and forgot the list" from a silent hole into a length
-/// mismatch on `ALL`'s array type. See [`Arch::ordinal`].
-const ARCH_COUNT: usize = 7;
+// The list makes every variant an `ALL` entry; this makes the ordinals honest, in every
+// build rather than only under `cargo test`. `ALL` has `ARCH_COUNT` entries, so "each ordinal
+// below `ARCH_COUNT` and none seen twice" is, by pigeonhole, "each of `0..ARCH_COUNT` exactly
+// once" — the dense permutation the product tests' domain relies on.
+const _: () = {
+    let mut seen = [false; ARCH_COUNT];
+    let mut i = 0;
+    while i < ARCH_COUNT {
+        let o = Arch::ALL[i].ordinal();
+        assert!(
+            o < ARCH_COUNT && !seen[o],
+            "Arch ordinals are not dense: one repeats or lies outside 0..ARCH_COUNT"
+        );
+        seen[o] = true;
+        i += 1;
+    }
+};
 
 impl Arch {
-    /// Every architecture, exactly once — the legality product test's first axis.
-    pub const ALL: [Arch; ARCH_COUNT] = [
-        Arch::GlmMoeDsa,
-        Arch::KimiK3,
-        Arch::MuseGlimmer,
-        Arch::QwenFlashNext,
-        Arch::Inkling2Loop,
-        Arch::Inkling2,
-        Arch::V41,
-    ];
-
-    /// Dense index, written out arm by arm rather than as `self as usize`, because the
-    /// cast would keep compiling when a variant is added and the exhaustive match will
-    /// not. Together with `[Arch; ARCH_COUNT]` and the permutation check in this module's
-    /// tests, the only self-consistent way to add an architecture is: new arm, bumped
-    /// `ARCH_COUNT`, new entry in [`Arch::ALL`].
-    ///
-    /// `cfg(test)` because the completeness check is its only consumer and a `pub fn`
-    /// with no caller is surface this workspace deletes on sight. The gate still binds:
-    /// the exhaustive match is compiled by `cargo test`, which is the build that runs it.
-    #[cfg(test)]
-    const fn ordinal(self) -> usize {
-        match self {
-            Arch::GlmMoeDsa => 0,
-            Arch::KimiK3 => 1,
-            Arch::MuseGlimmer => 2,
-            Arch::QwenFlashNext => 3,
-            Arch::Inkling2Loop => 4,
-            Arch::Inkling2 => 5,
-            Arch::V41 => 6,
-        }
-    }
-
     /// Short kebab name, for help headers, log lines and refusals.
     pub fn name(self) -> &'static str {
         match self {
@@ -119,8 +143,9 @@ impl Arch {
             Arch::MuseGlimmer => "muse-glimmer",
             // The docs scope and the kebab name are the same string on purpose (`SCOPES` in
             // `crates/cli/tests/docs.rs`), so a refusal and the doc it sends the reader to
-            // are searchable by one word.
-            Arch::QwenFlashNext => "qwen",
+            // are searchable by one word. Both Qwen members share it on the Inkling argument
+            // below: one docs scope, and `summary()` tells them apart.
+            Arch::QwenFlashNext | Arch::Qwen4Moe => "qwen",
             // Both members return the SCOPE string, generalising the convention above: the
             // docs scope is the search unit, and one port plan covers both members. `name()`
             // is presentation-only (main's refusal and tracing lines, test messages) — nothing
@@ -143,6 +168,9 @@ impl Arch {
             Arch::MuseGlimmer => "dense GQA 32Q/2KV, gated, 3 sliding (2048) per full layer",
             Arch::QwenFlashNext => {
                 "36 gated-delta linear + 12 indexed sparse, MoE every layer, 4-wide residual"
+            }
+            Arch::Qwen4Moe => {
+                "30 gated-delta linear + 10 indexed sparse, MoE 256 top-8, 4-wide residual"
             }
             Arch::Inkling2Loop => {
                 "24 layers, middle 12 looped ×3, block-residual queries, sconv + sinks, MoE 128 top-8"
@@ -227,10 +255,10 @@ pub enum Flag {
 /// Where the valueless flags' ordinals start.
 const VALUELESS: usize = MODES.len() + ATTNS.len();
 
-/// How many (arch, flag) columns exist. Same contract as [`ARCH_COUNT`]: the `5` is the
-/// count of valueless [`Flag`] variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` —
-/// and the `3` the [`ExpertRead`] knobs, hand-written so adding one cannot quietly skip
-/// [`Flag::ALL`].
+/// How many (arch, flag) columns exist. The `5` is the count of valueless [`Flag`]
+/// variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` — and the `3` the [`ExpertRead`]
+/// knobs, hand-written so adding one cannot quietly skip [`Flag::ALL`]: the array type then
+/// mismatches.
 ///
 /// > **CORRECTED 2026-08-31 (S1 review).** This once said `the 7 is the count of valueless
 /// > variants` while the expression has always been `VALUELESS + 5`. The five are now named,
@@ -259,13 +287,15 @@ impl Flag {
         Flag::ExpertRead(ExpertRead::FetchRing),
     ];
 
-    /// Dense index over the whole flag domain — see [`Arch::ordinal`] for why this is an
-    /// exhaustive match and not a cast. The value-carrying arms index their own
+    /// Dense index over the whole flag domain, an exhaustive match rather than a cast so a
+    /// new variant stops the build here. The value-carrying arms index their own
     /// vocabulary, so a `Mode` variant that is missing from [`MODES`] lands on
     /// `usize::MAX` and fails the permutation check, while one that is present shifts
     /// [`VALUELESS`] and makes [`Flag::ALL`]'s array length wrong — a compile error.
     ///
-    /// `cfg(test)` for the same reason as [`Arch::ordinal`].
+    /// `cfg(test)` because the completeness check is its only consumer and a function with
+    /// no caller is surface this workspace deletes on sight. [`Arch::ordinal`] differs: a
+    /// `const` assertion reads it in every build.
     #[cfg(test)]
     fn ordinal(self) -> usize {
         match self {
@@ -338,7 +368,11 @@ pub fn decide(arch: Arch, flag: Flag) -> Outcome {
         Arch::MuseGlimmer => muse_glimmer(flag),
         Arch::V41 => deepseek_v41(flag),
         Arch::KimiK3 => kimi_k3(flag),
-        Arch::QwenFlashNext => qwen_flash_next(flag),
+        // One row for both Qwen members, on V4.1's precedent: the members differ in config
+        // values and at the doors (vocabulary, chat encoder, reply parser), not in any answer a
+        // flag can ask for. So the row's texts name neither member's counts; a member-specific
+        // door that is not built yet is `main`'s bail, not a cell, for V4.1's reason above.
+        Arch::QwenFlashNext | Arch::Qwen4Moe => qwen(flag),
         Arch::Inkling2Loop => inkling2_loop(flag),
         Arch::Inkling2 => inkling2(flag),
     }
@@ -487,11 +521,12 @@ fn deepseek_v41(flag: Flag) -> Outcome {
     }
 }
 
-/// Qwen3.8-Flash-Next's row — S6: the arm is live. `--mode` and `--attn` fall back loudly because
-/// the checkpoint owns both the FP8 block-128 expert format and the 36-GDN / 12-QSA attention
-/// schedule; `--cache-policy`, `--max-mem`, and `--ctx` (up to 1M with YaRN) are supported;
-/// `--trace` refuses (no v2 binary pool trace); `--mtp` stays refused with `QWEN_MTP_NOT_LOADED`.
-fn qwen_flash_next(flag: Flag) -> Outcome {
+/// The Qwen row, shared by both members (Qwen3.8-Flash-Next's arm live since S6). `--mode` and
+/// `--attn` fall back loudly because the checkpoint owns both the FP8 block-128 expert format and
+/// the gated-delta / QSA attention schedule; `--cache-policy`, `--max-mem` and `--ctx` are
+/// supported; `--trace` refuses (no v2 binary pool trace); `--mtp` refuses with
+/// `QWEN_MTP_NOT_LOADED`. The texts name no member's counts: `the_shared_qwen_texts_name_no_member`.
+fn qwen(flag: Flag) -> Outcome {
     match flag {
         Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid) => {
             Outcome::FallbackLoudly(QWEN_FORMAT_IS_FP8)

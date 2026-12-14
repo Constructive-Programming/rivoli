@@ -45,6 +45,7 @@ impl ExpertRead {
             | Arch::KimiK3
             | Arch::MuseGlimmer
             | Arch::QwenFlashNext
+            | Arch::Qwen4Moe
             | Arch::Inkling2Loop
             | Arch::Inkling2 => self.off_v41(),
         }

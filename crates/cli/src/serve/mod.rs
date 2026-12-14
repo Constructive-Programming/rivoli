@@ -73,7 +73,7 @@ pub(crate) use {
     glimmer::glimmer_prompt, inkling::inkling_prompt, oai::TemplateArgs, qwen::qwen_prompt,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reply::{finish, report, stream_decode};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
 use rivoli_core::legality::Arch;
@@ -287,14 +287,10 @@ fn frame_prompt(
 ) -> Result<(Vec<u32>, Framing)> {
     let turns = oai::messages_to_turns(body)?;
     let framing = Framing::of(arch);
-    let ids = match framing {
-        Framing::Glimmer => tok.encode(&glimmer::glimmer_prompt(
-            body,
-            args.think_effort(),
-            &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
-        )?),
-        Framing::V41 => tok.encode_prompt(&v41::v41_prompt(body, args)?),
-        Framing::GlmChat => tok.encode_chat_turns(
+    let ids = match prompt_text(body, framing, args)? {
+        Rendered::Text(text) => tok.encode(&text),
+        Rendered::Marked(prompt) => tok.encode_prompt(&prompt),
+        Rendered::GlmTurns => tok.encode_chat_turns(
             &turns
                 .iter()
                 .map(|(r, c)| (r.as_str(), c.as_str()))
@@ -305,16 +301,45 @@ fn frame_prompt(
                 tools: args.tools,
             },
         ),
+    }?;
+    Ok((ids, framing))
+}
+
+/// A request in its template, short of the tokenizer.
+enum Rendered {
+    /// Tokenized whole, control spellings recognised throughout.
+    Text(String),
+    /// V4.1's, which marks the bytes that are control tokens.
+    Marked(rivoli_artifact::v4_encoding::Prompt),
+    /// GLM's framing, which is built as ids and so is [`frame_prompt`]'s.
+    GlmTurns,
+}
+
+/// The request rendered by its template. Split from the encode so the arms are callable without a
+/// tokenizer: the Qwen4-35B-A3B door bail is asserted that way (`qwen::tests`).
+fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result<Rendered> {
+    match framing {
+        Framing::Glimmer => glimmer::glimmer_prompt(
+            body,
+            args.think_effort(),
+            &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
+        )
+        .map(Rendered::Text),
+        Framing::V41 => v41::v41_prompt(body, args).map(Rendered::Marked),
+        Framing::GlmChat => Ok(Rendered::GlmTurns),
         // Qwen renders its OWN template (`qwen_encoding::render`) rather than falling into the
         // GLM group above: its `chat_template.jinja` carries a `reasoning_effort` axis and its
         // own tool-call markup, so the GLM renderer would frame the wrong turns.
-        Framing::Qwen => tok.encode(&qwen::qwen_prompt(body, args)?),
+        Framing::Qwen => qwen::qwen_prompt(body, args).map(Rendered::Text),
+        // The door: the member's template is `encoding_qwen4.py`, unported until the plan's Q5,
+        // and the sibling's renderer here would frame it in Qwen3.8-Flash-Next's turns. Q6
+        // replaces the bail with the member's renderer.
+        Framing::Qwen4Moe => bail!("{}", crate::QWEN4_MOE_ARM_NOT_BUILT),
         // Inkling 2 Mini (S5, 2026-11-24): its own OpenAI-body renderer, which quotes the
         // checkpoint's `reasoning_effort` axis rather than collapsing it into a boolean — the
         // provider field `reasoning_effort` is passed through verbatim by `thinking_mode`.
-        Framing::Inkling => tok.encode(&inkling::inkling_prompt(body, args.think_effort())?),
-    }?;
-    Ok((ids, framing))
+        Framing::Inkling => inkling::inkling_prompt(body, args.think_effort()).map(Rendered::Text),
+    }
 }
 
 /// **Which chat template frames a request and reads its reply back**, resolved from the
@@ -335,6 +360,10 @@ enum Framing {
     Inkling,
     /// Qwen's `<|im_start|>` string with `<think>` channels and `<function=…>` tool calls.
     Qwen,
+    /// Qwen4-35B-A3B's `encoding_qwen4.py` framing: its own variant so no match hands it the
+    /// sibling's renderer by grouping. Read back at text level, as the sibling is; D8 (the plan's
+    /// §5) is where the id-level alternative is weighed, and an id-level ruling rewrites the arm.
+    Qwen4Moe,
     /// V4.1's dialect of the V4 encoder; read back by `split_v41` and its DSML tool calls.
     V41,
 }
@@ -350,6 +379,7 @@ impl Framing {
             // V4.1 closed its gap 2026-12-09 ([`v41`], over `rivoli_artifact::v4_encoding`).
             Arch::V41 => Self::V41,
             Arch::QwenFlashNext => Self::Qwen,
+            Arch::Qwen4Moe => Self::Qwen4Moe,
             // **BOTH members (S6, 2026-11-25).** The two checkpoints ship a byte-identical
             // `chat_template.jinja` (asserted by `inkling_pins.rs`), so one renderer and one
             // splitter serve both.
@@ -383,7 +413,9 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
         Framing::Glimmer => glimmer::split_glimmer(text, complete),
         Framing::V41 => v41::split_v41(text, ask.think, complete),
         // Qwen's template closes reasoning with GLM's `</think>`, so one reader serves both.
-        Framing::GlmChat | Framing::Qwen => {
+        // So does the member's (`THINK_C`, `encoding_qwen4.py:65`, `:312-317`); its arm is unreachable while
+        // `prompt_text` bails and goes live at the plan's Q6 door flip.
+        Framing::GlmChat | Framing::Qwen | Framing::Qwen4Moe => {
             let (r, c) = oai::split_think(text, ask.think);
             (r.to_string(), c.to_string())
         }
@@ -516,7 +548,11 @@ struct ReadBack {
 fn read_back(text: &str, ask: &Ask) -> ReadBack {
     let (reasoning, content) = split_channels(text, ask, true);
     let (prose, calls) = match ask.framing {
-        Framing::Qwen => tool_calls::parse_qwen_tool_calls(&content, &ask.who.id),
+        // The member's calls are the sibling's `<tool_call>\n<function=…>\n<parameter=…>` markup
+        // (`qwen4_detector.py:19-29`), read at text level per D8; unreachable until Q6, as above.
+        Framing::Qwen | Framing::Qwen4Moe => {
+            tool_calls::parse_qwen_tool_calls(&content, &ask.who.id)
+        }
         Framing::V41 => v41::v41_tool_calls(&content, &ask.who.id),
         // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer and Inkling withhold
         // `tools` from their templates (`glimmer::glimmer_prompt`, `inkling::inkling_prompt`), so

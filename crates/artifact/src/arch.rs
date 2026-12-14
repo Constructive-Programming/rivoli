@@ -63,6 +63,14 @@ pub use rivoli_core::legality::Arch;
 /// tower — and [`crate::inkling_config`]'s `validate` asserts the nested shape where it can
 /// quote the key it descended through.
 ///
+/// **Qwen4-35B-A3B is Qwen3.8-Flash-Next's second member and the same wrapper shape, recognised
+/// at the root only.** Its root pair is `Qwen4MoeForConditionalGeneration` / `qwen4_moe`
+/// (vendored `docs/measurement/qwen4-35b-a3b-reference/config.json`); `text_config.model_type`
+/// is `qwen4_moe_text` and `vision_config.model_type` is `qwen4_moe_vision` — unlike the
+/// sibling, the vision block does not repeat the root string, so only the descending mistake
+/// applies here, not the searching one. Neither nested spelling is accepted, for the text-half
+/// reason above.
+///
 /// A free function rather than an inherent `Arch::from_manifest_str`, because the type is
 /// core's now and an inherent impl has to live with its type. Nothing else changed: this
 /// is the same match, in the same crate as the manifests it knows about.
@@ -78,6 +86,7 @@ pub fn from_manifest_str(s: &str) -> Option<Arch> {
         "KimiK3ForConditionalGeneration" | "kimi_k3" => Some(Arch::KimiK3),
         "MuseGlimmerForConditionalGeneration" | "muse_glimmer" => Some(Arch::MuseGlimmer),
         "Qwen4ExpForConditionalGeneration" | "qwen4_exp" => Some(Arch::QwenFlashNext),
+        "Qwen4MoeForConditionalGeneration" | "qwen4_moe" => Some(Arch::Qwen4Moe),
         "Inkling2LoopForConditionalGeneration" | "inkling2_loop" => Some(Arch::Inkling2Loop),
         "Inkling2ForConditionalGeneration" | "inkling2" => Some(Arch::Inkling2),
         _ => None,
@@ -107,15 +116,26 @@ mod tests {
     /// > `schema::tests::the_shipped_qwen_wrapper_resolves_from_its_root_and_a_promoted_block_does_not`.
     #[test]
     fn qwen_accepts_its_two_root_spellings_and_refuses_the_two_near_misses() {
-        for s in ["Qwen4ExpForConditionalGeneration", "qwen4_exp"] {
-            assert_eq!(from_manifest_str(s), Some(Arch::QwenFlashNext), "{s:?}");
+        admits_only_the_roots(
+            Arch::QwenFlashNext,
+            ["Qwen4ExpForConditionalGeneration", "qwen4_exp"],
+            &["qwen4_exp_text", "qwen3_next"],
+        );
+    }
+
+    /// The claim every root-only test here makes, written once: the two `roots` resolve to
+    /// `arch`, and each `refused` spelling resolves to nothing.
+    fn admits_only_the_roots(arch: Arch, roots: [&str; 2], refused: &[&str]) {
+        for s in roots {
+            assert_eq!(from_manifest_str(s), Some(arch), "{s:?}");
         }
-        for s in ["qwen4_exp_text", "qwen3_next"] {
+        for s in refused {
             assert_eq!(
                 from_manifest_str(s),
                 None,
-                "{s:?} must not resolve: it names the text half or another family member, and \
-                 admitting it would let a trimmed or foreign config choose a decode path"
+                "{s:?} must not resolve: it names the text half, the vision tower or another \
+                 family member, and admitting it would let a trimmed or foreign config choose a \
+                 decode path"
             );
         }
     }
@@ -126,23 +146,32 @@ mod tests {
     /// would resolve a promoted text block as the whole model.
     #[test]
     fn v41_accepts_its_two_root_spellings_and_refuses_the_nested_ones() {
-        for s in ["DeepseekV41ForCausalLM", "deepseek_v41"] {
-            assert_eq!(from_manifest_str(s), Some(Arch::V41), "{s:?}");
-        }
-        // The dropped V4-0731 pair is a near-miss too: its checkpoint has no arm any more.
-        for s in [
-            "deepseek_v41_text",
-            "deepseek_v41_vision",
-            "deepseek_v4",
-            "DeepseekV4ForCausalLM",
-        ] {
-            assert_eq!(
-                from_manifest_str(s),
-                None,
-                "{s:?} must not resolve: it names the text half or the vision tower, and \
-                 admitting it would let a trimmed config choose a decode path"
-            );
-        }
+        admits_only_the_roots(
+            Arch::V41,
+            ["DeepseekV41ForCausalLM", "deepseek_v41"],
+            // The dropped V4-0731 pair is a near-miss too: its checkpoint has no arm any more.
+            &[
+                "deepseek_v41_text",
+                "deepseek_v41_vision",
+                "deepseek_v4",
+                "DeepseekV4ForCausalLM",
+            ],
+        );
+    }
+
+    /// Qwen4-35B-A3B's two ROOT spellings, and the near-misses refused BY NAME: the shipped
+    /// document's nested `qwen4_moe_text` and `qwen4_moe_vision` (a config trimmed to its text
+    /// block must not choose a decode path), `Qwen4MoeForCausalLM` (the causal-LM spelling a
+    /// text-only export would declare), and the sibling's root `qwen4_exp`
+    /// resolving to the SIBLING rather than to this member.
+    #[test]
+    fn qwen4_moe_accepts_its_two_root_spellings_and_refuses_the_nested_ones() {
+        admits_only_the_roots(
+            Arch::Qwen4Moe,
+            ["Qwen4MoeForConditionalGeneration", "qwen4_moe"],
+            &["qwen4_moe_text", "qwen4_moe_vision", "Qwen4MoeForCausalLM"],
+        );
+        assert_eq!(from_manifest_str("qwen4_exp"), Some(Arch::QwenFlashNext));
     }
 
     /// Inkling 2's four accepted spellings (two per member) and the three nested spellings that

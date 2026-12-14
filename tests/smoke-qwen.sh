@@ -101,8 +101,9 @@ pinned_ids_cell bench32 "$IDS_REF" 32 --max-mem "$MEM" --ctx 2048 --bench 32
 ok "32/32 ids match $IDS_REF"
 
 # --- `--attn` inertness on the SPARSE path: a >2051-token A/B pair -------------------
-# A dense-regime comparison is vacuous: `QWEN_ATTN_IS_GDN_PLUS_QSA` says the 12 QSA layers are
-# "provably dense at or below 2051 tokens", so a 17-token prompt emits identical ids whether or
+# A dense-regime comparison is vacuous: `QWEN_ATTN_IS_GDN_PLUS_QSA` says the QSA layers are
+# "provably dense while the causal prefix fits the indexer's block budget" (2051 tokens on this
+# member: budget 2048, compress ratio 4), so a 17-token prompt emits identical ids whether or
 # not the flag ever reaches the indexer. Above 2051 the trained-in lightning indexer selects its
 # top-512 blocks — the path `--attn` would have to move — so this cell frames a deterministic
 # prompt whose MEASURED prefill (the seam log's own count, never a predicted one) is > 2051, runs

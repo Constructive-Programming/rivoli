@@ -51,6 +51,11 @@ const MAGIC_GLM: &[u8; 8] = b"RIVGMGLD";
 // spelling is fixed by the port plan's identity table, so it is not track B's to choose later.
 const MAGIC_QWEN: &[u8; 8] = b"RIVQWGLD";
 
+// Qwen4-35B-A3B's own bytes, distinct from its sibling's on MAGIC_INKLING's argument: two
+// members of one arm share shapes, so a gate reaching for the other member's fixture would
+// load it and score the wrong weights.
+const MAGIC_QWEN4_MOE: &[u8; 8] = b"RIVQ4GLD";
+
 // Inkling 2's anchors — the sixth and seventh magics, two members of ONE port. Mini (the looped
 // member) and Small (the streaming case) get distinct bytes because a gate reaching for the
 // wrong member's fixture is the mistake these eight bytes exist to catch, even within one port.
@@ -124,6 +129,7 @@ impl GoldenSet {
             Arch::MuseGlimmer => MAGIC_GLIMMER,
             Arch::GlmMoeDsa => MAGIC_GLM,
             Arch::QwenFlashNext => MAGIC_QWEN,
+            Arch::Qwen4Moe => MAGIC_QWEN4_MOE,
             Arch::Inkling2Loop => MAGIC_INKLING_LOOP,
             Arch::Inkling2 => MAGIC_INKLING,
             Arch::V41 => MAGIC_V41,
@@ -528,6 +534,24 @@ mod tests {
             .err()
             .expect("K3 must refuse a V4 file");
         assert!(err.to_string().contains("RIVK3GLD"), "{err}");
+    }
+
+    /// The two Qwen members share one fixture format and tensor naming, so the magic is the only thing that keeps one
+    /// member's gate from scoring the other's fixture.
+    #[test]
+    fn the_qwen_members_do_not_read_each_others_goldens() {
+        for (arch, theirs) in [
+            (Arch::Qwen4Moe, MAGIC_QWEN),
+            (Arch::QwenFlashNext, MAGIC_QWEN4_MOE),
+        ] {
+            let file = anchor_file(theirs, &[(DEFECT_KEY, "None")]);
+            let err = GoldenSet::read_anchor_for(arch, &mut file.as_slice())
+                .err()
+                .expect("a member read the other member's golden");
+            assert!(err.to_string().contains("golden file: magic is"), "{err}");
+        }
+        let own = anchor_file(MAGIC_QWEN4_MOE, &[(DEFECT_KEY, "None")]);
+        assert!(GoldenSet::read_anchor_for(Arch::Qwen4Moe, &mut own.as_slice()).is_ok());
     }
 
     /// The fifth magic does not cross with the other three anchor readers, and its own reader

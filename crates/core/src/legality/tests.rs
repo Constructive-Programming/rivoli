@@ -55,6 +55,29 @@ fn is_dense_permutation(n: usize, ordinals: impl Iterator<Item = usize>) -> bool
     count == n
 }
 
+/// The text a cell prints, if any: `Support` says nothing, the other two verdicts carry one.
+fn reason(o: Outcome) -> Option<&'static str> {
+    match o {
+        Outcome::Support => None,
+        Outcome::FallbackLoudly(m) | Outcome::Refuse(m) => Some(m),
+    }
+}
+
+/// Two architectures whose rows are deliberately ONE row must agree on every flag, so a later
+/// edit to either has to say which architecture it meant.
+fn rows_agree(member: Arch, row_owner: Arch) {
+    for flag in Flag::ALL {
+        assert_eq!(
+            decide(member, flag),
+            decide(row_owner, flag),
+            "{}: {}'s row must match {}'s",
+            flag.spelling(),
+            member.summary(),
+            row_owner.summary()
+        );
+    }
+}
+
 /// The product test's domain is only as honest as the two lists it iterates, so the
 /// lists are checked first. Dropping an entry is already a compile error (the arrays
 /// are fixed-size); what this catches is the shape that still compiles — an entry
@@ -80,10 +103,7 @@ fn every_arch_flag_cell_is_decided_with_its_reason() {
     let mut cells = 0;
     for arch in Arch::ALL {
         for flag in Flag::ALL {
-            let msg = match decide(arch, flag) {
-                Outcome::Support => "",
-                Outcome::FallbackLoudly(m) | Outcome::Refuse(m) => m,
-            };
+            let msg = reason(decide(arch, flag)).unwrap_or("");
             assert!(
                 msg.is_empty() || msg.len() > 40,
                 "{} on {}: a one-word reason is not a reason ({msg:?})",
@@ -200,6 +220,13 @@ fn muse_glimmer_row_is_the_m7_truth() {
 /// > unchanged — a new variant reddens here until someone says which side of the line it is on —
 /// > and `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` remains the
 /// > cross-check that every architecture here is one `main` can dispatch to.
+///
+/// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** From Q1 until Q6 the population holds one
+/// > architecture with NO engine arm, `Arch::Qwen4Moe`. It stays green here because it shares
+/// > Qwen's row, whose default cells fall back loudly; the premise "every architecture here HAS
+/// > an arm" is carried for that window by `serve::qwen::tests::qwen4_moe_is_refused_by_name_at_all_three_doors`,
+/// > which asserts the member is refused at each door BY NAME. Q6 removes the bail and
+/// > corrects this note again.
 #[test]
 fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
     let default_mode = parse_in(&MODES, "--mode", "int3-vq").expect("int3-vq parses");
@@ -216,6 +243,77 @@ fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
                  start on an architecture that HAS an engine arm",
                 arch.name(),
                 flag.spelling()
+            );
+        }
+    }
+}
+
+/// Qwen4-35B-A3B's row IS Qwen3.8-Flash-Next's, cell by cell — D1 (b) of
+/// `docs/investigations/qwen4-35b-a3b-port.md`: the members differ in config values and at the
+/// doors, not in any answer a flag can ask for. The row's cells are pinned once, in
+/// [`qwen_flash_next_row_is_the_s6_truth`]; this holds the second member to them.
+#[test]
+fn the_qwen_members_share_one_row_cell_by_cell() {
+    rows_agree(Arch::Qwen4Moe, Arch::QwenFlashNext);
+}
+
+/// **The shared Qwen row's texts name no member** — red proof (d) of the qwen4-35b-a3b port's
+/// Q1. A text two checkpoints print must be true of both, so it carries no member's name, layer
+/// or expert counts, draft-layer parameter figure, census path, or the sibling's "widened" grid
+/// wording (the newer member's grids are F32 at the source), and none of the two clauses that
+/// were already false of the sibling.
+///
+/// The forbidden tokens are LITERALS, never derived from the consts: a list computed from the
+/// text it scores agrees with that text by construction. The texts are read from the row
+/// through [`decide`], not named, so a cell re-pointed at a new const is scored too; the
+/// distinct-text count stops the examined set from silently shrinking.
+#[test]
+fn the_shared_qwen_texts_name_no_member() {
+    const MEMBER_ONLY: [&str; 23] = [
+        // Qwen3.8-Flash-Next: name, counts, draft figure, census path, grid wording.
+        "Qwen3.8",
+        "Flash-Next",
+        "512",
+        "48",
+        "36",
+        "12 QSA",
+        "2051",
+        "top-10",
+        "2.607",
+        "qwen-reference",
+        "tensor-families.tsv",
+        "widened",
+        "YaRN",
+        // Qwen4-35B-A3B: the same discipline from the other side.
+        "Qwen4-35B",
+        "A3B",
+        "qwen4_moe",
+        "qwen4_exp",
+        "256",
+        "top-8",
+        "40 layers",
+        "10 QSA",
+        // The stale clauses.
+        "no converter exists",
+        "no decode arm",
+    ];
+    let mut texts: Vec<&str> = Flag::ALL
+        .into_iter()
+        .filter_map(|f| reason(decide(Arch::Qwen4Moe, f)))
+        .collect();
+    texts.sort_unstable();
+    texts.dedup();
+    assert_eq!(
+        texts.len(),
+        6,
+        "the shared Qwen row quotes six texts (format, attention, trace, mtp, expert source, fetch \
+         ring); got {texts:?}"
+    );
+    for text in &texts {
+        for token in MEMBER_ONLY {
+            assert!(
+                !text.contains(token),
+                "the shared Qwen row names {token:?}, which is one member's fact: {text:?}"
             );
         }
     }
@@ -357,6 +455,8 @@ fn qwen_flash_next_row_is_the_s6_truth() {
     assert_fragments(&[
         (QWEN_FORMAT_IS_FP8, "FP8"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "GatedDeltaNet"),
+        (QWEN_ATTN_IS_GDN_PLUS_QSA, "toggles nothing"),
+        (QWEN_TRACE_NOT_AVAILABLE, "directly from safetensors shards"),
         (QWEN_MTP_NOT_LOADED, "DRAFT LAYER IS NOT IN THE ARTIFACT"),
         (QWEN_MTP_NOT_LOADED, "gated-delta"),
     ]);

@@ -3435,3 +3435,30 @@ Not covered, accepted:
 - **The plant script's pass is a record, not a standing fixture**: the plants are in
   `redproofs.sh` under scratch, not in the tree, so a regression in the gate is caught only by
   someone re-running them.
+
+## 34-bis. The Qwen4-MoE admission, plan stage Q1 (added 2026-12-14, deviceless)
+
+Numbered 34-bis because §35 and §36 are already promised, by section number, to the W8A8 oracle
+anchor and the new kernels (`docs/investigations/qwen4-35b-a3b-port.md` §14). Every plant below
+was applied by script with an exact-match count of one, observed red on the assertion named, and
+reverted by copying the saved file back, the revert checked byte for byte (`cmp`). Logs:
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/q1/plant-*.log`.
+
+| # | gate | plant | observed | rc |
+|---|---|---|---|---|
+| a | one-list `arches!` macro (`crates/core/src/legality.rs`) | the variant kept with its `name`, `summary` and `decide` arms and removed from the list (`V41 => 7,` deleted) | **Unwritable as specified, kept as a failed plant**: the build stops on `error[E0599]: no variant … named V41` at each of the three arms, not on a guard message, because a variant outside the list no longer exists. Control on the pre-guard tree (`64e387e`): `Arch::V41` removed from `ALL` and `ARCH_COUNT` set to 7 compiles, and `the_axis_lists_are_complete` stays green (13 passed) — the hole was real. | 101 / control 0 |
+| b | `const` ordinal assertion (`legality.rs`, after the invocation) | `V41 => 7` changed to `V41 => 6`, list otherwise unchanged | `cargo build -p rivoli-core` stops with `error[E0080]: evaluation panicked: Arch ordinals are not dense: one repeats or lies outside 0..ARCH_COUNT` at the assertion — a build, not a test | 101 |
+| c1 | `serve::qwen::tests::qwen4_moe_is_refused_by_name_at_all_three_doors` | the bail constant's "not built yet" reworded to "not wired yet" | `main's dispatch must refuse Qwen4Moe with the not-built message; got Some("… not wired yet …")` (the test holds its own literal) | 101 |
+| c2 | same test, one door at a time given the sibling's arm | `main.rs`: the member's arm loads `QwenConfig` and runs the sibling's `ArchCfg::Qwen`; `bench.rs`: `Framed::Text(qwen_prompt(…))`; `serve/mod.rs`: `qwen::qwen_prompt(body, args).map(Some)` | each names its door: `main's dispatch … got Some("read DIR/config.json: No such file …")`; `bench's framing … got None`; `serve's prompt_text … got None` | 101 ×3 |
+| d | `legality::tests::the_shared_qwen_texts_name_no_member` | "every routed expert ships as" restored to "all 512 experts per layer ship as" in `QWEN_FORMAT_IS_FP8` | `the shared Qwen row names "512", which is one member's fact: …` | 101 |
+| e | `golden::tests::the_qwen_members_do_not_read_each_others_goldens` | `magic_of(Arch::Qwen4Moe)` returning the sibling's `MAGIC_QWEN` | `a member read the other member's golden` | 101 |
+
+**Plants that lied first, kept on the record.** The first attempts at c2 (bench, serve) and e
+exited 101 on `unused import` / `constant … is never used` — a compile stop under
+warnings-are-errors, not the assertion. They were redone in forms that compile (an
+`#![allow(unused_imports)]` line in the planted file; the constant read by a `let _`), and e was
+run a second time after its test moved from the shared reader module into `golden.rs`.
+
+**What these do not cover.** The recogniser's refusal of `qwen4_moe_text` is asserted on bare
+strings (`arch.rs`); the vendored member `config.json` is not yet run through
+`schema::arch_of_named`, which arrives with the config wrapper (plan Q4).

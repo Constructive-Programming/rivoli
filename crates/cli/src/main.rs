@@ -146,22 +146,29 @@ fn main() -> Result<()> {
         .map(|path| nll::ppl_input(&tok, path, &a))
         .transpose()?;
     let inv = invocation(&a, bench.as_ref(), ppl.as_ref())?;
+    dispatch(arch, &a, |cfg| open_and_run(&a, &tok, inv, cfg))
+}
 
+/// Load `arch`'s config and hand its engine arm to `run`, or refuse at the door.
+///
+/// `run` is [`open_and_run`] in the binary. It is a parameter so the door arms can be called
+/// from a unit test without a tokenizer or a device: the Qwen4-35B-A3B bail below is asserted
+/// that way (`serve::qwen::tests`), which needs no model on disk.
+fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -> Result<()> {
     // **Each arm owns its config for the whole run, because the engine borrows it.** The
     // arms are two lines apiece and then rejoin: `open_and_run` is the shared tail, so a
     // third architecture cannot acquire a second bench loop or a second `serve` call.
     match arch {
         Arch::GlmMoeDsa => {
             let cfg = ModelConfig::load(&a.model)?;
-            let arch_cfg = ArchCfg::Glm(&cfg, glm_fmt(&a)?, pool_knobs(&a));
-            open_and_run(&a, &tok, inv, arch_cfg)
+            run(ArchCfg::Glm(&cfg, glm_fmt(a)?, pool_knobs(a)))
         }
         // No `RoutedSpec`: a dense model has no routed pool to configure, and the legality
         // table has already told the user so for each of the flags that would have filled
         // one in.
         Arch::MuseGlimmer => {
             let cfg = GlimmerConfig::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::Glimmer(&cfg))
+            run(ArchCfg::Glimmer(&cfg))
         }
         // The match went EXHAUSTIVE when this arm landed (M9): the "no decode path" bail
         // that stood here would now be an unreachable pattern, which is the design working —
@@ -174,7 +181,7 @@ fn main() -> Result<()> {
                 bail!("{K3_PORT_HAS_NO_CHAT_ENCODING}");
             }
             let cfg = K3Config::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::K3(&cfg, pool_knobs(&a)))
+            run(ArchCfg::K3(&cfg, pool_knobs(a)))
         }
         // The fifth architecture, arm live since S6. The config is held on this stack for the
         // whole run because the engine borrows it, exactly as the Inkling arms below do; the
@@ -182,8 +189,12 @@ fn main() -> Result<()> {
         // this row, so no flag a user can type is silently dropped.
         Arch::QwenFlashNext => {
             let cfg = QwenConfig::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::Qwen(&cfg, pool_knobs(&a)))
+            run(ArchCfg::Qwen(&cfg, pool_knobs(a)))
         }
+        // Its own arm, NOT `| Arch::Qwen4Moe` on the sibling's: the legality row is shared, the
+        // engine is not, and the sibling's arm would load this checkpoint as Qwen3.8-Flash-Next.
+        // Removed at Q6, when the member's `ArchCfg` arm exists.
+        Arch::Qwen4Moe => bail!("{QWEN4_MOE_ARM_NOT_BUILT}"),
         // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
         // have a routed FORMAT — the checkpoint's experts are FP4 and there is nothing for
         // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
@@ -191,7 +202,7 @@ fn main() -> Result<()> {
         // Engram tables.
         Arch::V41 => {
             let cfg = V41Config::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::V41(&cfg, pool_knobs(&a)))
+            run(ArchCfg::V41(&cfg, pool_knobs(a)))
         }
         // **The Mini arm (S5, 2026-11-24), now carrying `PoolKnobs` (2026-11-25)** — the
         // container is the ARTIFACT's fact: its converted bf16 artifact partitions the experts
@@ -203,7 +214,7 @@ fn main() -> Result<()> {
         // stack for the whole run because the engine borrows it.
         Arch::Inkling2Loop => {
             let cfg = Inkling2LoopConfig::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::InklingLoop(&cfg, pool_knobs(&a)))
+            run(ArchCfg::InklingLoop(&cfg, pool_knobs(a)))
         }
         // **Small (S6, 2026-11-25): the same stack, ALWAYS a routed pool.** It carries the
         // same knobs as every routed arm, and here every artifact spends them: ~600 GB of
@@ -211,10 +222,19 @@ fn main() -> Result<()> {
         // 2Q split and the trace path all describe the pool this member streams through.
         Arch::Inkling2 => {
             let cfg = Inkling2Config::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::Inkling(&cfg, pool_knobs(&a)))
+            run(ArchCfg::Inkling(&cfg, pool_knobs(a)))
         }
     }
 }
+
+/// Why a Qwen4-35B-A3B artifact cannot decode yet, quoted by all three doors: `dispatch`,
+/// `bench::framing` and serve's `prompt_text`, so the three cannot drift. **Not a legality
+/// cell**: the member shares Qwen3.8-Flash-Next's row, so a bare invocation passes the table and
+/// this is the first refusal the user meets. Its shape is `V41_ARM_NOT_BUILT`'s. Deleted with
+/// the three bails at the port's Q6, when the engine arm and the member's chat encoding land.
+const QWEN4_MOE_ARM_NOT_BUILT: &str = "Qwen4-35B-A3B engine arm not built yet — the artifact is \
+     recognised and its legality row is decided, but no converter, chat encoding or decode loop \
+     targets it yet; the port's plan of record is docs/investigations/qwen4-35b-a3b-port.md";
 
 /// Why a K3 artifact cannot serve. A named const like the legality rows', because the wording
 /// is data rather than a string literal buried in a branch.
@@ -622,6 +642,10 @@ mod tests {
     /// the two cannot drift — asserted as "a refusal on the `--mtp` cell while `--mode` falls
     /// back", not against the wording, which stays the table's.
     ///
+    /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** Four rows now, and one is not armed:
+    /// > `Arch::Qwen4Moe` shares the Qwen row, so its cells are the sibling's, while its
+    /// > `dispatch` arm is a door bail until Q6. The ordering claim holds for it unchanged.
+    ///
     /// Asserted on the ORDER and on the outcome of the first flag, not on a formatted string:
     /// the wording belongs to the table, and re-asserting it here would be the second
     /// authority `check_legality`'s own doc refuses to become.
@@ -643,11 +667,17 @@ mod tests {
             "--mtp was typed and must be among the requested flags: {flags:?}"
         );
         let first = *flags.first().expect("at least --mode");
-        // The three architectures whose `--mode` cell falls back loudly: that is what makes
+        // The architectures whose `--mode` cell falls back loudly: that is what makes
         // `--mtp` the first refusal `check_legality` meets on each, which is the ordering the
         // smoke scripts quote. A row flipping back to `Refuse` must redden here, because the
-        // cell the CLI prints is `--mode`'s.
-        for arch in [Arch::QwenFlashNext, Arch::Inkling2Loop, Arch::Inkling2] {
+        // cell the CLI prints is `--mode`'s. `Qwen4Moe` shares the Qwen row (2026-12-14), so a
+        // `--mtp` run on it meets the same refusal before `dispatch`'s door bail.
+        for arch in [
+            Arch::QwenFlashNext,
+            Arch::Qwen4Moe,
+            Arch::Inkling2Loop,
+            Arch::Inkling2,
+        ] {
             assert!(
                 matches!(decide(arch, first), Outcome::FallbackLoudly(_)),
                 "{}'s --mode cell must fall back loudly: a refusal here would make the \
@@ -677,6 +707,14 @@ mod tests {
     /// > `true` — the biconditional had lost its second list. The list is deleted rather than
     /// > re-hand-written (it was a 35-token jscpd clone of `Arch::ALL`); what binds `main`'s
     /// > dispatch is the compiler's exhaustive `match`, which a new variant breaks.
+    ///
+    /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** "Every architecture now has a live arm" is
+    /// > false again: `Arch::Qwen4Moe`'s `dispatch` arm is a named BAIL until the port's Q6, so
+    /// > `Arch::ALL` is the set of arms the compiler checks but not the set that decode. This
+    /// > test stays green because the shared Qwen row's two default cells fall back loudly; that
+    /// > the member is then refused by name, not silently started, is carried from Q1 to Q6 by
+    /// > `serve::qwen::tests::qwen4_moe_is_refused_by_name_at_all_three_doors`. Corrected again at
+    /// > Q6, when the bail becomes the arm.
     ///
     /// The defaults come from PARSING a bare invocation through the same two functions
     /// `main` uses, not from restating clap's `default_value` attributes — a restatement is
