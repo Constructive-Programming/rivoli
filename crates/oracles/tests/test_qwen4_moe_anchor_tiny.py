@@ -9,7 +9,7 @@ by its tag. Separation plants: `draw_separation` refuses a shared drawn tensor a
 derived buffer. Plus the clean column, determinism, the layer census, an independent derivation
 of the n-gram hash buffers, and one forward. Plain asserts; the same invocation as the driver:
 
-    HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO \\
+    HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=AVX2 \\
         /var/cache/rivoli/scratch/qwen4-35b-anchor/venv/bin/python -I \\
         crates/oracles/tests/test_qwen4_moe_anchor_tiny.py
 
@@ -29,6 +29,10 @@ if str(HERE) not in sys.path:
 
 import torch  # noqa: E402
 
+import qwen4_moe_anchor_env as env  # noqa: E402
+import qwen4_moe_anchor_draws as draws  # noqa: E402
+import qwen4_moe_anchor_probe as probe  # noqa: E402
+from redproof_lib import check  # noqa: E402
 import qwen4_moe_anchor_tiny as tiny  # noqa: E402
 
 
@@ -61,7 +65,7 @@ def patched(table, key, value, observe):
 def undrawn(name, observe):
     """A model whose fill loop skipped `name`, which therefore holds its class init."""
     model = tiny.construct(tiny.tiny_config(1))
-    tiny.draw_weights(model, 1, skip=frozenset({name}))
+    draws.draw_weights(model, 1, skip=frozenset({name}))
     model.eval()
     yield model, observe(dict(model.named_parameters())[name])
 
@@ -69,19 +73,19 @@ def undrawn(name, observe):
 @contextlib.contextmanager
 def zero_centred_draw():
     """The draw itself maps every (1 + w) gain to zero; the record agrees with the values."""
-    real = tiny.draw_values
+    real = draws.draw_values
 
     def zeroing(name, family, salt, shape):
         values = real(name, family, salt, shape)
         return torch.zeros_like(values) if family == "centered_norm" else values
 
-    tiny.draw_values = zeroing
+    draws.draw_values = zeroing
     try:
         model, _ = tiny.build(1)
         gains = [m.weight for m in model.modules() if type(m).__name__ == "Qwen4MoeTextRMSNorm"]
         yield model, bool(gains) and all(int(g.count_nonzero()) == 0 for g in gains)
     finally:
-        tiny.draw_values = real
+        draws.draw_values = real
 
 
 @contextlib.contextmanager
@@ -167,19 +171,19 @@ def batched_experts(model):
 
 
 def lm_head_not_its_draw(w):
-    return not torch.equal(w.detach(), tiny.draw_values("lm_head.weight", "projection", tiny.salt_of(1), w.shape))
+    return not torch.equal(w.detach(), draws.draw_values("lm_head.weight", "projection", draws.salt_of(1), w.shape))
 
 
 def mostly_forgetting(model):
-    return tiny.memory_regimes(model)[0] < tiny.MEMORY_OPEN_FRACTION
+    return probe.memory_regimes(model)[0] < probe.MEMORY_OPEN_FRACTION
 
 
 def none_forgetting(model):
-    return tiny.memory_regimes(model)[1] == 0
+    return probe.memory_regimes(model)[1] == 0
 
 
 def router_gap_below(model):
-    return tiny.router_probe_gap(model) <= tiny.ROUTER_GAP_MIN
+    return probe.router_probe_gap(model) <= probe.ROUTER_GAP_MIN
 
 
 # (label, plant, declared red set, census findings that must fire)
@@ -211,11 +215,11 @@ MODEL_PLANTS = [
     ("renormalisation-off", lambda: built(edit=renorm_off), {"moe"}, ()),
     ("experts-batched-mm", lambda: built(edit=batched_experts), {"selectors"}, ()),
     ("eager-registered", eager_registered, {"selectors"}, ()),
-    ("memory-mostly-forgetting", lambda: patched(tiny.FAMILY_BOUNDS, "a_log", (4.0, 4.4), mostly_forgetting),
+    ("memory-mostly-forgetting", lambda: patched(draws.FAMILY_BOUNDS, "a_log", (4.0, 4.4), mostly_forgetting),
      {"memory"}, ()),
-    ("memory-none-forgetting", lambda: patched(tiny.FAMILY_BOUNDS, "a_log", (-3.1, -2.0), none_forgetting),
+    ("memory-none-forgetting", lambda: patched(draws.FAMILY_BOUNDS, "a_log", (-3.1, -2.0), none_forgetting),
      {"memory"}, ()),
-    ("router-near-uniform", lambda: patched(tiny.FAMILY_BOUNDS, "router", (-0.08, 0.08), router_gap_below),
+    ("router-near-uniform", lambda: patched(draws.FAMILY_BOUNDS, "router", (-0.08, 0.08), router_gap_below),
      {"router-gap"}, ()),
     ("budget-excludes-nothing", lambda: built({"indexer_budget": 16}, lambda m: _qsa(m)[0].indexer.token_budget == 16),
      {"excluded-blocks"}, ()),
@@ -235,13 +239,13 @@ MODEL_PLANTS = [
 
 def score_model_plant(label, plant, want, findings):
     with plant() as (model, observed):
-        assert observed, f"{label}: the plant did not change the model; the proof would be vacuous"
+        check(observed, f"{label}: the plant did not change the model; the proof would be vacuous")
         got = tiny.pre_golden_failures(model, model.config)
         print(f"{label}: declared {sorted(want)}, observed {sorted(got)}")
-        assert set(got) == want, f"{label}: red set {sorted(got)} != declared {sorted(want)}: {got}"
+        check(set(got) == want, f"{label}: red set {sorted(got)} != declared {sorted(want)}: {got}")
         if findings:
             census = json.loads(got["census"])
-            assert all(census[f] for f in findings), f"{label}: census findings {census}, want {findings}"
+            check(all(census[f] for f in findings), f"{label}: census findings {census}, want {findings}")
         try:
             tiny.assert_pre_golden(model, model.config)
         except AssertionError:
@@ -256,7 +260,7 @@ def score_model_plant(label, plant, want, findings):
 def real_with(**text_edits):
     real = tiny.real_config()
     real["text_config"].update(text_edits)
-    assert real != tiny.real_config(), "the edit did not change the config"
+    check(real != tiny.real_config(), "the edit did not change the config")
     return real
 
 
@@ -292,7 +296,7 @@ def score_guard_plant(tag, call):
     else:
         raise AssertionError(f"guard {tag}: the planted config was accepted")
     print(f"guard {tag}: refused by {message.split(']')[0]}]")
-    assert message.startswith(f"[{tag}]"), f"guard {tag}: refused by another guard: {message[:200]}"
+    check(message.startswith(f"[{tag}]"), f"guard {tag}: refused by another guard: {message[:200]}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -307,7 +311,7 @@ def separation_plants(meta1, meta2):
         row = next(r for r in other["tensors"] if r["kind"] == kind)
         row["sha256"] = shared[row["name"]] if kind == "drawn" else "0" * 64
         try:
-            tiny.draw_separation(meta1, other)
+            draws.draw_separation(meta1, other)
         except AssertionError as e:
             print(f"separation {label}: refused ({str(e)[:80]})")
             continue
@@ -347,47 +351,48 @@ def independent_hash_buffers(cfg, seed):
 
 def test_hash_derivation(model):
     cfg = model.config
-    assert len(cfg.ple_layer_ids) == 1, cfg.ple_layer_ids
+    check(len(cfg.ple_layer_ids) == 1, cfg.ple_layer_ids)
     e = model.model.layers[1].ple.ple_embedding
     built_buffers = (e.layer_multipliers.tolist(), e.ngram_heads_vocab_sizes.tolist(), e.ngram_heads_offsets.tolist())
-    assert built_buffers[1][:2] == [1031, 1033], built_buffers[1][:2]
-    assert built_buffers == independent_hash_buffers(cfg, 1234), "hash buffers != independent derivation"
-    assert built_buffers[0] != independent_hash_buffers(cfg, 1235)[0], "the derivation cannot tell seeds apart"
+    check(built_buffers[1][:2] == [1031, 1033], built_buffers[1][:2])
+    check(built_buffers == independent_hash_buffers(cfg, 1234), "hash buffers != independent derivation")
+    check(built_buffers[0] != independent_hash_buffers(cfg, 1235)[0], "the derivation cannot tell seeds apart")
     print(f"hash buffers: equal to the independent derivation; multipliers {built_buffers[0]}")
 
 
 def test_clean(model, meta):
     got = tiny.pre_golden_failures(model, model.config)
     print(f"clean: declared [], observed {sorted(got)}")
-    assert not got, got
+    check(not got, got)
     summary = tiny.assert_pre_golden(model, model.config)
     roles = [g["roles"] for g in summary["shared_shape_groups"]]
-    assert ["lm_head.weight", "model.embed_tokens.weight"] in roles, roles
-    assert meta["tensors"] and all(r["sha256"] for r in meta["tensors"])
+    check(["lm_head.weight", "model.embed_tokens.weight"] in roles, roles)
+    check(meta["tensors"] and all(r["sha256"] for r in meta["tensors"]),
+          'meta["tensors"] and all(r["sha256"] for r in meta["tensors"])')
     types = [layer.layer_type for layer in model.model.layers]
-    assert types == tiny.INTENDED_LAYER_TYPES and (types.count("linear_attention"), len(types)) == (6, 8), types
+    check(types == tiny.INTENDED_LAYER_TYPES and (types.count("linear_attention"), len(types)) == (6, 8), types)
     print(f"memory {summary['memory']}, router gap {summary['router_gap_min']:.3e}")
 
 
 def test_smoke_forward(model):
     """The forward over the 16-position probe (one eos, so the n-gram reset runs); no golden."""
-    probe = tiny.runtime_probe(model)
-    logits = probe["logits"]
-    assert len(tiny.PROBE_IDS) >= tiny.MIN_SELECTIVE_LEN
-    assert tuple(logits.shape) == (1, len(tiny.PROBE_IDS), model.config.vocab_size), tuple(logits.shape)
-    assert bool(torch.isfinite(logits).all()), "non-finite logits"
-    assert probe["cache"].get_recurrent_states_to_keep() == 0, "recurrent_states_to_keep is not 0"
-    assert probe["excluded"] and all(c > 0 for c in probe["excluded"]), probe["excluded"]
-    print(f"smoke forward: logits {tuple(logits.shape)}, finite, excluded groups {probe['excluded']}")
+    ran = probe.runtime_probe(model, tiny.PROBE_IDS)
+    logits = ran["logits"]
+    check(len(tiny.PROBE_IDS) >= tiny.MIN_SELECTIVE_LEN, 'len(tiny.PROBE_IDS) >= tiny.MIN_SELECTIVE_LEN')
+    check(tuple(logits.shape) == (1, len(tiny.PROBE_IDS), model.config.vocab_size), tuple(logits.shape))
+    check(bool(torch.isfinite(logits).all()), "non-finite logits")
+    check(ran["cache"].get_recurrent_states_to_keep() == 0, "recurrent_states_to_keep is not 0")
+    check(ran["excluded"] and all(c > 0 for c in ran["excluded"]), ran["excluded"])
+    print(f"smoke forward: logits {tuple(logits.shape)}, finite, excluded groups {ran['excluded']}")
 
 
 def main():
-    tiny.preflight()
+    env.preflight()
     model, meta1 = tiny.build(1)
     test_clean(model, meta1)
     again, meta2 = tiny.build(1)[1], tiny.build(2)[1]
-    assert again["tensors"] == meta1["tensors"], "build(1) is not deterministic"
-    print(f"determinism: equal digests {meta1['digest'][:16]}; separation {tiny.draw_separation(meta1, meta2)}")
+    check(again["tensors"] == meta1["tensors"], "build(1) is not deterministic")
+    print(f"determinism: equal digests {meta1['digest'][:16]}; separation {draws.draw_separation(meta1, meta2)}")
     separation_plants(meta1, meta2)
     test_hash_derivation(model)
     test_smoke_forward(model)
