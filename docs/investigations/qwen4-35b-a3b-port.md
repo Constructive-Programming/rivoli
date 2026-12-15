@@ -713,6 +713,8 @@ sibling's preflight carried over, if the tiny model builds that way; option B ke
 installed with the assertions. The option kept is recorded in `anchor.md` with a red proof of
 its check.
 
+(2026-12-15 note: the invocation above, `HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO`, is incomplete. Commit `99b43e6` refuses any capture unless torch runs 1 thread with `ATEN_CPU_CAPABILITY=avx2` and `MKL_CBWR=AVX2`, so every run needs `HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=AVX2`. The capture is therefore ISA-pinned, not ISA-independent, and its repeatability on another box is unmeasured; see the Round 7 entry in §15.)
+
 - **Tiny config with THIS model's structure:** the layer pattern, both head ratios, PLE on
   layer index 1, four streams, n-gram embeddings, MoE; `ple_embed_dim == hidden_size` kept and
   said; `indexer_budget` scaled so the excluded-block count is above zero, asserted; eager
@@ -2147,3 +2149,32 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - Receipts (`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`): `q4-plants2.out`,
     `q4-plants3.out`, battery `q4-b8/` plus `q4-b8-nff.log` (170 suites ok, 0 failed, deviceless).
     Red proofs: `docs/measurement/gate-red-proofs.md` §34-quinquies.
+- **2026-12-15, Round 7 — CPU anchor taps.** Commit `99b43e6` (`feat(oracles): CPU anchor taps for
+  Qwen4-35B-A3B, pinned capture`).
+  - The harness hooks the first-party transformers 5.27.0 `qwen4_moe` model on a tiny random-weight
+    config and captures per-site tensors on prefill and decode. It is split into taps (hooks, families
+    cited to first-party lines), stages (prefill, decode, seam, short), and judges plus compare. The
+    judges score decode against prefill by raw bits with NaN counted, state chains per site (including
+    the PLE short-conv window), filing identities, and the final gated-delta state bit-equal to a re-run
+    of the first-party body from the captured inputs. The tiny driver was split into env, draws and probe
+    modules and its bare asserts became checks that survive `python -O`; its JSON and both draw digests
+    are byte-identical to before (per the commit message).
+  - Pins: torch runs 1 thread, `ATEN_CPU_CAPABILITY=avx2`, `MKL_CBWR=AVX2`, and the triple is part of the
+    capture identity. Every run needs
+    `HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=AVX2`; a run without the pins
+    refuses at preflight (receipt `taps-nomkl.log`: `MKL_CBWR` unset, refused with the pin named).
+    Measured on this box, per the commit message: thread count, the ATen capability and MKL's code path
+    each change most record bits (603/719, 5040-5800/6667 and 463-603/723 records). Repeatability on
+    another box under these pins is unmeasured. Per the comment in `qwen4_moe_anchor_env.py`,
+    `MKL_CBWR=COMPATIBLE` would have moved the tiny driver's `router_gap_min`, so it was not chosen, and
+    `MKL_NUM_THREADS` and `MKL_DYNAMIC` changed nothing under the thread pin; I did not find a separate
+    receipt file for those two.
+  - Four non-author correctness passes, each finding a hole that is now closed: thread-dependent bits;
+    decode-vs-prefill unable to go red; the prefill final state checked only for orientation; ISA
+    unpinned; MKL path unpinned.
+  - Self-test: 40 plants red, clean green, also under `python -O`. Receipts
+    (`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`): `taps-selftest5.log`,
+    `tiny-selftest5.log` and `taps-nomkl.log`; reviewer probes under
+    `/var/cache/rivoli/scratch/qwen4-35b-work/review/r3/` and `r4/`.
+  - Not done: nothing writes goldens yet. The golden writer, the defect matrix, the tolerance floors and
+    the Rust anchor test are the next slices.
