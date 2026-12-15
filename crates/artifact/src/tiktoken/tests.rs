@@ -23,14 +23,11 @@ use super::*;
 /// CI rather than skipping.
 #[test]
 fn the_pat_str_compiles_under_fancy_regex() {
-    let re = fancy_regex::Regex::new(PAT_STR).unwrap();
     // The lookahead alternative actually takes effect: with `\s+(?!\S)` the run before a
     // word gives up its last space. This is the behaviour `regex` cannot express at all.
-    let split = |s: &str| -> Vec<String> {
-        re.find_iter(s)
-            .map(|m| m.unwrap().as_str().to_string())
-            .collect()
-    };
+    fn split(s: &str) -> Vec<&str> {
+        split_by(PAT_STR, s).unwrap()
+    }
     assert_eq!(
         split("a    b"),
         ["a", "   ", " b"],
@@ -71,7 +68,7 @@ fn a_vocabulary_missing_a_single_byte_is_refused() {
     // Matched rather than `unwrap_err`, which would need `Debug` on `Vocab` — and a
     // derived `Debug` on a struct holding the 163,584-entry rank map is a 19 MB print
     // waiting for whoever first adds `{:?}` to a diagnostic.
-    let err = match Vocab::assemble(ranks, bytes_of, HashMap::new()) {
+    let err = match Vocab::assemble(ranks, bytes_of, HashMap::new(), Shape::HAN_SPLIT_CHUNKED) {
         Ok(_) => panic!("a vocabulary with no single-byte tokens was accepted"),
         Err(e) => e,
     };
@@ -89,12 +86,12 @@ fn synthetic(extra: &[&[u8]]) -> Vocab {
 }
 
 /// The fallible form, and the one that takes NAMED specials. One builder, because three
-/// fixtures wanted a `Vocab` with no checkpoint and jscpd reported the copies.
+/// fixtures want a `Vocab` with no checkpoint.
 fn try_synthetic(extra: &[&[u8]], named: HashMap<u32, String>) -> Result<Vocab> {
     let mut bytes_of: Vec<Vec<u8>> = (0..=u8::MAX).map(|b| vec![b]).collect();
     bytes_of.extend(extra.iter().map(|b| b.to_vec()));
     let ranks = ranks_from(&bytes_of);
-    Vocab::assemble(ranks, bytes_of, named)
+    Vocab::assemble(ranks, bytes_of, named, Shape::HAN_SPLIT_CHUNKED)
 }
 
 /// **The Han tripwire fires**, proven on a vocabulary that has a mixing token.
@@ -131,7 +128,8 @@ fn the_special_prefix_tripwire_fires_on_a_prefixed_spelling() {
         (257u32, "<|s|>".to_string()),
         (258u32, "<|s|>x".to_string()),
     ]);
-    let v = Vocab::assemble(ranks, bytes_of, named).expect("synthetic vocab");
+    let v =
+        Vocab::assemble(ranks, bytes_of, named, Shape::HAN_SPLIT_CHUNKED).expect("synthetic vocab");
     assert_eq!(
         v.prefixed_special(),
         Some(("<|s|>".to_string(), "<|s|>x".to_string()))
@@ -161,4 +159,118 @@ fn non_dense_ranks_are_refused() {
     // shift every token above it.
     let err = parse_ranks("AQ== 0\nAg== 2\n").unwrap_err();
     assert!(err.to_string().contains("not dense"), "unexpected: {err}");
+}
+
+/// tiktoken's scan, the reference `merge::Merge` is held to: merge the lowest-rank adjacent
+/// pair, the leftmost among equals, until no pair is a token. It lives only here.
+fn scan_merge(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>) -> Vec<u32> {
+    let mut parts: Vec<Vec<u8>> = piece.iter().map(|&b| vec![b]).collect();
+    loop {
+        let best = (0..parts.len().saturating_sub(1))
+            .filter_map(|i| {
+                let pair = [parts[i].as_slice(), parts[i + 1].as_slice()].concat();
+                ranks.get(&pair).map(|&rank| (rank, i))
+            })
+            .min();
+        let Some((_, i)) = best else {
+            break;
+        };
+        let right = parts.remove(i + 1);
+        parts[i].extend(right);
+    }
+    parts.iter().map(|p| ranks[p]).collect()
+}
+
+/// The heap merge's ids, or `None` where it failed — so a divergence shows both sides.
+fn heap_merge(piece: &[u8], ranks: &HashMap<Vec<u8>, u32>) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    super::merge::Merge::new(piece, ranks)
+        .run_into(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+const ALPHABET: &[u8] = b"abc";
+
+/// Every byte string of length `len` over [`ALPHABET`].
+fn strings_of_len(len: usize) -> Vec<Vec<u8>> {
+    (0..len).fold(vec![Vec::new()], |acc, _| {
+        acc.iter()
+            .flat_map(|p| ALPHABET.iter().map(move |&b| [p.as_slice(), &[b]].concat()))
+            .collect()
+    })
+}
+
+/// A seeded vocabulary over [`ALPHABET`]: the three single bytes, then each two- and three-byte
+/// string kept on a coin flip, the kept ones given distinct ranks in a seeded order. Seeded
+/// rather than random so a red names a reproducible `seed`.
+fn small_vocab(seed: u64) -> HashMap<Vec<u8>, u32> {
+    let mut state = seed;
+    let mut draw = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 33
+    };
+    let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+    for token in strings_of_len(2).into_iter().chain(strings_of_len(3)) {
+        if draw() % 2 == 0 {
+            kept.push((draw(), token));
+        }
+    }
+    kept.sort();
+    let mut ranks: HashMap<Vec<u8>, u32> = ALPHABET
+        .iter()
+        .map(|&b| (vec![b], 1000 + u32::from(b)))
+        .collect();
+    for (rank, (_, token)) in (0u32..).zip(kept) {
+        ranks.insert(token, rank);
+    }
+    ranks
+}
+
+/// **The heap merge equals the reference scan on every piece up to 8 bytes over three letters,
+/// under 16 seeded vocabularies** (157,456 comparisons). Exhaustive rather than sampled because
+/// the space is small enough to cover: the shortest divergence a dropped invalidation produces
+/// is 5 bytes (`an_absorbed_parts_stale_pair_never_merges`).
+#[test]
+fn the_heap_merge_equals_the_reference_scan_exhaustively() {
+    let mut compared = 0usize;
+    for seed in 0..16 {
+        let ranks = small_vocab(seed);
+        for piece in (0..=8).flat_map(strings_of_len) {
+            assert_eq!(
+                heap_merge(&piece, &ranks),
+                Some(scan_merge(&piece, &ranks)),
+                "seed {seed}, piece {:?}",
+                String::from_utf8_lossy(&piece)
+            );
+            compared += 1;
+        }
+    }
+    assert_eq!(
+        compared,
+        16 * 9_841,
+        "pieces 0..=8 bytes over 3 letters, 16 vocabularies"
+    );
+}
+
+/// The smallest divergence found for a merge that does not clear the absorbed part's pair:
+/// `cc` merges first and absorbs the part at offset 1, whose queued `ca` must then never act.
+/// The reference reaches `cc|a|ca` and then `cc|aca`.
+#[test]
+fn an_absorbed_parts_stale_pair_never_merges() {
+    let ranks: HashMap<Vec<u8>, u32> = [
+        ("a", 97),
+        ("b", 98),
+        ("c", 99),
+        ("cc", 4),
+        ("aca", 3),
+        ("ca", 9),
+    ]
+    .into_iter()
+    .map(|(token, rank)| (token.as_bytes().to_vec(), rank))
+    .collect();
+    assert_eq!(scan_merge(b"ccaca", &ranks), [4, 3]);
+    assert_eq!(heap_merge(b"ccaca", &ranks), Some(vec![4, 3]));
 }

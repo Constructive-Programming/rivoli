@@ -1,0 +1,75 @@
+{
+ "_comment": "D3a cases (plan Q5 vocabulary half). A case has exactly one of `text` or `gen` ({prefix, repeat, count, suffix}); every gen case states `expect_len` in characters. `k3_control` makes the driver also encode the text under K3's two caps (inner 25000 at crates/artifact/src/tiktoken.rs:57, outer 400000 at :73) as a CONTROL, never a golden; `k3_expect` (subset of inner, outer) is asserted when present.",
+ "cases": [
+  {"name": "digits_2024", "class": "digit_run", "text": "2024", "separates": "K3's \\p{N}{1,3} gives [202][4]; this pattern's \\p{N} gives four single-digit pieces"},
+  {"name": "digits_in_prose", "class": "digit_run", "text": "in 2026 the model shipped", "separates": "a 4-digit year inside prose, same \\p{N}{1,3} versus \\p{N} split"},
+  {"name": "digits_ten", "class": "digit_run", "text": "1234567890", "separates": "a run longer than K3's three-digit group (3+3+3+1 versus ten singles)"},
+  {"name": "digits_thirty_five", "class": "digit_run", "text": "12345678901234567890123456789012345", "separates": "a long run where any grouping, not just K3's, shows against per-digit pieces"},
+  {"name": "digits_grouped", "class": "digit_run", "text": "1,234,567", "separates": "digit groups split by punctuation: each digit its own piece here"},
+  {"name": "digits_decimal", "class": "digit_run", "text": "3.14159", "separates": "a five-digit fraction: K3 groups 141/59, this pattern five singles"},
+  {"name": "digits_non_ascii_numerics", "class": "digit_run", "text": "٢٠٢٤ ²³ ½ Ⅷ", "separates": "\\p{N} covers Nd, No and Nl: a port limited to ASCII or Nd digits groups these differently"},
+
+  {"name": "contraction_its", "class": "contraction", "text": "it's", "separates": "K3 binds the clause to the word as one piece; here the contraction is its own first alternative: it / 's"},
+  {"name": "contraction_ITS_upper", "class": "contraction", "text": "IT'S", "separates": "(?i:...) is the only case-insensitive island: dropping the flag changes only uppercase"},
+  {"name": "contraction_dont", "class": "contraction", "text": "don't", "separates": "the 't clause detached from the word"},
+  {"name": "contraction_WERE_upper", "class": "contraction", "text": "WE'RE", "separates": "the 're clause in uppercase"},
+  {"name": "contraction_ill_upper", "class": "contraction", "text": "I'LL", "separates": "the 'll clause in uppercase after a one-letter word"},
+  {"name": "contraction_hed", "class": "contraction", "text": "he'd", "separates": "the 'd clause"},
+  {"name": "contraction_youve", "class": "contraction", "text": "you've", "separates": "the 've clause"},
+  {"name": "contraction_im", "class": "contraction", "text": "I'm", "separates": "the 'm clause"},
+  {"name": "contraction_curly_apostrophe", "class": "contraction", "text": "it’s", "separates": "U+2019 is not the clause: it must fall to the punctuation/word alternatives"},
+  {"name": "contraction_rock_n_roll", "class": "contraction", "text": "rock'n'roll", "separates": "an apostrophe not followed by a clause word"},
+  {"name": "contraction_in_sentence", "class": "contraction", "text": "We don't know what they'd say, but it's fine.", "separates": "contractions between spaces and punctuation, where the optional leading character of alternative 2 can swallow a space"},
+
+  {"name": "mixed_latin_han_cyrillic", "class": "mixed_script", "text": "hello你好мир", "separates": "this pattern has no Han alternative: the whole run is one \\p{L} piece, K3 splits Han out"},
+  {"name": "mixed_han_latin_han_cyrillic", "class": "mixed_script", "text": "你好hello世界привет", "separates": "a Han/Latin boundary in the middle of a run, then Cyrillic"},
+  {"name": "mixed_cyrillic_han_latin", "class": "mixed_script", "text": "Привет你好world", "separates": "Cyrillic first, so no Latin-only case split can hide a missing Han rule"},
+  {"name": "mixed_han_only", "class": "mixed_script", "text": "你好世界", "separates": "a pure Han run through the letter alternative"},
+  {"name": "mixed_kana_and_han", "class": "mixed_script", "text": "日本語のテキスト", "separates": "kana and Han in one run, K3's [\\p{Han}]+ carves the Han prefix off"},
+  {"name": "mixed_han_digits_punct", "class": "mixed_script", "text": "你好123。世界!", "separates": "Han next to digits and full-width punctuation"},
+
+  {"name": "inner_cap_letters_28000", "class": "inner_cap_run", "gen": {"repeat": "thequickbrownfoxjumpsoverthelazydog", "count": 800}, "expect_len": 28000, "k3_control": true, "k3_expect": ["inner"], "separates": "an unbroken same-class run past K3's 25000 inner cap: K3 slices it and ids change near the cut (offset 25000 mod 35 = 10, mid-word); the first-party tokenizer has no cap"},
+  {"name": "inner_cap_spaces_30000", "class": "inner_cap_run", "gen": {"prefix": "x", "repeat": " ", "count": 30000, "suffix": "y"}, "expect_len": 30002, "k3_control": true, "separates": "the same cap on a whitespace-class run between two letters (recorded, not asserted to differ)"},
+
+  {"name": "outer_cap_space_star_420000", "class": "outer_cap_text", "gen": {"prefix": " ", "repeat": "*", "count": 420000}, "expect_len": 420001, "k3_control": true, "k3_expect": ["inner", "outer"], "separates": "K3's own counterexample (tiktoken.rs:66): character 400000 falls mid-run and off the inner grid, so a port that restarts the inner counter at the outer boundary differs from one that does not"},
+  {"name": "outer_cap_grid_hold_400001", "class": "outer_cap_text", "gen": {"repeat": "*", "count": 400001}, "expect_len": 400001, "k3_control": true, "separates": "HOLD row: 400000 = 16 x 25000 lands on the inner grid, the length K3's file says is not a counterexample"},
+  {"name": "outer_cap_letters_420001", "class": "outer_cap_text", "gen": {"prefix": " ", "repeat": "thequickbrownfoxjumpsoverthelazydog", "count": 12000}, "expect_len": 420001, "k3_control": true, "separates": "the outer cap on a letter-class run (the pretoken is one piece of 420001 characters), recorded not asserted"},
+
+  {"name": "special_slot256_first", "class": "special_slot_256plus", "text": "<|reserved_token_248300|>", "separates": "first slot K3's 256-slot block does not reach (248044 + 256): one id here, ordinary text under K3"},
+  {"name": "special_slot256_highest", "class": "special_slot_256plus", "text": "<|reserved_token_248319|>", "separates": "the highest id of the 276-slot block"},
+  {"name": "special_slot256_in_context", "class": "special_slot_256plus", "text": "before<|reserved_token_248300|>after", "separates": "a slot-256 special touching text on both sides"},
+  {"name": "special_slot255_hold", "class": "special_hold", "text": "<|reserved_token_248299|>", "separates": "HOLD row: the last slot inside K3's 256, a special under both shapes"},
+  {"name": "special_first_unnamed_248077", "class": "special_hold", "text": "<|reserved_token_248077|>", "separates": "first slot the config leaves unnamed: the reserved spelling is positional"},
+  {"name": "special_named_slot_not_reserved", "class": "special_negative", "text": "<|reserved_token_248044|>", "separates": "248044 is named <|endoftext|>: the reserved spelling for it is NOT a special and must fall to ordinary text"},
+  {"name": "special_out_of_range_248320", "class": "special_negative", "text": "<|reserved_token_248320|>", "separates": "one past the last id: ordinary text"},
+  {"name": "special_named_im_start", "class": "special_named", "text": "<|im_start|>", "separates": "a named control token (248045)"},
+  {"name": "special_named_endoftext", "class": "special_named", "text": "<|endoftext|>", "separates": "the first special (248044), the base offset itself"},
+  {"name": "special_named_last_config_audio_pad", "class": "special_named", "text": "<|audio_pad|>", "separates": "the last id the config names (248076): the named/reserved boundary"},
+  {"name": "special_chat_frame", "class": "special_named", "text": "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n", "separates": "specials adjacent to ordinary text and newlines, as a chat frame writes them"},
+  {"name": "special_like_but_not", "class": "special_negative", "text": "<|not_a_real_token|>", "separates": "a special-shaped string that is not in the table"},
+
+  {"name": "javascript_word", "class": "javascript", "text": "JavaScript", "separates": "one letter run here (one id, DERIVED), two pieces Java/Script under K3's case-splitting pattern"},
+  {"name": "javascript_in_code", "class": "javascript", "text": "const js = JavaScript;", "separates": "the same word after a space and before punctuation"},
+  {"name": "camel_helloWorld", "class": "javascript", "text": "helloWorld", "separates": "no case split between lower and upper"},
+  {"name": "camel_XMLHttpRequest", "class": "javascript", "text": "XMLHttpRequest", "separates": "an upper-run to lower boundary that K3's two case alternatives treat differently"},
+  {"name": "camel_McDonald", "class": "javascript", "text": "McDonald", "separates": "internal capital"},
+
+  {"name": "user_think_readme_user_text", "class": "user_think", "text": "Write a Python function to merge two sorted linked lists. <think>", "separates": "the README's user message: in allowed_special=all the trailing <think> becomes control id 248068, in disallowed_special=() it is ordinary ' <' 'think' '>' (361 26003 29)"},
+  {"name": "user_think_bare", "class": "user_think", "text": "<think>", "separates": "bare <think> with no space: control token versus text"},
+  {"name": "user_think_closing", "class": "user_think", "text": "</think>", "separates": "the closing tag as text versus control"},
+  {"name": "user_think_spaced", "class": "user_think", "text": " <think>", "separates": "a leading space: ' <' piece then 'think' then '>' in text mode"},
+
+  {"name": "ws_lookahead_four", "class": "whitespace", "text": "a    b", "separates": "\\s+(?!\\S) gives its last space to the next piece: a / three spaces / ' b'"},
+  {"name": "ws_trailing", "class": "whitespace", "text": "hello   ", "separates": "a trailing run with no following non-space"},
+  {"name": "ws_leading", "class": "whitespace", "text": "   hello", "separates": "a leading run"},
+  {"name": "ws_tabs", "class": "whitespace", "text": "a\t\t\tb", "separates": "tabs through the same alternative"},
+  {"name": "newline_crlf", "class": "whitespace", "text": "line1\r\nline2", "separates": "\\s*[\\r\\n]+ ordering ahead of the lookahead alternative"},
+  {"name": "newline_blank_lines", "class": "whitespace", "text": "a\n\n\n\nb", "separates": "a run of newlines as one piece"},
+  {"name": "newline_spaces_then_lf", "class": "whitespace", "text": "text   \n   more", "separates": "spaces before a newline belong to the newline piece"},
+
+  {"name": "edge_empty", "class": "edge", "text": "", "separates": "empty input yields no ids and must not panic"},
+  {"name": "edge_nul_and_controls", "class": "edge", "text": "a\u0000b\u0001c", "separates": "control bytes as ordinary text"},
+  {"name": "edge_emoji", "class": "edge", "text": "🚀🔥", "separates": "four-byte codepoints split across byte-level tokens"},
+  {"name": "edge_punct_run", "class": "edge", "text": "wait... what?!\n", "separates": "alternative 4 takes trailing newlines with the punctuation run"}
+ ]
+}

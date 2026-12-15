@@ -1,7 +1,7 @@
 //! A tiktoken byte-pair vocabulary: `tiktoken.model` ranks plus a special block.
 //!
-//! Named for the FORMAT, not the model that brought it, and **two checkpoints ship it in two
-//! different SHAPES**, which is the second half of this module:
+//! Named for the FORMAT, not the model that brought it, and **checkpoints ship it in different
+//! SHAPES**, which is the second half of this module:
 //!
 //! * **Kimi-K3 — a positional block.** 163,584 base lines, and [`SPECIAL_SLOTS`] ids above them
 //!   named from `tokenizer_config.json`'s `added_tokens_decoder` (unnamed slots are
@@ -9,12 +9,14 @@
 //! * **Inkling 2 (Mini `inkling2_loop`, Small `inkling2`) — INLINE specials.** All 200,058 lines
 //!   of `tiktoken.model` carry the 60 special spellings (ids 199,998..=200,057), which
 //!   `added_tokens_decoder` names; there are no reserved slots above them.
+//! * **Qwen4-35B-A3B — a 276-slot positional block**, a single-digit pattern and no encode caps.
 //!
-//! **The shape is DETECTED from the config, never from an architecture name** (this module may
-//! not depend on one). A non-empty `added_tokens_decoder` whose every id is BELOW the base
-//! vocabulary's length is inline-specials mode; anything else is the positional block. The
-//! inline arm also cross-checks every name against the base bytes, so a config and a model file
-//! that disagree about a spelling are a refusal, not a vocabulary with two answers for one id.
+//! **The shape is DECLARED by the config's `tokenizer_class`, never inferred and never an
+//! architecture name** (this module may not depend on one): [`shape::FAMILIES`] maps the class
+//! to a plain-data [`Shape`] — slot layout, pre-tokenizer, encode caps — and an unlisted or
+//! absent class is refused. The config must agree with the declared layout: the inline arm
+//! cross-checks every name against the base bytes, and the positional arm refuses a name outside
+//! its block.
 //!
 //! **Why this exists at all.** [`crate::tokenizer::Tokenizer`] reads HuggingFace
 //! `tokenizer.json` through the `tokenizers` crate, and **Kimi-K3 ships no such file**: its
@@ -38,133 +40,13 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 
-/// Ids reserved for special tokens above the base vocabulary — `num_reserved_special_tokens`.
-///
-/// **The block is positional, and that is the part a config-driven port gets wrong.** Every id
-/// in `num_base .. num_base + 256` has a spelling whether `added_tokens_decoder` names it or
-/// not; unnamed slots are `<|reserved_token_{id}|>`, so that literal in a prompt encodes to
-/// that single id. K3 names 16 of the 256.
-pub const SPECIAL_SLOTS: usize = 256;
-
-/// The reference's cap on consecutive same-class (whitespace vs not) characters per encode
-/// call, from `tokenization_kimi.py`'s `MAX_NO_WHITESPACES_CHARS`.
-///
-/// It exists upstream to dodge a panic in tiktoken's Rust core
-/// (`openai/tiktoken` issue 195), and it is carried because it **changes ids** once it trips:
-/// the reference encodes each chunk separately, so a 30,000-character unbroken run tokenizes
-/// differently from the same run encoded whole. Nothing in ordinary prose reaches it; a
-/// base64 blob pasted into a prompt does.
-pub const MAX_SAME_CLASS_RUN: usize = 25_000;
-
-/// The reference's OUTER cap, `TIKTOKEN_MAX_ENCODE_CHARS` — characters per encode call.
-///
-/// > **PORTED 2026-08-17, after first being declared unreachable and left out. That was wrong,
-/// > and review produced the counterexample.** The claim was that `ATTEND_MAX_KV` 8192 tokens is
-/// > ~32 KB of text, so 400,000 characters cannot be reached — which divides characters by
-/// > TOKENS. The longest token in this vocabulary is **256 bytes**, so 8192 tokens can carry
-/// > ~2.1 M characters and the cap sits *below* the reachable budget rather than far above it.
-/// > Measured: `" " + "*".repeat(420_000)` is **1,664 ids** — comfortably inside `--ctx 8192` —
-/// > and the reference returns **1,666** for it.
-/// >
-/// > The mechanism is that the reference restarts the inner run counter at each outer boundary
-/// > and the unported version did not, so the two diverge whenever character 400,000 falls
-/// > mid-run and off the inner grid. `"*".repeat(400_001)` is NOT a counterexample
-/// > (400,000 = 16 x 25,000 lands on the grid), which is how spot-checking missed it.
-pub const MAX_ENCODE_CHARS: usize = 400_000;
-
-/// The reference's two encode caps, as one value.
-///
-/// **A struct because they are a PAIR and because both are `usize`.** `_encode_text_piece` nests
-/// them — the outer slices characters, the inner run counter restarts inside each slice — so they
-/// are never meaningfully chosen apart, and two adjacent bare `usize` parameters are the silent
-/// call-site swap `format::meta::ArtifactDirs` exists to prevent (its doc carries the argument).
-/// Swapping these would not fail to compile and would not fail any short fixture: with
-/// `chars = 25_000, run = 400_000` the inner cap simply never trips and ordinary prompts tokenize
-/// identically. It also keeps this module out of the Primitive Obsession band CodeScene records
-/// (12 primitive arguments across the methods, against a threshold of 11).
-#[derive(Debug, Clone, Copy)]
-pub struct EncodeCaps {
-    /// Characters per outer slice — [`MAX_ENCODE_CHARS`].
-    pub chars: usize,
-    /// Consecutive same-class characters per inner chunk — [`MAX_SAME_CLASS_RUN`].
-    pub run: usize,
-}
-
-impl Default for EncodeCaps {
-    /// The shipped pair. `Default` rather than a `const`, so a caller writing
-    /// `EncodeCaps::default()` gets the reference's values and only a test spells its own.
-    fn default() -> Self {
-        Self {
-            chars: MAX_ENCODE_CHARS,
-            run: MAX_SAME_CLASS_RUN,
-        }
-    }
-}
-
-/// The pre-tokenizer pattern, character for character from `tokenization_kimi.py`'s `pat_str`.
-///
-/// Pinned by string equality against the driver's copy (`tests/k3-tokenizer-cases.json` carries
-/// `pat_str`), because the failure mode of a hand-copied regex is not a compile error — it is a
-/// tokenization difference on whichever input happens to cross the broken alternative, which no
-/// round-trip and no smoke test would see.
-///
-/// **Two alternatives are traps and neither fails loudly:**
-///
-/// * `\s+(?!\S)` is a **negative lookahead**, and the `regex` crate supports no lookaround at
-///   all. That is why this module uses `fancy-regex`. The clause makes a whitespace run give
-///   its last character to the following piece — measured: `"a    b"` is `["a", "   ", " b"]`
-///   = `[64, 274, 291]`, where taking the run whole would yield different ids with no error.
-/// * `[…&&[^\p{Han}]]` is **character-class intersection**. `regex-syntax` does support `&&`,
-///   which makes it look safe under a change of engine; it is pinned rather than trusted.
-///
-/// > **MEASURED 2026-08-17.** The intersections are invisible to *id* equality — not for want of
-/// > cases, but because **no token in this vocabulary mixes Han with non-Han**, so no merge can
-/// > cross the boundary and BPE reconstructs the split the clauses would have made. Removing one
-/// > changes the pre-tokenizer (`"hello你好"` becomes one piece) and leaves ids identical,
-/// > confirmed in python. Two gates still catch it: the string equality above, and
-/// > `the_pat_str_compiles_under_fancy_regex` below, which observes the *split* and is the
-/// > stronger of the pair. `docs/investigations/k3-first-checkpoint.md` §7 carries the record.
-pub const PAT_STR: &str = concat!(
-    r"[\p{Han}]+",
-    "|",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*",
-    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+",
-    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"\p{N}{1,3}",
-    "|",
-    r" ?[^\s\p{L}\p{N}]+[\r\n]*",
-    "|",
-    r"\s*[\r\n]+",
-    "|",
-    r"\s+(?!\S)",
-    "|",
-    r"\s+",
-);
-
-/// The Inkling 2 pre-tokenizer, alternative for alternative from the checkpoint's
-/// `tokenizer.json` `Split` pre-tokenizer.
-///
-/// **A second pattern rather than a parameter**, because the two are not variations: `PAT_STR`
-/// opens with a `\p{Han}` run and intersects every script class against it, while this one has
-/// no Han alternative and lets the generic letter classes carry CJK. It carries the same
-/// `\s+(?!\S)` lookahead, so `fancy-regex` is required here too — **pinned behaviourally** by
-/// `tests/inkling_tokenizer.rs`: measured ids for `"a    b"` are `[64, 149862, 149963]`
-/// (`["a", "   ", " b"]`), which no whole-run split reproduces.
-pub const PAT_STR_INKLING: &str = concat!(
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*",
-    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+",
-    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
-    "|",
-    // The tail is `PAT_STR`'s, one literal instead of seven alternatives: spelled out, those
-    // seven lines ARE a clone of the pattern above and jscpd refuses it (measured 2026-11-24).
-    // `concat!` takes only literals, so the shared text cannot be hoisted into a `const`.
-    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-);
+mod merge;
+mod shape;
+pub use shape::{
+    EncodeCaps, MAX_ENCODE_CHARS, MAX_SAME_CLASS_RUN, PAT_STR, PAT_STR_INKLING,
+    PAT_STR_SINGLE_DIGIT, SPECIAL_SLOTS,
+};
+pub(crate) use shape::{Shape, SpecialLayout};
 
 /// A loaded tiktoken vocabulary: byte-pair ranks, the special block, and the pre-tokenizer.
 pub struct Vocab {
@@ -177,8 +59,8 @@ pub struct Vocab {
     bytes_of: Vec<Vec<u8>>,
     special_id: HashMap<String, u32>,
     special_name: HashMap<u32, String>,
-    /// Ids reserved ABOVE the base vocabulary: [`SPECIAL_SLOTS`] for the positional block, `0`
-    /// when the spellings are inline in `tiktoken.model` (see the module header).
+    /// Ids reserved ABOVE the base vocabulary: the declared slot count for the positional block,
+    /// `0` when the spellings are inline in `tiktoken.model` (see the module header).
     extra_specials: usize,
     /// First bytes and lengths of every special spelling, so [`Self::encode`] only attempts a
     /// special match where one could start. Derived from the names, never hardcoded to `<`/`[`:
@@ -188,6 +70,8 @@ pub struct Vocab {
     /// independent of any prefix relation between two spellings.
     special_lens: Vec<usize>,
     splitter: fancy_regex::Regex,
+    /// The shape's encode chunking, spent by [`Self::encode`].
+    caps: EncodeCaps,
 }
 
 impl Vocab {
@@ -213,18 +97,22 @@ impl Vocab {
     pub fn load_parts(ranks_text: &str, config_json: &str) -> Result<Self> {
         let bytes_of = parse_ranks(ranks_text)?;
         let ranks = ranks_from(&bytes_of);
-        let named = named_from_json(config_json)?;
-        Self::assemble(ranks, bytes_of, named)
+        let config: serde_json::Value =
+            serde_json::from_str(config_json).context("tokenizer_config is not JSON")?;
+        let shape = Shape::declared_by(config.get("tokenizer_class").and_then(|v| v.as_str()))?;
+        Self::assemble(ranks, bytes_of, named_from(&config)?, shape)
     }
 
-    /// Build from parts: the rank map, its dense inverse, and the config's id → spelling.
+    /// Build from parts: the rank map, its dense inverse, the config's id → spelling, and the
+    /// shape the config declared.
     fn assemble(
         ranks: HashMap<Vec<u8>, u32>,
         bytes_of: Vec<Vec<u8>>,
         named: HashMap<u32, String>,
+        shape: Shape,
     ) -> Result<Self> {
         ensure_single_bytes(&ranks)?;
-        let specials = Specials::build(named, &bytes_of)?;
+        let specials = Specials::build(named, &bytes_of, shape.layout)?;
         let (special_heads, special_lens) = scan_sets(&specials.id);
         Ok(Self {
             ranks,
@@ -234,8 +122,9 @@ impl Vocab {
             extra_specials: specials.extra,
             special_heads,
             special_lens,
-            splitter: fancy_regex::Regex::new(specials.pat)
+            splitter: fancy_regex::Regex::new(shape.pattern)
                 .context("compile the pre-tokenizer pattern")?,
+            caps: shape.caps,
         })
     }
 
@@ -308,14 +197,28 @@ impl Vocab {
         self.special_id.get(name).copied()
     }
 
+    /// The pre-tokenizer pattern this vocabulary's declared shape compiled, as text — so a gate
+    /// can hold the LOADED vocabulary, not a constant, equal to a first-party pattern.
+    pub fn pattern(&self) -> &str {
+        self.splitter.as_str()
+    }
+
+    /// The pre-tokenizer's pieces of `text`, before byte-pair merging and with no special scan.
+    ///
+    /// Public because splits separate shapes where ids cannot: a vocabulary with no multi-digit
+    /// token can encode `2024` to the same ids under `\p{N}` and `\p{N}{1,3}`.
+    pub fn pieces<'t>(&self, text: &'t str) -> Result<Vec<&'t str>> {
+        pieces_of(&self.splitter, text)
+    }
+
     /// Encode, with special spellings recognised — the reference's `encode` default
     /// (`allow_special_tokens=True` → `allowed_special="all"`).
     ///
+    /// The encode caps are the declared shape's ([`EncodeCaps::CHUNKED`] for K3 and Inkling 2,
+    /// [`EncodeCaps::NONE`] for the single-digit family, whose reference has none).
+    ///
     /// **One declared deviation from `_encode_text_piece`**, stated because the driver's golden
     /// pins the constants and something has to say what happens to them here.
-    ///
-    /// Both encode caps ARE ported (see [`EncodeCaps`]; the paragraph that used to say the outer
-    /// one was not is corrected 2026-11-24 against the landed constants).
     ///
     /// * `allow_special_tokens=False` is **not ported**. The reference offers it for *user*
     ///   text, where `<|end_of_msg|>` in a prompt must become ordinary bytes rather than a
@@ -327,7 +230,7 @@ impl Vocab {
     ///   recognise added tokens inside message content, so escaping here would diverge from the
     ///   reference ids. Recorded, not fixed.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        self.encode_capped(text, EncodeCaps::default())
+        self.encode_capped(text, self.caps)
     }
 
     /// [`Self::encode`] with both caps as parameters.
@@ -335,7 +238,7 @@ impl Vocab {
     /// Parameters rather than constants read from inside, for the reason
     /// `format::layer::write_expert_layer`'s `window` is one: it lets a gate reach either
     /// BOUNDARY without a 400,000-character fixture. Nothing but a test should pass anything
-    /// other than [`EncodeCaps::default`].
+    /// other than the shape's own caps, which is what [`Self::encode`] passes.
     pub fn encode_capped(&self, text: &str, caps: EncodeCaps) -> Result<Vec<u32>> {
         let EncodeCaps { chars, run } = caps;
         ensure!(chars > 0 && run > 0, "both caps must be positive");
@@ -393,93 +296,24 @@ impl Vocab {
 
     /// Pre-tokenize with this vocabulary's pattern and byte-pair each piece.
     fn encode_text(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
-        for m in self.splitter.find_iter(text) {
-            let m = m.context("pat_str match failed")?;
-            self.bpe(m.as_str().as_bytes(), out)?;
+        for piece in self.pieces(text)? {
+            self.bpe(piece.as_bytes(), out)?;
         }
         Ok(())
     }
 
-    /// Byte-pair encode one pre-tokenized piece, appending its ids.
-    ///
-    /// Merges the **leftmost lowest-rank** adjacent pair until none is in the vocabulary — exactly
-    /// tiktoken's `_byte_pair_merge` rule, tie-break included: both scan for the minimum with a
-    /// strict `<` left to right, so equal ranks resolve to the earlier position and merge order
-    /// cannot diverge.
-    ///
-    /// **The equivalence is MEASURED, not reasoned.** Differentially fuzzed against the
-    /// first-party encoder (2026-08-17): **8,372 texts, 3,523,794 ids, zero mismatches**, twelve
-    /// alphabets plus deep-merge pieces, 800 lossily-decoded random byte strings, and 57 rows
-    /// that straddle BOTH caps (24,999 / 25,000 / 25,001 / 26,000 / 399,999 / 400,000 / 400,001 /
-    /// 420,000 characters over six repeated characters). `decode` round-tripped every row. Review
-    /// reproduced the earlier round independently at 13,000 / 490,925 / 0.
-    ///
-    /// > **The reference in that harness has to be `_encode_text_piece`, not `Encoding.encode`.**
-    /// > An earlier corpus called tiktoken directly and so applied NEITHER cap; it reported three
-    /// > mismatches on 26,000-character runs, and the ids it called correct were the unchunked
-    /// > ones. The loader was right and the harness was wrong — which would have "fixed" working
-    /// > code had the three failures been taken at face value instead of localised. Any future
-    /// > re-fuzz must go through both caps.
-    ///
-    /// **Threaded rather than rescanned, and the old justification for rescanning was false.**
-    /// The first version re-probed every adjacent pair in the `HashMap` each merge round — O(n²)
-    /// hashed byte-slice lookups — on the argument that "pieces are single words". `PAT_STR` does
-    /// not guarantee that: `\s+`, ` ?[^\s\p{L}\p{N}]+` and `[\p{Han}]+` are unbounded, so a pasted
-    /// separator line or an unbroken CJK run arrives as ONE piece at the inner cap — 25,000
-    /// characters, which for Han is **75,000 bytes**, about 2.8x10⁹ hashed probes and tens of
-    /// seconds. That contradicted this file's own [`MAX_SAME_CLASS_RUN`] doc, which says such runs
-    /// are reachable. Each merge now updates only the two neighbouring pair ranks: probes are
-    /// O(n) and the remaining O(n²) is an integer scan, the same shape tiktoken has.
-    ///
-    /// `u32::MAX` is the "not a token" sentinel, safe because [`parse_ranks`] proves the ranks are
-    /// dense `0..num_base` and no vocabulary approaches 2³²−1.
+    /// Byte-pair encode one pre-tokenized piece, appending its ids — see [`merge`].
     fn bpe(&self, piece: &[u8], out: &mut Vec<u32>) -> Result<()> {
+        // The whole piece is usually a token already, and the merge needs at least two bytes,
+        // exactly as tiktoken's `byte_pair_encode` asserts `len > 1`.
         if piece.is_empty() {
             return Ok(());
         }
-        // The whole piece is usually a token already. Also required: the merge below assumes at
-        // least two bytes, exactly as tiktoken's `byte_pair_encode` asserts `len > 1`.
         if let Some(&rank) = self.ranks.get(piece) {
             out.push(rank);
             return Ok(());
         }
-        // `parts[i] = (start offset, rank of the pair starting there)`, plus two sentinels so the
-        // final window walk and the neighbour update need no bounds special-casing.
-        let mut parts: Vec<(usize, u32)> = (0..piece.len() - 1)
-            .map(|i| (i, self.rank_of(&piece[i..i + 2])))
-            .collect();
-        parts.push((piece.len() - 1, u32::MAX));
-        parts.push((piece.len(), u32::MAX));
-        while let Some(at) = lowest(&parts) {
-            if at > 0 {
-                parts[at - 1].1 = self.pair_rank(piece, &parts, at - 1);
-            }
-            parts[at].1 = self.pair_rank(piece, &parts, at);
-            parts.remove(at + 1);
-        }
-        for w in parts.windows(2) {
-            let part = &piece[w[0].0..w[1].0];
-            let &rank = self.ranks.get(part).with_context(|| {
-                format!(
-                    "no rank for {part:?} — every part is a merged pair or a lone byte, and all \
-                     256 bytes are checked present at load, so this is unreachable"
-                )
-            })?;
-            out.push(rank);
-        }
-        Ok(())
-    }
-
-    /// The rank of the pair that would result from merging at `at`, or `u32::MAX`.
-    fn pair_rank(&self, piece: &[u8], parts: &[(usize, u32)], at: usize) -> u32 {
-        parts
-            .get(at + 3)
-            .map_or(u32::MAX, |&(end, _)| self.rank_of(&piece[parts[at].0..end]))
-    }
-
-    /// A pair's rank, or `u32::MAX` when it is not a token.
-    fn rank_of(&self, pair: &[u8]) -> u32 {
-        self.ranks.get(pair).copied().unwrap_or(u32::MAX)
+        merge::Merge::new(piece, &self.ranks).run_into(out)
     }
 
     /// Decode a whole id sequence, special spellings included.
@@ -507,27 +341,39 @@ impl Vocab {
     }
 }
 
+/// The pieces `pattern` splits `text` into: the pre-tokenizer step alone, for any pattern, so a
+/// gate can set a shape's split beside another pattern's on the same text.
+pub fn split_by<'t>(pattern: &str, text: &'t str) -> Result<Vec<&'t str>> {
+    let re = fancy_regex::Regex::new(pattern).context("compile the pre-tokenizer pattern")?;
+    pieces_of(&re, text)
+}
+
+/// One compiled pattern's matches over `text`. [`Vocab::pieces`] passes its own compiled splitter
+/// rather than going through [`split_by`], which would recompile the pattern on every encode.
+fn pieces_of<'t>(re: &fancy_regex::Regex, text: &'t str) -> Result<Vec<&'t str>> {
+    re.find_iter(text)
+        .map(|m| m.map(|m| m.as_str()).context("pat_str match failed"))
+        .collect()
+}
+
 /// Which shape the special block takes, resolved once at load and then spent by [`Vocab`].
 struct Specials {
     id: HashMap<String, u32>,
     name: HashMap<u32, String>,
     /// Ids reserved above the base vocabulary — see [`Vocab::extra_specials`].
     extra: usize,
-    /// The pre-tokenizer that belongs to this shape.
-    pat: &'static str,
 }
 
 impl Specials {
-    /// The positional block or the inline one, decided by the CONFIG alone.
-    ///
-    /// An EMPTY decoder is read as positional — that is the K3 behaviour, and the only shape
-    /// whose unnamed slots are still spellable (see the module header for the rule).
-    fn build(named: HashMap<u32, String>, bytes_of: &[Vec<u8>]) -> Result<Self> {
-        let inline = !named.is_empty() && named.keys().all(|&id| (id as usize) < bytes_of.len());
-        if inline {
-            Self::inline(named, bytes_of)
-        } else {
-            Self::positional(&named, bytes_of.len())
+    /// The layout the shape DECLARED; the config's names must fit it, or the arm refuses.
+    fn build(
+        named: HashMap<u32, String>,
+        bytes_of: &[Vec<u8>],
+        layout: SpecialLayout,
+    ) -> Result<Self> {
+        match layout {
+            SpecialLayout::Inline => Self::inline(named, bytes_of),
+            SpecialLayout::Positional { slots } => Self::positional(&named, bytes_of.len(), slots),
         }
     }
 
@@ -538,6 +384,12 @@ impl Specials {
     /// would load with two answers for one id — `decode` reads the bytes, `encode` reads the
     /// name. Measured on the vendored Inkling files 2026-11-24: 60 of 60 identical.
     fn inline(named: HashMap<u32, String>, bytes_of: &[Vec<u8>]) -> Result<Self> {
+        // The inline shape has no reserved block, so a config naming nothing would load with no
+        // special at all — no stop token, and every control spelling encoded as text.
+        ensure!(
+            !named.is_empty(),
+            "the shape declares inline specials but added_tokens_decoder names none"
+        );
         let mut name = HashMap::with_capacity(named.len());
         for (&id, spelling) in &named {
             let bytes = bytes_of.get(id as usize).with_context(|| {
@@ -559,20 +411,15 @@ impl Specials {
             id.len(),
             named.len()
         );
-        Ok(Self {
-            id,
-            name,
-            extra: 0,
-            pat: PAT_STR_INKLING,
-        })
+        Ok(Self { id, name, extra: 0 })
     }
 
-    /// The positional block: [`SPECIAL_SLOTS`] ids above the base, named where the config names
-    /// them and `<|reserved_token_N|>` otherwise.
-    fn positional(named: &HashMap<u32, String>, num_base: usize) -> Result<Self> {
-        let mut id = HashMap::with_capacity(SPECIAL_SLOTS);
-        let mut name = HashMap::with_capacity(SPECIAL_SLOTS);
-        for slot in 0..SPECIAL_SLOTS {
+    /// The positional block: `slots` ids above the base, named where the config names them and
+    /// `<|reserved_token_N|>` otherwise.
+    fn positional(named: &HashMap<u32, String>, num_base: usize, slots: usize) -> Result<Self> {
+        let mut id = HashMap::with_capacity(slots);
+        let mut name = HashMap::with_capacity(slots);
+        for slot in 0..slots {
             let special = u32::try_from(num_base + slot).context("special id overflows u32")?;
             // The positional rule, and the `unwrap_or_else` IS the rule — not a fallback for a
             // missing entry. See `SPECIAL_SLOTS`.
@@ -584,31 +431,30 @@ impl Specials {
             name.insert(special, spelling);
         }
         // **Distinct, and last-write-wins would hide it.** `id` is a name→id map, so a colliding
-        // spelling yields fewer than 256 entries: one id becomes unencodable while `name` still
-        // decodes to a spelling that re-encodes to a DIFFERENT id. 256/256 distinct on the
+        // spelling yields fewer than `slots` entries: one id becomes unencodable while `name`
+        // still decodes to a spelling that re-encodes to a DIFFERENT id. 256/256 distinct on K3's
         // shipped config (2026-08-17); the failure is a silent id substitution, not an error.
         ensure!(
-            id.len() == SPECIAL_SLOTS,
-            "the special block has {} distinct spellings for {SPECIAL_SLOTS} ids — two entries \
+            id.len() == slots,
+            "the special block has {} distinct spellings for {slots} ids — two entries \
              collide, so one id cannot be encoded and decode/encode are no longer inverse",
             id.len()
         );
         let outside: Vec<&u32> = named
             .keys()
-            .filter(|id| (**id as usize) < num_base || (**id as usize) >= num_base + SPECIAL_SLOTS)
+            .filter(|id| (**id as usize) < num_base || (**id as usize) >= num_base + slots)
             .collect();
         ensure!(
             outside.is_empty(),
             "added_tokens_decoder names ids outside the special block \
              {num_base}..{}: {outside:?} — the block is positional, so a name outside it \
              would be silently unreachable",
-            num_base + SPECIAL_SLOTS
+            num_base + slots
         );
         Ok(Self {
             id,
             name,
-            extra: SPECIAL_SLOTS,
-            pat: PAT_STR,
+            extra: slots,
         })
     }
 }
@@ -640,21 +486,6 @@ fn ensure_single_bytes(ranks: &HashMap<Vec<u8>, u32>) -> Result<()> {
          cannot represent arbitrary input without them"
     );
     Ok(())
-}
-
-/// Index of the leftmost lowest-rank mergeable pair, or `None` when none is a token.
-///
-/// Free rather than a method because it reads only the threaded rank column. The final entry is a
-/// sentinel and never a pair, hence the `len() - 1`.
-fn lowest(parts: &[(usize, u32)]) -> Option<usize> {
-    let mut best: Option<(u32, usize)> = None;
-    for (at, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
-        // Strict `<` keeps the LEFTMOST of equal ranks — tiktoken's tie-break.
-        if rank != u32::MAX && best.is_none_or(|(seen, _)| rank < seen) {
-            best = Some((rank, at));
-        }
-    }
-    best.map(|(_, at)| at)
 }
 
 /// Parse `<base64> <rank>` lines into the dense `rank -> bytes` table.
@@ -711,14 +542,12 @@ fn ranks_from(bytes_of: &[Vec<u8>]) -> HashMap<Vec<u8>, u32> {
         .collect()
 }
 
-/// `added_tokens_decoder` as id → spelling, from the config's TEXT.
+/// `added_tokens_decoder` as id → spelling, from the parsed config.
 ///
-/// Absent is not an error: a config naming nothing yields the positional block's 256 reserved
-/// spellings and a vocabulary that still encodes text correctly. It would have no stop token,
-/// which is `Tokenizer::load`'s business and not this function's.
-fn named_from_json(raw: &str) -> Result<HashMap<u32, String>> {
-    let doc: serde_json::Value =
-        serde_json::from_str(raw).context("tokenizer_config is not JSON")?;
+/// Absent is not an error here: a positional shape then holds only reserved spellings and still
+/// encodes text correctly (no stop token, which is `Tokenizer::load`'s business), and the inline
+/// shape refuses it in [`Specials::inline`].
+fn named_from(doc: &serde_json::Value) -> Result<HashMap<u32, String>> {
     let Some(map) = doc.get("added_tokens_decoder").and_then(|v| v.as_object()) else {
         return Ok(HashMap::new());
     };

@@ -36,6 +36,14 @@ fn vocab() -> Vocab {
     Vocab::load_parts(RANKS, CONFIG).expect("the vendored Inkling 2 vocabulary loads")
 }
 
+/// The refusal `load_parts` gives the vendored ranks under `config`, with its context chain.
+fn refusal(config: &str) -> String {
+    let err = Vocab::load_parts(RANKS, config)
+        .err()
+        .expect("the config must be refused");
+    format!("{err:#}")
+}
+
 /// The inline shape: 200,058 ids total, no reserved slots above the last special.
 #[test]
 fn the_vocabulary_reports_exactly_the_measured_size() {
@@ -145,22 +153,24 @@ fn a_config_that_disagrees_with_the_model_bytes_is_refused() {
         mutated, CONFIG,
         "the mutation must actually change the config"
     );
-    let err = Vocab::load_parts(RANKS, &mutated)
-        .err()
-        .expect("the disagreement must be refused");
-    let text = format!("{err:#}");
+    let text = refusal(&mutated);
     assert!(
         text.contains("the two files disagree"),
         "unexpected refusal: {text}"
     );
 }
 
-/// **The detection rule, pinned.** A config naming nothing is the positional shape, so the same
-/// model bytes would gain 256 reserved slots above them — the K3 reading, and the only one under
-/// which unnamed slots stay spellable.
+/// **The selection rule, pinned.** The shape is the one `tokenizer_class` declares: K3's class over
+/// the same model bytes gains 256 reserved slots above them; a config declaring none is refused.
 #[test]
-fn an_empty_config_selects_the_positional_shape() {
-    let v = Vocab::load_parts(RANKS, "{}").expect("an empty config still loads");
+fn the_declared_class_selects_the_shape_and_an_undeclared_one_is_refused() {
+    let v = Vocab::load_parts(RANKS, r#"{"tokenizer_class":"TikTokenTokenizer"}"#)
+        .expect("K3's class over these bytes loads");
     assert_eq!(v.n_vocab(), 200_058 + SPECIAL_SLOTS);
     assert_eq!(v.num_base(), 200_058);
+    let text = refusal("{}");
+    assert!(
+        text.contains("declares no string `tokenizer_class`"),
+        "unexpected refusal: {text}"
+    );
 }

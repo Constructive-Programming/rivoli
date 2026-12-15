@@ -1,0 +1,9 @@
+# D3a driver venv: tiktoken ONLY (plan D3, form item 4), plus the one runtime import it has.
+# 0.13.0 is the version crates/artifact/tests/k3-tokenizer-cases.json was stamped with.
+# NO --hash lines: the hashes cannot be known without the network. The coordinator installs with
+#   <venv>/bin/pip install --no-deps -r requirements.txt
+# then records `pip freeze` and `pip hash` of the downloaded wheels beside the result.
+# `requests` is imported by tiktoken.load only inside its download helper, which the driver
+# never calls (it parses the vocabulary itself), so --no-deps needs just `regex`.
+tiktoken==0.13.0
+regex>=2022.1.18
