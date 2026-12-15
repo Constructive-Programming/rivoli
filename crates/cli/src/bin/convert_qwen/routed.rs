@@ -1,46 +1,102 @@
-//! The routed-expert step: one fp8 projection copied with its widened scale grid, and the
+//! The routed-expert step: one fp8 projection copied with its scale grid carried as F32, and the
 //! per-layer expert shard writer with its resume-reuse schema check.
 
-use super::RoutedLayerWrite;
-use anyhow::{Result, ensure};
+use super::{RoutedLayerWrite, TOOL, TensorCount};
+use anyhow::{Result, bail, ensure};
 use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, TensorData};
 use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_artifact::qwen_config::QwenTextConfig;
 
-/// One routed expert projection: the fp8 weight verbatim, its BF16 grid widened to F32.
+/// How a member's routed `weight_scale_inv` grids reach the artifact, which always holds them as
+/// F32 (the dtype `projection_matches_schema` and the engine read). Chosen from the member's
+/// census table (`Table::routed_scale`), the fact the census already holds every grid row to, so
+/// the dtype is stated once: BF16 grids are widened, F32 grids are copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScaleGrid {
+    Bf16Widened,
+    F32Verbatim,
+}
+
+impl ScaleGrid {
+    pub(super) fn of(dtype: Dtype) -> Result<Self> {
+        Ok(match dtype {
+            Dtype::Bf16 => Self::Bf16Widened,
+            Dtype::F32 => Self::F32Verbatim,
+            other => bail!(
+                "no routed scale path for {other:?} grids: the artifact's grid is F32, reached \
+                 from BF16 by widening or from F32 by copy, and any other source dtype would be a \
+                 conversion this tool has never been shown to get right"
+            ),
+        })
+    }
+
+    /// The manifest's `qwen_source.chain`, from the same value that picked the path.
+    pub(super) fn chain(self) -> &'static str {
+        match self {
+            Self::Bf16Widened => "fp8->fp8 (copy; bf16 scale grids widened to f32)",
+            Self::F32Verbatim => "fp8->fp8 (copy; f32 scale grids copied)",
+        }
+    }
+
+    /// The source grid's dtype is checked by the read itself (`Safetensors::typed` refuses
+    /// another), so a member table that named the wrong dtype refuses on the first grid.
+    fn add<'a>(self, w: &mut SafeWriter<'a>, src: &'a Safetensors, name: &str) -> Result<()> {
+        match self {
+            Self::Bf16Widened => w.add_widened(src, name),
+            Self::F32Verbatim => w.copy_verbatim(src, name, Dtype::F32),
+        }
+    }
+}
+
+/// **The grid is `[ceil(out/128), ceil(in/128)]` of THIS weight, per projection**, and the
+/// transposed orientation is refused by name. A grid read at the wrong orientation is a legal
+/// index into a legal array: every tile takes another tile's scale, with no NaN, no length error
+/// and no dtype mismatch. The census makes the same check family-wide before anything is read;
+/// this makes it per tensor, because the census is a claim about the pinned revision and this is
+/// a claim about the bytes in hand.
 ///
-/// **The grid is derived from THIS weight's shape, per projection.** `[out/128, in/128]` is [20,
-/// 5] for `down_proj` and [5, 20] for `gate_proj`/`up_proj`, and a grid read at the wrong
-/// orientation is a legal index into a legal array: every tile takes another tile's scale, over
-/// 80.5 GB of expert weight, with no NaN, no length error and no dtype mismatch. The census
-/// makes the same check family-wide before anything is read; this makes it per tensor, because
-/// the census is a claim about the pinned revision and this is a claim about the bytes in hand.
+/// A SQUARE grid is its own transpose, so no shape check can see its orientation: it passes here
+/// on shape alone, and its direction is witnessed only by dequantising against a bf16 twin. Both
+/// members' grids are non-square (`[5,20]`/`[20,5]`, `[4,16]`/`[16,4]`), which is what makes the
+/// transposed refusal reachable for them.
+fn ensure_grid_orientation(name: &str, grid: &[usize], weight: &[usize]) -> Result<()> {
+    let want: Vec<usize> = weight.iter().map(|d| d.div_ceil(FP8_BLOCK)).collect();
+    let transposed: Vec<usize> = want.iter().rev().copied().collect();
+    ensure!(
+        want == transposed || grid != transposed.as_slice(),
+        "{name} is {grid:?}, the TRANSPOSED orientation of the {want:?} grid its weight \
+         {weight:?} implies at [out/{FP8_BLOCK}, in/{FP8_BLOCK}]: every 128x128 tile would take \
+         a different tile's scale, which no length, dtype or NaN check downstream can see"
+    );
+    ensure!(
+        grid == want.as_slice(),
+        "{name} is {grid:?} but its weight {weight:?} implies a [out/{FP8_BLOCK}, \
+         in/{FP8_BLOCK}] grid of {want:?}"
+    );
+    Ok(())
+}
+
+/// One routed expert projection: the fp8 weight verbatim, its grid through `grid`'s path.
 ///
 /// The names are `<base>.weight` / `<base>.weight_scale_inv` — the source's own spelling, which
 /// is also what `SafeWriter::add_fp8_pair` writes for every other model, so nothing downstream
-/// has to learn a fifth convention. `copy_fp8` is not used because it requires an F32 scale in
-/// the SOURCE and this checkpoint's is BF16.
-pub(super) fn add_fp8_bf16_scaled<'a>(
+/// has to learn a fifth convention. `copy_fp8` is not used because it cannot take a BF16 grid,
+/// and one path for both members is what keeps the orientation check in one place.
+pub(super) fn add_fp8_scaled<'a>(
     w: &mut SafeWriter<'a>,
     src: &'a Safetensors,
     base: &str,
+    grid: ScaleGrid,
 ) -> Result<usize> {
     let wname = format!("{base}.weight");
     let sname = format!("{base}.weight_scale_inv");
     let (bytes, shape) = src.typed(&wname, Dtype::F8E4M3)?;
     ensure!(shape.len() == 2, "{wname}: shape {shape:?} is not 2-D");
-    let grid = src.shape(&sname)?;
-    let want: Vec<usize> = shape.iter().map(|d| d.div_ceil(FP8_BLOCK)).collect();
-    ensure!(
-        grid == want.as_slice(),
-        "{sname} is {grid:?} but its weight {shape:?} implies a [out/{FP8_BLOCK}, \
-         in/{FP8_BLOCK}] grid of {want:?}. A transposed grid gives every 128x128 tile a \
-         different tile's scale, which no length, dtype or NaN check downstream can see"
-    );
-    // The weight BORROWS the source mmap (this is the path 112.5 GiB rides); only the grid
-    // materializes, at 4 B per tile.
+    ensure_grid_orientation(&sname, src.shape(&sname)?, shape)?;
+    // The weight BORROWS the source mmap (this is the path the expert bytes ride); only a
+    // widened grid materializes, at 4 B per tile.
     w.add(wname, Dtype::F8E4M3, TensorData::new(shape.to_vec(), bytes));
-    w.add_widened(src, &sname)?;
+    grid.add(w, src, &sname)?;
     Ok(shape.iter().product::<usize>())
 }
 
@@ -90,14 +146,25 @@ fn projection_matches_schema(
     weight_ok && scale_ok
 }
 
+/// A routed projection is two tensors on disk: the fp8 weight and its F32 grid.
+const TENSORS_PER_PROJECTION: usize = 2;
+
+/// The tensors one layer's expert file must hold for a resume to accept it.
+fn routed_layer_tensors(cfg: &QwenTextConfig) -> TensorCount {
+    TensorCount(cfg.num_experts * routed_projection_specs(cfg).len() * TENSORS_PER_PROJECTION)
+}
+
 /// Verify an existing `L{layer:02}.experts.safetensors` carries every expected routed weight and
-/// widened F32 scale grid with exact dtypes and shapes before allowing resume reuse.
-fn existing_routed_layer_matches_schema(path: &str, cfg: &QwenTextConfig, layer: usize) -> bool {
+/// F32 scale grid with exact dtypes and shapes before allowing resume reuse.
+pub(super) fn existing_routed_layer_matches_schema(
+    path: &str,
+    cfg: &QwenTextConfig,
+    layer: usize,
+) -> bool {
     let Ok(existing) = Safetensors::open_file(path) else {
         return false;
     };
-    let want_tensors = cfg.num_experts * 3 * 2;
-    if existing.names().len() != want_tensors {
+    if TensorCount(existing.names().len()) != routed_layer_tensors(cfg) {
         return false;
     }
     let specs = routed_projection_specs(cfg);
@@ -109,27 +176,31 @@ fn existing_routed_layer_matches_schema(path: &str, cfg: &QwenTextConfig, layer:
 }
 
 impl RoutedLayerWrite<'_> {
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         format!("{}/L{:02}.experts.safetensors", self.out_dir, self.layer)
     }
 
     /// Reuse decision: requires both a fingerprint-matched manifest (`can_reuse`) and a complete,
     /// schema-valid existing shard on disk.
-    fn should_reuse(&self, path: &str) -> bool {
+    pub(super) fn should_reuse(&self, path: &str) -> bool {
         self.can_reuse && existing_routed_layer_matches_schema(path, self.cfg, self.layer)
     }
 
-    /// Write execution: stream every expert projection into a fresh layer shard.
-    fn write_fresh(&self, path: &str) -> Result<()> {
+    /// Write execution: stream every expert projection into a fresh layer shard. The projections
+    /// are the reuse schema's own list, so what is written and what a resume accepts cannot
+    /// name different sets. The count returned is read back from the written header, not
+    /// tallied beside the writes, so a tensor the writer never received is missing from the
+    /// sum the run's conservation check compares against the index.
+    fn write_fresh(&self, path: &str) -> Result<TensorCount> {
         let mut w = SafeWriter::new();
         let mut weights = 0usize;
         for e in 0..self.cfg.num_experts {
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
+            for spec in routed_projection_specs(self.cfg) {
                 let base = format!(
-                    "model.language_model.layers.{}.mlp.experts.{e}.{proj}",
-                    self.layer
+                    "model.language_model.layers.{}.mlp.experts.{e}.{}",
+                    self.layer, spec.name
                 );
-                weights += add_fp8_bf16_scaled(&mut w, self.src, &base)?;
+                weights += add_fp8_scaled(&mut w, self.src, &base, self.grid)?;
             }
         }
         // A guard that can actually fire: the loop above is driven by `num_experts` from the
@@ -143,23 +214,24 @@ impl RoutedLayerWrite<'_> {
             self.cfg.num_experts
         );
         w.write(path)?;
+        let tensors = TensorCount::held_in(path)?;
         eprintln!(
-            "convert_qwen: wrote {path} — {} experts x 3 projections, {weights} fp8 weights",
+            "{TOOL}: wrote {path} — {} experts, {tensors}, {weights} fp8 weights",
             self.cfg.num_experts
         );
-        Ok(())
+        Ok(tensors)
     }
 }
 
-/// Step 1: one file per layer, holding that layer's 512 experts x 3 projections.
+/// Step 1: one file per layer, holding that layer's experts x 3 projections; the tensors it holds.
 ///
 /// Reused on resume ONLY when `out_dir/manifest.json` carries this source's fingerprint AND the
 /// existing file opens with every expected expert weight/scale tensor, dtype, and shape intact.
-pub(super) fn write_routed_layer(job: &RoutedLayerWrite<'_>) -> Result<()> {
+pub(super) fn write_routed_layer(job: &RoutedLayerWrite<'_>) -> Result<TensorCount> {
     let path = job.path();
     if job.should_reuse(&path) {
-        eprintln!("convert_qwen: {path} verified against source fingerprint & schema — reused");
-        return Ok(());
+        eprintln!("{TOOL}: {path} verified against source fingerprint & schema — reused");
+        return TensorCount::held_in(&path);
     }
     job.write_fresh(&path)
 }

@@ -3,23 +3,31 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use crate::common;
-use rivoli_artifact::census::qwen::Census;
-use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
+use rivoli_artifact::census::qwen::{Census, CensusMember, Role};
+use rivoli_artifact::qwen_config::member::{FlashNext, Qwen4Moe};
+use rivoli_artifact::qwen_config::{QwenTextConfig, QwenWrapper};
+use rivoli_artifact::schema::parse_config;
 use std::path::{Path, PathBuf};
 
 /// One shard name for the synthesized index. It does not exist on disk, and that is the point:
-/// every run in `qwen_convert.rs` stops when the converter tries to open it, which is the step
-/// AFTER every census check.
+/// every run in `qwen_convert.rs` and `qwen4_moe_convert.rs` stops when the converter tries to
+/// open it, which is the step AFTER every census check.
 pub const SHARD: &str = "model-00001-of-00001.safetensors";
 
-/// The vendored census and the vendored config, as one value — they are always wanted together
-/// here.
-pub fn pinned() -> (QwenConfig, Census) {
-    qwen_expand::flash_next()
-}
+/// The converter both Qwen members' gates drive.
+pub const BIN: common::ConvertBin = common::ConvertBin {
+    exe: env!("CARGO_BIN_EXE_convert_qwen"),
+    tool: "convert_qwen",
+};
+
+/// Both members' stop ids, `[248046, 248044]` in each `generation_config.json`.
+const GENERATION: &str = r#"{"eos_token_id":[248046,248044]}"#;
+
+/// The template a member that ships one carries in both homes.
+const TEMPLATE: &str = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
 
 // ------------------------------------------------------------------------------------------
-// The synthesized index: 152,089 names from the census, no weights.
+// The synthesized index: every name a member's census and config imply, no weights.
 // ------------------------------------------------------------------------------------------
 
 /// The synthesized index, shared with the artifact crate's census gates: one expander, read from
@@ -28,41 +36,79 @@ pub fn pinned() -> (QwenConfig, Census) {
 mod qwen_expand;
 use qwen_expand::all_names;
 
-/// A source directory the converter can get all the way through — minus the weights.
+/// What a synthesized source needs from one member beyond its census table: its vendored
+/// `config.json`. The aux files come from the table's own list (`Table::aux_files`), so the
+/// fixture cannot ship a file the converter does not ask for.
+pub trait SourceMember: CensusMember {
+    const CONFIG: &'static str;
+}
+
+impl SourceMember for FlashNext {
+    const CONFIG: &'static str = qwen_expand::FLASH_NEXT_CONFIG;
+}
+
+impl SourceMember for Qwen4Moe {
+    const CONFIG: &'static str =
+        include_str!("../../../../docs/measurement/qwen4-35b-a3b-reference/config.json");
+}
+
+/// The smallest body the converter accepts for one aux file: it checks presence and copies, and
+/// parses only what it confronts. `aux` is the member's whole list, because whether
+/// `tokenizer_config.json` embeds a template depends on whether the member ships the file home.
+fn aux_body(name: &str, aux: &[&str]) -> String {
+    match name {
+        "tokenizer.json" => r#"{"model":{"type":"BPE"}}"#.to_string(),
+        "tiktoken.model" => "IQ== 0\n".to_string(),
+        "generation_config.json" => GENERATION.to_string(),
+        // Without a template file home there is no embedded copy either, so a
+        // `tokenizer_config.json` WITHOUT a `chat_template` key is part of what a tiktoken
+        // member's positive arm proves the converter accepts.
+        "tokenizer_config.json" if aux.contains(&"chat_template.jinja") => serde_json::json!({
+            "tokenizer_class": "Qwen2Tokenizer",
+            "chat_template": TEMPLATE,
+        })
+        .to_string(),
+        "tokenizer_config.json" => r#"{"tokenizer_class":"Qwen4Tokenizer"}"#.to_string(),
+        // A trailing newline on the file home and none on the embedded copy is a DELIBERATE
+        // superset of the pinned revision, whose two homes are byte-identical with no trailing
+        // newline: a fixture that differs by exactly what the converter trims exercises the trim
+        // as well as the comparison.
+        "chat_template.jinja" => format!("{TEMPLATE}\n"),
+        other => panic!("no fixture body for the aux file {other}"),
+    }
+}
+
+/// Member `M`'s vendored config, through the resolution path the converter takes, and its census.
+pub fn pinned<M: SourceMember>() -> (QwenWrapper<M>, Census) {
+    (
+        parse_config(M::CONFIG).expect("the member's vendored config must load and validate"),
+        Census::of::<M>().expect("the member's vendored census must parse"),
+    )
+}
+
+/// A source directory the converter can get all the way through — minus the weights: member
+/// `M`'s config, its aux files, and every name its census and config imply, in one shard that
+/// does not exist.
 ///
-/// `mutate` gets the index document before it is written, which is how each plant in
-/// `qwen_convert.rs` is planted: one edge of the census closure at a time.
-pub fn source(tag: &str, mutate: impl Fn(&mut serde_json::Value)) -> (PathBuf, PathBuf, PathBuf) {
+/// `mutate` gets the index document before it is written, which is how each plant in the
+/// converter gates is planted: one edge of the census closure at a time.
+pub fn source<M: SourceMember>(
+    tag: &str,
+    mutate: impl Fn(&mut serde_json::Value),
+) -> (PathBuf, PathBuf, PathBuf) {
     let (root, src, out) = common::scratch_src_out(tag);
     std::fs::create_dir_all(&src).expect("create src");
     std::fs::create_dir_all(&out).expect("create out");
-    std::fs::write(src.join("config.json"), qwen_expand::FLASH_NEXT_CONFIG).expect("write config");
-    let template = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
-    common::write_aux(
-        &src,
-        &[
-            ("tokenizer.json", r#"{"model":{"type":"BPE"}}"#),
-            (
-                "tokenizer_config.json",
-                &serde_json::json!({
-                    "tokenizer_class": "Qwen2Tokenizer",
-                    "chat_template": template,
-                })
-                .to_string(),
-            ),
-            (
-                "generation_config.json",
-                r#"{"eos_token_id":[248046,248044]}"#,
-            ),
-            // A trailing newline on the file home and none on the embedded copy is a DELIBERATE
-            // superset, not a photograph of the source: track D measured the two homes exactly
-            // byte-identical (8,952 B, neither carrying a trailing newline), so a fixture that
-            // differs by exactly what the converter trims exercises the trim as well as the
-            // comparison, and the real source is the easier case.
-            ("chat_template.jinja", &format!("{template}\n")),
-        ],
-    );
-    let (cfg, c) = pinned();
+    std::fs::write(src.join("config.json"), M::CONFIG).expect("write config");
+    let aux = M::TABLE.aux_files();
+    let bodies: Vec<String> = aux.iter().map(|n| aux_body(n, aux)).collect();
+    let files: Vec<(&str, &str)> = aux
+        .iter()
+        .copied()
+        .zip(bodies.iter().map(String::as_str))
+        .collect();
+    common::write_aux(&src, &files);
+    let (cfg, c) = pinned::<M>();
     let map: serde_json::Map<String, serde_json::Value> = all_names(&cfg.text, &c)
         .into_iter()
         .map(|n| (n, serde_json::json!(SHARD)))
@@ -76,6 +122,192 @@ pub fn source(tag: &str, mutate: impl Fn(&mut serde_json::Value)) -> (PathBuf, P
     std::fs::write(src.join("model.safetensors.index.json"), index.to_string())
         .expect("write the synthesized index");
     (root, src, out)
+}
+
+/// Member `M`'s source, `mutate`d, refused with `fragment` when run with `args`.
+pub fn refused_on_source<M: SourceMember>(
+    tag: &str,
+    mutate: impl Fn(&mut serde_json::Value),
+    args: &[&str],
+    fragment: &str,
+) {
+    let (root, src, out) = source::<M>(tag, mutate);
+    BIN.at(&src, &out).refuses(args, fragment);
+    common::clean(&root);
+}
+
+/// One edit to a synthesized index's tensor names.
+pub enum NameEdit<'a> {
+    /// A name the checkpoint does not ship, placed in [`SHARD`].
+    Add(&'a str),
+    /// A name the synthesized index must hold, removed.
+    Remove(&'a str),
+}
+
+/// Member `M`'s source with one tensor name `edit`ed in its index, refused with `fragment`.
+pub fn refused_on_name_edit<M: SourceMember>(tag: &str, edit: &NameEdit, fragment: &str) {
+    let mutate = |index: &mut serde_json::Value| {
+        let names = index["weight_map"].as_object_mut().expect("weight_map");
+        match edit {
+            NameEdit::Add(name) => {
+                names.insert((*name).to_owned(), serde_json::json!(SHARD));
+            }
+            NameEdit::Remove(name) => {
+                names
+                    .remove(*name)
+                    .expect("the name must have been in the synthesized index");
+            }
+        }
+    };
+    refused_on_source::<M>(tag, mutate, &[], fragment);
+}
+
+/// **The positive arm**: member `M`'s synthesized source passes every check before the weights
+/// and the run dies on the absent [`SHARD`] — the only evidence the run got PAST the census
+/// closure is which error it dies on, and `expect_refusal` fails on any other. Its stderr.
+pub fn run_to_the_shard<M: SourceMember>(tag: &str) -> String {
+    let (root, src, out) = source::<M>(tag, |_| {});
+    let run = BIN.at(&src, &out).invoke(&[]);
+    common::expect_refusal(&run, SHARD);
+    common::clean(&root);
+    String::from_utf8_lossy(&run.stderr).to_string()
+}
+
+/// Every census-line `arm` is in `log`: a grand total balances while a class vanishes, so each arm
+/// is asserted with its own tensor count and byte total.
+pub fn assert_census_arms<S: AsRef<str>>(log: &str, arms: &[S]) {
+    assert!(!arms.is_empty(), "assert_census_arms examined nothing");
+    for arm in arms.iter().map(AsRef::as_ref) {
+        assert!(
+            log.contains(arm),
+            "the census line must name {arm:?}; got:\n{log}"
+        );
+    }
+}
+
+/// The number after `keyword` on member `M`'s TSV header line that starts `# <anchor>`.
+pub fn header_count<M: CensusMember>(anchor: &str, keyword: &str) -> u64 {
+    let token = M::TABLE
+        .families()
+        .header_token(anchor, keyword)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    token
+        .parse()
+        .unwrap_or_else(|e| panic!("`# {anchor}` {keyword}{token:?}: {e}"))
+}
+
+/// The census line's grand-total arm, from the two figures every member's header declares.
+pub fn census_total_arm<M: CensusMember>() -> String {
+    let declared = |label| {
+        M::TABLE
+            .families()
+            .declared(label)
+            .unwrap_or_else(|e| panic!("{e:#}"))
+    };
+    format!(
+        "census {} tensors / {} B",
+        declared("tensors in model.safetensors.index.json"),
+        declared("index metadata.total_size")
+    )
+}
+
+/// The census line's v1 arm and one arm per role, read off a header that carries a `STATUS v1 …
+/// tensors` figure and a `ROLE` line per role; each role populated, and the roles partitioning
+/// the header's tensor total.
+pub fn census_arms_from_header<M: CensusMember>() -> Vec<String> {
+    let v1 = format!(
+        "of which v1 {}/{}",
+        header_count::<M>("STATUS v1 ", "tensors "),
+        header_count::<M>("STATUS v1 ", "bytes ")
+    );
+    let total = M::TABLE
+        .families()
+        .declared("tensors in model.safetensors.index.json")
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut arms = vec![census_total_arm::<M>(), v1];
+    let mut summed = 0u64;
+    for role in Role::ALL {
+        let anchor = format!("ROLE {} ", role.label());
+        let tensors = header_count::<M>(&anchor, "tensors ");
+        assert!(
+            tensors > 0,
+            "{anchor}: a role arm the header populates with nothing"
+        );
+        summed += tensors;
+        let bytes = header_count::<M>(&anchor, "bytes ");
+        arms.push(format!("{} {tensors}/{bytes}", role.label()));
+    }
+    assert_eq!(
+        summed, total,
+        "the header's role arms partition its tensor total"
+    );
+    arms
+}
+
+/// **Each of member `M`'s aux files, removed in turn, is refused BY NAME before any shard is
+/// opened** — the K3 scar is an aux list naming a file the checkpoint does not ship, refused at
+/// the LAST step of a 1.42 TiB run. `oracle` is the caller's own literal list, and it is the
+/// oracle: the member table's list (which the converter asks for and the fixture writes) must
+/// equal it.
+pub fn every_aux_file_is_refused_by_name<M: SourceMember>(tag: &str, oracle: &[&str]) {
+    assert_eq!(
+        M::TABLE.aux_files(),
+        oracle,
+        "the member table's aux list against the test's literal"
+    );
+    let (root, src, out) = source::<M>(tag, |_| {});
+    BIN.at(&src, &out).refuses_without_each(oracle);
+    common::clean(&root);
+}
+
+/// **A family the member's table does not know is a hard error, and the refusal names that
+/// table** — the edge that makes an upstream revision which ADDS a tensor loud instead of silently
+/// dropped, and the path that shows which member's census the converter loaded.
+pub fn an_unknown_family_is_refused<M: SourceMember>(tag: &str) {
+    let table = M::TABLE.families().path();
+    let added = "model.language_model.layers.0.mlp.experts.0.w4_proj.weight";
+    let fragment = format!("which is no family in {table}");
+    refused_on_name_edit::<M>(tag, &NameEdit::Add(added), &fragment);
+}
+
+/// **One routed `up_proj` weight removed from the member's index is refused by its family's
+/// count**, the expected count computed from the CONFIG (every layer carries every expert), not
+/// read from the census row the converter itself compares against: a grand total is exactly what
+/// would NOT catch it.
+pub fn a_vanished_routed_weight_is_refused<M: SourceMember>(
+    tag: &str,
+    layer: usize,
+    expert: usize,
+) {
+    let t = pinned::<M>().0.text;
+    let count = t.n_layers * t.num_experts;
+    let name = format!("model.language_model.layers.{layer}.mlp.experts.{expert}.up_proj.weight");
+    let fragment = format!(
+        "appears {} times in the source index, but the census records {count}",
+        count - 1
+    );
+    refused_on_name_edit::<M>(tag, &NameEdit::Remove(&name), &fragment);
+}
+
+/// The layer range is bounded by the MEMBER's layer count read from its config, at the boundary:
+/// `--to <n_layers>` is accepted (the run reaches the absent [`SHARD`]) and `--to <n_layers + 1>`
+/// is refused, not clamped, because silently converting every layer would look like it did what
+/// was asked. An empty range converts nothing and is refused too.
+pub fn a_layer_range_past_the_member_is_refused<M: SourceMember>(tag: &str) {
+    let layers = pinned::<M>().0.text.n_layers;
+    let (root, src, out) = source::<M>(tag, |_| {});
+    let (last, past) = (layers.to_string(), (layers + 1).to_string());
+    BIN.at(&src, &out).refuses(&["--to", &last], SHARD);
+    BIN.at(&src, &out).refuses(
+        &["--to", &past],
+        &format!(
+            "layer range [0, {}) is not inside this model's [0, {layers})",
+            layers + 1
+        ),
+    );
+    BIN.at(&src, &out)
+        .refuses(&["--from", "12", "--to", "12"], "layer range [12, 12)");
+    common::clean(&root);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -98,7 +330,7 @@ impl NgramGatherFixture {
         use rivoli_artifact::census::qwen::ngram_hash;
         use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 
-        let (cfg, _) = pinned();
+        let (cfg, _) = pinned::<FlashNext>();
         let t = &cfg.text;
         let hash = ngram_hash(t, 0).expect("real-parameter ngram_hash");
         let head_dim = t.ngram_head_dim().expect("ngram head_dim");
@@ -331,13 +563,13 @@ impl MinimalShardPayloads {
     }
 }
 
-/// A live checkpoint's `config.json`: its bytes against the census TSV's own FNV-1a pin, parsed.
-pub fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
+/// A live checkpoint's `config.json`: its bytes against member `M`'s census-TSV FNV-1a pin (a
+/// header line `# config.json … fnv1a64 <hex>`), parsed through the member's wrapper.
+pub fn verify_live_config_pin<M: SourceMember>(dir: &Path) -> anyhow::Result<QwenWrapper<M>> {
     use anyhow::{Context, ensure};
     let cfg_bytes = std::fs::read(dir.join("config.json"))
         .with_context(|| format!("read {}/config.json", dir.display()))?;
-    let want = qwen_expand::flash_next_census()?
-        .table()
+    let want = M::TABLE
         .families()
         .header_token("config.json", "fnv1a64 ")
         .context("the TSV's config.json pin")?;
@@ -348,11 +580,14 @@ pub fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
          census was taken from",
         dir.display(),
     );
-    qwen_expand::flash_next_config(std::str::from_utf8(&cfg_bytes)?)
+    parse_config(std::str::from_utf8(&cfg_bytes)?)
 }
 
-/// A live checkpoint's index against the census's exhaustive closure; the tensors examined.
-pub fn confront_live_index(dir: &Path, text: &QwenTextConfig) -> anyhow::Result<usize> {
+/// A live checkpoint's index against member `M`'s exhaustive closure; the tensors examined.
+pub fn confront_live_index<M: SourceMember>(
+    dir: &Path,
+    text: &QwenTextConfig,
+) -> anyhow::Result<usize> {
     use anyhow::{Context, ensure};
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
@@ -361,7 +596,7 @@ pub fn confront_live_index(dir: &Path, text: &QwenTextConfig) -> anyhow::Result<
         .as_u64()
         .context("index declares no `metadata.total_size`")?;
     let names: Vec<&str> = map.keys().map(String::as_str).collect();
-    let summary = qwen_expand::flash_next_census()?.confront_index(text, &names)?;
+    let summary = Census::of::<M>()?.confront_index(text, &names)?;
     let (_, total_bytes) = summary.total();
     ensure!(
         total_bytes == declared_bytes,

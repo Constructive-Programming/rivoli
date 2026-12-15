@@ -1,6 +1,6 @@
 //! The n-gram step: the hash-buffer confrontation and the ordered row-range shard copy.
 
-use super::NgramJob;
+use super::{NgramJob, TOOL, TensorCount};
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, TensorData};
 
@@ -27,11 +27,11 @@ pub(super) fn reusable_ngram_shard(path: &str, row: u64, want_shape: &[usize]) -
 /// a row SPACE. `split_ngram_parts` is a checkpoint-side convention with no counterpart in the
 /// reference module (OPEN-2 in `qwen-architecture.md`), so the tiling is the only thing that
 /// says the convention was read correctly.
-fn write_ngram_shards(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
-    // Bound here so the body below keeps the names it has always used.
-    let (hash, host, parts, head_dim) = (job.hash, job.host, job.parts, job.head_dim);
+fn write_ngram_shards(src: &Safetensors, job: &NgramJob<'_>) -> Result<TensorCount> {
+    let (hash, host, parts, head_dim) = (&job.hash, job.host, job.parts, job.head_dim);
     let (out_dir, can_reuse) = (job.out_dir, job.can_reuse);
     let mut row = 0u64;
+    let mut held = TensorCount::default();
     for s in 0..parts {
         let name = format!(
             "model.language_model.layers.{host}.ple.ple_embedding.ngram_embedding.shard_{s}.weight"
@@ -52,6 +52,7 @@ fn write_ngram_shards(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
             );
             w.write(&path)?;
         }
+        held += TensorCount::held_in(&path)?;
         row += hash.rows_per_shard;
     }
     ensure!(
@@ -63,17 +64,17 @@ fn write_ngram_shards(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
         hash.padded_rows
     );
     eprintln!(
-        "convert_qwen: wrote {} n-gram shards — {} rows x {head_dim} fp8 bytes, tiled exactly",
+        "{TOOL}: wrote {} n-gram shards — {} rows x {head_dim} fp8 bytes, tiled exactly",
         parts, hash.padded_rows
     );
-    Ok(())
+    Ok(held)
 }
 
 /// One shard's recorded shape, confronted against what the derivation implies, before a byte of
 /// it is copied. Split out because the loop's other job is the copy and this is the check -- and
 /// the message IS the argument, so it moves whole rather than being re-summarised.
 fn confront_shard_shape(name: &str, shape: &[usize], job: &NgramJob<'_>) -> Result<()> {
-    let (hash, head_dim, parts) = (job.hash, job.head_dim, job.parts);
+    let (hash, head_dim, parts) = (&job.hash, job.head_dim, job.parts);
     ensure!(
         shape
             == [
@@ -97,7 +98,7 @@ fn confront_shard_shape(name: &str, shape: &[usize], job: &NgramJob<'_>) -> Resu
 /// that makes the ORDER load-bearing: the wrong SplitMix64 form yields a sequence containing two
 /// of the three correct multipliers in the wrong slots.
 fn confront_hash_buffers(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
-    let (hash, host) = (job.hash, job.host);
+    let (hash, host) = (&job.hash, job.host);
     let stem = format!("model.language_model.layers.{host}.ple.ple_embedding");
     for (suffix, want) in [
         ("ngram_heads_vocab_sizes", &hash.vocab_sizes),
@@ -125,18 +126,19 @@ fn confront_hash_buffers(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
 
 /// The n-gram table, or the reason it is absent. Writing nothing is a LOUD branch: a range that
 /// excludes the PLE host produces an artifact with no n-gram shards, and the manifest records the
-/// range so the omission stays attributable afterwards.
-pub(super) fn write_ngram_tables(src: &Safetensors, job: &NgramJob<'_>) -> Result<()> {
+/// range so the omission stays attributable afterwards. Returns the tensors the written shard
+/// files hold, read back from their headers.
+pub(super) fn write_ngram_tables(src: &Safetensors, job: &NgramJob<'_>) -> Result<TensorCount> {
     let (host, range) = (job.host, &job.range);
     if range.contains(&host) {
         confront_hash_buffers(src, job)?;
-        write_ngram_shards(src, job)?;
+        write_ngram_shards(src, job)
     } else {
         eprintln!(
-            "convert_qwen: PLE host layer {host} is outside [{}, {}) — no n-gram shards \
+            "{TOOL}: PLE host layer {host} is outside [{}, {}) — no n-gram shards \
              written, and the manifest's qwen_source records the range",
             range.start, range.end
         );
+        Ok(TensorCount::default())
     }
-    Ok(())
 }

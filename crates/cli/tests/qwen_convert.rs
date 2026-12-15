@@ -29,18 +29,16 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use common::qwen_fixtures::{
-    MinimalShardPayloads, NgramGatherFixture, SHARD, confront_live_index, pinned, source,
-    verify_live_config_pin,
+    BIN, MinimalShardPayloads, NgramGatherFixture, SHARD, a_layer_range_past_the_member_is_refused,
+    a_vanished_routed_weight_is_refused, an_unknown_family_is_refused, assert_census_arms,
+    census_total_arm, confront_live_index, every_aux_file_is_refused_by_name, header_count, pinned,
+    refused_on_source, run_to_the_shard, source, verify_live_config_pin,
 };
 use rivoli_artifact::census::qwen::Role;
+use rivoli_artifact::qwen_config::member::FlashNext;
 use std::path::{Path, PathBuf};
 
 mod common;
-
-const BIN: common::ConvertBin = common::ConvertBin {
-    exe: env!("CARGO_BIN_EXE_convert_qwen"),
-    tool: "convert_qwen",
-};
 
 /// Where the FP8 checkpoint is expected to land on this box, following its siblings
 /// (`/swarm/storage/ai/rivoli/kimi-k3-src`). Overridable by `RIVOLI_QWEN_CKPT`; see
@@ -66,31 +64,32 @@ const CKPT_OVERRIDE: &str = "RIVOLI_QWEN_CKPT";
 /// for, so this cannot pass for the wrong reason.
 #[test]
 fn the_synthesized_index_passes_every_check_before_the_weights() {
-    let (root, src, out) = source("qwen-convert-ok", |_| {});
-    let run = BIN.at(&src, &out).invoke(&[]);
-    let log = String::from_utf8_lossy(&run.stderr).to_string();
-    common::expect_refusal(&run, SHARD);
+    let log = run_to_the_shard::<FlashNext>("qwen-convert-ok");
     // **The census line, arm by arm** — the one line a conversion is cited by, and the reason it
     // is pinned here rather than eyeballed: a grand total balances while a class vanishes, so
     // every arm carries its own tensor count and byte total and every one of them is asserted.
-    for arm in [
-        "census 152089 tensors / 185502232570 B",
-        "of which v1 148655/181906343962",
-        "routed-weight 73728/120795955200",
-        "routed-scale 73728/14745600",
-        "ngram-shard 128/51200245760",
-        "ngram-scale 1/2",
-        "hash-param 3/280",
-        "resident 1067/9895397120",
-        "excluded-mtp 3101/2698026496",
-        "excluded-vision 333/897862112",
-    ] {
-        assert!(
-            log.contains(arm),
-            "the census line must name {arm:?}; got:\n{log}"
-        );
-    }
-    common::clean(&root);
+    // The total and the v1 bytes are read off the header; this member's header records no
+    // `STATUS v1 … tensors` figure and no `ROLE` lines, so the v1 tensor count and the eight role
+    // arms are the only literals.
+    let v1_bytes = header_count::<FlashNext>("STATUS v1 ", "bytes ");
+    let mut arms = vec![
+        census_total_arm::<FlashNext>(),
+        format!("of which v1 148655/{v1_bytes}"),
+    ];
+    arms.extend(
+        [
+            "routed-weight 73728/120795955200",
+            "routed-scale 73728/14745600",
+            "ngram-shard 128/51200245760",
+            "ngram-scale 1/2",
+            "hash-param 3/280",
+            "resident 1067/9895397120",
+            "excluded-mtp 3101/2698026496",
+            "excluded-vision 333/897862112",
+        ]
+        .map(String::from),
+    );
+    assert_census_arms(&log, &arms);
 }
 
 /// **A family the census does not know is a hard error** — the edge that makes an upstream
@@ -103,13 +102,7 @@ fn the_synthesized_index_passes_every_check_before_the_weights() {
 /// is a conversion that would have proceeded.
 #[test]
 fn a_tensor_family_the_census_does_not_know_is_refused() {
-    let (root, src, out) = source("qwen-convert-newfam", |index| {
-        index["weight_map"]["model.language_model.layers.0.mlp.experts.0.w4_proj.weight"] =
-            serde_json::json!(SHARD);
-    });
-    BIN.at(&src, &out)
-        .refuses(&[], "which is no family in docs/measurement/qwen-reference");
-    common::clean(&root);
+    an_unknown_family_is_refused::<FlashNext>("qwen-convert-newfam");
 }
 
 /// **A family that partly vanished is a hard error, and a grand total is exactly what would NOT
@@ -121,18 +114,7 @@ fn a_tensor_family_the_census_does_not_know_is_refused() {
 /// 24576", got status Some(1)` — the run proceeded to the weights a tensor short.
 #[test]
 fn a_family_that_partly_vanished_is_refused_by_count() {
-    let (root, src, out) = source("qwen-convert-vanish", |index| {
-        index["weight_map"]
-            .as_object_mut()
-            .expect("weight_map")
-            .remove("model.language_model.layers.17.mlp.experts.301.up_proj.weight")
-            .expect("the name must have been in the synthesized index");
-    });
-    BIN.at(&src, &out).refuses(
-        &[],
-        "appears 24575 times in the source index, but the census records 24576",
-    );
-    common::clean(&root);
+    a_vanished_routed_weight_is_refused::<FlashNext>("qwen-convert-vanish", 17, 301);
 }
 
 /// **Trap T12: a `ple` tensor on layer 2 rather than layer 1.** `ple_layer_ids` is `[2]` and
@@ -150,14 +132,14 @@ fn a_ple_tensor_on_the_wrong_layer_is_refused() {
     // The count comes from the CENSUS (128 shards plus 10 single tensors), not from a literal: a
     // remembered number here would go stale the day a PLE family is added, and this assertion's
     // whole job is to prove the mutation moved every one of them.
-    let want: u64 = pinned()
+    let want: u64 = pinned::<FlashNext>()
         .1
         .families()
         .iter()
         .filter(|f| f.pattern.contains(".ple."))
         .map(|f| f.count)
         .sum();
-    let (root, src, out) = source("qwen-convert-plelayer", |index| {
+    let move_ple = |index: &mut serde_json::Value| {
         let map = index["weight_map"].as_object_mut().expect("weight_map");
         let moved: Vec<String> = map
             .keys()
@@ -176,17 +158,20 @@ fn a_ple_tensor_on_the_wrong_layer_is_refused() {
                 serde_json::json!(SHARD),
             );
         }
-    });
-    BIN.at(&src, &out)
-        .refuses(&[], "which is not the ONE-INDEXED ple_layer_ids host");
-    common::clean(&root);
+    };
+    refused_on_source::<FlashNext>(
+        "qwen-convert-plelayer",
+        move_ple,
+        &[],
+        "which is not the ONE-INDEXED ple_layer_ids host",
+    );
 }
 
 /// **A `self_attn` tensor on a GatedDeltaNet layer** — the same shape of defect as T12, on the
 /// other partition. Layer 4 is `linear_attention`; layer 3 is the QSA layer next to it.
 #[test]
 fn an_attention_tensor_on_the_wrong_family_of_layer_is_refused() {
-    let (root, src, out) = source("qwen-convert-wrongfam", |index| {
+    let move_attention = |index: &mut serde_json::Value| {
         let map = index["weight_map"].as_object_mut().expect("weight_map");
         let from = "model.language_model.layers.3.self_attn.q_proj.weight";
         map.remove(from).expect("layer 3 is a QSA layer");
@@ -194,12 +179,13 @@ fn an_attention_tensor_on_the_wrong_family_of_layer_is_refused() {
             "model.language_model.layers.4.self_attn.q_proj.weight".into(),
             serde_json::json!(SHARD),
         );
-    });
-    BIN.at(&src, &out).refuses(
+    };
+    refused_on_source::<FlashNext>(
+        "qwen-convert-wrongfam",
+        move_attention,
         &[],
         "which is not a full_attention-spelled (indexer-running) layer",
     );
-    common::clean(&root);
 }
 
 /// The index's own `metadata.total_size` must be what the census accounts for. Every family count
@@ -210,29 +196,23 @@ fn an_attention_tensor_on_the_wrong_family_of_layer_is_refused() {
 /// metadata.total_size 185502232569", got status Some(1)`.
 #[test]
 fn a_declared_total_size_that_disagrees_with_the_census_is_refused() {
-    let (root, src, out) = source("qwen-convert-total", |index| {
-        index["metadata"]["total_size"] = serde_json::json!(185_502_232_569u64);
-    });
-    BIN.at(&src, &out)
-        .refuses(&[], "declares metadata.total_size 185502232569");
-    common::clean(&root);
+    refused_on_source::<FlashNext>(
+        "qwen-convert-total",
+        |index| index["metadata"]["total_size"] = serde_json::json!(185_502_232_569u64),
+        &[],
+        "declares metadata.total_size 185502232569",
+    );
 }
 
-/// The layer range is refused, not clamped: `--to 999` silently converting 48 layers would look
-/// like it did what was asked.
+/// The layer range is bounded at the 48 layers the config declares: `--to 48` reaches the shard,
+/// `--to 49` is refused, not clamped.
 ///
-/// RED OBSERVED (plant P18, the range ensure short-circuited): `expected a refusal naming "layer
-/// range [0, 999) is not inside this model's [0, 48)", got status Some(1)`.
+/// RED OBSERVED (plant P18, the range ensure short-circuited, against the earlier `--to 999` row):
+/// `expected a refusal naming "layer range [0, 999) is not inside this model's [0, 48)", got status
+/// Some(1)`. The boundary rows' plants are on the Qwen4-35B-A3B cell.
 #[test]
 fn a_layer_range_outside_the_model_is_refused() {
-    let (root, src, out) = source("qwen-convert-range", |_| {});
-    BIN.at(&src, &out).refuses(
-        &["--to", "999"],
-        "layer range [0, 999) is not inside this model's [0, 48)",
-    );
-    BIN.at(&src, &out)
-        .refuses(&["--from", "12", "--to", "12"], "layer range [12, 12)");
-    common::clean(&root);
+    a_layer_range_past_the_member_is_refused::<FlashNext>("qwen-convert-range");
 }
 
 // ------------------------------------------------------------------------------------------
@@ -242,27 +222,29 @@ fn a_layer_range_outside_the_model_is_refused() {
 /// **Each of the four aux files is refused BY NAME, before any shard is opened.** The K3 scar is
 /// an aux list naming a file the checkpoint does not ship, which refused the real source at the
 /// LAST step of a 1.42 TiB run; `require_aux` turned that into a milliseconds-long refusal, and
-/// this cell says all four names are in it.
+/// this cell says all four names are in it. The literal list below is the oracle the member
+/// table's `aux_files` is held to.
 ///
 /// RED OBSERVED (plant P16, `chat_template.jinja` dropped from `AUX`): `expected a refusal naming
 /// "chat_template.jinja is missing from", got status Some(1)` — the exact K3 shape, one name short
 /// of the list the checkpoint actually ships.
 #[test]
 fn every_missing_aux_file_is_refused_by_name() {
-    let (root, src, out) = source("qwen-convert-aux", |_| {});
-    BIN.at(&src, &out).refuses_without_each(&[
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "generation_config.json",
-        "chat_template.jinja",
-    ]);
-    common::clean(&root);
+    every_aux_file_is_refused_by_name::<FlashNext>(
+        "qwen-convert-aux",
+        &[
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "generation_config.json",
+            "chat_template.jinja",
+        ],
+    );
 }
 
 /// **The chat template's two homes must agree, and the converter is where they are compared.**
 /// GLM's scar is a template that lived only in the fp8 SOURCE and drifted to another family's role
 /// framing for months once hand-ported. This checkpoint states it TWICE and the two agree
-/// byte-for-byte — track D measured 8,952 B on each, neither with a trailing newline — which is
+/// byte-for-byte, neither with a trailing newline, which is
 /// what lets this port copy either one instead of hand-porting, so it is a property worth refusing
 /// on rather than recording. The converter still trims trailing newlines from both sides, and the
 /// fixture below feeds it one on one side only: a re-export that adds one is a formatting artefact,
@@ -274,7 +256,7 @@ fn every_missing_aux_file_is_refused_by_name() {
 #[test]
 fn a_chat_template_that_disagrees_between_its_two_homes_is_refused() {
     // Divergent: the embedded copy carries another family's role framing.
-    let (root, src, out) = source("qwen-convert-tmpl", |_| {});
+    let (root, src, out) = source::<FlashNext>("qwen-convert-tmpl", |_| {});
     let doc = serde_json::json!({
         "tokenizer_class": "Qwen2Tokenizer",
         "chat_template": "<|user|>\n{{ messages[0].content }}",
@@ -285,7 +267,7 @@ fn a_chat_template_that_disagrees_between_its_two_homes_is_refused() {
 
     // Absent second home: the port would then have to CHOOSE which one is authoritative, and the
     // refusal is what makes it choose rather than defaulting to the file.
-    let (root, src, out) = source("qwen-convert-tmpl-missing", |_| {});
+    let (root, src, out) = source::<FlashNext>("qwen-convert-tmpl-missing", |_| {});
     std::fs::write(
         src.join("tokenizer_config.json"),
         r#"{"tokenizer_class":"Qwen2Tokenizer"}"#,
@@ -300,7 +282,7 @@ fn a_chat_template_that_disagrees_between_its_two_homes_is_refused() {
 /// source while it writes, and overwriting a mapped shard is a SIGBUS rather than an error.
 #[test]
 fn converting_into_the_source_directory_is_refused() {
-    let (root, src, _) = source("qwen-convert-selfwrite", |_| {});
+    let (root, src, _) = source::<FlashNext>("qwen-convert-selfwrite", |_| {});
     BIN.at(&src, &src)
         .refuses(&[], "resolve to the same directory");
     common::clean(&root);
@@ -320,7 +302,7 @@ fn converting_into_the_source_directory_is_refused() {
 /// point — 24,576 B *is* 24.0 KiB with no rounding.
 #[test]
 fn the_per_token_byte_budgets_follow_from_the_shipped_config() {
-    let (cfg, _) = pinned();
+    let (cfg, _) = pinned::<FlashNext>();
     let t = &cfg.text;
     const FP8: usize = 1;
     const BF16: usize = 2;
@@ -406,7 +388,7 @@ fn the_per_token_byte_budgets_follow_from_the_shipped_config() {
 /// checkable, where a bare total would be a number nobody can re-derive.
 #[test]
 fn the_artifact_is_the_v1_source_plus_one_widened_copy_of_the_scale_grids() {
-    let (_, c) = pinned();
+    let (_, c) = pinned::<FlashNext>();
     let arm = |role: Role| c.role_totals(role).1;
     let (weights, scales) = (arm(Role::RoutedWeight), arm(Role::RoutedScale));
     let resident = arm(Role::Resident) + arm(Role::HashParam) + arm(Role::NgramScale);
@@ -465,8 +447,8 @@ fn confront_live(dir: &Path, required: bool) -> anyhow::Result<usize> {
         );
         return Ok(0);
     }
-    let cfg = verify_live_config_pin(dir)?;
-    confront_live_index(dir, &cfg.text)
+    let cfg = verify_live_config_pin::<FlashNext>(dir)?;
+    confront_live_index::<FlashNext>(dir, &cfg.text)
 }
 
 /// **The required mode, in all three of its states — including the one people skip.**
@@ -515,7 +497,7 @@ fn the_live_checkpoint_comparison_runs_in_all_three_required_states() {
     // State 3: set and PRESENT — the comparison runs. The synthesized source carries the vendored
     // config byte-for-byte, so its FNV-1a matches the TSV's pin and the closure runs over all
     // 152,089 names.
-    let (root, src, _) = source("qwen-live-required", |_| {});
+    let (root, src, _) = source::<FlashNext>("qwen-live-required", |_| {});
     let examined =
         confront_live(&src, true).expect("a present checkpoint must pass the whole closure");
     assert_eq!(
@@ -558,7 +540,7 @@ fn the_live_checkpoint_comparison_runs_in_all_three_required_states() {
 /// `Ok(152_089)` instead of `Err`.
 #[test]
 fn confront_live_refuses_a_mismatched_metadata_total_size() {
-    let (root, src, _) = source("qwen-live-total-mismatch", |index| {
+    let (root, src, _) = source::<FlashNext>("qwen-live-total-mismatch", |index| {
         index["metadata"]["total_size"] = serde_json::json!(185_502_232_569u64);
     });
     let err = format!(

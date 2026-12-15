@@ -373,16 +373,10 @@ pub fn nvfp4_source(tool: &str, src: &str, layers: std::ops::Range<usize>) -> se
 const NVFP4_CHAIN: &str = "nvfp4->nvfp4 (repack: w13 rows de-interleaved, amax/denominator tail)";
 
 /// The `qwen_source` block `convert_qwen` stamps: provenance only (no engine loader reads it),
-/// in [`source_block`]'s shape; experts are copied verbatim, BF16 scales widened to f32.
-pub fn qwen_source(src: &str, layers: std::ops::Range<usize>) -> serde_json::Value {
-    source_block(
-        (
-            "convert_qwen",
-            "fp8->fp8 (copy; bf16 scale grids widened to f32)",
-        ),
-        src.as_ref(),
-        layers,
-    )
+/// in [`source_block`]'s shape. `chain` is the caller's because it differs by member: experts
+/// are always copied verbatim, scale grids widened from BF16 or copied as F32.
+pub fn qwen_source(src: &str, layers: std::ops::Range<usize>, chain: &str) -> serde_json::Value {
+    source_block(("convert_qwen", chain), src.as_ref(), layers)
 }
 
 /// The layer range a converter's `--from`/`--to` asked for, inside `allowed`; `to` defaults to

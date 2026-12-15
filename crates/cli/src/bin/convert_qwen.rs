@@ -1,59 +1,64 @@
-//! `convert_qwen` — the Qwen3.8-Flash-Next FP8 checkpoint → a rivoli artifact.
+//! `convert_qwen` — a Qwen-arm FP8 checkpoint → a rivoli artifact, for every member the arm
+//! admits. **The member is read from the source `config.json`'s ROOT pair** (the shared sniff,
+//! `schema::arch_of_artifact`), never from a flag: a flag naming the model is a flag that can
+//! disagree with the weights. A pair that resolves to no Qwen member is refused, and from there
+//! the run is member-generic: the member's census table (`Census::of::<M>()`, which also lists the
+//! files copied beside the weights) and its config wrapper (`QwenWrapper<M>`).
 //!
-//! **Nothing is re-quantized.** The source ships block-128 fp8-e4m3 on its routed experts and a
-//! per-TENSOR fp8 scale on its 51.2 G-element n-gram table; both are formats this engine already
-//! reads, so every weight byte is copied and the only thing this tool produces is a widened copy
-//! of each scale grid. That is `convert_k3`/`convert_v4`'s argument, and it is why re-rounding a
-//! published 8-bit source is not on the table: it introduces error a gate would then have to
-//! bound. Host RAM peak is the widened scales alone — 29.5 MB against 172.76 GiB of source.
+//! **Nothing is re-quantized.** The sources ship block-128 fp8-e4m3 on their routed experts and a
+//! per-TENSOR fp8 scale on their n-gram table; both are formats this engine already reads, so every
+//! weight byte is copied, and the scale grids reach the artifact as F32 — widened where the member
+//! ships BF16 grids, copied where it ships F32 ([`routed::ScaleGrid`], chosen by the census table's
+//! `routed_scale`). Re-rounding a published 8-bit source introduces error a gate would then have
+//! to bound, which is `convert_k3`/`convert_v4`'s argument.
 //!
 //! **The census IS the exclusion list, and it is exhaustive both ways.** Before a shard is
-//! opened, every one of the source index's 152,089 names is collapsed to one of
-//! `tensor-families.tsv`'s 109 patterns, its indices are bounded against the CONFIG (so
+//! opened, every name in the source index is collapsed to one of the member's
+//! `tensor-families.tsv` patterns, its indices are bounded against the CONFIG (so
 //! `layers.2.ple.*` is refused even though `layers.{L}.ple.*` is a real family — trap T12), and
-//! every pattern's observed count is confronted with the census's. MTP's 35 families and
-//! vision's 21 are excluded by NAME with their tensor and byte totals printed, never by a prefix
-//! glob and never as "everything else": a census that balances a grand total while one class
-//! vanished is the failure this closure exists to make impossible. A name matching no pattern is
-//! a hard error, which is how an upstream revision that ADDS a family becomes loud.
+//! every pattern's observed count is confronted with the table's. The MTP and vision families are
+//! excluded by NAME, from the table's status column, with their tensor and byte totals printed,
+//! never by a prefix glob and never as "everything else". A name matching no pattern is a hard
+//! error, which is how an upstream revision that ADDS a family becomes loud. After the writers,
+//! the tensors the artifact holds are confronted with the tensors the index has in scope, so a
+//! writer cannot drop a carried tensor behind a balanced census.
 //!
-//! **What differs from the four converters before it:**
+//! **What this converter checks that a generic copy would not:**
 //!
-//! * The routed scale grids are **BF16, not F32** — `copy_fp8` cannot read them — and their
-//!   orientation is **per projection**: `down_proj` (weight [2560, 640]) has a [20, 5] grid
-//!   while `gate_proj`/`up_proj` ([640, 2560]) have [5, 20]. Building one orientation for all
-//!   three hands every 128x128 tile a different tile's scale over 80.5 GB, with no crash and no
-//!   length error, so [`routed::add_fp8_bf16_scaled`] derives the grid from each weight's own
-//!   shape.
-//! * The n-gram table is **128 ordered row ranges**, not a matrix: a decode gathers 16 rows of
-//!   160 fp8 bytes per token, so the shards are copied verbatim in index order and asserted to
-//!   tile `[0, padded_rows)` exactly.
+//! * The routed scale grids' orientation is **per projection**: `down_proj` has the transpose of
+//!   `gate_proj`/`up_proj`'s grid. Building one orientation for all three hands every 128x128 tile
+//!   a different tile's scale with no crash and no length error, so [`routed::add_fp8_scaled`]
+//!   derives the grid from each weight's own shape and refuses the transposed one by name.
+//! * The n-gram table is **ordered row ranges**, not a matrix: a decode gathers rows per token, so
+//!   the shards are copied verbatim in index order and asserted to tile `[0, padded_rows)` exactly.
 //! * The three I64 hash buffers are passed through **and byte-compared** against
-//!   `census::qwen::ngram_hash`'s re-derivation. They are the only tensors in the artifact whose
-//!   VALUES this tool checks, and they are worth it: a wrong seed or a wrong `global_head_idx`
-//!   hashes every token to the wrong rows and changes no shape.
-//! * The chat template ships in **two homes that must agree** — `chat_template.jinja` and
-//!   `tokenizer_config.json`'s `chat_template` key — and both are pinned equal at convert time.
-//!   GLM's scar is a template that lived only in the fp8 SOURCE and drifted for months once
-//!   hand-ported (`docs/investigations/k3-first-checkpoint.md`, and the artifact-provenance
-//!   scar); here the checkpoint states it twice, so the converter is where the two are compared.
+//!   `census::qwen::ngram_hash`'s re-derivation: a wrong seed or a wrong `global_head_idx` hashes
+//!   every token to the wrong rows and changes no shape.
+//! * Where a member ships its chat template **in two homes** (`chat_template.jinja` and
+//!   `tokenizer_config.json`'s `chat_template` key), both are pinned equal at convert time —
+//!   a hand-ported template is how GLM's drifted to another family's role framing.
 //!
-//! **The manifest keeps `text_config` intact**, like `convert_k3`'s: `QwenConfig` descends
+//! **The manifest keeps `text_config` intact**, like `convert_k3`'s: `QwenWrapper` descends
 //! through it and the document ROOT is the only level that names the architecture, so a
 //! converter that helpfully flattened the nesting would produce an artifact the engine refuses
 //! on its own manifest.
 //!
-//! Plan of record: `docs/investigations/qwen-flash-next-port.md` (stage S4).
+//! Plans of record: `docs/investigations/qwen-flash-next-port.md` (stage S4) and
+//! `docs/investigations/qwen4-35b-a3b-port.md` (stage Q4).
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use rivoli::convert::RangeFlags;
-use rivoli_artifact::census::qwen::{Census, NgramHash, Role, ngram_hash};
+use rivoli_artifact::arch::Arch;
+use rivoli_artifact::census::qwen::{Census, CensusMember, NgramHash, Role, ngram_hash};
+use rivoli_artifact::format::meta::ArtifactRun;
 use rivoli_artifact::format::set::qwen_source;
 use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, ShardIndex, TensorData};
 use rivoli_artifact::quant::FP8_BLOCK;
-use rivoli_artifact::qwen_config::member::FlashNext;
-use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
+use rivoli_artifact::qwen_config::member::{FlashNext, Qwen4Moe, QwenMember};
+use rivoli_artifact::qwen_config::{QwenTextConfig, QwenWrapper};
+use rivoli_artifact::schema::{arch_of_artifact, load_config};
+use std::ops::Range;
 
 // `#[path]` because a plain `mod x;` in a bin's root file resolves to `src/bin/x.rs`, which cargo
 // would discover as its own binary.
@@ -61,9 +66,14 @@ use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 mod ngram;
 #[path = "convert_qwen/routed.rs"]
 mod routed;
+#[cfg(test)]
+#[path = "convert_qwen/tests.rs"]
+mod tests;
 
 use ngram::write_ngram_tables;
-use routed::write_routed_layer;
+use routed::{ScaleGrid, write_routed_layer};
+
+const TOOL: &str = "convert_qwen";
 
 /// Everything needed to validate, reuse, or write one layer's routed expert shard.
 struct RoutedLayerWrite<'a> {
@@ -72,6 +82,7 @@ struct RoutedLayerWrite<'a> {
     layer: usize,
     out_dir: &'a str,
     can_reuse: bool,
+    grid: ScaleGrid,
 }
 
 /// Where the n-gram table lives, how it is split, and which layers this run covers.
@@ -83,37 +94,111 @@ struct RoutedLayerWrite<'a> {
 /// of them behind a boolean.
 struct NgramJob<'a> {
     host: usize,
-    hash: &'a NgramHash,
-    range: std::ops::Range<usize>,
+    hash: NgramHash,
+    range: Range<usize>,
     parts: usize,
     head_dim: usize,
     out_dir: &'a str,
     can_reuse: bool,
 }
 
-/// The files copied beside the weights, checked against the source before the convert starts and
-/// copied when it ends — ONE list, so the check and the copy cannot drift (`require_aux`'s own
-/// doc carries the K3 scar that rule came from: an aux name the checkpoint did not ship refused
-/// a 1.42 TiB run at its LAST step).
+/// The one PLE layer's ORDINAL within `ple_layer_ids` — not its `layer_idx`, which is 1. At
+/// ordinal 0 the derivation reproduces the checkpoint's hash buffers (`ngram_hash`'s doc).
+const PLE_ORDINAL: u64 = 0;
+
+impl<'a> NgramJob<'a> {
+    fn new(plan: &ArtifactPlan<'a>, can_reuse: bool) -> Result<Self> {
+        let t = plan.cfg;
+        Ok(Self {
+            host: t.ple_host_layer()?,
+            hash: ngram_hash(t, PLE_ORDINAL)?,
+            range: plan.range.clone(),
+            parts: t.split_ngram_parts,
+            head_dim: t.ngram_head_dim()?,
+            out_dir: plan.out_dir,
+            can_reuse,
+        })
+    }
+}
+
+/// What the writers need once the census has closed the index: the member's config, census and
+/// grid path, the layers this run covers, and the two directories.
+struct ArtifactPlan<'a> {
+    cfg: &'a QwenTextConfig,
+    census: &'a Census,
+    grid: ScaleGrid,
+    range: Range<usize>,
+    src_dir: &'a str,
+    out_dir: &'a str,
+}
+
+/// A number of tensors: what the index holds in scope for a run, and what the written files hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TensorCount(usize);
+
+impl TensorCount {
+    /// The tensors a safetensors file on disk holds, read back from its header — what was
+    /// written, rather than what a writer meant to write.
+    fn held_in(path: &str) -> Result<Self> {
+        Ok(Self(Safetensors::open_file(path)?.names().len()))
+    }
+}
+
+impl std::ops::AddAssign for TensorCount {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+impl std::fmt::Display for TensorCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} tensors", self.0)
+    }
+}
+
+/// **The artifact holds as many tensors as the index has in scope.** The census closes the INDEX
+/// before a byte moves; this closes the ARTIFACT's COUNT after the writers: `emitted` is the sum
+/// of the tensors each written file holds, read back from its header, and each writer walks its
+/// own list (the projections, the shard count, the resident roles), so a list or a writer step
+/// that lost an entry writes fewer and one that wrote an entry twice writes more.
 ///
-/// Each entry carries something no other file in the artifact does:
-/// * `tokenizer.json` — the vocabulary. **Verified as the TYPE first**: `"model": {"type":
-///   "BPE"}` with `tokenizer_class: Qwen2Tokenizer`, so the `tokenizers` crate is the loader and
-///   no tiktoken path is needed. That check came before 172.76 GiB moved, which is the whole
-///   lesson of the K3 first-checkpoint investigation.
-/// * `tokenizer_config.json` — the special-token decoder AND the second home of the chat
-///   template; [`confront_chat_template`] compares it with the file below.
-/// * `generation_config.json` — `eos_token_id: [248046, 248044]`, read by `Tokenizer::load` from
-///   this exact filename. A converter that exited 0 without it once left the engine ZERO stop
-///   tokens behind a single `warn!`.
-/// * `chat_template.jinja` — the template itself, 8,952 B. It ships in the FP8 repo, unlike
-///   GLM's, and both of its homes are pinned equal here.
-const AUX: &[&str] = &[
-    "tokenizer.json",
-    "tokenizer_config.json",
-    "generation_config.json",
-    "chat_template.jinja",
-];
+/// A count, not a name set: the n-gram writer renames what it carries (`…shard_{s}.weight` becomes
+/// `ngram.rows.{row}`), so the two sides share no names there. A name swapped for another at an
+/// equal count is not this check's to see; every tensor a writer emits it first reads from the
+/// source by name, and the census has bounded those names before this runs.
+fn ensure_conserved(consumed: TensorCount, emitted: TensorCount) -> Result<()> {
+    ensure!(
+        emitted == consumed,
+        "the written files hold {emitted} but the source index has {consumed} in scope for this run. \
+         Fewer means a writer dropped a tensor the census classified as carried, more means one was \
+         written twice or without being in scope, behind a census whose every count balanced"
+    );
+    Ok(())
+}
+
+/// `Tokenizer::load`'s two vocabulary files, by the names it opens; it prefers the first whenever
+/// both are present.
+const HF_VOCAB: &str = "tokenizer.json";
+const TIKTOKEN_VOCAB: &str = "tiktoken.model";
+/// The template's file home; a member whose aux list carries it has its two homes confronted.
+const CHAT_TEMPLATE: &str = "chat_template.jinja";
+
+/// **A tiktoken member's artifact must not hold a `tokenizer.json`.** `Tokenizer::load` takes
+/// `tokenizer.json` whenever one is present, so a stale one in the output directory (a resumed
+/// directory, or one another member's convert wrote into) would decode this artifact with a
+/// vocabulary its checkpoint does not ship, and nothing at load would say so. The converse needs
+/// no refusal: a `tiktoken.model` beside a `tokenizer.json` member's artifact is never read.
+fn refuse_shadowed_vocabulary(aux: &[&str], out_dir: &str) -> Result<()> {
+    let shadow = std::path::Path::new(out_dir).join(HF_VOCAB);
+    ensure!(
+        !aux.contains(&TIKTOKEN_VOCAB) || !shadow.exists(),
+        "{} would shadow this artifact's {TIKTOKEN_VOCAB}: `Tokenizer::load` prefers \
+         {HF_VOCAB} whenever both are present, so the artifact would decode with a vocabulary \
+         its checkpoint does not ship. Remove it, or convert into a fresh directory",
+        shadow.display()
+    );
+    Ok(())
+}
 
 /// The source index every converter in this tree selects shards by.
 const INDEX: &str = "model.safetensors.index.json";
@@ -122,12 +207,13 @@ const INDEX: &str = "model.safetensors.index.json";
 #[derive(Parser)]
 #[command(
     name = "convert_qwen",
-    about = "Qwen3.8-Flash-Next FP8 checkpoint → a rivoli artifact (fp8 experts copied \
-             verbatim, BF16 scale grids widened, MTP and vision excluded by name)"
+    about = "Qwen-arm FP8 checkpoint → a rivoli artifact; the member is read from config.json's \
+             root pair (fp8 experts copied verbatim, scale grids carried as f32, MTP and vision \
+             excluded by name)"
 )]
 struct Args {
     /// The checkpoint directory: config.json, model.safetensors.index.json, the *.safetensors
-    /// shards, and the four tokenizer files copied into the artifact.
+    /// shards, and the member's tokenizer files copied into the artifact.
     src_dir: String,
 
     /// Artifact directory to write. Created if absent; an existing per-layer expert file or
@@ -142,10 +228,9 @@ struct Args {
 /// **The chat template ships TWICE and the two must be the same template.**
 ///
 /// `chat_template.jinja` is the file; `tokenizer_config.json`'s `chat_template` key is the same
-/// text as a JSON string. The S0 finding is that they agree byte-for-byte — track D measured both
-/// at 8,952 B with NO trailing newline on either side — and that agreement is the reason this port
-/// can copy either one instead of hand-porting, which is exactly where GLM drifted to another
-/// family's role framing for months.
+/// text as a JSON string. They agree byte-for-byte in the pinned revision, with no trailing
+/// newline on either side, and that agreement is what lets the port copy either one instead of
+/// hand-porting, which is where GLM drifted to another family's role framing.
 /// So the agreement is asserted at convert time rather than recorded in prose: if a future
 /// revision lets them diverge, the port must choose deliberately, and this refusal is what makes
 /// it choose.
@@ -155,7 +240,7 @@ struct Args {
 /// the pinned revision agree — it already does, exactly — it is there so that a re-export adding a
 /// newline to one home reads as the formatting artefact it is rather than as a divergence.
 fn confront_chat_template(src_dir: &str) -> Result<()> {
-    let jinja_path = format!("{src_dir}/chat_template.jinja");
+    let jinja_path = format!("{src_dir}/{CHAT_TEMPLATE}");
     let jinja =
         std::fs::read_to_string(&jinja_path).with_context(|| format!("read {jinja_path}"))?;
     let cfg_path = format!("{src_dir}/tokenizer_config.json");
@@ -176,10 +261,10 @@ fn confront_chat_template(src_dir: &str) -> Result<()> {
     );
     ensure!(
         a == b,
-        "chat_template.jinja ({} B) and tokenizer_config.json's `chat_template` ({} chars) are \
-         not the same template. They agree byte-for-byte in the pinned revision (8,952 B each), \
-         and copying either one is only safe while they do — the GLM scar is a \
-         hand-ported template that drifted to another family's role framing for months",
+        "{CHAT_TEMPLATE} ({} B) and tokenizer_config.json's `chat_template` ({} chars) are \
+         not the same template. They agree byte-for-byte in the pinned revision, and copying \
+         either one is only safe while they do — a hand-ported template is how GLM's drifted to \
+         another family's role framing",
         jinja.len(),
         embedded.len()
     );
@@ -223,21 +308,7 @@ impl SourceFingerprint {
     }
 }
 
-/// Step 3: the resident set — everything in scope that is neither a routed expert nor an n-gram
-/// shard, copied VERBATIM as BF16 (plus the I64 hash buffers and the one BF16 per-tensor scale).
-///
-/// ALWAYS rewritten, never reused, for `convert_v4::write_resident`'s reason: it is one file
-/// spanning every layer the run covered, and reusing it after a different `--from/--to` leaves an
-/// artifact whose expert files and resident set cover different ranges.
-///
-/// **BF16 typed-loading contract (enforced here and by `crates/engine/src/qwen/pin.rs`).**
-/// Resident weights, norms, and `NgramScale` stay BF16 on disk — never widened to F32 here.
-/// Every `Role::Resident` and `Role::NgramScale` tensor is explicitly read via
-/// `src.typed(name, Dtype::Bf16)` (and `Role::HashParam` via `Dtype::I64`), and `NgramScale` is
-/// additionally checked to be a `[1]` finite positive BF16 scalar (2 bytes). Downstream,
-/// `QwenPin` reads matrices as `Bf16Weight`, widens norms/conv kernels via `place_bf16_as_f32`,
-/// and decodes `NgramScale` via `read_bf16_scalar` — every site typed-checks `Dtype::Bf16` so a
-/// dtype mismatch fails loudly rather than reading half the rows at wrong magnitudes.
+/// Whether the resident writer copied a tensor or left it to the streamed writers.
 enum ResidentDisposition {
     Kept,
     Skipped,
@@ -285,7 +356,7 @@ fn emit_resident_tensor<'a>(
                 scale.is_finite() && scale > 0.0,
                 "{name}: BF16 ngram weight_scale must be positive finite, got {scale}"
             );
-            w.add(name, Dtype::Bf16, TensorData::new(shape.to_vec(), bytes));
+            copy_typed_tensor(w, src, name, Dtype::Bf16)?;
             Ok(ResidentDisposition::Kept)
         }
         Role::HashParam => {
@@ -301,12 +372,27 @@ fn emit_resident_tensor<'a>(
     }
 }
 
+/// Step 3: the resident set — everything in scope that is neither a routed expert nor an n-gram
+/// shard, copied VERBATIM as BF16 (plus the I64 hash buffers and the one BF16 per-tensor scale).
+///
+/// ALWAYS rewritten, never reused, for `convert_v4::write_resident`'s reason: it is one file
+/// spanning every layer the run covered, and reusing it after a different `--from/--to` leaves an
+/// artifact whose expert files and resident set cover different ranges.
+///
+/// **BF16 typed-loading contract (enforced here and by `crates/engine/src/qwen/pin.rs`).**
+/// Resident weights, norms, and `NgramScale` stay BF16 on disk — never widened to F32 here.
+/// Every `Role::Resident` and `Role::NgramScale` tensor is explicitly read via
+/// `src.typed(name, Dtype::Bf16)` (and `Role::HashParam` via `Dtype::I64`), and `NgramScale` is
+/// additionally checked to be a `[1]` finite positive BF16 scalar (2 bytes). Downstream,
+/// `QwenPin` reads matrices as `Bf16Weight`, widens norms/conv kernels via `place_bf16_as_f32`,
+/// and decodes `NgramScale` via `read_bf16_scalar` — every site typed-checks `Dtype::Bf16` so a
+/// dtype mismatch fails loudly rather than reading half the rows at wrong magnitudes.
 fn write_resident(
     src: &Safetensors,
     census: &Census,
     in_scope: &impl Fn(&str) -> bool,
     out_dir: &str,
-) -> Result<()> {
+) -> Result<TensorCount> {
     let mut w = SafeWriter::new();
     let (mut kept, mut skipped) = (0usize, 0usize);
     for name in src.names() {
@@ -321,91 +407,151 @@ fn write_resident(
     ensure!(kept > 0, "the resident set is empty — nothing was in scope");
     let path = format!("{out_dir}/resident.safetensors");
     w.write(&path)?;
-    eprintln!(
-        "convert_qwen: wrote {path} — {kept} tensors ({skipped} routed/n-gram written elsewhere)"
-    );
-    Ok(())
+    eprintln!("{TOOL}: wrote {path} — {kept} tensors ({skipped} routed/n-gram written elsewhere)");
+    TensorCount::held_in(&path)
 }
 
-// The preflight runs before anything is read: a missing aux file is otherwise reported at the
-// END, hours and 172.76 GiB later.
+/// The member, from the source's root pair; a pair that names no Qwen member is refused before
+/// any member's census, aux list or config wrapper is consulted.
 fn main() -> Result<()> {
-    rivoli::convert::run("convert_qwen", AUX, |args: &Args, run| {
-        let (src_dir, out_dir) = (run.dirs.src, run.dirs.out);
-        confront_chat_template(src_dir)?;
-        let cfg = QwenConfig::load(src_dir)?;
-        let t = &cfg.text;
-        let census = Census::of::<FlashNext>()?;
-
-        confront_index_against_census(&census, t, src_dir)?;
-
-        // MoE runs on EVERY layer here, so unlike `convert_k3` there is no dense-prefix floor.
-        let range = args.range.layers(0..t.n_layers)?;
-        let host = t.ple_host_layer()?;
-        let hash = ngram_hash(t, 0)?;
-        std::fs::create_dir_all(out_dir)?;
-
-        // ONE list of layers, driving which shards get opened, what the resident writer emits, and
-        // which expert files are written — the pairing `convert_k3`'s comment insists on. There is
-        // no dense prefix to add: every layer is MoE.
-        let wanted: Vec<String> = range
-            .clone()
-            .map(|l| format!("model.language_model.layers.{l}."))
-            .collect();
-        let in_scope = |n: &str| {
-            // An unclassifiable name is impossible here — `confront_index` refused the whole run
-            // above — so `false` is the safe reading of an `Err` rather than a silent drop.
-            census.family_of(n).is_ok_and(|f| {
-                !f.role.is_excluded()
-                    && (!n.contains(".layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
-            })
-        };
-        let fingerprint = SourceFingerprint::compute(src_dir)?;
-        let can_reuse = fingerprint.matches_manifest(out_dir);
-        let job = NgramJob {
-            host,
-            hash: &hash,
-            range: range.clone(),
-            parts: t.split_ngram_parts,
-            head_dim: t.ngram_head_dim()?,
-            out_dir,
-            can_reuse,
-        };
-        let src = Safetensors::open_indexed(src_dir, in_scope)?;
-        print_plan(t, &range, &hash, host);
-
-        write_ngram_tables(&src, &job)?;
-        for layer in range.clone() {
-            write_routed_layer(&RoutedLayerWrite {
-                src: &src,
-                cfg: t,
-                layer,
-                out_dir,
-                can_reuse,
-            })?;
-        }
-        write_resident(&src, &census, &in_scope, out_dir)?;
-        // `num_hidden_layers` is deliberately left alone — `layer_types`, `ple_layer_ids` and
-        // `full_attention_interval` are all indexed by the REAL layer id, so renumbering a partial
-        // artifact as a small MODEL would mis-key every one of them. The fingerprint is what a
-        // resumed run reads back before it reuses a file (`SourceFingerprint::matches_manifest`).
-        let mut provenance = qwen_source(src_dir, range);
-        provenance["fingerprint"] = fingerprint.as_str().into();
-        run.finish_from_config(FP8_BLOCK, [("qwen_source", provenance)])
-    })
+    let args = Args::parse();
+    match arch_of_artifact(&args.src_dir)? {
+        Arch::QwenFlashNext => convert::<FlashNext>(&args),
+        Arch::Qwen4Moe => convert::<Qwen4Moe>(&args),
+        other => bail!(
+            "{}/config.json's root pair names {other:?}, which is not a member of the Qwen arm \
+             this converter reads ({:?}, {:?})",
+            args.src_dir,
+            FlashNext::ARCH,
+            Qwen4Moe::ARCH
+        ),
+    }
 }
 
-/// The exhaustive census closure, on the INDEX, before a shard is opened. After this, the
-/// `in_scope` in `main` can treat an unclassifiable name as out of scope, because there is none.
-fn confront_index_against_census(census: &Census, t: &QwenTextConfig, src_dir: &str) -> Result<()> {
-    // **The exhaustive census closure, on the INDEX, before a shard is opened.** Every name is
-    // classified, every index is bounded against the config, every pattern's count is
-    // confronted, and the `weight_scale_inv` grid orientations are checked family-wide. After
-    // this, `in_scope` below can treat an unclassifiable name as out of scope, because there is
-    // none.
-    // The index rather than the shard headers, and BEFORE any shard is opened: it is 17.4 MB
-    // against 172.76 GiB, it lists every tensor including the ones in shards this run will never
-    // open, and it is therefore the only place the census closure can be made exhaustive.
+/// The refusals owed before a weight is read, once `main`'s root-pair sniff has named the member
+/// (it must come first: the member decides the aux list). Cheapest first from there: the shared
+/// preflight (an `out` that is the `src`, a missing aux file — otherwise reported at the END,
+/// hours later), then the two that depend on the member's aux list.
+fn preflight<'a, M: CensusMember>(args: &'a Args) -> Result<ArtifactRun<'a>> {
+    let aux = M::TABLE.aux_files();
+    let run = ArtifactRun::preflight(TOOL, &args.src_dir, &args.out_dir, aux)?;
+    refuse_shadowed_vocabulary(aux, run.dirs.out)?;
+    // Confronted exactly when copied: a template file in the artifact that disagrees with its
+    // embedded copy is the drift this check exists for, and a member that copies none has none.
+    if aux.contains(&CHAT_TEMPLATE) {
+        confront_chat_template(run.dirs.src)?;
+    }
+    Ok(run)
+}
+
+/// One member's whole convert: the refusals, the census closure, then [`write_artifact`].
+fn convert<M: CensusMember>(args: &Args) -> Result<()> {
+    let run = preflight::<M>(args)?;
+    let cfg: QwenWrapper<M> = load_config(run.dirs.src)?;
+    let census = Census::of::<M>()?;
+    let grid = ScaleGrid::of(census.table().routed_scale())?;
+    eprintln!(
+        "{TOOL}: member {} ({}), chain {}",
+        M::ROOT_ARCHITECTURE,
+        M::ROOT_MODEL_TYPE,
+        grid.chain()
+    );
+    let index = confront_index_against_census(&census, &cfg.text, run.dirs.src)?;
+    let plan = ArtifactPlan {
+        cfg: &cfg.text,
+        census: &census,
+        grid,
+        // MoE runs on EVERY layer, so unlike `convert_k3` there is no dense-prefix floor.
+        range: args.range.layers(0..cfg.text.n_layers)?,
+        src_dir: run.dirs.src,
+        out_dir: run.dirs.out,
+    };
+    let names: Vec<&str> = index.names().collect();
+    let provenance = write_artifact(&plan, &names)?;
+    run.finish_from_config(FP8_BLOCK, [("qwen_source", provenance)])
+}
+
+/// Which tensors this run carries: ONE list of layers, driving which shards get opened, what the
+/// resident writer emits, which expert files are written, and the in-scope count — the pairing
+/// `convert_k3`'s comment insists on. Non-layer tensors are always in scope; excluded roles never.
+fn layer_scope<'a>(census: &'a Census, range: &Range<usize>) -> impl Fn(&str) -> bool + 'a {
+    let wanted: Vec<String> = range
+        .clone()
+        .map(|l| format!("model.language_model.layers.{l}."))
+        .collect();
+    // An unclassifiable name is impossible here — the census closure refused the whole run
+    // before this — so `false` is the safe reading of an `Err` rather than a silent drop.
+    move |n: &str| {
+        census.family_of(n).is_ok_and(|f| {
+            !f.role.is_excluded()
+                && (!n.contains(".layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
+        })
+    }
+}
+
+/// Steps 1-3 and the conservation check, over the index's `names`; the `qwen_source` provenance
+/// block the manifest carries.
+fn write_artifact(plan: &ArtifactPlan<'_>, names: &[&str]) -> Result<serde_json::Value> {
+    let in_scope = layer_scope(plan.census, &plan.range);
+    let consumed = TensorCount(names.iter().filter(|&&n| in_scope(n)).count());
+    std::fs::create_dir_all(plan.out_dir)?;
+    let fingerprint = SourceFingerprint::compute(plan.src_dir)?;
+    let job = NgramJob::new(plan, fingerprint.matches_manifest(plan.out_dir))?;
+    let src = Safetensors::open_indexed(plan.src_dir, &in_scope)?;
+    print_plan(plan.cfg, &job);
+
+    let mut emitted = write_streamed(&src, &job, plan.cfg, plan.grid)?;
+    emitted += write_resident(&src, plan.census, &in_scope, plan.out_dir)?;
+    ensure_conserved(consumed, emitted)?;
+    Ok(provenance(plan, &fingerprint))
+}
+
+/// The `qwen_source` block: the member's chain, the layers covered, and the source fingerprint a
+/// resumed run reads back before it reuses a file (`SourceFingerprint::matches_manifest`).
+/// `num_hidden_layers` is deliberately left alone — `layer_types`, `ple_layer_ids` and
+/// `full_attention_interval` are all indexed by the REAL layer id, so renumbering a partial
+/// artifact as a small MODEL would mis-key every one of them.
+fn provenance(plan: &ArtifactPlan<'_>, fingerprint: &SourceFingerprint) -> serde_json::Value {
+    let mut block = qwen_source(plan.src_dir, plan.range.clone(), plan.grid.chain());
+    block["fingerprint"] = fingerprint.as_str().into();
+    block
+}
+
+/// Steps 1 and 2: the n-gram shards and every routed layer in the run's range; the tensors their
+/// files hold.
+fn write_streamed(
+    src: &Safetensors,
+    job: &NgramJob<'_>,
+    cfg: &QwenTextConfig,
+    grid: ScaleGrid,
+) -> Result<TensorCount> {
+    let mut emitted = write_ngram_tables(src, job)?;
+    for layer in job.range.clone() {
+        emitted += write_routed_layer(&RoutedLayerWrite {
+            src,
+            cfg,
+            layer,
+            out_dir: job.out_dir,
+            can_reuse: job.can_reuse,
+            grid,
+        })?;
+    }
+    Ok(emitted)
+}
+
+/// The exhaustive census closure, on the INDEX, before a shard is opened; the index, for the
+/// run's in-scope count. After this, [`layer_scope`] can treat an unclassifiable name as out of
+/// scope, because there is none.
+fn confront_index_against_census(
+    census: &Census,
+    t: &QwenTextConfig,
+    src_dir: &str,
+) -> Result<ShardIndex> {
+    // Every name is classified, every index is bounded against the config, every pattern's count
+    // is confronted, and the `weight_scale_inv` grid orientations are checked family-wide.
+    // The index rather than the shard headers, and BEFORE any shard is opened: it is megabytes
+    // against the checkpoint's gigabytes, it lists every tensor including the ones in shards this
+    // run will never open, and it is therefore the only place the closure can be exhaustive.
     let index = ShardIndex::read(src_dir)?;
     let declared_bytes = index.total_size()?;
     let borrowed: Vec<&str> = index.names().collect();
@@ -417,26 +563,27 @@ fn confront_index_against_census(census: &Census, t: &QwenTextConfig, src_dir: &
          {declared_bytes} — every family count matched, so this is a byte-per-tensor \
          disagreement rather than a missing family"
     );
-    eprintln!("convert_qwen: {}", summary.line());
-    Ok(())
+    eprintln!("{TOOL}: {}", summary.line());
+    Ok(index)
 }
 
 /// What the run is about to do, in one line -- printed before the first byte moves, because the
-/// point of the line is to be readable while 172.76 GiB is still ahead of you.
-fn print_plan(t: &QwenTextConfig, range: &std::ops::Range<usize>, hash: &NgramHash, host: usize) {
+/// point of the line is to be readable while the whole checkpoint is still ahead of you.
+fn print_plan(t: &QwenTextConfig, job: &NgramJob<'_>) {
     eprintln!(
-        "convert_qwen: hidden={} layers {}..{} (of {}, {} QSA / {} GDN) experts={} top_k={} \
-         ple host={host} ngram {} rows in {} shards",
+        "{TOOL}: hidden={} layers {}..{} (of {}, {} QSA / {} GDN) experts={} top_k={} \
+         ple host={} ngram {} rows in {} shards",
         t.hidden,
-        range.start,
-        range.end,
+        job.range.start,
+        job.range.end,
         t.n_layers,
         t.sparse_attention_layers(),
         t.n_layers - t.sparse_attention_layers(),
         t.num_experts,
         t.top_k,
-        hash.padded_rows,
-        t.split_ngram_parts
+        job.host,
+        job.hash.padded_rows,
+        job.parts
     );
 }
 
@@ -450,273 +597,4 @@ fn decode_bf16_scalar(name: &str, bytes: &[u8], shape: &[usize]) -> Result<f32> 
     Ok(rivoli_core::num::bf16_to_f32(u16::from_le_bytes([
         bytes[0], bytes[1],
     ])))
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::ngram::reusable_ngram_shard;
-    use super::routed::add_fp8_bf16_scaled;
-    use super::*;
-    use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
-    use std::path::PathBuf;
-
-    const SCALE_NAME: &str =
-        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
-    const NORM_NAME: &str = "model.language_model.layers.0.linear_attn.norm.weight";
-
-    /// Isolated scratch workspace that removes itself on drop, shared by every unit test below.
-    struct ScratchDir {
-        root: PathBuf,
-        out: PathBuf,
-    }
-
-    impl ScratchDir {
-        fn new(tag: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("rivoli-convert-qwen-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let out = root.join("out");
-            std::fs::create_dir_all(&out).expect("create scratch out dir");
-            Self { root, out }
-        }
-
-        fn out_str(&self) -> &str {
-            self.out.to_str().expect("utf-8 out path")
-        }
-
-        fn file(&self, name: &str) -> String {
-            self.root
-                .join(name)
-                .to_str()
-                .expect("utf-8 file path")
-                .to_string()
-        }
-    }
-
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.root);
-        }
-    }
-
-    /// Write a safetensors fixture file from `(name, dtype, shape, bytes)` rows and reopen it.
-    fn write_and_open(path: &str, rows: &[(&str, Dtype, &[usize], &[u8])]) -> Safetensors {
-        let mut w = SafeWriter::new();
-        for &(name, dtype, shape, bytes) in rows {
-            w.add(name, dtype, TensorData::new(shape.to_vec(), bytes));
-        }
-        w.write(path).expect("write fixture safetensors");
-        Safetensors::open_file(path).expect("open fixture safetensors")
-    }
-
-    /// Run `write_resident` over `src` with `filter` and open the emitted `resident.safetensors`.
-    fn run_resident(
-        ws: &ScratchDir,
-        src: &Safetensors,
-        filter: impl Fn(&str) -> bool,
-    ) -> Result<Safetensors> {
-        let census = Census::of::<FlashNext>()?;
-        write_resident(src, &census, &filter, ws.out_str())?;
-        Safetensors::open_file(
-            ws.out
-                .join("resident.safetensors")
-                .to_str()
-                .expect("utf-8 resident path"),
-        )
-    }
-
-    fn assert_bf16_preserved(st: &Safetensors, name: &str, shape: &[usize], bytes: &[u8]) {
-        assert!(
-            st.typed(name, Dtype::F32).is_err(),
-            "{name} must stay BF16, not widen to F32"
-        );
-        let (got_bytes, got_shape) = st.typed(name, Dtype::Bf16).expect("BF16 tensor");
-        assert_eq!(got_shape, shape);
-        assert_eq!(got_bytes, bytes);
-    }
-
-    fn assert_zero_ngram_scale_refused(ws: &ScratchDir) {
-        let zero_bits = f32_to_bf16(0.0).to_le_bytes();
-        let bad_src = write_and_open(
-            &ws.file("bad_scale.safetensors"),
-            &[(SCALE_NAME, Dtype::Bf16, &[1], &zero_bits)],
-        );
-        let err = run_resident(ws, &bad_src, |_| true)
-            .err()
-            .expect("zero NgramScale must be refused");
-        assert!(
-            err.to_string().contains("positive finite"),
-            "unexpected refusal: {err:#}"
-        );
-    }
-
-    fn stamp_manifest(ws: &ScratchDir, fp: &str) {
-        std::fs::write(
-            ws.root.join("manifest.json"),
-            serde_json::json!({ "qwen_source": { "fingerprint": fp } }).to_string(),
-        )
-        .expect("write manifest");
-    }
-
-    fn assert_converted_expert_proj(
-        ws: &ScratchDir,
-        src: &Safetensors,
-        base: &str,
-        fp8_payload: &[u8],
-    ) {
-        let w_name = format!("{base}.weight");
-        let s_name = format!("{base}.weight_scale_inv");
-        let mut ew = SafeWriter::new();
-        assert_eq!(
-            add_fp8_bf16_scaled(&mut ew, src, base).expect("convert expert proj"),
-            128 * 128
-        );
-        let exp_path = ws.out.join("L00.experts.safetensors");
-        let exp_str = exp_path.to_str().expect("utf-8 experts path");
-        ew.write(exp_str).expect("write experts");
-
-        let exp = Safetensors::open_file(exp_str).expect("open experts");
-        assert_eq!(exp.names(), vec![w_name.as_str(), s_name.as_str()]);
-        let (got_w, got_w_sh) = exp.typed(&w_name, Dtype::F8E4M3).expect("fp8 weight");
-        assert_eq!(got_w_sh, &[128, 128]);
-        assert_eq!(got_w, fp8_payload);
-        let (got_s, got_s_sh) = exp.typed(&s_name, Dtype::F32).expect("widened f32 scale");
-        assert_eq!(got_s_sh, &[1, 1]);
-        assert_eq!(
-            got_s,
-            bf16_to_f32(f32_to_bf16(1.5)).to_le_bytes().as_slice()
-        );
-        assert_eq!(got_w.len() + got_s.len(), 128 * 128 + 4);
-    }
-
-    /// **F7: BF16 typed loading contract — including `NgramScale` — stays BF16 without widening
-    /// to F32, and refuses non-BF16 or invalid-scale inputs.**
-    ///
-    /// RED PROOF: widening `Role::Resident` or `Role::NgramScale` to `Dtype::F32` (or omitting the
-    /// `NgramScale` positivity check) fails the `Dtype::Bf16` assertions or lets a non-positive
-    /// scale pass `write_resident`.
-    #[test]
-    fn bf16_typed_loading_preserves_resident_and_ngram_scale_without_widening() {
-        let ws = ScratchDir::new("bf16-contract");
-        let scale_bits = f32_to_bf16(0.25).to_le_bytes();
-        let norm_vals = [1.0f32, -0.5, 0.75, 2.0];
-        let norm_full: Vec<u8> = (0..128)
-            .flat_map(|i| f32_to_bf16(norm_vals[i % 4]).to_le_bytes())
-            .collect();
-
-        let src = write_and_open(
-            &ws.file("src.safetensors"),
-            &[
-                (SCALE_NAME, Dtype::Bf16, &[1], &scale_bits),
-                (NORM_NAME, Dtype::Bf16, &[128], &norm_full),
-            ],
-        );
-        let res = run_resident(&ws, &src, |_| true).expect("write_resident must preserve BF16");
-        assert_bf16_preserved(&res, SCALE_NAME, &[1], &scale_bits);
-        assert_bf16_preserved(&res, NORM_NAME, &[128], &norm_full);
-        let (got_scale_bytes, got_scale_shape) =
-            res.typed(SCALE_NAME, Dtype::Bf16).expect("BF16 NgramScale");
-        let decoded = decode_bf16_scalar(SCALE_NAME, got_scale_bytes, got_scale_shape)
-            .expect("decode BF16 NgramScale");
-        assert_eq!(decoded, bf16_to_f32(f32_to_bf16(0.25)));
-
-        assert_zero_ngram_scale_refused(&ws);
-    }
-
-    /// **F5: Existing expert/ngram outputs are NEVER reused on path existence alone.**
-    ///
-    /// Reuse requires BOTH a matching source fingerprint in `manifest.json` AND a complete,
-    /// schema-valid output safetensors file. Stale fingerprints or truncated/schema-mismatched
-    /// outputs must be rejected by the reuse predicate so they are overwritten.
-    ///
-    /// RED PROOF: returning `true` when `std::fs::metadata(path).is_ok()` fails the stale-manifest
-    /// and wrong-schema assertions below.
-    #[test]
-    fn reuse_requires_matching_source_fingerprint_and_complete_output_schema() {
-        let ws = ScratchDir::new("reuse-guard");
-        let shard_str = ws.file("ngram.000.safetensors");
-        let root_str = ws.root.to_str().expect("utf-8 root path");
-        let fp = SourceFingerprint("deadbeef00000001".to_string());
-
-        // 1. No manifest -> cannot reuse even if file exists with valid schema.
-        let payload = vec![0x38u8; 4 * 160];
-        let _ = write_and_open(
-            &shard_str,
-            &[("ngram.rows.0", Dtype::F8E4M3, &[4, 160], &payload)],
-        );
-        assert!(reusable_ngram_shard(&shard_str, 0, &[4, 160]));
-        assert!(
-            !fp.matches_manifest(root_str),
-            "missing manifest must prevent reuse"
-        );
-
-        // 2. Stale fingerprint in manifest -> cannot reuse.
-        stamp_manifest(&ws, "0000000000000000");
-        assert!(
-            !fp.matches_manifest(root_str),
-            "mismatched source fingerprint must prevent reuse"
-        );
-
-        // 3. Matching fingerprint -> allowed ONLY when schema also matches.
-        stamp_manifest(&ws, fp.as_str());
-        assert!(fp.matches_manifest(root_str));
-        assert!(
-            !reusable_ngram_shard(&shard_str, 0, &[8, 160]),
-            "wrong row count must prevent reuse"
-        );
-        assert!(
-            !reusable_ngram_shard(&shard_str, 4, &[4, 160]),
-            "wrong starting row name must prevent reuse"
-        );
-
-        // 4. Corrupt/truncated file -> cannot reuse.
-        std::fs::write(&shard_str, b"not-a-safetensors").expect("corrupt file");
-        assert!(
-            !reusable_ngram_shard(&shard_str, 0, &[4, 160]),
-            "corrupt output must prevent reuse"
-        );
-    }
-
-    /// **F8 (in-crate real-safetensors conversion): exercises `add_fp8_bf16_scaled` and
-    /// `write_resident` on real safetensors files and verifies emitted names, dtypes, payload
-    /// bytes, and total size.**
-    ///
-    /// RED PROOF: altering `add_fp8_bf16_scaled`'s BF16→F32 scale widening or dropping a tensor
-    /// from `write_resident` fails the exact dtype/byte/size assertions below.
-    #[test]
-    fn minimal_real_safetensors_conversion_emits_exact_names_dtypes_bytes_and_sizes() {
-        let ws = ScratchDir::new("mini-convert");
-        let base = "model.language_model.layers.0.mlp.experts.0.gate_proj";
-        let w_name = format!("{base}.weight");
-        let s_name = format!("{base}.weight_scale_inv");
-
-        let fp8_payload: Vec<u8> = (0..128 * 128).map(|i| ((i * 7 + 3) % 240) as u8).collect();
-        let bf16_scale = f32_to_bf16(1.5).to_le_bytes();
-        let norm_payload: Vec<u8> = (0..128)
-            .flat_map(|i| f32_to_bf16(0.5 + (i as f32) * 0.01).to_le_bytes())
-            .collect();
-        let ng_scale_bytes = f32_to_bf16(0.125).to_le_bytes();
-
-        let src = write_and_open(
-            &ws.file("mini_src.safetensors"),
-            &[
-                (&w_name, Dtype::F8E4M3, &[128, 128], &fp8_payload),
-                (&s_name, Dtype::Bf16, &[1, 1], &bf16_scale),
-                (NORM_NAME, Dtype::Bf16, &[128], &norm_payload),
-                (SCALE_NAME, Dtype::Bf16, &[1], &ng_scale_bytes),
-            ],
-        );
-
-        assert_converted_expert_proj(&ws, &src, base, &fp8_payload);
-
-        let res =
-            run_resident(&ws, &src, |n| n == NORM_NAME || n == SCALE_NAME).expect("write resident");
-        assert_eq!(res.names(), vec![NORM_NAME, SCALE_NAME]);
-        let (got_n, _) = res.typed(NORM_NAME, Dtype::Bf16).expect("resident norm");
-        let (got_ng, _) = res.typed(SCALE_NAME, Dtype::Bf16).expect("ngram scale");
-        assert_eq!(got_n, norm_payload.as_slice());
-        assert_eq!(got_ng, ng_scale_bytes.as_slice());
-        assert_eq!(got_n.len() + got_ng.len(), 128 * 2 + 2);
-    }
 }

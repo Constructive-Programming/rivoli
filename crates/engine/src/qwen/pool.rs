@@ -1,7 +1,8 @@
 //! Dedicated safetensors-backed FP8 block-128 routed expert pool for Qwen3.8-Flash-Next.
 //!
 //! `convert_qwen` writes `L{layer:02}.experts.safetensors` with per-expert F8_E4M3 weights and
-//! widened F32 `weight_scale_inv` grids (`[out/128, in/128]`). This pool maps those files directly
+//! F32 `weight_scale_inv` grids (`[out/128, in/128]`), widened from BF16 or copied from F32 by
+//! the source member. This pool maps those files directly
 //! and manages a fixed-capacity device slab (`VmmBuf`) sized by `rivoli_core::residency::partition`
 //! (P6): the partition's `pinned` prefix is preloaded and protected through
 //! `rivoli_core::hybrid::policy_for` (`lru|2q|arc`), and cold misses stream into policy-evicted
