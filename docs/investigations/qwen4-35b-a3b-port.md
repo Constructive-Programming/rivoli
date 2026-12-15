@@ -430,6 +430,13 @@ Form for both drivers (binding since the owner granted D3b in it):
    run. The coordinator builds the venv (its path is recorded in the cases file; the package
    install is the only network step) and runs both drivers. No lane executes checkpoint code.
 
+Note 2026-12-15 (items 3 and 4, as run): the D3b venv was built on system Python 3.13 outside `/home`
+(`/var/cache/rivoli/scratch/qwen4-35b-work/d3b/venv`, tiktoken 0.13.0, regex 2026.12.10,
+`--no-deps`), because a uv-built venv's interpreter resolves under `/home`, which the form's
+`--tmpfs /home` hides. The bwrap line ran as written, plus `--clearenv`, `--setenv TIKTOKEN_CACHE_DIR ''`,
+`--setenv LANG C.UTF-8` and `--chdir <out-dir>`. bwrap sets `PWD` after `--clearenv` (observed); the
+driver accepts `PWD` only when it equals the out-dir.
+
 **Until the D3b driver's cases are vendored** the chat gate runs on the README's shipped
 conversation, which stays the pinned framed bench prompt (the engine's `--dump-ids` prompt ids, `# prompt-ids` at
 `bench.rs:291`, must equal it, and QR's reference decode starts from it).
@@ -1580,13 +1587,15 @@ Reading of P2: the off-by-more output is cancellation (|acc| / M ≲ 2^-13 is ex
 - **`auto` excluded** because it chooses an entry per call: the guard is at `moe.py:693` (`:692` is the `compiling =` line) and `_rocm_strategy` reads device properties at `moe.py:626-640`. The properties are present on this box (P0), so absence is not the reason.
 - **`use_kernels=False`** with `DISABLE_KERNEL_MAPPING=1`; the FP8 experts still load the kernel lazily on first forward. That an offline `use_kernels=True` load raises `ValueError` is derived from source and unverified; the network-unshared sandbox is the gate either way.
 - **dtype not passed**: the checkpoint decides; the driver asserts the loaded per-parameter dtype census against the safetensors header census. The n-gram embedding's `weight_scale` (stored bf16, declared fp32) gets one loaded-dtype assertion in the first model-level cell; a golden for that multiply is taken only if the loaded dtype is bf16 (E6).
-- **Attention `eager`**; gated-delta and conv run the model file's torch bodies (`fla`, `causal_conv1d` absent; which body ran is tagged by name). cudnn switches left at default and recorded. `recurrent_states_to_keep` 0. A forward hook on `mtp.layers.0.mlp.experts` must count zero calls.
+- **Attention `eager`**; gated-delta and conv run the model file's torch bodies (`fla`, `causal_conv1d` absent; which body ran is tagged by name). cudnn switches left at default and recorded. `recurrent_states_to_keep` 0. ~~A forward hook on `mtp.layers.0.mlp.experts` must count zero calls.~~ CORRECTED 2026-12-15: wrong. transformers 5.27.0 `modeling_qwen4_moe.py:1002,2491` names `mtp` only in `_keys_to_ignore_on_load_unexpected`; the model class builds no MTP tower, so the hook would raise before the first forward. The gate asserts that no `mtp.` module is built, and the header census skips the `mtp.` prefix.
 
 **Path gate.** One function, `assert_w8a8_path(model, counters)`, stamped into every golden:
 
 1. `torch.version.hip` set; `device_count() == 1`; arch starts with `gfx1151`; capability ≥ (8, 9).
 2. `quantization_config.dequantize is False`.
-3. Every module named `*.experts` is `FP8Experts`, count printed (41 is expected from the config, unverified until the first model-level cell); each with e4m3 one-byte weights of the checkpoint's shapes, fp32 scales, `block_size == [128, 128]`, `activation_scheme == "dynamic"`. A count of zero fails.
+3. Every module named `*.experts` is `FP8Experts`, count printed (~~41 is expected from the config~~ CORRECTED 2026-12-15: `num_hidden_layers` (40) is expected, still unverified until the first model-level cell); each with e4m3 one-byte weights of the checkpoint's shapes, fp32 scales, `block_size == [128, 128]`, `activation_scheme == "dynamic"`. A count of zero fails.
+
+   Added 2026-12-15: the gate has an operator mode, for X1 arm 2's standalone experts operator goldens. The caller states the expected batched calls per forward and passes the experts modules; checks 7 and 10 are stamped `NOT APPLICABLE (operator mode)`, neither green nor red.
 4. `_experts_implementation == "batched_mm"` on the config and the text config.
 5. Counters on transformers' own `_FINEGRAINED_FP8` handle (counting pass-throughs, Hub files untouched): per forward, batched == 2 × layers, grouped == 0, tensor-wide == 0; a forward with zero batched calls is VACUOUS.
 6. Every counted call saw bf16 input, one-byte weight, fp32 scale, and returned bf16.
@@ -2083,3 +2092,38 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - Device: still held by another tenant (34,083,708,928 bytes GTT on the card at the end of the
     round), so the five-suite scoring-helper check and every oracle arm remain blocked (Owner
     item 7). Uncommitted on purpose: `tileq.rs` (X1 commit 2) and the scoring-helper move.
+- **2026-12-15, Round 5.** Commits `85877e0` (per-member census) and `5956e77` (draw families).
+  Battery (receipts `round5/b3/`): fmt 0, clippy on both arms 0, `cargo build -p rivoli` 0,
+  `cargo test --workspace --no-default-features` 0, 169 `ok` results. Comment ledger 312 to 309.
+  - Census: the first pass planted 12 (one, `scale-dtype`, was a compile error and was replanted).
+    The correctness review found the layer-domain check scored by its own generator (`Census::names`
+    in src shared `layer_legal` with `check_indices`). Fixed by deleting `names` from src and moving
+    the independent expander to `crates/artifact/tests/common/qwen_expand.rs`, shared by `#[path]`
+    with `crates/cli/tests/common/qwen_fixtures.rs`; new test
+    `a_tensor_moved_off_its_layer_domain_is_refused`. 16 plants red and restored on the fixed code
+    (`census-plants3.out`, `census-plants4.out`; first-pass receipts `census-plants.out`,
+    `census-plants2.out`). Red proofs: `docs/measurement/gate-red-proofs.md` §34-quater.
+  - torchdraw pins: Python-twin receipt `td-receipt.out` (bits equal to the Rust constants).
+  - D3b: the driver was read by the coordinator and by an independent reviewer before its first run
+    (form item 7); the reviewer's run-blocker (`PWD`) was fixed. Self-test: 37 plants, rc 0 under the
+    run venv. Run: exit 0, scored 66 == parsed 66, data-only 2, 0 mismatches, the README's 36 ids
+    reproduced through the first-party encoder; outcome kinds 43 ids / 17 refusal / 6 parsed. Output
+    sha256 `6ed9607242c13857e2ae05d73d89ad34a10a0943f684da7e1b9766cbe3460827`; driver sha256
+    `92dc0de0…702f`, cases `5d0815d8…8b56`, launcher `accf33f1…3a03`. Encoder facts the run fixed:
+    `encode` always emits an effort system turn at position 0; four `THINKING_MAPPING` rows refuse as
+    conflicts; seven refusals beyond the two the plan named; media parts render placeholders rather
+    than refuse; the two `qwen4_detector.py` cases stay data-only (that file imports sglang and is
+    outside the consent). Vendoring is in progress, not yet committed. Venv and bwrap as run: note
+    under §5's D3 form.
+  - W8A8 path gate (scratch `/var/cache/rivoli/scratch/qwen4-35b-w8a8/drivers/w8a8_pathgate.py`
+    sha256 `db3338f4…cb5f`, fixtures `828cb421…8b30`, test `eae47c14…8de9`): self-test rc 0, 47
+    plants (45 model-mode, 2 operator-mode), 5 clean runs, each plant asserting its fault text.
+    Review findings fixed: operator mode, no MTP tower, check 8 stage stems and orphans, check 10
+    non-expert BF16 rule, `SEEN_WANT` weight dtype, extra-kernel allow-list, audibility resampled.
+    Owed on device: capability plant {2, 9}, `grouped_mm` {4, 5, 8}, `eager` {5}, check 8 on a fresh
+    cache, batched == 80 per forward and 40 experts modules, check 10 on the loaded model, operator
+    mode on X1 arm 2.
+  - CPU anchor taps (`crates/oracles/tests/qwen4_moe_anchor_taps.py` plus its test): written,
+    self-test rc 0 with 7 plants; under review, NOT committed.
+  - Device: still held at 2026-12-15 (card1 `mem_info_gtt_used` 34,083,708,928 bytes); Owner item 7
+    stands; no device arm ran this round.

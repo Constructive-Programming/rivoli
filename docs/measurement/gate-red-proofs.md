@@ -3510,3 +3510,51 @@ logs and diffs under `plants/` in the same directory. Test names are shortened t
 - Python-side self-tests, each printing `ALL PLANTS RED, CLEAN GREEN`: the tokenizer driver (32
   plants), provenance (18), the tiny config (26 plants; the declared red set equals the observed one
   for each), and the W8A8 draws (33; scratch, not yet in the tree).
+
+## 34-quater. The Qwen4-MoE per-member census, `qwen4_moe_names.rs` and `qwen_names.rs` (added 2026-12-15, deviceless)
+
+Every plant below was one substitution to a backed-up file, shown to change the tree (`cmp` against
+the backup differs), run through the named test binary deviceless with the exit code read unpiped, and
+restored by `cp` and checked with `cmp`. Script
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/census-plants3.sh`, output
+`census-plants3.out` (the fallback-table replant: `census-plants4.sh`, `census-plants4.out`). Test
+binaries are `qwen4_moe_names` and `qwen_names` in `crates/artifact/tests/`; `qwen.rs` is
+`crates/artifact/src/census/qwen.rs`, `ngram_hash.rs` is `crates/artifact/src/census/qwen/ngram_hash.rs`.
+Sixteen red results on the fixed code.
+
+| plant | file | tests observed FAILED |
+|---|---|---|
+| fallback-table (`Self::from_table(M::TABLE)` replaced by the sibling's table) | `qwen.rs` | `the_ngram_hash_parameters_are_re_derivable_at_index_zero`, `the_member_census_is_its_own_headers_split_role_by_role`, `one_extra_tensor_name_is_refused_by_name`, `the_index_the_config_implies_closes_against_the_table`, `a_tensor_moved_off_its_layer_domain_is_refused`, `a_skipped_tensor_is_refused_by_its_family` (`census-plants4.out`) |
+| role-bytes (`b + f.total_bytes` to `b + f.bytes_per_tensor`) | `qwen.rs` | `the_member_census_is_its_own_headers_split_role_by_role` (`qwen4_moe_names`); `every_role_arm_is_populated_and_the_excluded_arms_are_the_headers_own` (`qwen_names`) |
+| scale-dtype (routed-scale role's dtype taken from the row) | `qwen.rs` | `crossed_tables_are_refused` |
+| dtype-narrow (`true \|\| table.dtypes.contains(&d)`) | `qwen.rs` | `crossed_tables_are_refused` |
+| self-described (`ensure_self_described` result dropped) | `qwen.rs` | `crossed_tables_are_refused` |
+| count-ge (`got == f.count` to `>=`) | `qwen.rs` | `one_extra_tensor_name_is_refused_by_name` |
+| count-le (`got == f.count` to `<=`) | `qwen.rs` | `a_skipped_tensor_is_refused_by_its_family` |
+| index-bound (`idx < bound` to `<=`) | `qwen.rs` | `one_extra_tensor_name_is_refused_by_name` |
+| seed (`NGRAM_SEED` 1234 to 1235) | `ngram_hash.rs` | `the_ngram_hash_parameters_are_re_derivable_at_index_zero` |
+| head-order (head vocabularies reversed) | `ngram_hash.rs` | `the_ngram_hash_parameters_are_re_derivable_at_index_zero` |
+| ple-index (`ple_layer_index * heads` to `0 * heads`) | `ngram_hash.rs` | `the_second_ple_layer_index_moves_both_halves` |
+| layer-check-off (`ensure_layer_legal` result dropped) | `qwen.rs` | `a_tensor_moved_off_its_layer_domain_is_refused` |
+| sparse-zero (layer 0 also counted sparse-attention) | `qwen.rs` | `a_tensor_moved_off_its_layer_domain_is_refused` |
+| ple-two (layer 2 also a PLE host) | `qwen.rs` | `a_tensor_moved_off_its_layer_domain_is_refused` |
+| linear-shift (sparse-attention test shifted by one layer) | `qwen.rs` | `one_extra_tensor_name_is_refused_by_name`, `a_tensor_moved_off_its_layer_domain_is_refused`, `the_index_the_config_implies_closes_against_the_table`, `a_skipped_tensor_is_refused_by_its_family` |
+
+(The table has fifteen rows and the sixteen plants are its red results: `role-bytes` is one plant run
+through two binaries.)
+
+**Recorded limits and the plants that lied.**
+
+- Two plant forms were compile errors, not red assertions, and were replanted. `scale-dtype`'s first
+  form (`census-plants.out`: `failed=[]`, 2 compile errors) was redone, first as `scale-dtype2`
+  (`census-plants2.out`) and then in the final form above. `fallback-table`'s form in
+  `census-plants3.out` is likewise `failed=[]` with 2 compile errors; the form in `census-plants4.out`
+  is the one counted here, and it reddens six tests.
+- The first pass's `layer-legal` plant reddened two tests (`census-plants.out`) while the layer-domain
+  check was being scored by its own generator: `Census::names` in src shared `layer_legal` with
+  `check_indices`, so a tensor moved off its layer domain was never refused by anything independent.
+  The correctness review found that; the fix deleted `names` from src, moved the independent expander to
+  `crates/artifact/tests/common/qwen_expand.rs`, and added
+  `a_tensor_moved_off_its_layer_domain_is_refused`. The plants `layer-check-off`, `sparse-zero`,
+  `ple-two` and `linear-shift` are the moved-tensor rows' own proof: they did not exist before the
+  fix, and all four redden that test.
