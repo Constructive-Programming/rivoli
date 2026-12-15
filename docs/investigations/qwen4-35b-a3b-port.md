@@ -222,8 +222,8 @@ shown able to go red (one multiplier digit changed gives `DIFFERS layer_multipli
 `q0/read_small_plant.out`; the script exits 1 on that by its last line,
 `q0/read_small_plant.py:56`, and the exit code was not captured in the output file). This is a
 scouting read, an early warning and not the gate. The standing guards are the converter's
-`confront_hash_buffers` (`convert_qwen.rs:463-488`, called at `:713`), which repeats the three
-compares at convert time, and its positive-finite check on the scale (`:546-552`); Q4 gives
+`confront_hash_buffers` (`convert_qwen/ngram.rs:99-124`, called at `:132`), which repeats the three
+compares at convert time, and its positive-finite check on the scale (`convert_qwen.rs:284`, refusal test `:538-551`); Q4 gives
 each a planted defect.
 
 Three facts the arithmetic needs are class defaults that `config.json` does not state: the
@@ -373,7 +373,7 @@ not compile (§2), and moving to the 3.8.0 stack was judged inside the consent; 
 is disclosed to the owner and unanswered (§14, Owner items 1). If the stack of record also
 stops running the kernel, or the remaining constant run (§14 O2) or a golden arm cannot meet
 its pass criterion, the coordinator returns to the owner with options. There is no silent
-fallback to the CPU dequantise path.
+fallback to the CPU dequantise path. (2026-12-15: the constant run of §14 O2 has since run; see there.)
 
 **The new kernels.** Candidate A of §14 E2: a quantise-dequantise kernel with the first-party
 scale rule feeding the existing FP8 GEMV and GEMM, and a bf16 SwiGLU, selected only after the
@@ -502,6 +502,9 @@ closes Q8. The arms themselves are §11's table; the commit order inside the W8A
   author before any lease; lane C's deviceless work as §14 E7 allows; the expert pre-work
   (§14 X1 commit 1); lane D writes the D3a and D3b drivers and their case inputs, and the
   coordinator runs them after review (§5, item 7); the G0 build.
+
+(2026-12-15: status of the list above. Done: Q0a, Q0b, Q1 (commit 16f29cc), the engine pre-work (7109234), the legality and serve shrinks (64e387e), the converter split (0a0f538), the fixture moves (9e76c78), the README-ids tokenizer test (2401471), `tileq.rs` (written and reviewed, but uncommitted until X1 commit 2), the constant run, and the consent preflight module. Not started: the CPU anchor venv and driver, the D3a and D3b drivers, the W8A8 draws module, and the golden arm.)
+
 - **Runs that need a window.** QR and the operator golden arms are DEVICE leases: flock and
   per-arm witness through `run_arm`, nothing built inside the lock, occupancy read before GO.
   An arm expected to exceed one hour (GW1–GW3 together, GW4, GW6; §14 X1) waits for a
@@ -795,16 +798,16 @@ redden a deviceless row, because the deviceless tests run host oracles and call 
   member's pair (the text-half check, `validate_descent`, still hard-codes `qwen4_exp_text`
   and needs member data), and the `ple_embed_dim` equality of §1.
 - **Census:** per member, driven by the vendored family table. The hash-buffer cell keeps the
-  sibling's form (`qwen_names.rs:349-397`: re-derivable at index 0, and index 1 must differ).
+  sibling's form (`qwen_names.rs:262-312`, body in `common/qwen_census.rs:102-148`: re-derivable at index 0, and index 1 must differ).
   The seed and the head order are pinned here; `norm_topk_prob` is pinned in Q2 (§3).
 - **Converter:** an F32 scale-grid path with a per-tensor `[ceil(out/128), ceil(in/128)]`
   orientation check; the table-scale path selected by role, never by shape; the member aux
   list (`tiktoken.model`, `tokenizer_config.json`, `generation_config.json`, no template
   confrontation; K3 precedent `convert_k3.rs:61-65`); a refusal when the output would hold a
   `tokenizer.json` (`Tokenizer::load` prefers that file); the `about` text corrected
-  (`convert_qwen.rs:87-88` says "BF16 scale grids widened").
-- **Tests** extend the sibling's fixtures (`pinned()` at `qwen_convert.rs:70`, `source()` at
-  `:146`), parameterised by member census and config, in a new test file. Integration tests
+  (`convert_qwen.rs:124-125` says "BF16 scale grids widened").
+- **Tests** extend the sibling's fixtures (`pinned()` at `common/qwen_fixtures.rs:21`, `source()` at
+  `:97`), parameterised by member census and config, in a new test file. Integration tests
   are separate crates, so `pinned()`, `source()` and the hash-buffer cell body move once into
   shared fixture modules that both members' tests import (new files under
   `crates/cli/tests/common/`, lane A's; `crates/artifact/tests/common/` already exists with
@@ -1147,13 +1150,13 @@ near the hard cap go in a new sibling file.
 | file | lines | owner | rule |
 |---|---:|---|---|
 | `crates/engine/src/qwen/forward.rs` | 1,168 | E | split first (CORRECTED 2026-12-14: the §14 E3 pre-work is implemented in the working tree, device check and commit pending; now 1,082) |
-| `crates/cli/src/bin/convert_qwen.rs` | 1,002 | A | split first |
-| `crates/cli/tests/qwen_convert.rs` | 1,059 | A | new rows in a new file |
+| `crates/cli/src/bin/convert_qwen.rs` | 1,002 (2026-12-15: 721 after the pure moves) | A | split first |
+| `crates/cli/tests/qwen_convert.rs` | 1,059 (2026-12-15: 640 after the pure moves) | A | new rows in a new file |
 | `crates/engine/tests/qwen_qsa.rs` | 1,048 | E | new tests in a new file |
 | `crates/engine/tests/kernel_qwen_prefill_gemm.rs` | 1,020 | integration | new rows in a new file |
 | `crates/engine/src/qwen/qsa/device.rs` | 932 | E | an edit shrinks it |
 | `crates/engine/tests/kernel_qwen_prefill_ops.rs` | 902 | integration | an edit shrinks it |
-| `crates/artifact/tests/qwen_names.rs` | 901 | A | member cells in a new file |
+| `crates/artifact/tests/qwen_names.rs` | 901 (2026-12-15: 758 after the pure moves) | A | member cells in a new file |
 | `crates/engine/tests/kernel_qwen_indexer.rs` | 891 | integration | an edit shrinks it |
 | `crates/engine/src/qwen/indexer.rs` | 848 | E | an edit shrinks it (`YARN_1M_MAX_CTX` is defined here) |
 | `crates/cli/src/serve/mod.rs` | 849 (2026-12-14: 720 after the pure move of the reply writers to `serve/reply.rs`, 152) | integration | shrink in Q1's pre-work (the Qwen render already left for `serve/qwen.rs`; the pre-work must move something else, e.g. `Framing` with its two readers, or the test module) |
@@ -1386,7 +1389,7 @@ into its row.
   The stack change is disclosed to the owner and unanswered (§14, Owner items 1). If the stack
   of record stops running the kernel, or an oracle arm cannot meet its pass criterion, the
   coordinator returns to the owner with options; there is no fallback to the CPU dequantise
-  path (§5, D2). The constant run and the golden arms are still to run (§14 O2, X1).
+  path (§5, D2). The constant run and the golden arms are still to run (§14 O2, X1). (2026-12-15: the constant run has since run (run `p3const`; receipts under `/var/cache/rivoli/scratch/qwen4-35b-w8a8/`): K = 16 worst 2^-21.47, so `C` = 2^-20 (coordinator ruling: next power of two 2^-21, one binade above); the K = 128 probe worst 2^-19.88 lies under 8·C = 2^-17, so the 8·C form stands; the golden arms are still to run.)
 - **The oracle may not repeat at model level.** The operator kernel repeats bit-identically
   (P1, P1d, P2), but whether whole-model decodes repeat on the device is unmeasured. Under §14
   O5's outcome 3 the id and dNLL predicates go to the owner (§14, Owner items 2), and D7's
@@ -1456,7 +1459,7 @@ Each answer names what closes it; an answer that is a memory is open.
 
 ## 14. First-party W8A8 route (design of record)
 
-Scope: the oracle side (O1–O7) and the engine side (E1–E7) of the route in which the member's routed experts follow the first-party W8A8 arithmetic of the pinned Hub kernel `kernels-community/finegrained-fp8` at commit 3c8fcc86. Repo state read at HEAD 3f3f9d2. `W=/var/cache/rivoli/scratch/qwen4-35b-w8a8`. Measured facts cite their arm and the file under `$W/probes/out/`; "derived" marks arithmetic from source; "estimate" marks every unmeasured time.
+Scope: the oracle side (O1–O7) and the engine side (E1–E7) of the route in which the member's routed experts follow the first-party W8A8 arithmetic of the pinned Hub kernel `kernels-community/finegrained-fp8` at commit 3c8fcc86. Repo state read at HEAD 3f3f9d2. `W=/var/cache/rivoli/scratch/qwen4-35b-w8a8`. Measured facts cite their arm and the file under `$W/probes/out/`; "derived" marks arithmetic from source; "estimate" marks every unmeasured time. (2026-12-15: the branch head is 2401471 on base 3f3f9d2; "HEAD 3f3f9d2" above was the base when this was read.)
 
 ### O1
 
@@ -1515,6 +1518,8 @@ Reading of P2: the off-by-more output is cancellation (|acc| / M ≲ 2^-13 is ex
 1. a driver-authored dot with the Hub kernel's shape, at BLOCK_SIZE_M = 1 (the batched entry's) and 16, at K = 16 (one WMMA instruction: the per-instruction constant C, which P1 never measured) and K = 128 (one tile, eight chained instructions), random e4m3 codes on two salts plus cancellation tiles, at least 5,000,000 outputs, against exact integer sums;
 2. the kept `.llir`/`.amdgcn` of every compiled variant, read for the WMMA intrinsic, the K-chunk order and whether `acc + (dot·a_s)·b_s` is an FMA;
 3. the one off-by-more element of P2 (down S64 seed 0x4101) re-run with `output_dtype=float32`, to confirm the cancellation reading against the f64 value.
+
+(2026-12-15: the constant run ran as `p3const` (receipts under `/var/cache/rivoli/scratch/qwen4-35b-w8a8/`): record 1 is done, with the results given in O5, "The constant". Still open from this probe: record 2's reading of the kept `.llir`/`.amdgcn` for the fused operand order (whether `acc + (dot·a_s)·b_s` is an FMA), and record 3, an fp32-output rerun of P2's off-by-more element (down S64 seed 0x4101).)
 
 ### O3
 
@@ -1593,7 +1598,7 @@ Tables taken once in the golden arm: the device's `act_fn` over all 65,536 bf16 
 
 Vendored: `crates/oracles/tests/w8a8-anchor-<case>-<salt>.bin`, `w8a8-anchor-tables-<salt>.bin`, `w8a8-cast-sweep.bin`; record `docs/measurement/qwen4-35b-a3b-reference/w8a8-anchor.md` (front matter, one INDEX row) with `w8a8-venv.lock`, `finegrained-fp8-3c8fcc86.sha256` and `w8a8-ir/`. Regeneration: `crates/oracles/tests/w8a8-anchor.sh` in the `anchor-lib.sh` shape (`begin_matrix`, `regen_cell`, `vendored_check`) with `run_arm` from `tests/gpu-witness.sh`; its census globs the directory the files are in.
 
-Deviceless Rust gate `crates/oracles/tests/w8a8_anchor.rs`, over one spec-oracle module `crates/oracles/src/tileq.rs` (pure Rust, f64 exact values; the e4m3 cast is `rivoli_core::num::f32_to_e4m3`, `crates/core/src/num.rs:128`, which returns 0x7f for every NaN, so `nonfinite` rows compare as a class; draws via `torchdraw.rs`). It checks byte pins, stamps, regenerated-input hashes, then each tap under O5 with an examined count per tap and a failure on zero. The same module is the engine suite's host oracle (E4) and the selection-rule emulator (E2).
+Deviceless Rust gate `crates/oracles/tests/w8a8_anchor.rs`, over one spec-oracle module `crates/oracles/src/tileq.rs` (pure Rust, f64 exact values; the e4m3 cast is `rivoli_core::num::f32_to_e4m3`, `crates/core/src/num.rs:128`, which returns 0x7f for every NaN, so `nonfinite` rows compare as a class; draws via `torchdraw.rs`). It checks byte pins, stamps, regenerated-input hashes, then each tap under O5 with an examined count per tap and a failure on zero. The same module is the engine suite's host oracle (E4) and the selection-rule emulator (E2). (CORRECTED 2026-12-15: the spec oracle's e4m3 cast is `rivoli_oracles::v4oracle::numerics::e4m3_encode` (`crates/oracles/src/v4oracle/numerics.rs:68`; true round-to-nearest-even, saturating), not `rivoli_core::num::f32_to_e4m3`: that function rounds subnormal ties half-away, and P1 measured the first-party cast as RNE. `f32_to_e4m3` is left unchanged.)
 
 ### O5
 
@@ -1608,7 +1613,9 @@ Deviceless Rust gate `crates/oracles/tests/w8a8_anchor.rs`, over one spec-oracle
 | T4 weighted rows | exact, `bf16_rne(down.out · w.bf16)` |
 | T5 `out` combine | exact under the one host model with zero mismatches on the 10^6 slot sums; if none has zero, the analytic seven-rounding bound at the largest partial, with the census printed |
 
-**The constant.** `C` is the per-instruction constant of one `v_wmma_f32_16x16x16_f16`: the worst `|err| / Σ|terms|` of the K = 16 probe of the constant run (two salts, cancellation tiles, ≥ 5M outputs), rounded up to the next power of two, one binade above the measured worst, as in gate-red-proofs §29. The K = 128 probe must lie under `8·C`; if it does not, the eight instructions carry the accumulator differently and `8·C` is replaced by the measured per-tile constant under the same rounding-up rule. `(tiles + 2)·2^-24` counts one rounding per tile accumulate and the two scale multiplies; if the kept assembly shows the scale step fused, the count is recomputed from the instruction sequence. `B_oracle` must lie above the oracle's own measured worst on both salts (the golden arm checks this; a `B_oracle` below it is the plant). Nothing here is a chosen number. Still to be measured: `C` and the per-tile check (constant run); the FMA question (constant run IR, confirmed in the golden arm's IR of the batched kernel at BLOCK_SIZE_M = 1); the oracle's worst on both salts, the SiLU table, the product check and the slot-sum model (golden arm).
+**The constant.** `C` is the per-instruction constant of one `v_wmma_f32_16x16x16_f16`: the worst `|err| / Σ|terms|` of the K = 16 probe of the constant run (two salts, cancellation tiles, ≥ 5M outputs), rounded up to the next power of two, one binade above the measured worst, as in gate-red-proofs §29. The K = 128 probe must lie under `8·C`; if it does not, the eight instructions carry the accumulator differently and `8·C` is replaced by the measured per-tile constant under the same rounding-up rule. `(tiles + 2)·2^-24` counts one rounding per tile accumulate and the two scale multiplies; if the kept assembly shows the scale step fused, the count is recomputed from the instruction sequence. `B_oracle` must lie above the oracle's own measured worst on both salts (the golden arm checks this; a `B_oracle` below it is the plant). Nothing here is a chosen number. Still to be measured: `C` and the per-tile check (constant run); the FMA question (constant run IR, confirmed in the golden arm's IR of the batched kernel at BLOCK_SIZE_M = 1); the oracle's worst on both salts, the SiLU table, the product check and the slot-sum model (golden arm). (2026-12-15: MEASURED and ruled. the constant run ran 2026-12-15 (run `p3const`; receipts under `/var/cache/rivoli/scratch/qwen4-35b-w8a8/`): K = 16 worst 2^-21.47, so `C` = 2^-20 (coordinator ruling: next power of two 2^-21, one binade above); the K = 128 probe worst 2^-19.88 lies under 8·C = 2^-17, so the 8·C form stands. `WMMA_C` in `crates/oracles/src/tileq.rs` is 2^-20. C and the per-tile check are therefore no longer "still to be measured"; still open are the FMA question, the oracle's worst on both salts, the SiLU table, the product check and the slot-sum model. Caveat: `p3const.err` shows "(null): No such file or directory" four times; its cause is to be read before the run is cited in `w8a8-anchor.md`.)
+
+(2026-12-15: spec-oracle rulings as implemented in `crates/oracles/src/tileq.rs`. (a) The scale rule and the division rule are switchable data (`ScaleRule`, `DivRule`), decided by the one-hot `qdq` tap, not hard-coded. (b) `silu_mul_bf16` takes the activation as a parameter, so the measured device SiLU table is what is scored. (c) `Projection` carries the value, the per-tile mass and the tile count, and `bound()` is B_oracle. (d) Zero tiles and NaN codes are refused. (e) The sign of a zero result (-0) is left open by design until the golden arm shows the first-party behaviour.)
 
 **How the engine is scored.** Stage by stage with the golden's own upstream tap as input, so a legitimate bf16 flip upstream does not cascade.
 
@@ -1728,7 +1735,7 @@ The fused-projection candidate is not built. An IEEE-order emulation grid is not
 3. Kernargs reused: `ActQuantPrefix` (`crates/abi/src/kernarg/mla.rs:43-55`) and `Gate`.
 4. Host handles and host halves in `crates/backend/src/hip_prefill_gemm.rs` (249 lines; `hip_activation.rs` is at 796 of the 800 soft cap). The new quantiser's guard is that of `rivoli_act_quant_f8_prefix` (`crates/backend/src/launch/mla.rs:105-117`): 1001 for non-positive extents or `row_stride < n`, 1002 for a strided copy (`src != dst` needs contiguous rows), 1004 for `n % block != 0`; it is factored into one checked-geometry function both halves call. `silu_mul_bf16` reuses `rivoli_swiglu`'s guard the same way.
 5. Launcher rows in `hip_prefill_gemm.rs`'s `launchers!` block, argument lists of `launch_act_quant_f8_prefix` and `launch_swiglu`.
-6. Suite `crates/engine/tests/kernel_act_quant_amax.rs`, bitwise against `tileq` (itself scored against the goldens by the oracle lane's deviceless gate), in the shape of `kernel_v4_quant.rs`'s prefix test. `rbf16`, `f32_dir` and the sentinel-row idiom move from `kernel_gemm_fp8_w16.rs:49-61` into the existing `crates/engine/tests/common/scoring.rs` so the suite does not clone them. Rows: both salts' activations; real activations from the chain rows; zero tile; entire rows with amax below 448e-12; single spike; e4m3 midpoints after division; subnormal codes; negative zero; a non-bf16 input whose result must equal the result on rbf16 of it (if DE6 adopts in-kernel rounding); `src == dst` and `src != dst`; rows in {1, 3, 37}; n in {512, 2048, 2560}; sentinel rows past `rows`. Refusals: examined count non-zero; rows where division and reciprocal differ non-zero; rows where old and new rule differ non-zero.
+6. Suite `crates/engine/tests/kernel_act_quant_amax.rs`, bitwise against `tileq` (itself scored against the goldens by the oracle lane's deviceless gate), in the shape of `kernel_v4_quant.rs`'s prefix test. `rbf16`, `f32_dir` and the sentinel-row idiom move from `kernel_gemm_fp8_w16.rs:49-61` into the existing `crates/engine/tests/common/scoring.rs` so the suite does not clone them (2026-12-15: `rbf16` and `f32_dir` moved; the sentinel row is inline code in `run`, not a function, and stays until the second suite needs it). Rows: both salts' activations; real activations from the chain rows; zero tile; entire rows with amax below 448e-12; single spike; e4m3 midpoints after division; subnormal codes; negative zero; a non-bf16 input whose result must equal the result on rbf16 of it (if DE6 adopts in-kernel rounding); `src == dst` and `src != dst`; rows in {1, 3, 37}; n in {512, 2048, 2560}; sentinel rows past `rows`. Refusals: examined count non-zero; rows where division and reciprocal differ non-zero; rows where old and new rule differ non-zero.
 7. `crates/cli/tests/kernel_coverage/oracle_validated.rs`: two rows naming the suite. `docs/reference/kernel-inventory.md`: one row per kernel (`*(no C twin)*`); until the caller commit, one uncalled-table row each marked **wired**; the caller commit deletes them and fills the caller column. The census refuses either state stale.
 8. `docs/measurement/gate-red-proofs.md` §36 (§34 is the pin gate of Q0b, §35 the oracle lane's anchor).
 
@@ -1808,7 +1815,7 @@ Escalation to C-WMMA, if S1 fails, inserts a kernel commit after 4 with two kern
 
 | # | arm | lane | estimate | basis |
 |---|---|---|---|---|
-| 1 | constant run (O2) | oracle | 15–30 min | 24+ compiles and ≥ 5M outputs; no autotune |
+| 1 | constant run (O2) | oracle | 15–30 min | 24+ compiles and ≥ 5M outputs; no autotune (2026-12-15: ran; K = 16 worst 2^-21.47, so `C` = 2^-20; run `p3const`, receipts under `/var/cache/rivoli/scratch/qwen4-35b-w8a8/`) |
 | 2 | operator goldens A: both salts, both cases, one-hot probe, tables, device path-gate plants | oracle | 30–45 min | about 8 autotune keys at the measured 139–151 s per key (p2-t38) plus compile and run |
 | 3 | operator repeat, second process, fresh cache | oracle | 25–40 min | same keys retuned |
 | 4 | model-level A: first cell (load, path gate, n-gram assertion, 32-token decode), bench32, four windows | oracle | over 1 hour | load, decode rate and peak unmeasured; about 10 autotune keys at ~145 s; needs an owner window |
@@ -1832,12 +1839,13 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
 
 ### Owner items
 
-1. The stack change to torch 2.14.1+rocm7.2 / triton-rocm 3.8.0 was judged inside the existing consent; it is disclosed here and unanswered.
+1. The stack change to torch 2.14.1+rocm7.2 / triton-rocm 3.8.0 was judged inside the existing consent; it is disclosed here and unanswered. (ANSWERED 2026-12-14: the owner replied "yes, go ahead" to the coordinator's list of this item, the windows of item 5, and the two Q1 rulings (golden magic `RIVQ4GLD`, D8 text-level). Read as: stack change accepted, rulings stand, and arms over one hour may run when the device is free under the usual lock and witness. Items 2, 3, 4 and 6 were not in that list and stay open.)
 2. The D7 ids predicate if the oracle's own model-level ids do not repeat (O5 outcome 3): keep token-identical ids as an acceptance predicate, or demote them to a diagnostic as on the sibling.
 3. Whether the sibling is later re-pointed to the same arithmetic, as a separate change with its own goldens (this design moves none of its bytes).
 4. Scope if only C-WMMA lands inside the bound: accept the WMMA consumer before the member is offered for merge, or have the coordinator return with options.
 5. Windows for the arms estimated over one hour (oracle arms 1–3 together, 4, 6; engine arm 12).
 6. The drivers wrap transformers' own kernel handle with counting pass-throughs and, in one path-gate plant, patch `torch.cuda.get_device_capability` in the driver process; no Hub or Triton file is modified. Say if either counts as patching.
+7. (2026-12-15) The device was not free for a five-suite check arm: the witness measured 32,522 MiB of GTT held before the arm (llama-swap's `llama-server --alias qwen3.6-medium`, root-owned, up 4 h 23 min, no KFD entry) and discarded the arm. Every device arm of this plan needs that tenant unloaded; the coordinator does not unload another tenant's model without the owner's word.
 
 ## 15. Worklog
 
@@ -1960,3 +1968,33 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   Owed: the vendored config through `schema::arch_of_named` (Q4); `QWEN_MTP_NOT_LOADED`'s
   "excluded BY NAME from the conversion" is true of the member only once its converter exists
   (re-read at Q6).
+- **2026-12-15, Round 3.** Six workers on exclusive files. Integration ran fmt, clippy on both
+  arms, `cargo build -p rivoli` and `cargo test --workspace --no-default-features`: all exit 0,
+  167 `test result: ok` lines, CodeScene 10. Receipts:
+  `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round3/`.
+  - Commits: 0a0f538 (`convert_qwen.rs` 1002 to 721 lines, `routed.rs`, `ngram.rs`); 9e76c78
+    (`qwen_convert.rs` 1059 to 640, `qwen_names.rs` 888 to 758, fixtures in `tests/common`);
+    2401471 (the README ids test; plants opener, skip and think each observed red and restored).
+  - `tileq.rs` (uncommitted, X1 commit 2): 14 tests. Plants on the final file observed red and
+    restored by cp and cmp: bound ([8.0,8.0] against [8.25,8.5]), silu (Bf16(16189) against
+    Bf16(16188)), mass (two tests), div ([63,63] against [62,63]), nan ("did not panic").
+    Reviews: an opus numerics review, its findings ruled and applied (the rulings of §14 O5, and
+    C = 2^-20). CodeScene Primitive Obsession (9.68) fixed with a `Bf16` newtype and `GateUp`.
+  - Duplication findings during integration, each fixed by factoring: struct fields that had
+    gained `pub(super)` became structs kept in the parent with private fields; an import block
+    shared by `qwen_convert.rs` and `qwen_fixtures.rs` was removed by moving the two live-source
+    helpers into the fixtures module.
+  - Declined, with reason: restoring the hash-cell test body into `qwen_names.rs` (Q4 names it
+    shared, and it would pass 800 lines); its doc comment was corrected instead.
+  - The scoring helpers `rbf16` and `f32_dir` moved to `crates/engine/tests/common/scoring.rs` and
+    the near-copies in four suites were replaced: compile-checked on the rocm clippy arm only,
+    NOT committed. Its device arm was DISCARDED by the witness (§14, Owner items 7), so it is
+    unverified on the device.
+  - Consent preflight `w8a8_preflight.py` (scratch,
+    `/var/cache/rivoli/scratch/qwen4-35b-w8a8/drivers/`): reviewed by a non-author and hardened
+    (embedded list hash `912ea8e2e89b31fae23544336724ccb8ea2675042eb3bf4eff32f7936f46f529`, a
+    closed environment set, exact `build/torch-rocm/{batched,utils}.py`, torch-cuda and torch-xpu
+    forbidden, absolute existing roots). Self-check exit 0, "ALL PLANTS RED, CLEAN GREEN". The
+    real arm's launcher must pass CC, TRITON_KERNEL_DUMP, TRITON_PRINT_AUTOTUNING,
+    TRITON_CACHE_AUTOTUNING, TRANSFORMERS_OFFLINE, TRITON_HOME, TRITON_DUMP_DIR and
+    XDG_CONFIG_HOME, and `--run-dir` must contain `$SCR/tmp`.

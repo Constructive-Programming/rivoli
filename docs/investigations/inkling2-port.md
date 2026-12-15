@@ -495,7 +495,7 @@ All arms witnessed on hot local NVMe (`flock /var/run/sys-gpu.lock`, empty KFD w
   attribute_map JSON spellings, loop validate rules, and the behavior-pinned extra
   fields (math doc §7).
 - `crates/artifact/src/schema.rs` tests against the vendored configs; pin gate mirroring
-  `tests/qwen_names.rs:456–480` over the TSV header (`include_bytes!`, length + FNV-1a).
+  `tests/qwen_names.rs:315-335` over the TSV header (`include_bytes!`, length + FNV-1a).
 - Doors: `crates/cli/src/main.rs:179`, `bench.rs:112`, `serve/mod.rs:282`/`:383`, each
   with fragment tests; `crates/oracles/src/golden.rs` `magic_of` exhaustive match forces
   two new 8-byte MAGIC consts.
