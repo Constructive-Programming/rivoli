@@ -126,14 +126,26 @@ impl Family {
 /// the reference build fuses it — see the module header's measurement.
 pub fn uniform(seed: u64, n: usize, family: Family) -> Vec<f32> {
     let (lo, hi) = family.bounds();
-    let mut rng = Mt19937::new(seed);
-    (0..n)
-        .map(|_| {
-            let r24 = rng.next_u32() & 0x00ff_ffff;
+    r24_words(seed)
+        .take(n)
+        .map(|r24| {
             let x = (r24 as f32) / 16_777_216.0;
             x.mul_add(hi - lo, lo)
         })
         .collect()
+}
+
+/// The low 24 bits of each word of the seed's stream: what `uniform_` maps before its float step.
+fn r24_words(seed: u64) -> impl Iterator<Item = u32> {
+    let mut rng = Mt19937::new(seed);
+    std::iter::repeat_with(move || rng.next_u32() & 0x00ff_ffff)
+}
+
+/// The first `n` words of the stream `uniform` consumes, masked to their low 24 bits and left as
+/// integers: the W8A8 operator anchor builds every tensor from these by integer post-processing, so
+/// nothing it regenerates passes through a float (port doc §14 O4(a), *Draws.*).
+pub fn raw24(seed: u64, n: usize) -> Vec<u32> {
+    r24_words(seed).take(n).collect()
 }
 
 /// One named draw: `uniform` under the seed `"{salt}/{name}"` hashes to.
@@ -148,7 +160,7 @@ mod tests {
     //! only in a comment is this repo's most-repeated failure, and the bit-exactness gate in
     //! `tests/glimmer_draft_oracle.rs` catches drift in all three behaviours TOGETHER without
     //! ever saying which one moved.
-    use super::{Family, Mt19937, uniform};
+    use super::{Family, Mt19937, raw24, seed_for, uniform};
 
     #[test]
     fn the_generator_and_the_low_24_bit_map_are_torchs() {
@@ -173,5 +185,63 @@ mod tests {
         let low = uniform(12345, n, Family::Norm);
         assert_eq!(uniform((1u64 << 40) | 12345, n, Family::Norm), low);
         assert_ne!(uniform(12346, n, Family::Norm), low);
+    }
+
+    #[test]
+    fn raw24_is_the_low_24_bits_of_the_stream() {
+        // 0xEDFB_51E2 & 0xFF_FFFF, the word pinned above.
+        assert_eq!(raw24(12345, 1), vec![0x00FB_51E2]);
+    }
+
+    /// Expected values are the PYTHON twin's (`w8a8_draws.py`, its self-test's `PIN-FROM-RUST`
+    /// lines, 2026-12-15, numpy 2.5.5), not read off this module: the pin is the agreement of two
+    /// independent implementations of seed keying and stream, so a mismatch here means one of the
+    /// two twins is wrong, and the W8A8 anchor's regenerated tensors cannot be trusted until it is
+    /// found.
+    #[test]
+    fn raw24_agrees_with_the_python_twin_on_the_w8a8_streams() {
+        let pins: [(&str, u64, [u32; 4]); 3] = [
+            (
+                "x/t0",
+                8_278_538_822_528_721_925,
+                [12_200_599, 3_441_887, 7_650_594, 480_724],
+            ),
+            (
+                "up.w.gauss",
+                2_512_870_914_915_110_961,
+                [4_692_517, 14_692_025, 609_424, 9_104_773],
+            ),
+            (
+                "route.weight/t0",
+                7_790_767_967_492_169_876,
+                [13_238_755, 730_633, 11_577_140, 14_020_133],
+            ),
+        ];
+        for (name, seed, words) in pins {
+            let salted = format!("w8a8-anchor-1/{name}");
+            assert_eq!(seed_for(&salted), seed, "seed of {salted}");
+            assert_eq!(raw24(seed, 4), words, "r24[0..4] of {salted}");
+        }
+    }
+
+    /// The standard's own check value (ISO C++ [rand.predef]: the 10000th word of mt19937 at its
+    /// default seed 5489), which crosses the 624-word refill fifteen times.
+    #[test]
+    fn the_10000th_word_of_the_default_seed_is_the_standards() {
+        let mut rng = Mt19937::new(5489);
+        let word = (0..10_000).map(|_| rng.next_u32()).last();
+        assert_eq!(word, Some(4_123_659_995));
+    }
+
+    /// Words on both sides of the first refill (623, 624) and far past it (9999), which the four
+    /// leading words above cannot see. Computed by the numerics review's independent pure-Python
+    /// MT19937 and by numpy, and asserted by the Python twin's self-test as well.
+    #[test]
+    fn raw24_agrees_with_the_python_twin_across_the_refill() {
+        let words = raw24(seed_for("w8a8-anchor-1/up.w.gauss"), 10_000);
+        assert_eq!(
+            [words[623], words[624], words[9999]],
+            [401_194, 12_786_811, 12_019_374]
+        );
     }
 }
