@@ -98,8 +98,9 @@ pub fn seed_for(salted_name: &str) -> u64 {
     u64::from_le_bytes(le) & ((1u64 << 63) - 1)
 }
 
-/// The three families `_draw_into` tells apart by how the owning module APPLIES its weight.
-/// Bounds are the fixture kit's, verbatim.
+/// The families the fixture kits tell apart by how the owning module APPLIES its weight (the first
+/// three are `_draw_into`'s, bounds verbatim; the last three are the tiny gated-delta MoE
+/// anchor's `FAMILY_BOUNDS`, `tests/qwen4_moe_anchor_tiny.py`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
     /// Everything that is not a norm: projections, embeddings, heads.
@@ -108,6 +109,18 @@ pub enum Family {
     Norm,
     /// A `(1 + w)` norm, filled near zero — the target's centered family; the drafter has none.
     CenteredNorm,
+    /// A gated-delta head's `dt_bias`, drawn as itself: `FAMILY_BOUNDS["dt_bias"]` in `tests/qwen4_moe_anchor_tiny.py`. The
+    /// 1-99% span measured on the checkpoint 2026-12-15, 960 values: -8.40...2.13.
+    DecayBias,
+    /// A gated-delta head's `A_log`, drawn as itself, never as `log(uniform)`:
+    /// `FAMILY_BOUNDS["a_log"]` in `tests/qwen4_moe_anchor_tiny.py`. The 1-99% span measured on the checkpoint
+    /// 2026-12-15, 960 values: -3.08...4.40.
+    DecayLogRate,
+    /// An expert router's logit matrix, ten times wider than the projections so the top-k
+    /// boundary is decided by the weights: `FAMILY_BOUNDS["router"]` in
+    /// `tests/qwen4_moe_anchor_tiny.py`, bounds argued in the comment above that row (measured
+    /// router-gap probe).
+    Router,
 }
 
 impl Family {
@@ -116,6 +129,9 @@ impl Family {
             Family::Projection => (-0.08, 0.08),
             Family::Norm => (0.8, 1.2),
             Family::CenteredNorm => (-0.2, 0.2),
+            Family::DecayBias => (-8.4, 2.1),
+            Family::DecayLogRate => (-3.1, 4.4),
+            Family::Router => (-0.8, 0.8),
         }
     }
 }
@@ -160,7 +176,7 @@ mod tests {
     //! only in a comment is this repo's most-repeated failure, and the bit-exactness gate in
     //! `tests/glimmer_draft_oracle.rs` catches drift in all three behaviours TOGETHER without
     //! ever saying which one moved.
-    use super::{Family, Mt19937, raw24, seed_for, uniform};
+    use super::{Family, Mt19937, draw, raw24, seed_for, uniform};
 
     #[test]
     fn the_generator_and_the_low_24_bit_map_are_torchs() {
@@ -221,6 +237,42 @@ mod tests {
             let salted = format!("w8a8-anchor-1/{name}");
             assert_eq!(seed_for(&salted), seed, "seed of {salted}");
             assert_eq!(raw24(seed, 4), words, "r24[0..4] of {salted}");
+        }
+    }
+
+    /// The tiny gated-delta MoE anchor's three new bounds rows, pinned on one real parameter name
+    /// each: first four f32 bit patterns of `qwen4-moe-anchor-1/<name>`, drawn by the PYTHON twin
+    /// (`qwen4_moe_anchor_tiny.draw_values(name, family, salt, (4,))`, viewed as int32), so a wrong bound or a wrong fused
+    /// step here disagrees with the reference rather than with itself.
+    const EXPECTED_DECAY_BIAS: [u32; 4] = [0xC0AB_1C20, 0xC0B8_555B, 0x3F35_DC76, 0xC098_FC14];
+    const EXPECTED_DECAY_LOG_RATE: [u32; 4] = [0x3F3C_3AE0, 0xBF6E_34C1, 0xBFBF_A149, 0x4051_2777];
+    const EXPECTED_ROUTER: [u32; 4] = [0xBF37_3FAD, 0xBE18_8E73, 0xBE37_600D, 0x3F4A_25BD];
+
+    #[test]
+    fn the_gated_delta_moe_rows_agree_with_the_python_twin() {
+        let rows: [(&str, Family, [u32; 4]); 3] = [
+            (
+                "model.layers.0.linear_attn.dt_bias",
+                Family::DecayBias,
+                EXPECTED_DECAY_BIAS,
+            ),
+            (
+                "model.layers.0.linear_attn.A_log",
+                Family::DecayLogRate,
+                EXPECTED_DECAY_LOG_RATE,
+            ),
+            (
+                "model.layers.0.mlp.gate.weight",
+                Family::Router,
+                EXPECTED_ROUTER,
+            ),
+        ];
+        for (name, family, want) in rows {
+            let got: Vec<u32> = draw("qwen4-moe-anchor-1", name, 4, family)
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            assert_eq!(got, want, "{family:?} first four of {name}");
         }
     }
 
