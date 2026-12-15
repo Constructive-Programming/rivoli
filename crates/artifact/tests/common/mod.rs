@@ -22,6 +22,8 @@
 pub mod live;
 /// The pin gates' recompute and the header-only safetensors read.
 pub mod pins;
+/// The Qwen census gate's vendored bytes, parsed census and header readers.
+pub mod qwen_census;
 /// The encoding gold-vector plumbing (`v41_encoding_gold.rs`).
 pub mod vectors;
 

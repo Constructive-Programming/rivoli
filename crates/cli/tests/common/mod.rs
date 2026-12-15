@@ -6,6 +6,9 @@
 // repo_root) — the engine tests' common carries the same argument.
 #![allow(dead_code)]
 
+/// The synthesized Qwen source tree, vendored pins and shard fixtures of the converter gate.
+pub mod qwen_fixtures;
+
 /// Every file under `root` with extension `ext`, recursively. Unsorted.
 ///
 /// WALK, do not list files. The old tree's registry checks each grew their own copy of
