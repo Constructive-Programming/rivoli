@@ -74,8 +74,11 @@ anchor) and §36 (new kernels) of `docs/measurement/gate-red-proofs.md`.
 - **Config.** `text_config` against the vendored sibling (`qwen-reference/config.json`): 15
   changed values, 0 added keys, 0 removed keys (READ). Every non-identity check of
   `QwenTextConfig::validate` holds on the new values; only the root pair
-  (`qwen_config.rs:303-307`, through the shared `schema::ensure_root_pair`) and the text
-  `model_type` (`validate_descent`, `:344-345`) refuse.
+  (`crates/artifact/src/qwen_config.rs:326-337`, the `impl<M: QwenMember> ArchConfig for
+  QwenWrapper<M>` block, `ensure_root_pair` at `:333`) and the text `model_type`
+  (`ensure_text_half`, `qwen_config.rs:341-351`) refuse. (CORRECTED 2026-12-15: the earlier
+  anchors `qwen_config.rs:303-307` and `validate_descent`, `:344-345`, predate the member
+  wrapper; the lines above were read with grep on the tree at 857d775.)
 - **Tensors.** The FP8 repo's name-pattern families are exactly the sibling census's: none
   added, none removed, no status or rank difference (READ from every shard header; counts in
   §2 and §3). One dtype differs: the routed scale grids (§3).
@@ -87,7 +90,7 @@ The house rule therefore decides the shape (D1, §5). The 33 launchers the Qwen 
 (READ) are dimension-generic: every width is a field of `Dims` built from `QwenTextConfig`.
 The generic claim depends on one width equality that nothing checks today,
 `ple_embed_dim == hidden_size` (`crates/engine/src/qwen/geometry.rs:268` against
-`crates/engine/src/qwen/engine.rs:379`); Q4 adds the `ensure!` with its argument and its
+`crates/engine/src/qwen/engine.rs:378`); Q4 adds the `ensure!` with its argument and its
 plant. One text-path
 arithmetic is new for this member, the routed experts' activation rule (D2): the design of
 record adds two kernels for it (§14 E2, E4), so the launcher count becomes 33 plus those two.
@@ -329,7 +332,7 @@ edits them by hand: the recogniser at `crates/artifact/src/arch.rs:84` and the l
 remaining hazard is choosing an existing `Framing` for the new variant in `Framing::of`, which
 would hand it the sibling's renderer, `</think>` splitter and `parse_qwen_tool_calls`, so the
 member gets its own `Framing` variant. `ArchConfig::ARCH` is also one constant per config type
-(`crates/artifact/src/schema.rs:152-154`, `qwen_config.rs:300`).
+(`crates/artifact/src/schema.rs:152-154`, `qwen_config.rs:326`; CORRECTED 2026-12-15 from `:300`).
 
 | shape | what it costs |
 |---|---|
@@ -732,6 +735,18 @@ its check.
   (renormalisation off reddens the top-k weight-sum assertion), beside the absent-key
   assertion for the two class defaults.
 
+*Status 2026-12-15:* the first slice landed in 857d775 (tiny config, build, draws, pre-golden
+checks, provenance). The venv is `/var/cache/rivoli/scratch/qwen4-35b-anchor/venv` (lock sha256
+`d05ee8362b1515d3896f3b64d8dbb2c0c6b4bc164836581810704105d0ae1b0c`; kernels 0.19.1 installed,
+option B). Tensor digests: draw 1 `3c953bde…df3586`, draw 2 `40081515…4581ad`. Later captures
+need at least 12 positions for the indexer to exclude anything (measured: 0 excluded groups at
+n <= 11, 1 at 12, 6 at 16). `dt_bias` and `A_log` are drawn over the 1-99% span measured on this
+checkpoint (`dt_bias` -8.40…2.13, mean -4.22; `A_log` -3.08…4.40; real per-step decay: 88.7% of
+heads > 0.5, 1.9% < 1e-3; 960 values each). `A_log` is drawn directly because torch's CPU `log_`
+is not correctly rounded (5.6% of 1e6 uniforms off by 1 ulp), so Rust needs two bounds rows and
+no `ln`. Owed in this stage: taps and capture, the defect matrix, goldens, tolerances, the Rust
+anchor test, `anchor.md`.
+
 **The CPU half closes when** `anchor.md` carries the tolerances and the matrix, has
 status/scope/verdict front matter and its one INDEX row (added by integration in the same
 commit), the anchor test reads the vendored goldens deviceless, and `anchor.md` records the
@@ -797,6 +812,11 @@ redden a deviceless row, because the deviceless tests run host oracles and call 
   root spelling check as one more call to the shared `schema::ensure_root_pair` with the
   member's pair (the text-half check, `validate_descent`, still hard-codes `qwen4_exp_text`
   and needs member data), and the `ple_embed_dim` equality of §1.
+  *Status 2026-12-15:* landed in 87bdf41. The text-half check is no longer hard-coded: since
+  87bdf41 it is `ensure_text_half`, reading member data (`qwen_config.rs:341-351`), so the
+  parenthesis above is out of date. The `ple_embed_dim` equality is enforced for both members
+  (the `ensure!` at `qwen_config.rs:685`, condition at `:686`; red proofs
+  `docs/measurement/gate-red-proofs.md` §34-ter).
 - **Census:** per member, driven by the vendored family table. The hash-buffer cell keeps the
   sibling's form (`qwen_names.rs:262-312`, body in `common/qwen_census.rs:102-148`: re-derivable at index 0, and index 1 must differ).
   The seed and the head order are pinned here; `norm_topk_prob` is pinned in Q2 (§3).
@@ -855,6 +875,17 @@ sit just under the soft cap (§8), so the new data and the segment door go in ne
   above, and `JavaScript` (one id here, two under K3's pattern, DERIVED). Expected
   ids are DERIVED until the driver produces them; a DERIVED row does not close the stage. The
   driver also runs the `fancy-regex` versus tiktoken differential fuzz.
+  *Status 2026-12-15:* landed in 908113b; the stage is NOT closed. Selection is by
+  `tokenizer_class` through `FAMILIES`, with no fallback (a vocabulary that declares no class is
+  refused). The BPE merge was replaced (a heap merge with neighbour re-rank and stale-pair
+  invalidation; guards: the D3a id driver, two lib tests including an exhaustive comparison
+  against the reference scan, and the K3 armed gate, 9 passed after the replacement; red proofs
+  `docs/measurement/gate-red-proofs.md` §34-ter). 61 `allowed_special_all` rows are scored; 61
+  `disallowed_special_empty` rows are parsed and not scored until the specials-off door exists
+  (the chat half). Limits recorded by review: Inkling's inherited caps are unmeasured against
+  first party past 25,000 characters; `PreTrainedTokenizerFast` is a generic class key; the
+  `fancy-regex` versus tiktoken differential fuzz, which Q5 names, is NOT built (owed). Chat and
+  reply halves and the fuzz remain.
 - **K3 and Inkling 2 share this loader** (`PAT_STR`, `PAT_STR_INKLING`, `SPECIAL_SLOTS`).
   K3's tokenizer gate runs armed, and Inkling's runs unconditionally (it compiles its
   vocabulary in), before and after the edit, ids unchanged (§11).
@@ -1413,6 +1444,24 @@ into its row.
   diffs the arithmetic-bearing files across both before it stamps a golden. The tag selects
   the Hub kernel by version, not by commit, so the commit pin is enforced by the
   `LOCAL_KERNELS` path to the hash-verified tree and the hash preflight (§14 O1), not by transformers.
+  *Note 2026-12-15:* the release diff was run against the 5.26.0 wheel (sha256
+  `2d004b7a9b721d2ce91cacdedc938215cdf5627a1cb4bf86a0e9c3d314a62dd1`), standing in for the
+  unidentifiable dev0 commit. `modeling_qwen4_moe`, `masking_utils`, `integrations/moe`,
+  `integrations/finegrained_fp8` and `conversion_mapping` differ; `cache_utils`,
+  `core_model_loading` and `configuration_qwen4_moe` are identical. Read hunk by hunk (verdict
+  file `/var/cache/rivoli/scratch/qwen4-35b-work/tf-5.26.0/release-diff-verdict.md`, to be vendored
+  with `anchor.md`): no hunk changes a computed value, selection, dtype or loaded tensor on the CPU
+  tiny path. On the device path the FP8 batched body, quantizer, scale conventions, router and
+  shard concatenation are unchanged, on the condition that `experts_implementation="batched_mm"`
+  is explicit and reaches the text sub-config (5.27.0 changes the unset default from
+  `grouped_mm` to `auto` and drops 5.26's decode-time switch to `batched_mm`). The mask builder
+  `build_selection_mask` changed in form only: old and new bodies executed side by side on 20,560
+  cases, 0 differences, two planted variants red (script `mask_equiv.py`, sha256 `b0a844b4…`).
+  Still owed from that verdict: tiny-config bit-equality under a 5.26.0 venv; load equivalence
+  with at least 10 n-gram shards; `get_experts_implementation()` reading `batched_mm` everywhere on
+  the device arm; shard census K == `split_ngram_parts`; every config field the modeling code
+  reads explicit in `config.json`; no `_hf_hook` on `ple.conv1d`; the resolved Hub kernel
+  revision recorded.
 - **RoPE near the ceiling.** The reference table is fp32 and the engine's is f64. The gap is
   of order 1e-2 to 1e-1, DERIVED with numpy's float32 `pow` as a stand-in for torch's
   (`verify-math-attn/myrope.py`): 2.4e-2
@@ -1572,6 +1621,16 @@ The dequantised first-party arm (W8A8 against dequantised dNLL, a full-scale deq
 
 *Adversarial rows*, labelled in the metadata, each count asserted above zero: `zero_row`; `zero_tile`; `tiny_amax` as ENTIRE rows (every tile of the row below the threshold) at amax 2^-40, 2^-33, 2^-32 and 2^-31, and the same rows built as the down projection's input `h`, which needs a kernel-entry call because the module produces `h` itself; `neg_zero`; `ties` (amax 1.75·2^j so the scale is a power of two, elements on e4m3 midpoints both ways, both signs, subnormal midpoints included); `div_vs_recip` (pairs where division and reciprocal multiply give different codes, found deviceless); `amax_element` (the element equal to amax, both signs; the quotient is at most 448·(1 + 2^-23), so this row does not saturate and is not called saturation); `range` (one tile at 2^6 among tiles at 2^-6); `cancel`; `nonfinite` (scored as a class only).
 
+*Note 2026-12-15, as built in the draws module (857d775):* `cancel` is REAL cancellation,
+constructed per salt and projection against the drawn weights (exact |acc|/M <= 2^-26 achieved,
+asserted <= 2^-10), routed as kernel-entry rows to one named expert. The earlier sign-flipped-tile
+row is kept as `sign_pair` and claims no cancellation. `tiny_amax` straddles the first-party 1e-12
+guard (2^-40, 2^-33, 2^-32 below; 2^-31 above, a_s about 1.0394e-12), asserted. Adversarial rows
+live in separate kernel-entry tensors (`adv.x` 14x2048, `adv.h` 4x512) because the decode case has
+one token. The `div_vs_recip` hit list is returned as metadata, to be vendored. The Gaussian
+threshold table sha256 is `581f6f0e675572607bed081834aa47cbd5acc56ba93a6dd5517eb18bf4380119`
+(sigma = 112 in value units, a construction choice).
+
 *Cases.* `decode`: 1 token, 8 routed rows. `prefill`: 5 tokens, 40 routed rows, whose first token repeats the decode token so the row-independence comparison is bytewise and free. Both projections: K 2048 → N 1024 and K 512 → N 2048. A third case, `real`, takes the weights and scales of two experts in two layers from the checkpoint (their sha256 stamped, the weights not vendored) with drawn activations; the Rust gate scores it where the checkpoint is present and prints NOT EXAMINED elsewhere, and the engine chain rows on the device always run it (these are the real-weight rows of E2 and E5).
 
 *First-party calls.* The `FP8Experts` module built as transformers builds it (`finegrained_fp8.py:988-1008`) with `_experts_implementation = "batched_mm"`, so bf16 SwiGLU, bf16 weighting and the bf16 combine are inside the golden; plus kernel-entry calls for the measurement taps.
@@ -1644,7 +1703,7 @@ The dNLL band is the pre-registered ±ln(1.01); INCONCLUSIVE is never a pass. Th
 | reciprocal multiply instead of division | `up.codes`, `qdq` (~15–19 differing codes per salt); random rows are not claimed to hold | random |
 | cast truncates | `up.codes` (48% of codes differ) | random |
 | cast rounds half away from zero | `up.codes` (~0.26% of codes) | random |
-| 1e-4 amax floor in place of the 1e-12 divisor guard | `up.scale` on `tiny_amax` rows only, and `down.scale` through the kernel-entry call on constructed `h`; holds elsewhere | constructed (entire rows) |
+| 1e-4 amax floor in place of the 1e-12 divisor guard | `up.scale` on `tiny_amax`, `zero_row`, `zero_tile` and `neg_zero` rows, and `down.scale` through the kernel-entry call on constructed `h`; holds elsewhere (CORRECTED 2026-12-15 by the draws review: the first form said `tiny_amax` only, but at amax 0 the correct scale is 0 and the planted one is about 2.2e-7, so the three zero rows redden too) | constructed (entire rows) |
 | floored scale used as the multiplied scale | `up.acc` on `tiny_amax` rows only; `up.codes` holds | constructed |
 | one scale per row instead of per 128 tile | `up.scale` | random (`range` rows sharpen it) |
 | weight scale indexed (k tile, n tile) | `up.acc`; `up.codes` holds | random |
@@ -1712,7 +1771,7 @@ The fused-projection candidate is not built. An IEEE-order emulation grid is not
 
 **Per-member dispatch, and the proof that nothing else moves.**
 
-**Selecting data.** `expert_arith: ExpertArith` on the Qwen arm's `Dims` (`crates/engine/src/qwen/geometry.rs:18-42`), variants named for behaviour: `Pow2Prescaled` (today's rule) and `AmaxDivBf16`. The source cannot be `quantization_config`: both members' config.json declare the identical block (fp8, dynamic, [128, 128]; read from `/var/db/rivoli/qwen38-flash-next-art/config.json` and `/var/db/rivoli/qwen4-35b-a3b-fp8-src/config.json`). It is member identity through one checked table in `crates/artifact/src/qwen_config.rs` keyed on the validated (root, text) model_type pair, whose validation is at `qwen_config.rs:303-307` and `:344-345`. The new member's pair is not admitted there yet, so the census "every admitted model_type has a row, every row is admitted" is vacuous for the member until Q1 admission lands; until then it holds the sibling's row only, and says so in its printed count.
+**Selecting data.** `expert_arith: ExpertArith` on the Qwen arm's `Dims` (`crates/engine/src/qwen/geometry.rs:18-42`), variants named for behaviour: `Pow2Prescaled` (today's rule) and `AmaxDivBf16`. The source cannot be `quantization_config`: both members' config.json declare the identical block (fp8, dynamic, [128, 128]; read from `/var/db/rivoli/qwen38-flash-next-art/config.json` and `/var/db/rivoli/qwen4-35b-a3b-fp8-src/config.json`). It is member identity through one checked table in `crates/artifact/src/qwen_config.rs` keyed on the validated (root, text) model_type pair, whose validation is at `qwen_config.rs:326-337` and `:341-351` (CORRECTED 2026-12-15 from `:303-307` and `:344-345`; `ensure_root_pair` at `:333`, `ensure_text_half` at `:341`). The new member's pair is not admitted there yet, so the census "every admitted model_type has a row, every row is admitted" is vacuous for the member until Q1 admission lands; until then it holds the sibling's row only, and says so in its printed count.
 
 **Sites.** Exactly two helpers read the field: `expert_quantise(buf, rows, n)` selects `launch_act_quant_f8_prefix` or `launch_act_quant_f8_amax_prefix` (same signature, one `match` yielding a fn item), and `expert_swiglu(g, u, n, h)` selects `launch_swiglu` or `launch_silu_mul_bf16`. The four quantise sites (decode via `act_quant_f8_inplace`, `forward.rs:111-123`, at `:511` and `:527`; prefill open-coded at `forward.rs:1070` and in `run_expert_group`, `engine.rs:551-622`) and the two routed SwiGLU sites (`forward.rs:520`, `engine.rs:593`) go through them. (CORRECTED 2026-12-14: implemented in the working tree, device check and commit pending. `act_quant_f8_inplace` no longer exists; it is `expert_quantise`, `expert.rs:42-46`. Current sites: decode `moe_routed_experts` calls `expert_quantise` at `expert.rs:66` and `:77` and `expert_swiglu` at `:76`; `run_expert_group` (`expert.rs:92-153`, no longer in `engine.rs`) calls `expert_swiglu` at `:138` and `expert_quantise` at `:139`; prefill `moe_tail` calls `expert_quantise` once at `forward.rs:992`. `expert_swiglu` (`expert.rs:54-56`) takes three arguments `(g, u, n)`, in place with the gate buffer as output, not the four of the sentence above: a fourth pointer parameter scored below 10 in CodeScene, and both routed sites were already in place.)
 
@@ -1998,3 +2057,29 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
     real arm's launcher must pass CC, TRITON_KERNEL_DUMP, TRITON_PRINT_AUTOTUNING,
     TRITON_CACHE_AUTOTUNING, TRANSFORMERS_OFFLINE, TRITON_HOME, TRITON_DUMP_DIR and
     XDG_CONFIG_HOME, and `--run-dir` must contain `$SCR/tmp`.
+- **2026-12-15, Round 4.** Eight workers and five reviews on exclusive files; opus for numerics,
+  the shared loader and design, sonnet for drivers, docs and the quality review. Commits: 87bdf41
+  (member config), 908113b (tokenizer shape, merge, first-party ids), 857d775 (CPU anchor first
+  slice, raw24), 8208f59 (docs). Battery after all fixes: fmt, clippy on both arms,
+  `cargo build -p rivoli` and `cargo test --workspace --no-default-features` all exit 0, 168 `ok`
+  results (receipts `b3/`). The first battery was red on one duplication finding (a regex split
+  helper in a test and in the loader's tests), fixed by factoring `split_by`; it was then red on
+  CodeScene for five new Python files (7.0 to 9.68), refactored to 10.0 with outputs proven
+  unchanged. Comment ledger 315 to 312.
+  - Reviews: correctness (tokenizer and config) no blocker, every should-fix applied; quality
+    applied except inlining two named shape constants (declined: they carry the behaviour docs and
+    are plant targets); draws review no blocker, four should-fix applied; tiny-config review one
+    BLOCKER (7 of 11 checks never red), fixed with 26 plants. Red proofs:
+    `docs/measurement/gate-red-proofs.md` §34-ter.
+  - Two worker contract deviations, disclosed and harmless: a docs worker ran the docs gate, and a
+    worker ran one system python text edit. First-run failures caught by integration: the
+    tokenizer self-test fixture pattern missing `|`, draws sign coverage in one row, a struct
+    field named with a reserved keyword.
+  - The `p3const.err` "(null): No such file or directory" x4 caveat is RESOLVED as stack noise:
+    the same four lines appear in every venv-t38 process's stderr, including the device probe
+    p0-t38 and the smoke p3const-smoke (counted in
+    `/var/cache/rivoli/scratch/qwen4-35b-w8a8/probes/out/*.err`), and never in the old stack's.
+    The cause is unlocated, and not run-specific.
+  - Device: still held by another tenant (34,083,708,928 bytes GTT on the card at the end of the
+    round), so the five-suite scoring-helper check and every oracle arm remain blocked (Owner
+    item 7). Uncommitted on purpose: `tileq.rs` (X1 commit 2) and the scoring-helper move.

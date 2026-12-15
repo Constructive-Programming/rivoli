@@ -3462,3 +3462,51 @@ run a second time after its test moved from the shared reader module into `golde
 **What these do not cover.** The recogniser's refusal of `qwen4_moe_text` is asserted on bare
 strings (`arch.rs`); the vendored member `config.json` is not yet run through
 `schema::arch_of_named`, which arrives with the config wrapper (plan Q4).
+
+## 34-ter. The Qwen4-MoE member config and tokenizer shape, plan stages Q4 (config) and Q5 (vocabulary half) (added 2026-12-15, deviceless)
+
+Every plant below was applied by one substitution to a backed-up file, shown to change the tree
+(`cmp` against the backup differs), run through the named test binary deviceless with the exit code
+read unpiped, and restored by `cp` and checked with `cmp`. Script
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round4/plants.sh`, output `plants2.out`, per-plant
+logs and diffs under `plants/` in the same directory. Test names are shortened to the function name;
+`shape.rs` is `crates/artifact/src/tiktoken/shape.rs`, `merge.rs` its sibling, `member.rs`
+`crates/artifact/src/qwen_config/member.rs`.
+
+| plant | file | tests observed FAILED |
+|---|---|---|
+| K3's pattern in the member shape | `tiktoken/shape.rs` | `the_loaded_pattern_is_the_vendored_class_attribute`, `the_member_splits_where_k3s_pattern_does_not`, `the_d3a_driver_ids_match_and_cover_every_class` |
+| 256-slot block (`slots: SPECIAL_SLOTS`) | `shape.rs` | `the_id_count_is_ranks_plus_the_vendored_slot_count`, `reserved_slots_past_256_are_spellable`, `the_d3a_driver_ids_match_and_cover_every_class` |
+| K3's inner cap | `shape.rs` | `a_run_past_k3s_inner_cap_is_not_chunked`, `the_d3a_driver_ids_match_and_cover_every_class` |
+| K3's outer cap | `shape.rs` | `a_text_past_k3s_outer_cap_is_not_sliced`, `the_d3a_driver_ids_match_and_cover_every_class` |
+| defaulted class (`unwrap_or("TikTokenTokenizer")`) | `shape.rs` | `a_vocabulary_with_no_declared_shape_is_refused` (member); `the_declared_class_selects_the_shape_and_an_undeclared_one_is_refused` (Inkling) |
+| neighbour re-rank deleted | `tiktoken/merge.rs` | `the_d3a_driver_ids_match_and_cover_every_class`, `tiktoken::tests::an_absorbed_parts_stale_pair_never_merges`, `tiktoken::tests::the_heap_merge_equals_the_reference_scan_exhaustively` |
+| stale-pair invalidation deleted (`self.pair[gone] = None;`) | `merge.rs` | the two lib tests above; the D3a id test stays GREEN (rc 0) |
+| one driver class renamed in the expected list | `tests/qwen4_moe_tokenizer.rs` | `the_d3a_driver_ids_match_and_cover_every_class` (left and right lists differ in `whitespace`) |
+| root architecture set to the sibling's | `qwen_config/member.rs` | `the_vendored_config_parses_as_this_member_and_states_its_facts`, plus two more of that file's tests |
+| `ARCH` set to `QwenFlashNext` | `member.rs` | `each_members_document_is_refused_by_the_other_members_wrapper` (all four tests of that file fail) |
+| `ple_embed_dim == hidden` replaced by `true` | `qwen_config.rs` | `a_ple_width_unequal_to_the_trunk_is_refused_by_name` |
+| text-half comparison replaced by `true` | `qwen_config.rs` | `a_wrong_text_half_or_a_padded_root_is_refused`, and the sibling's `a_wrong_descent_or_a_padded_architecture_list_is_refused` |
+| root-pair check deleted | `qwen_config.rs` | `a_wrong_text_half_or_a_padded_root_is_refused` |
+| torchdraw: `& 0x00ff_ffff` replaced by `>> 8` in `r24_words` | torchdraw source (receipt `torchdraw-plant.log`) | `raw24_agrees_with_the_python_twin_on_the_w8a8_streams`, `raw24_is_the_low_24_bits_of_the_stream`, `the_generator_and_the_low_24_bit_map_are_torchs` |
+
+**Recorded limits and the plants that lied.**
+
+- The merge plants are why the BPE merge's tests are two lib tests as well as the id driver. Before
+  the lib tests existed, the re-rank plant left Inkling's id tests GREEN, because Inkling's cases reach
+  the merge only on two short pieces. The stale-pair plant still leaves the D3a id test GREEN
+  (rc 0): the exhaustive comparison against the reference scan is what catches it. It was found by
+  the correctness review, smallest diverging input `b"ccaca"`.
+- The driver-class plant's first attempt lied: deleting the row was a compile error (the array
+  length is 13), not a red assertion. It was redone as a rename of one class in the expected list.
+- The torchdraw plant was run before the two refill-crossing pins were added; those two pins have
+  not been planted.
+
+**Other receipts, with what they do and do not establish.**
+
+- K3's armed gate (`RIVOLI_K3_REQUIRED=1`, artifact `/swarm/storage/ai/rivoli/kimi-k3-f4`): 9 passed
+  after the merge replacement (`k3-armed.log`), and 9 passed again on the committed code after the
+  review fixes (`k3-armed2.log`, same day, exit 0 read unpiped).
+- Python-side self-tests, each printing `ALL PLANTS RED, CLEAN GREEN`: the tokenizer driver (32
+  plants), provenance (18), the tiny config (26 plants; the declared red set equals the observed one
+  for each), and the W8A8 draws (33; scratch, not yet in the tree).
