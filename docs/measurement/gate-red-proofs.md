@@ -3558,3 +3558,68 @@ through two binaries.)
   `a_tensor_moved_off_its_layer_domain_is_refused`. The plants `layer-check-off`, `sparse-zero`,
   `ple-two` and `linear-shift` are the moved-tensor rows' own proof: they did not exist before the
   fix, and all four redden that test.
+
+## 34-quinquies. The Qwen4-MoE converter member path, `convert_qwen` (added 2026-12-15, deviceless)
+
+Numbered 34-quinquies for the reason §34-bis gives: §35 and §36 stay reserved. Every plant below was
+one substitution to a backed-up file, shown to change the tree (`cmp` against the backup differs), run
+deviceless through the converter's three test binaries (`qwen4_moe_convert`, `qwen_convert` and the
+`convert_qwen` bin's unit tests) with the exit code read unpiped, and restored by `cp` and checked with
+`cmp`. Scripts and output, in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`:
+`q4-plants2.sh` and `q4-plants2.out` (20 plants), `q4-plants3.sh` and `q4-plants3.out` (7 plants);
+first-pass `q4-plants.sh` and `q4-plants.out`. In the table, `C` is
+`crates/cli/src/bin/convert_qwen.rs`, `R` is `crates/cli/src/bin/convert_qwen/routed.rs`, `T` is
+`crates/artifact/src/census/qwen/tables.rs`, `S` is `crates/artifact/src/format/set.rs`. Test names
+are the failing ones the `PLANT` lines record; those without `tests::` are integration tests.
+That is 27 plant runs: 26 observed red and one compile error (`conserved-ge`, first form). The two
+files repeat `reuse-schema` and `reuse-decision` with the same substitution, red in both, so the table
+has 24 rows.
+
+| plant | file | tests observed FAILED |
+|---|---|---|
+| member-swap (`Qwen4Moe` arm runs `convert::<FlashNext>`) | C | `a_family_that_partly_vanished_is_refused_by_the_member_count`, `a_tensor_family_the_member_table_does_not_know_is_refused`, `the_member_is_resolved_and_its_census_line_is_its_header`, `every_missing_member_aux_file_is_refused_by_name`, `a_layer_range_outside_the_member_is_refused`, `a_tokenizer_json_beside_a_tiktoken_artifact_is_refused` |
+| foreign-arch (`KimiK3` also dispatched to `convert`) | C | `a_root_pair_naming_no_qwen_member_is_refused` |
+| orientation (`want == transposed \|\| want != transposed`) | R | `routed_grids_take_the_dtype_path_and_refuse_the_transposed_orientation` |
+| square (square exemption dropped from the orientation test) | R | `routed_grids_take_the_dtype_path_and_refuse_the_transposed_orientation`, `minimal_real_safetensors_conversion_emits_exact_names_dtypes_bytes_and_sizes` |
+| grid-dtype (`Dtype::F32 => [Bf16Widened, F32Verbatim][0]`) | R | `the_scale_path_and_its_chain_follow_the_member_table`, `a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy`, `the_member_is_resolved_and_its_census_line_is_its_header` |
+| grid-write (`F32Verbatim` writes `add_widened`) | R | `routed_grids_take_the_dtype_path_and_refuse_the_transposed_orientation`, `every_routed_projection_is_written_counted_and_reused_without_a_rewrite`, `a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy` |
+| grid-drop (grid written to a throwaway `SafeWriter`) | R | `routed_grids_take_the_dtype_path_and_refuse_the_transposed_orientation`, `minimal_real_safetensors_conversion_emits_exact_names_dtypes_bytes_and_sizes`, `every_routed_projection_is_written_counted_and_reused_without_a_rewrite`, `a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy`, `a_flash_next_layer_converts_whole_and_its_provenance_names_the_widening` |
+| reuse-schema (`!=` to `==` on the schema comparison) | R | `every_routed_projection_is_written_counted_and_reused_without_a_rewrite` (both files) |
+| reuse-decision (`path.is_empty()` conjoined into the reuse decision) | R | `every_routed_projection_is_written_counted_and_reused_without_a_rewrite` (both files) |
+| reuse-overfull (existing tensor count clamped with `.min(...)`) | R | `every_routed_projection_is_written_counted_and_reused_without_a_rewrite` |
+| conserved-off (`emitted == consumed \|\| true`) | C | `every_routed_projection_is_written_counted_and_reused_without_a_rewrite`, `a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy`, `a_flash_next_layer_converts_whole_and_its_provenance_names_the_widening` |
+| conserved-ge (`emitted.0 >= consumed.0`) | C | the same three as `conserved-off` |
+| conserved-le (`emitted.0 <= consumed.0`) | C | the same three as `conserved-off` |
+| chain-f32 (manifest chain fixed to the F32 form) | C | `a_flash_next_layer_converts_whole_and_its_provenance_names_the_widening` |
+| chain-bf16 (manifest chain fixed to the BF16 form) | C | `a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy` |
+| shadow-off (`\|\| true` in the shadow-file test) | C | `a_tokenizer_json_beside_a_tiktoken_artifact_is_refused` |
+| shadow-all (shadow test applies when `aux` is non-empty) | C | `a_tokenizer_json_beside_a_tiktoken_artifact_is_refused` |
+| aux-drop (`tiktoken.model` removed from the member's aux list) | T | `every_missing_member_aux_file_is_refused_by_name`, `a_tokenizer_json_beside_a_tiktoken_artifact_is_refused` |
+| template-always (template confrontation whenever `aux` is non-empty) | C | `a_layer_range_outside_the_member_is_refused`, `a_family_that_partly_vanished_is_refused_by_the_member_count`, `a_tensor_family_the_member_table_does_not_know_is_refused`, `the_member_is_resolved_and_its_census_line_is_its_header` |
+| template-never (confrontation never runs) | C | `a_chat_template_that_disagrees_between_its_two_homes_is_refused` |
+| census-member (`Census::of::<FlashNext>()`) | C | `a_tensor_family_the_member_table_does_not_know_is_refused`, `a_layer_range_outside_the_member_is_refused`, `a_family_that_partly_vanished_is_refused_by_the_member_count`, `the_member_is_resolved_and_its_census_line_is_its_header` |
+| range-lt (`to <= allowed.end` to `to < allowed.end`) | S | `a_layer_range_outside_the_member_is_refused`, `the_member_is_resolved_and_its_census_line_is_its_header`, `a_tokenizer_json_beside_a_tiktoken_artifact_is_refused`, `a_layer_range_outside_the_model_is_refused`, `the_synthesized_index_passes_every_check_before_the_weights` |
+| range-plus1 (`to <= allowed.end + 1`) | S | `a_layer_range_outside_the_member_is_refused`, `a_layer_range_outside_the_model_is_refused` |
+| layer-range (`0..48` in place of `0..cfg.text.n_layers`) | C | `a_layer_range_outside_the_member_is_refused` (superseded, below) |
+
+**Recorded limits and the plants that lied.**
+
+- `conserved-ge`'s first form (`emitted >= consumed` in `q4-plants2.out`) is NOT a red proof: it is a
+  compile error (`E0369`, `>=` on `TensorCount`), `failed=[]`. It is superseded by the
+  `emitted.0 >= consumed.0` form in `q4-plants3.out`, which compiles and reddens the three tests above.
+  Its row is the second form.
+- Three first-pass plants were compile errors and were replaced by compiling forms. `orientation`
+  (`true`, in `q4-plants.out`) failed on an unused variable `transposed`; `grid-dtype`
+  (`Dtype::F32 => Self::Bf16Widened`) failed on `F32Verbatim` never constructed; `shadow-all`
+  (`!shadow.exists()`) failed on an unused variable `aux`. All three read `failed=[]` in the first
+  pass, and the script's `compile-errors` column read 0 for them because it counts only `error[`
+  codes and these are lint errors without one. The rows above are the replacement forms in
+  `q4-plants2.out`, `want == transposed || want != transposed`, `[Self::Bf16Widened,
+  Self::F32Verbatim][0]` and `aux.is_empty() || !shadow.exists()`, each of which reddens by test
+  failure.
+- `layer-range` (`0..48`) reddened one test on message text only: the test expects the refusal naming
+  `layer range [0, 999) is not inside this model's [0, 40)` and the plant's output names a different
+  bound. It does not exercise the boundary. It is superseded by `range-lt` and `range-plus1`, which
+  move the boundary itself (the `[0, 41)` case is the one `range-plus1` lets through).
+- The conservation check is a count: a name swap at equal count is outside it, and none of the
+  `conserved-*` plants tests that.

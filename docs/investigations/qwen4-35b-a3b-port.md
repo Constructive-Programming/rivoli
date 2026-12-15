@@ -2127,3 +2127,23 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
     self-test rc 0 with 7 plants; under review, NOT committed.
   - Device: still held at 2026-12-15 (card1 `mem_info_gtt_used` 34,083,708,928 bytes); Owner item 7
     stands; no device arm ran this round.
+- **2026-12-15, Round 6 — converter member path.** Commit `61e837c` (`convert_qwen`, member-generic).
+  - `convert_qwen` resolves the member from the source's root pair and runs `convert::<M>` over
+    `M::TABLE`. Qwen4-35B-A3B's F32 scale grids are copied verbatim; FlashNext's BF16 grids are widened
+    to F32; the manifest chain names which.
+  - New refusals: a transposed non-square scale grid; a root pair naming no Qwen member; a layer range
+    past the member (40 accepted and 41 refused for Qwen4-35B-A3B; 48 and 49 for FlashNext); a
+    conservation check on tensor COUNT, read back from the written headers (a name swap at equal count
+    is outside it; name sets were declined because the n-gram writer renames what it carries); and an
+    over-full existing routed-layer file now fails the reuse schema.
+  - FlashNext output bytes and manifest are unchanged, per review; its stderr order changed.
+  - Three reviews; the two correctness passes each returned FIX FIRST and were fixed.
+  - Known open, pre-existing, not addressed: `SourceFingerprint` hashes only `config.json` and the
+    index, so an interrupted re-conversion of a different same-shape revision into the same directory
+    can leave reusable stale layer files; the tests write under `std::env::temp_dir()`; a square scale
+    grid's orientation is undetectable by shape.
+  - The conservation check has never run against the real 172 GiB FlashNext checkpoint nor the
+    Qwen4-35B-A3B checkpoint: no real conversion has been made yet.
+  - Receipts (`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`): `q4-plants2.out`,
+    `q4-plants3.out`, battery `q4-b8/` plus `q4-b8-nff.log` (170 suites ok, 0 failed, deviceless).
+    Red proofs: `docs/measurement/gate-red-proofs.md` §34-quinquies.
