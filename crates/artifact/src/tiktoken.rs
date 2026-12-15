@@ -42,11 +42,13 @@ use std::collections::{HashMap, HashSet};
 
 mod merge;
 mod shape;
+mod special_mode;
 pub use shape::{
     EncodeCaps, MAX_ENCODE_CHARS, MAX_SAME_CLASS_RUN, PAT_STR, PAT_STR_INKLING,
     PAT_STR_SINGLE_DIGIT, SPECIAL_SLOTS,
 };
 pub(crate) use shape::{Shape, SpecialLayout};
+pub use special_mode::SpecialMode;
 
 /// A loaded tiktoken vocabulary: byte-pair ranks, the special block, and the pre-tokenizer.
 pub struct Vocab {
@@ -217,41 +219,14 @@ impl Vocab {
     /// The encode caps are the declared shape's ([`EncodeCaps::CHUNKED`] for K3 and Inkling 2,
     /// [`EncodeCaps::NONE`] for the single-digit family, whose reference has none).
     ///
-    /// **One declared deviation from `_encode_text_piece`**, stated because the driver's golden
-    /// pins the constants and something has to say what happens to them here.
-    ///
-    /// * `allow_special_tokens=False` is **not ported**. The reference offers it for *user*
-    ///   text, where `<|end_of_msg|>` in a prompt must become ordinary bytes rather than a
-    ///   control token; this arm only ever encodes raw bench prompts, where the distinction
-    ///   cannot arise because nothing frames turns. **A chat port must add it before the first
-    ///   user-supplied string reaches here** — otherwise a prompt containing that spelling
-    ///   injects the model's stop token and the decode ends early on the user's own text. The
-    ///   Inkling 2 port does NOT add it: its template and HuggingFace's own tokenizer both
-    ///   recognise added tokens inside message content, so escaping here would diverge from the
-    ///   reference ids. Recorded, not fixed.
+    /// User text must not come through here: a prompt holding `<|end_of_msg|>` would inject the
+    /// stop token. For the single-digit family, [`Self::encode_as`] with
+    /// [`SpecialMode::Ordinary`] is the reference's `allow_special_tokens=False`, scored by the
+    /// D3a rows. For K3 and Inkling 2 the same arm is UNANCHORED: no first-party specials-off row
+    /// exists for either. The Inkling 2 port keeps this door for message content on purpose: its
+    /// template and HuggingFace's own tokenizer both recognise added tokens there.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        self.encode_capped(text, self.caps)
-    }
-
-    /// [`Self::encode`] with both caps as parameters.
-    ///
-    /// Parameters rather than constants read from inside, for the reason
-    /// `format::layer::write_expert_layer`'s `window` is one: it lets a gate reach either
-    /// BOUNDARY without a 400,000-character fixture. Nothing but a test should pass anything
-    /// other than the shape's own caps, which is what [`Self::encode`] passes.
-    pub fn encode_capped(&self, text: &str, caps: EncodeCaps) -> Result<Vec<u32>> {
-        let EncodeCaps { chars, run } = caps;
-        ensure!(chars > 0 && run > 0, "both caps must be positive");
-        let mut out = Vec::new();
-        // BOTH caps, nested as `_encode_text_piece` nests them: the outer one slices characters
-        // and the inner run counter RESTARTS inside each slice. That restart is the entire
-        // observable difference — see [`MAX_ENCODE_CHARS`].
-        for outer in char_chunks(text, chars) {
-            for chunk in split_same_class_runs(outer, run) {
-                self.encode_chunk(chunk, &mut out)?;
-            }
-        }
-        Ok(out)
+        self.encode_as(text, SpecialMode::Allowed)
     }
 
     /// One chunk: cut it at special spellings, byte-pair the text between them.

@@ -11,8 +11,9 @@
 //! * **The D3a driver's ids** (first-party `tiktoken` over the vendored vocabulary), vendored
 //!   byte-for-byte at `tests/data/qwen4-moe-d3a-ids.json` and read at run time. **A missing file
 //!   is a failure, not a skip.** Its stamps are held to §2 and to the vendored bytes, every row's
-//!   expansion and id count are checked, and the `allowed_special_all` rows are scored (see the
-//!   test for why the other mode is counted rather than scored).
+//!   expansion and id count are checked, and every row is scored in its own mode
+//!   (`allowed_special_all` or `disallowed_special_empty`).
+//! * **The segment door** on the README conversation, segmented as the driver's self-test does.
 //!
 //! The README is a pinned upstream file (`qwen4_moe_pins.rs` holds its bytes), read here as
 //! data: nothing is retyped except the handful of literals the assertions pin, and each of those
@@ -21,9 +22,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use rivoli_artifact::tiktoken::{
-    EncodeCaps, MAX_ENCODE_CHARS, MAX_SAME_CLASS_RUN, PAT_STR, PAT_STR_SINGLE_DIGIT, Vocab,
-    split_by,
+    EncodeCaps, MAX_ENCODE_CHARS, MAX_SAME_CLASS_RUN, PAT_STR, PAT_STR_SINGLE_DIGIT, SpecialMode,
+    Vocab, split_by,
 };
+use rivoli_artifact::tokenizer::{Tokenizer, segment::Segment};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -45,6 +47,13 @@ const RANKS: &str =
 /// `num_reserved_special_tokens` and its hard-coded size check are parsed out of these bytes.
 const TOKENIZATION: &str = include_str!(
     "../../../docs/measurement/qwen4-35b-a3b-reference/tokenization_qwen4.py.upstream"
+);
+
+/// The vendored reference directory, which holds `tiktoken.model` and its config and no
+/// `tokenizer.json`, so `Tokenizer::load` opens it on the tiktoken arm as it would an artifact.
+const REFERENCE_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../docs/measurement/qwen4-35b-a3b-reference"
 );
 
 /// The D3a driver's ids. Read at RUN time, not `include_str!`, so its absence reddens one test
@@ -298,10 +307,15 @@ fn a_run_past_k3s_inner_cap_is_not_chunked() {
     let text = "a,".repeat(12_501);
     assert!(text.chars().count() > MAX_SAME_CLASS_RUN);
     let ids = v.encode(&text).unwrap();
-    assert_eq!(ids, v.encode_capped(&text, EncodeCaps::NONE).unwrap());
+    assert_eq!(
+        ids,
+        v.encode_capped(&text, EncodeCaps::NONE, SpecialMode::Allowed)
+            .unwrap()
+    );
     assert_ne!(
         ids,
-        v.encode_capped(&text, K3_INNER_ONLY).unwrap(),
+        v.encode_capped(&text, K3_INNER_ONLY, SpecialMode::Allowed)
+            .unwrap(),
         "K3's inner cap does not change this text, so the row separates nothing"
     );
 }
@@ -314,15 +328,19 @@ fn a_text_past_k3s_outer_cap_is_not_sliced() {
     let text = "ab ".repeat(133_334);
     let at: Vec<char> = text.chars().skip(MAX_ENCODE_CHARS - 1).take(2).collect();
     assert_eq!(at, ['a', 'b'], "the outer boundary is not mid-run");
-    let whole = v.encode_capped(&text, EncodeCaps::NONE).unwrap();
+    let whole = v
+        .encode_capped(&text, EncodeCaps::NONE, SpecialMode::Allowed)
+        .unwrap();
     assert_eq!(v.encode(&text).unwrap(), whole);
     assert_eq!(
-        v.encode_capped(&text, K3_INNER_ONLY).unwrap(),
+        v.encode_capped(&text, K3_INNER_ONLY, SpecialMode::Allowed)
+            .unwrap(),
         whole,
         "the inner cap trips here, so the row does not isolate the outer one"
     );
     assert_ne!(
-        v.encode_capped(&text, K3_OUTER_ONLY).unwrap(),
+        v.encode_capped(&text, K3_OUTER_ONLY, SpecialMode::Allowed)
+            .unwrap(),
         whole,
         "K3's outer cap does not change this text, so the row separates nothing"
     );
@@ -437,11 +455,22 @@ struct K3Control {
     outer_cap_changes_ids: bool,
 }
 
-#[derive(serde::Deserialize, PartialEq)]
+#[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
     AllowedSpecialAll,
     DisallowedSpecialEmpty,
+}
+
+impl Mode {
+    /// The driver's two tiktoken calls, as the loader's mode: `allowed_special="all"` and
+    /// `disallowed_special=()` (`d3a_ids.py` `MODES`).
+    fn specials(self) -> SpecialMode {
+        match self {
+            Mode::AllowedSpecialAll => SpecialMode::Allowed,
+            Mode::DisallowedSpecialEmpty => SpecialMode::Ordinary,
+        }
+    }
 }
 
 impl D3aRow {
@@ -456,14 +485,18 @@ impl D3aRow {
     /// Agreement with the DRIVER'S OWN port of K3's chunking on two booleans — not a first-party
     /// K3 check: the inner cap alone against no cap, and the outer cap on top of the inner (the
     /// reading under which 400,001 `*`, whose outer boundary lands on the inner grid, is
-    /// `false`).
-    fn check_k3_control(&self, text: &str, whole: &[u32]) {
+    /// `false`). Specials off in every row, because the driver measures its control with
+    /// `disallowed_special=()` whatever the row's mode (`d3a_ids.py` `k3_control`) — its uncapped
+    /// `whole` included, so a control case holding a special spelling cannot false-red here.
+    fn check_k3_control(&self, text: &str) {
         let Some(k3) = &self.k3_control else {
             return;
         };
         let v = vocab();
-        let inner = v.encode_capped(text, K3_INNER_ONLY).unwrap();
-        let both = v.encode_capped(text, EncodeCaps::CHUNKED).unwrap();
+        let off = SpecialMode::Ordinary;
+        let whole = v.encode_capped(text, EncodeCaps::NONE, off).unwrap();
+        let inner = v.encode_capped(text, K3_INNER_ONLY, off).unwrap();
+        let both = v.encode_capped(text, EncodeCaps::CHUNKED, off).unwrap();
         assert_eq!(
             (inner != whole, both != inner),
             (k3.inner_cap_changes_ids, k3.outer_cap_changes_ids),
@@ -471,69 +504,186 @@ impl D3aRow {
             self.name
         );
     }
+
+    /// One row, scored in its own mode: its expansion, its id count, its ids, and its K3 control.
+    fn score(&self) {
+        let text = self.text();
+        assert_eq!(
+            text.chars().count(),
+            self.text_chars,
+            "row {}: expansion",
+            self.name
+        );
+        assert_eq!(self.ids.len(), self.n_ids, "row {}: n_ids", self.name);
+        let whole = vocab().encode_as(&text, self.mode.specials()).unwrap();
+        assert_eq!(
+            whole, self.ids,
+            "row {} {:?} ({}: {})",
+            self.name, self.mode, self.class, self.separates
+        );
+        self.check_k3_control(&text);
+    }
 }
 
 /// The D3a ids, scored with a census.
 ///
-/// **One mode is scored.** Every row appears in both `allowed_special_all` and
-/// `disallowed_special_empty`, and `Vocab` has only the specials-on door today; the specials-off
-/// encode is Q5's chat half. So `allowed_special_all` rows are scored, the other mode's rows are
-/// parsed, expansion-checked and COUNTED (printed, asserted non-zero) but not scored, and the
-/// census is that the classes scored are exactly [`D3A_CLASSES`], each with at least one row.
-/// When the specials-off door lands, its rows join the scored set here.
+/// **Both modes are scored, and the census says which rows prove the specials-off door.** Every
+/// case appears once per mode; most cases hold no special spelling, so their two rows carry equal
+/// ids and a specials-on encode would pass them in either mode. Only the cases whose two rows
+/// DIFFER separate the modes, so that population is derived from the file, printed, and must be
+/// non-empty. Scored rows equal parsed rows, and the classes scored are exactly [`D3A_CLASSES`].
 #[test]
 fn the_d3a_driver_ids_match_and_cover_every_class() {
-    let raw = std::fs::read_to_string(D3A_IDS).unwrap_or_else(|e| {
-        panic!("{D3A_IDS}: {e} — the D3a driver's ids are required; absence is a failure")
-    });
-    let file: D3aFile = serde_json::from_str(&raw).expect("the D3a cases file parses");
-    let v = vocab();
-    let (pin, p) = (vendored_vocab_sha256(), &file.pinned);
-    assert_eq!(p.vocab_sha256, pin, "pinned.vocab_sha256");
-    assert_eq!(file.inputs.vocab.sha256, pin, "inputs.vocab.sha256");
-    assert_eq!(p.vocab_bytes, RANKS.len(), "pinned.vocab_bytes");
-    assert_eq!(file.inputs.vocab.bytes, RANKS.len(), "inputs.vocab.bytes");
-    assert_eq!((p.base, p.reserved, p.total), (248_044, 276, 248_320), "§2");
-    assert_eq!(
-        (p.base, p.total),
-        (v.num_base(), v.n_vocab()),
-        "pins against the loader"
-    );
-
+    let file = d3a_file();
+    file.check_pins();
     let mut per_class: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut unscored = 0usize;
     for row in &file.results {
-        let text = row.text();
-        assert_eq!(
-            text.chars().count(),
-            row.text_chars,
-            "row {}: expansion",
-            row.name
-        );
-        assert_eq!(row.ids.len(), row.n_ids, "row {}: n_ids", row.name);
-        if row.mode == Mode::DisallowedSpecialEmpty {
-            unscored += 1;
-            continue;
-        }
-        let whole = v.encode(&text).unwrap();
-        assert_eq!(
-            whole, row.ids,
-            "row {} ({}: {})",
-            row.name, row.class, row.separates
-        );
-        row.check_k3_control(&text, &whole);
+        row.score();
         *per_class.entry(row.class.as_str()).or_default() += 1;
     }
     let scored: usize = per_class.values().sum();
-    eprintln!(
-        "D3a: {scored} allowed_special_all rows scored; {unscored} disallowed_special_empty rows \
-         parsed, not scored (no specials-off door in Vocab yet)"
+    assert_eq!(
+        scored,
+        file.results.len(),
+        "scored rows against parsed rows"
     );
-    assert!(scored > 0, "zero rows scores nothing");
+    let (cases, differ) = cases_differing_between_modes(&file.results);
+    eprintln!(
+        "D3a: {scored} of {} rows scored ({cases} cases x 2 modes); {} cases differ between the \
+         modes: {differ:?}",
+        file.results.len(),
+        differ.len()
+    );
     assert!(
-        unscored > 0,
-        "the unscored mode vanished: the census would hide it"
+        !differ.is_empty(),
+        "no case separates the modes: the specials-off rows would be passed by a specials-on encode"
     );
     let seen: Vec<&str> = per_class.keys().copied().collect();
     assert_eq!(seen, D3A_CLASSES, "classes scored: {per_class:?}");
+}
+
+/// The D3a driver's output, read at run time: a missing file is a failure, not a skip.
+fn d3a_file() -> D3aFile {
+    let raw = std::fs::read_to_string(D3A_IDS).unwrap_or_else(|e| {
+        panic!("{D3A_IDS}: {e} — the D3a driver's ids are required; absence is a failure")
+    });
+    serde_json::from_str(&raw).expect("the D3a cases file parses")
+}
+
+impl D3aFile {
+    /// The driver's stamps against §2, the vendored bytes, and the loaded vocabulary.
+    fn check_pins(&self) {
+        let v = vocab();
+        let (pin, p) = (vendored_vocab_sha256(), &self.pinned);
+        assert_eq!(p.vocab_sha256, pin, "pinned.vocab_sha256");
+        assert_eq!(self.inputs.vocab.sha256, pin, "inputs.vocab.sha256");
+        assert_eq!(p.vocab_bytes, RANKS.len(), "pinned.vocab_bytes");
+        assert_eq!(self.inputs.vocab.bytes, RANKS.len(), "inputs.vocab.bytes");
+        assert_eq!((p.base, p.reserved, p.total), (248_044, 276, 248_320), "§2");
+        assert_eq!(
+            (p.base, p.total),
+            (v.num_base(), v.n_vocab()),
+            "pins against the loader"
+        );
+    }
+}
+
+/// The rows paired by case name, one per mode, as `(case count, cases whose two rows carry
+/// different ids)` — the only cases that separate the specials-off encode from the specials-on
+/// one.
+fn cases_differing_between_modes(rows: &[D3aRow]) -> (usize, Vec<&str>) {
+    let mut per_case: BTreeMap<&str, Vec<(Mode, &[u32])>> = BTreeMap::new();
+    for row in rows {
+        per_case
+            .entry(row.name.as_str())
+            .or_default()
+            .push((row.mode, row.ids.as_slice()));
+    }
+    let differ = per_case
+        .iter()
+        .filter_map(|(name, rows)| {
+            let [(a, on), (b, off)] = rows.as_slice() else {
+                panic!("case {name}: {} rows, want one per mode", rows.len())
+            };
+            assert_ne!(a, b, "case {name}: both rows are one mode");
+            (on != off).then_some(*name)
+        })
+        .collect();
+    (per_case.len(), differ)
+}
+
+/// The segment door on the README conversation: the README's printed ids. The text is the
+/// decode of those ids. The same text encoded flat, specials allowed, must NOT give them — the
+/// user's literal `<think>` is what separates the two.
+///
+/// **The split is the D3a driver's hand split (`d3a_ids.py` `readme_selftest`), NOT upstream's
+/// tagging.** It allows specials over the system turn and user opener, turns them off over the
+/// user's text, and allows them from the turn end through the generation prompt — a split
+/// consistent with the README ids, nothing more. Upstream's encoder tags system CONTENT as data
+/// (`encoding_qwen4.py` `_render_system`), which this README's system text cannot tell apart.
+/// The D3b chat cases are what pin tagging; this pins only the door.
+#[test]
+fn the_segment_door_reproduces_the_readme_ids() {
+    const USER_OPEN: &str = "<|im_start|>user\n";
+    const TURN_END: &str = "<|im_end|>";
+    let ids = readme_ids(README);
+    let tok = Tokenizer::load(REFERENCE_DIR).unwrap();
+    let text = tok.decode_all(&ids).unwrap();
+    let start = text.find(USER_OPEN).expect("README user turn") + USER_OPEN.len();
+    let end = start
+        + text[start..]
+            .find(TURN_END)
+            .expect("README user turn closed");
+    assert!(
+        text[start..end].contains("<think>"),
+        "no literal <think> in the user text: the row separates nothing"
+    );
+    let segments = [
+        (&text[..start], SpecialMode::Allowed),
+        (&text[start..end], SpecialMode::Ordinary),
+        (&text[end..], SpecialMode::Allowed),
+    ]
+    .map(|(text, specials)| Segment { text, specials });
+    assert_eq!(tok.encode_segments(&segments).unwrap(), ids, "segment door");
+    assert_ne!(
+        tok.encode(&text).unwrap(),
+        ids,
+        "the flat specials-on encode gives the README ids: the user <think> separates nothing"
+    );
+}
+
+/// A segment boundary is part of the ids: two adjacent data segments, each a D3a row whose
+/// specials-off ids are first-party, encode through the door to the concatenation of those ids,
+/// while the joined text encodes to something else. `"hello   "` + `"   hello"`: joined, the
+/// pattern's `\s+(?!\S)` takes five of the six spaces as one piece.
+#[test]
+fn a_segment_boundary_stops_a_merge() {
+    let file = d3a_file();
+    let row = |name: &str| {
+        let off = |r: &&D3aRow| r.name == name && r.mode == Mode::DisallowedSpecialEmpty;
+        file.results
+            .iter()
+            .find(off)
+            .unwrap_or_else(|| panic!("no specials-off D3a row {name}"))
+    };
+    let (a, b) = (row("ws_trailing"), row("ws_leading"));
+    let (ta, tb) = (a.text(), b.text());
+    let want = [a.ids.as_slice(), b.ids.as_slice()].concat();
+    let segments = [ta.as_str(), tb.as_str()].map(|text| Segment {
+        text,
+        specials: SpecialMode::Ordinary,
+    });
+    let tok = Tokenizer::load(REFERENCE_DIR).unwrap();
+    assert_eq!(
+        tok.encode_segments(&segments).unwrap(),
+        want,
+        "two data segments"
+    );
+    assert_ne!(
+        vocab()
+            .encode_as(&format!("{ta}{tb}"), SpecialMode::Ordinary)
+            .unwrap(),
+        want,
+        "joining the two segments changes no id: the row separates nothing"
+    );
 }

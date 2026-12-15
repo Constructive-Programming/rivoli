@@ -32,7 +32,9 @@
 // tests: panic-on-failure is the idiom, and a broken gate should be loud.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rivoli_artifact::tiktoken::{EncodeCaps, MAX_SAME_CLASS_RUN, PAT_STR, SPECIAL_SLOTS, Vocab};
+use rivoli_artifact::tiktoken::{
+    EncodeCaps, MAX_SAME_CLASS_RUN, PAT_STR, SPECIAL_SLOTS, SpecialMode, Vocab,
+};
 use serde_json::Value;
 
 /// The converted K3 artifact — deliberately the ARTIFACT and not the 1.42 TiB source.
@@ -409,14 +411,16 @@ fn both_caps_match_the_reference_at_small_values() {
         return;
     };
     let g = golden();
+    // Every row here scores the specials-on arm, the only one the reference driver measured.
+    let capped =
+        |text: &str, caps: EncodeCaps| v.encode_capped(text, caps, SpecialMode::Allowed).unwrap();
     let mut n = 0;
     // Inner cap only, at the shipped outer cap.
     for c in g["chunked"].as_array().expect("chunked rows") {
         let (name, text) = (c["name"].as_str().unwrap(), c["text"].as_str().unwrap());
         let cap = c["max_run"].as_u64().unwrap() as usize;
         assert_eq!(
-            v.encode_capped(text, EncodeCaps::CHUNKED.with_run(cap))
-                .unwrap(),
+            capped(text, EncodeCaps::CHUNKED.with_run(cap)),
             ids_of(c),
             "inner-cap case {name} at cap {cap}"
         );
@@ -430,8 +434,7 @@ fn both_caps_match_the_reference_at_small_values() {
             c["max_run"].as_u64().unwrap() as usize,
         );
         assert_eq!(
-            v.encode_capped(text, EncodeCaps { chars: oc, run: ic })
-                .unwrap(),
+            capped(text, EncodeCaps { chars: oc, run: ic }),
             ids_of(c),
             "outer-cap case {name} at max_chars {oc}, max_run {ic}"
         );
@@ -442,15 +445,13 @@ fn both_caps_match_the_reference_at_small_values() {
     // above would pass for an implementation that ignored the parameter entirely.
     let long = "x".repeat(40);
     assert_ne!(
-        v.encode_capped(&long, EncodeCaps::CHUNKED.with_run(7))
-            .unwrap(),
-        v.encode_capped(&long, EncodeCaps::CHUNKED).unwrap(),
+        capped(&long, EncodeCaps::CHUNKED.with_run(7)),
+        capped(&long, EncodeCaps::CHUNKED),
         "a low INNER cap produced the same ids as the shipped one — it is being ignored"
     );
     assert_ne!(
-        v.encode_capped(&long, EncodeCaps::CHUNKED.with_chars(7))
-            .unwrap(),
-        v.encode_capped(&long, EncodeCaps::CHUNKED).unwrap(),
+        capped(&long, EncodeCaps::CHUNKED.with_chars(7)),
+        capped(&long, EncodeCaps::CHUNKED),
         "a low OUTER cap produced the same ids as the shipped one — it is being ignored"
     );
 }

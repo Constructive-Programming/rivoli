@@ -37,6 +37,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::io::{self, Write};
+pub mod segment;
 
 /// Announce a survivable defect in the artifact's tokenizer files.
 ///
