@@ -37,11 +37,19 @@
 mod common;
 
 use common::qwen_census::{
-    CHAT_TEMPLATE, CONFIG, GENERATION, NORM_L0, census, declared, declared_for, shipped,
+    CHAT_TEMPLATE, CONFIG, GENERATION, NORM_L0, census, declared, declared_for, families,
+    roles_partition_the_table, shipped,
 };
-use rivoli_artifact::census::qwen::{FAMILIES, Role, collapse, ngram_hash};
+use rivoli_artifact::census::Tsv;
+use rivoli_artifact::census::qwen::{Role, collapse, ngram_hash};
 use rivoli_artifact::format::Dtype;
 use rivoli_artifact::qwen_config::QwenTextConfig;
+use rivoli_artifact::qwen_config::member::FlashNext;
+
+/// This member's table, the right-hand side of the header reads below.
+fn tsv() -> &'static Tsv {
+    families::<FlashNext>()
+}
 
 /// **The census closes, recomputed from the rows rather than asserted in prose.**
 ///
@@ -55,33 +63,33 @@ fn the_vendored_census_closes_against_its_own_header() {
     let fams = c.families();
     assert_eq!(
         fams.len() as u64,
-        declared("family rows"),
+        declared(tsv(), "family rows"),
         "the header declares its family-row count; the rows are {}",
         fams.len()
     );
-    let tensors = declared("tensors in model.safetensors.index.json");
+    let tensors = declared(tsv(), "tensors in model.safetensors.index.json");
     assert_eq!(
         fams.iter().map(|f| f.count).sum::<u64>(),
         tensors,
         "family counts must sum to the index's tensor count — the `EQUAL: True` this replaces"
     );
     assert_eq!(
-        declared("sum of `count` over all family rows"),
+        declared(tsv(), "sum of `count` over all family rows"),
         tensors,
         "the header's own two tensor counts disagree, so one of them was retyped"
     );
-    let bytes = declared("index metadata.total_size");
+    let bytes = declared(tsv(), "index metadata.total_size");
     assert_eq!(
         fams.iter().map(|f| f.total_bytes).sum::<u64>(),
         bytes,
         "family byte totals must sum to the index's `metadata.total_size`"
     );
     assert_eq!(
-        declared("sum of `total-bytes` over family rows"),
+        declared(tsv(), "sum of `total-bytes` over family rows"),
         bytes,
         "the header's own two byte totals disagree"
     );
-    // Duplicate patterns are refused by `Census::load` itself — they are the converter's lookup
+    // Duplicate patterns are refused by `Census::of` itself — they are the converter's lookup
     // keys, so a duplicate would leave one of two rows unreachable while every sum balanced.
 }
 
@@ -138,7 +146,7 @@ fn every_family_row_is_exact_rather_than_an_average() {
 /// the rows, so the plan doc cites the file instead of carrying a fourth copy of a number
 /// nobody re-derives.
 ///
-/// The status list is DERIVED from the rows rather than written down: `Census::load` refuses a
+/// The status list is DERIVED from the rows rather than written down: `Census::of` refuses a
 /// status it does not know, so the set is already gated, and a frozen list here would be one more
 /// copy that can disagree.
 #[test]
@@ -160,13 +168,13 @@ fn the_parameter_counts_split_by_v1_status_are_re_derivable() {
         );
         assert_eq!(
             rows.iter().map(|f| f.params()).sum::<u64>(),
-            declared_for(status, "params"),
+            declared_for(tsv(), status, "params"),
             "{status}: parameter count, summed over {} rows",
             rows.len()
         );
         assert_eq!(
             rows.iter().map(|f| f.total_bytes).sum::<u64>(),
-            declared_for(status, "bytes"),
+            declared_for(tsv(), status, "bytes"),
             "{status}: byte total, summed over {} rows",
             rows.len()
         );
@@ -189,35 +197,7 @@ fn the_parameter_counts_split_by_v1_status_are_re_derivable() {
 /// it; this cell stays the backstop for a role whose fallthrough would be layout-compatible.
 #[test]
 fn every_role_arm_is_populated_and_the_excluded_arms_are_the_headers_own() {
-    let c = census();
-    let mut total = 0u64;
-    for role in Role::ALL {
-        let rows: Vec<_> = c.families().iter().filter(|f| f.role == role).collect();
-        assert!(
-            !rows.is_empty(),
-            "role {} matched no family — a role predicate that stops matching turns every \
-             assertion about that arm vacuous, and the converter would then write nothing for it",
-            role.label()
-        );
-        total += c.role_totals(role).1;
-    }
-    assert_eq!(
-        total,
-        declared("index metadata.total_size"),
-        "the eight roles must partition the census — every family in exactly one arm"
-    );
-    for (role, status) in [
-        (Role::ExcludedMtp, "EXCLUDED-v1-MTP"),
-        (Role::ExcludedVision, "EXCLUDED-v1-VISION"),
-    ] {
-        let (_, arm) = c.role_totals(role);
-        assert_eq!(
-            arm,
-            declared_for(status, "bytes"),
-            "{}: the role tally and the header's status total must be the same bytes",
-            role.label()
-        );
-    }
+    roles_partition_the_table(&census());
 }
 
 /// **The `weight_scale_inv` grid orientation, per projection — the 80.5 GB trap.**
@@ -288,28 +268,13 @@ fn the_routed_scale_grids_are_per_projection_and_the_two_orientations_differ() {
 /// ordinal.
 #[test]
 fn the_ngram_hash_parameters_are_re_derivable_at_index_zero() {
-    common::qwen_census::ngram_hash_cell_at_index_zero();
+    common::qwen_census::ngram_hash_cell_at_index_zero(&shipped().text, &census());
 }
 
-/// Index 1 is the discriminant, so it is its own test and its own claim: the byte-exact match
-/// at index 0 is evidence that THIS checkpoint's index is 0 only if a second index moves. BOTH
-/// halves of the per-layer indexing must move, or two PLE layers collide onto the same rows
-/// with plausible output and no crash (`qwen-architecture.md` §5).
+/// Index 1 is the discriminant, so it is its own test and its own claim (the cell's doc).
 #[test]
 fn the_second_ple_layer_index_continues_the_primes_and_reseeds_the_multipliers() {
-    let cfg = shipped();
-    let t = &cfg.text;
-    let h0 = ngram_hash(t, 0).expect("the derivation must run at index 0");
-    let h1 = ngram_hash(t, 1).expect("the derivation must run at index 1 too");
-    assert_ne!(
-        h1.vocab_sizes, h0.vocab_sizes,
-        "the head vocabularies must CONTINUE past the first layer's primes; if they restarted, \
-         the byte-exact match at index 0 would not be evidence that this checkpoint's index is 0"
-    );
-    assert_ne!(
-        h1.multipliers, h0.multipliers,
-        "the multipliers must reseed per PLE layer (`base_seed = seed + 10007 * index`)"
-    );
+    common::qwen_census::second_ple_index_moves(&shipped().text);
 }
 
 /// **The vendored bytes hash as the header records — recomputed from the live files.**
@@ -330,7 +295,7 @@ fn the_vendored_files_hash_as_the_header_records() {
         ("linear_attn_norm_l0.bin", NORM_L0),
         ("chat_template.jinja", CHAT_TEMPLATE),
     ] {
-        common::pins::assert_header_pin(&FAMILIES, name, bytes);
+        common::pins::assert_header_pin(tsv(), name, bytes);
     }
 }
 
@@ -480,8 +445,8 @@ fn the_vendored_config_carries_the_root_only_near_miss() {
 
 /// The head-count table's one widening: the census stores u64, the config's widths are usize.
 ///
-/// A module function rather than the closure it was, because `derived_shapes` is now seven
-/// family helpers and repeating the closure in each is the clone jscpd refuses at 15 tokens.
+/// A module function rather than a closure, because `derived_shapes` is seven family helpers
+/// and each one widens.
 fn w(v: &[usize]) -> Vec<u64> {
     v.iter().map(|&d| d as u64).collect::<Vec<u64>>()
 }

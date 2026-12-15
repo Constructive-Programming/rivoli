@@ -3,13 +3,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use crate::common;
-use rivoli_artifact::census::qwen::{Census, Family};
+use rivoli_artifact::census::qwen::Census;
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
-use rivoli_artifact::schema::parse_config;
 use std::path::{Path, PathBuf};
-
-/// The vendored config — the same 71 KB `schema.rs` and `qwen_names.rs` pin by hash.
-const CONFIG: &str = include_str!("../../../../docs/measurement/qwen-reference/config.json");
 
 /// One shard name for the synthesized index. It does not exist on disk, and that is the point:
 /// every run in `qwen_convert.rs` stops when the converter tries to open it, which is the step
@@ -19,76 +15,18 @@ pub const SHARD: &str = "model-00001-of-00001.safetensors";
 /// The vendored census and the vendored config, as one value — they are always wanted together
 /// here.
 pub fn pinned() -> (QwenConfig, Census) {
-    (
-        parse_config(CONFIG).expect("the shipped config must load and validate"),
-        Census::load().expect("the vendored qwen census must parse"),
-    )
+    qwen_expand::flash_next()
 }
 
 // ------------------------------------------------------------------------------------------
 // The synthesized index: 152,089 names from the census, no weights.
 // ------------------------------------------------------------------------------------------
 
-/// The legal `{L}` values for one pattern, from the CONFIG.
-fn layer_domain(t: &QwenTextConfig, pattern: &str) -> Vec<usize> {
-    if pattern.starts_with("mtp.") {
-        return (0..t.mtp_num_hidden_layers).collect();
-    }
-    if pattern.contains(".linear_attn.") {
-        return (0..t.n_layers)
-            .filter(|&l| !t.layer_is_sparse_attention(l).unwrap())
-            .collect();
-    }
-    if pattern.contains(".self_attn.") {
-        return (0..t.n_layers)
-            .filter(|&l| t.layer_is_sparse_attention(l).unwrap())
-            .collect();
-    }
-    if pattern.contains(".ple.") {
-        return vec![t.ple_host_layer().unwrap()];
-    }
-    (0..t.n_layers).collect()
-}
-
-/// One family's real tensor names, expanded from its pattern. **The expansion self-checks against
-/// the census's own count**, which is what makes it a fixture rather than a guess: `{L}` x `{E}`
-/// over 48 layers and 512 experts must come out at exactly 24,576, and a wrong layer domain (a
-/// `self_attn` family expanded over all 48) fails immediately.
-fn expand(t: &QwenTextConfig, f: &Family) -> Vec<String> {
-    let mut names = vec![f.pattern.clone()];
-    for (ph, domain) in [
-        ("{L}", layer_domain(t, &f.pattern)),
-        ("{E}", (0..t.num_experts).collect()),
-        ("{S}", (0..t.split_ngram_parts).collect()),
-        // Vision block depth: `vision_config` is deliberately unbound by this port's schema, so
-        // the count comes from the census row that is excluded anyway.
-        ("{B}", (0..usize::try_from(f.count).unwrap()).collect()),
-    ] {
-        if !f.pattern.contains(ph) {
-            continue;
-        }
-        names = names
-            .iter()
-            .flat_map(|n| {
-                domain
-                    .iter()
-                    .map(move |i| n.replacen(ph, &i.to_string(), 1))
-            })
-            .collect();
-    }
-    assert_eq!(
-        names.len() as u64,
-        f.count,
-        "{}: the expansion must reproduce the census's own count",
-        f.pattern
-    );
-    names
-}
-
-/// Every name the pinned revision's index declares, in census order.
-fn all_names(t: &QwenTextConfig, c: &Census) -> Vec<String> {
-    c.families().iter().flat_map(|f| expand(t, f)).collect()
-}
+/// The synthesized index, shared with the artifact crate's census gates: one expander, read from
+/// the config rather than from the census's own layer check.
+#[path = "../../../artifact/tests/common/qwen_expand.rs"]
+mod qwen_expand;
+use qwen_expand::all_names;
 
 /// A source directory the converter can get all the way through — minus the weights.
 ///
@@ -98,7 +36,7 @@ pub fn source(tag: &str, mutate: impl Fn(&mut serde_json::Value)) -> (PathBuf, P
     let (root, src, out) = common::scratch_src_out(tag);
     std::fs::create_dir_all(&src).expect("create src");
     std::fs::create_dir_all(&out).expect("create out");
-    std::fs::write(src.join("config.json"), CONFIG).expect("write config");
+    std::fs::write(src.join("config.json"), qwen_expand::FLASH_NEXT_CONFIG).expect("write config");
     let template = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
     common::write_aux(
         &src,
@@ -398,7 +336,9 @@ pub fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
     use anyhow::{Context, ensure};
     let cfg_bytes = std::fs::read(dir.join("config.json"))
         .with_context(|| format!("read {}/config.json", dir.display()))?;
-    let want = rivoli_artifact::census::qwen::FAMILIES
+    let want = qwen_expand::flash_next_census()?
+        .table()
+        .families()
         .header_token("config.json", "fnv1a64 ")
         .context("the TSV's config.json pin")?;
     let got = rivoli_core::hash::fnv1a(&cfg_bytes);
@@ -408,7 +348,7 @@ pub fn verify_live_config_pin(dir: &Path) -> anyhow::Result<QwenConfig> {
          census was taken from",
         dir.display(),
     );
-    parse_config(std::str::from_utf8(&cfg_bytes)?)
+    qwen_expand::flash_next_config(std::str::from_utf8(&cfg_bytes)?)
 }
 
 /// A live checkpoint's index against the census's exhaustive closure; the tensors examined.
@@ -421,7 +361,7 @@ pub fn confront_live_index(dir: &Path, text: &QwenTextConfig) -> anyhow::Result<
         .as_u64()
         .context("index declares no `metadata.total_size`")?;
     let names: Vec<&str> = map.keys().map(String::as_str).collect();
-    let summary = Census::load()?.confront_index(text, &names)?;
+    let summary = qwen_expand::flash_next_census()?.confront_index(text, &names)?;
     let (_, total_bytes) = summary.total();
     ensure!(
         total_bytes == declared_bytes,

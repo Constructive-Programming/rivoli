@@ -52,6 +52,7 @@ use rivoli_artifact::census::qwen::{Census, NgramHash, Role, ngram_hash};
 use rivoli_artifact::format::set::qwen_source;
 use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, ShardIndex, TensorData};
 use rivoli_artifact::quant::FP8_BLOCK;
+use rivoli_artifact::qwen_config::member::FlashNext;
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 
 // `#[path]` because a plain `mod x;` in a bin's root file resolves to `src/bin/x.rs`, which cargo
@@ -334,7 +335,7 @@ fn main() -> Result<()> {
         confront_chat_template(src_dir)?;
         let cfg = QwenConfig::load(src_dir)?;
         let t = &cfg.text;
-        let census = Census::load()?;
+        let census = Census::of::<FlashNext>()?;
 
         confront_index_against_census(&census, t, src_dir)?;
 
@@ -515,7 +516,7 @@ mod tests {
         src: &Safetensors,
         filter: impl Fn(&str) -> bool,
     ) -> Result<Safetensors> {
-        let census = Census::load()?;
+        let census = Census::of::<FlashNext>()?;
         write_resident(src, &census, &filter, ws.out_str())?;
         Safetensors::open_file(
             ws.out

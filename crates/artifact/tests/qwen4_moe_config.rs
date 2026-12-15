@@ -12,23 +12,19 @@
 
 mod common;
 
+// This member's document, pinned by FNV-1a in `qwen4_moe_pins.rs`.
+use common::qwen_census::QWEN4_MOE_CONFIG as MEMBER;
 use rivoli_artifact::arch::Arch;
 use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig};
 use rivoli_artifact::schema::{ArchConfig, parse_config};
 use serde_json::{Value, json};
 
-/// This member's document, pinned by FNV-1a in `qwen4_moe_pins.rs`.
-const MEMBER: &str = include_str!("../../../docs/measurement/qwen4-35b-a3b-reference/config.json");
-/// The sibling's document, pinned in `qwen_names.rs`.
+/// Qwen3.8-Flash-Next's document, pinned in `qwen_names.rs`.
 const SIBLING: &str = include_str!("../../../docs/measurement/qwen-reference/config.json");
 
-/// The refusal `T` gives `document`, or an empty string when it parsed — so the caller's
-/// `contains` fails on an acceptance and prints what it got.
+/// The refusal `T` gives `document`, or an empty string when it parsed.
 fn refusal_by<T: ArchConfig>(document: &str) -> String {
-    parse_config::<T>(document)
-        .err()
-        .map(|e| format!("{e:#}"))
-        .unwrap_or_default()
+    common::qwen_census::refused(parse_config::<T>(document))
 }
 
 /// The vendored config parses through `parse_config` — the door every converter and loader uses,

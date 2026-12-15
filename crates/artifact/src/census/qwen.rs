@@ -1,5 +1,15 @@
-//! Qwen3.8-Flash-Next's 109-family census, and the two things a converter does with it:
-//! classify every tensor the checkpoint ships, and refuse one it does not know.
+//! The Qwen arm's 109-family censuses, one vendored table per member, and the two things a
+//! converter does with one: classify every tensor the checkpoint ships, and refuse one it does
+//! not know.
+//!
+//! **Per member.** [`CensusMember`] binds a member's marker type to its [`Table`]: the vendored
+//! TSV plus the two facts a row cannot carry, the routed scale grids' dtype and the set of dtypes
+//! the checkpoint declares. The two members ship the same 109 patterns (plan
+//! `qwen4-35b-a3b-port.md` §1), so the tables differ in counts, shapes and one dtype, never in a
+//! family. What is enforced: [`Census::of`] is the only public door a converter has, and it takes
+//! the member's TYPE, so a member with no impl does not compile rather than loading another
+//! member's table; tables are built only in `tables.rs`, each path and its `include_str!` from one
+//! literal; and a table whose bytes do not name its own path on their first line refuses to load.
 //!
 //! **The census is the exclusion list.** The track rule is that excluded tensors are excluded
 //! BY NAME, never by prefix glob and never by "everything else" — because a census that sums to
@@ -10,10 +20,10 @@
 //! upstream revision which ADDS a family loud instead of silently dropped, which the vendored
 //! TSV's own header calls the one thing it cannot see on its own.
 //!
-//! **One copy of each number.** Counts, shapes, dtypes and byte totals live in
-//! `docs/measurement/qwen-reference/tensor-families.tsv` — derived from all 131 shard headers at
-//! the pinned revision, hash-gated by `crates/artifact/tests/qwen_names.rs` — and are read from
-//! there rather than retyped. What this module adds is what a TSV cannot hold: each family's ROLE
+//! **One copy of each number.** Counts, shapes, dtypes and byte totals live in each member's
+//! `tensor-families.tsv` — derived from every shard header at its pinned revision, hash-gated by
+//! `crates/artifact/tests/qwen_names.rs` and `qwen4_moe_pins.rs` — and are read from there rather
+//! than retyped. What this module adds is what a TSV cannot hold: each family's ROLE
 //! in the artifact, which layer indices each pattern may legally carry (from the config, not the
 //! census), and the two derived checks that catch what a count cannot — the `weight_scale_inv`
 //! grid ORIENTATION and the n-gram hash parameters.
@@ -26,20 +36,20 @@ pub mod ngram_hash;
 /// arithmetic over `u64` and shares nothing with a TSV.
 pub use ngram_hash::{NGRAM_SEED, NgramHash, ngram_hash};
 
+/// Which file is each member's census, and the facts its rows cannot carry: a split by job from
+/// what a census DOES, which is everything in this file.
+pub mod tables;
+
+pub use tables::{CensusMember, Table};
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::Tsv;
+use super::Row;
 use crate::format::Dtype;
 use crate::quant::FP8_BLOCK;
 use crate::qwen_config::QwenTextConfig;
-
-/// The vendored census. 8 columns, `#`-prefixed header AND column-header rows.
-pub const FAMILIES: Tsv = Tsv::new(
-    "docs/measurement/qwen-reference/tensor-families.tsv",
-    include_str!("../../../../docs/measurement/qwen-reference/tensor-families.tsv"),
-);
 
 /// The 8-column contract, shared with the inkling census via the parent module.
 use super::{
@@ -58,11 +68,11 @@ const STATUS_VISION: &str = "EXCLUDED-v1-VISION";
 pub enum Role {
     /// An fp8-e4m3 routed expert projection, block-128 scaled. Streamed per layer.
     RoutedWeight,
-    /// Its `weight_scale_inv` grid — **BF16, not F32**, and per projection
-    /// `[out/128, in/128]`, which is [20, 5] for `down_proj` and [5, 20] for `gate`/`up`. The
-    /// orientation is checked by [`Census::confront_scale_grids`]; reading a [5, 20] grid as
-    /// [20, 5] gives each tile a different tile's scale over 80.5 GB of expert weight, and no
-    /// count or dtype check sees it.
+    /// Its `weight_scale_inv` grid — in the member's `Table::routed_scale` dtype, and per
+    /// projection `[ceil(out/128), ceil(in/128)]`, so `down_proj`'s is the transpose of
+    /// `gate`/`up`'s. The orientation is checked by [`Census::confront_scale_grids`]; reading a
+    /// [5, 20] grid as [20, 5] gives each tile a different tile's scale over 80.5 GB of
+    /// Qwen3.8-Flash-Next's expert weight, and no count or dtype check sees it.
     RoutedScale,
     /// One of the 128 ordered row ranges of the 51.2 G-element n-gram table, fp8-e4m3.
     NgramShard,
@@ -173,10 +183,21 @@ impl Family {
         })
     }
 
-    /// Every index a name carries, bounded by the config — never by the census's own count,
-    /// except for vision blocks, whose depth this port does not bind (see `qwen_config`'s
-    /// header: `vision_config` is deliberately unbound, so its 27 is read from the census row
-    /// that will be excluded anyway).
+    /// One placeholder's exclusive bound and its name, from the config — never from the census's
+    /// own count, except for vision blocks, whose depth this port does not bind (see
+    /// `qwen_config`'s header: `vision_config` is deliberately unbound, so its 27 is read from
+    /// the census row that will be excluded anyway).
+    fn bound(&self, cfg: &QwenTextConfig, kind: char) -> Result<(usize, &'static str)> {
+        Ok(match kind {
+            'L' => (self.layer_span(cfg)?, "layer"),
+            'E' => (cfg.num_experts, "expert"),
+            'S' => (cfg.split_ngram_parts, "n-gram shard"),
+            'B' => (usize::try_from(self.count).unwrap_or(0), "vision block"),
+            other => bail!("{}: unknown index placeholder {other:?}", self.pattern),
+        })
+    }
+
+    /// Every index a name carries: below its bound, and a layer inside the family's domain.
     fn check_indices(
         &self,
         cfg: &QwenTextConfig,
@@ -184,35 +205,44 @@ impl Family {
         indices: &[(char, usize)],
     ) -> Result<()> {
         for &(kind, idx) in indices {
-            let (bound, what) = match kind {
-                'L' => (self.layer_bound(cfg, idx)?, "layer"),
-                'E' => (cfg.num_experts, "expert"),
-                'S' => (cfg.split_ngram_parts, "n-gram shard"),
-                'B' => (usize::try_from(self.count).unwrap_or(0), "vision block"),
-                other => bail!("{name}: unknown index placeholder {other:?}"),
-            };
+            let (bound, what) = self.bound(cfg, kind)?;
             ensure!(
                 idx < bound,
                 "{name}: {what} index {idx} is not below {bound} for family {}",
                 self.pattern
             );
+            if kind == 'L' {
+                self.ensure_layer_legal(cfg, idx)?;
+            }
         }
         Ok(())
     }
 
-    /// The layer bound for one observed `{L}`, and — the sharp half — the FAMILY check, which is
-    /// not a bound at all.
-    ///
-    /// A `self_attn` tensor on a GatedDeltaNet layer, or a `ple` tensor on any layer but the
-    /// host, is a name whose pattern and count are both fine. Only the config knows it is wrong.
-    fn layer_bound(&self, cfg: &QwenTextConfig, idx: usize) -> Result<usize> {
-        let domain = self.layer_domain().with_context(|| {
+    fn domain(&self) -> Result<LayerDomain> {
+        self.layer_domain().with_context(|| {
             format!(
                 "{}: an {{L}} index in a family with no layer domain",
                 self.pattern
             )
-        })?;
-        let (ok, wanted) = match domain {
+        })
+    }
+
+    /// The layer bound: the MTP stack's depth for an MTP family, the text stack's otherwise.
+    fn layer_span(&self, cfg: &QwenTextConfig) -> Result<usize> {
+        Ok(if self.domain()? == LayerDomain::Mtp {
+            cfg.mtp_num_hidden_layers
+        } else {
+            cfg.n_layers
+        })
+    }
+
+    /// The sharp half of a layer check — the FAMILY check, which is not a bound at all — and the
+    /// domain's name for a refusal.
+    ///
+    /// A `self_attn` tensor on a GatedDeltaNet layer, or a `ple` tensor on any layer but the
+    /// host, is a name whose pattern and count are both fine. Only the config knows it is wrong.
+    fn layer_legal(&self, cfg: &QwenTextConfig, idx: usize) -> Result<(bool, &'static str)> {
+        Ok(match self.domain()? {
             LayerDomain::All => (idx < cfg.n_layers, "any layer"),
             LayerDomain::Mtp => (idx < cfg.mtp_num_hidden_layers, "an MTP draft layer"),
             LayerDomain::LinearAttention => (
@@ -227,7 +257,11 @@ impl Family {
                 cfg.layer_hosts_ple(idx),
                 "the ONE-INDEXED ple_layer_ids host, i.e. layer_idx = ple_layer_ids[0] - 1",
             ),
-        };
+        })
+    }
+
+    fn ensure_layer_legal(&self, cfg: &QwenTextConfig, idx: usize) -> Result<()> {
+        let (ok, wanted) = self.layer_legal(cfg, idx)?;
         ensure!(
             ok,
             "{} at layer {idx}, which is not {wanted}. `layer_types` calls it {:?}; the PLE host \
@@ -237,33 +271,34 @@ impl Family {
             cfg.layer_types.get(idx),
             cfg.ple_host_layer().ok()
         );
-        Ok(if domain == LayerDomain::Mtp {
-            cfg.mtp_num_hidden_layers
-        } else {
-            cfg.n_layers
-        })
+        Ok(())
     }
 }
 
-/// The three dtypes this checkpoint declares, and only those.
+/// The dtypes a Qwen census may declare, narrowed to the ones THIS member's checkpoint declares.
 ///
 /// **Not the inverse of `format::Dtype::name`**, which is private to that module — and the
 /// narrow map is also the tighter check: a census row declaring `F8_E8M0` or `U8` names a family
 /// this checkpoint does not have, and the refusal says so rather than silently admitting a
-/// format the qwen converter has no path for. FNUZ never reaches here at all: `Dtype::narrow`
-/// refuses `F8_E4M3FNUZ`/`F8_E5M2FNUZ` at the safetensors boundary, which matters on AMD, where
-/// those are the native encodings and the bytes do not say which one they are.
-fn dtype_of(census: &str) -> Result<Dtype> {
-    Ok(match census {
+/// format the qwen converter has no path for. The member set is the second narrowing: F32 is a
+/// Qwen dtype, but not one Qwen3.8-Flash-Next ships. FNUZ never reaches here at all:
+/// `Dtype::narrow` refuses `F8_E4M3FNUZ`/`F8_E5M2FNUZ` at the safetensors boundary, which matters
+/// on AMD, where those are the native encodings and the bytes do not say which one they are.
+fn dtype_of(table: &Table, census: &str) -> Result<Dtype> {
+    let path = table.families.path();
+    let d = match census {
         "F8_E4M3" => Dtype::F8E4M3,
         "BF16" => Dtype::Bf16,
+        "F32" => Dtype::F32,
         "I64" => Dtype::I64,
-        other => bail!(
-            "{}: dtype {other:?} is not one of the three this checkpoint declares (F8_E4M3, \
-             BF16, I64)",
-            FAMILIES.path()
-        ),
-    })
+        other => bail!("{path}: dtype {other:?} is none of F8_E4M3, BF16, F32, I64"),
+    };
+    ensure!(
+        table.dtypes.contains(&d),
+        "{path}: dtype {census} is not one this member's checkpoint declares ({:?})",
+        table.dtypes
+    );
+    Ok(d)
 }
 
 /// The role a v1 pattern plays, from the pattern alone.
@@ -307,10 +342,10 @@ fn v1_role(pattern: &str) -> Role {
 /// contradicts. Byte counts are gated by `qwen_names.rs`; what is gated here is ROLE-to-layout,
 /// which the converter's arithmetic rests on — a `RoutedScale` with a 1-D shape would be a
 /// per-tensor scale wearing a grid's name, the exact distinction the n-gram table exists to make.
-fn check_role_layout(f: &Family) -> Result<()> {
+fn check_role_layout(f: &Family, routed_scale: Dtype) -> Result<()> {
     let (want_dtype, want_rank): (Dtype, &[usize]) = match f.role {
         Role::RoutedWeight | Role::NgramShard => (Dtype::F8E4M3, &[2]),
-        Role::RoutedScale => (Dtype::Bf16, &[2]),
+        Role::RoutedScale => (routed_scale, &[2]),
         Role::NgramScale => (Dtype::Bf16, &[1]),
         Role::HashParam => (Dtype::I64, &[1]),
         // Resident carries norms [n], projections [o, i] and the two conv1d [c, 1, k].
@@ -412,44 +447,75 @@ impl Summary {
     }
 }
 
+/// One data row as a [`Family`], its role decided by `status` first, so "everything else" never
+/// reaches an exclusion.
+fn parse_family(table: &Table, row: &Row<'_>) -> Result<Family> {
+    let status = row.str_at(COL_STATUS)?.to_string();
+    let pattern = row.str_at(COL_PATTERN)?.to_string();
+    let role = match status.as_str() {
+        STATUS_V1 => v1_role(&pattern),
+        STATUS_MTP => Role::ExcludedMtp,
+        STATUS_VISION => Role::ExcludedVision,
+        other => bail!(
+            "{}: v1-status {other:?} is not one of {STATUS_V1:?} / {STATUS_MTP:?} / \
+             {STATUS_VISION:?}. If this is the COLUMN-HEADER row then its `#` prefix was dropped, \
+             and every tally below is off by one row",
+            table.families.path()
+        ),
+    };
+    Ok(Family {
+        status,
+        example: row.str_at(COL_EXAMPLE)?.to_string(),
+        shape: row.dims_at(COL_SHAPE)?,
+        dtype: dtype_of(table, row.str_at(COL_DTYPE)?)?,
+        count: row.u64_at(COL_COUNT, "count-of-tensors-in-family")?,
+        bytes_per_tensor: row.u64_at(COL_BYTES_PER, "bytes-per-tensor")?,
+        total_bytes: row.u64_at(COL_TOTAL, "total-bytes")?,
+        role,
+        pattern,
+    })
+}
+
+/// Each vendored table opens `# rivoli / <its repo path>`. `tables.rs` derives a table's path and
+/// its bytes from one literal, so what this catches is a FILE that names another: one member's
+/// census copied over the other's, which would parse, assign roles and convert against the wrong
+/// population.
+fn ensure_self_described(table: &Table) -> Result<()> {
+    let path = table.families.path();
+    let want = format!("# rivoli / {path}");
+    let got = table.families.text().lines().next().unwrap_or_default();
+    ensure!(
+        got == want,
+        "{path}: the compiled-in table's first line is {got:?}, not {want:?}. These bytes are \
+         not the file this member's census names"
+    );
+    Ok(())
+}
+
 /// The parsed census, indexed by pattern.
 pub struct Census {
+    table: &'static Table,
     families: Vec<Family>,
     by_pattern: BTreeMap<String, usize>,
 }
 
 impl Census {
-    /// Parse the vendored TSV, assign every row a role, and check each row's role against its
-    /// own layout. Cheap enough to call per process: 109 rows.
-    pub fn load() -> Result<Self> {
+    /// Member `M`'s census.
+    pub fn of<M: CensusMember>() -> Result<Self> {
+        Self::from_table(M::TABLE)
+    }
+
+    /// Parse one member's table, assign every row a role, and check each row's role against its
+    /// own layout. Cheap enough to call per process: 109 rows. Hidden: [`Self::of`] is the door,
+    /// and this exists for the gate that crosses one member's table with another's facts.
+    #[doc(hidden)]
+    pub fn from_table(table: &'static Table) -> Result<Self> {
+        ensure_self_described(table)?;
         let mut families = Vec::new();
         let mut by_pattern = BTreeMap::new();
-        for row in FAMILIES.rows(COLS)? {
-            let status = row.str_at(COL_STATUS)?.to_string();
-            let pattern = row.str_at(COL_PATTERN)?.to_string();
-            let role = match status.as_str() {
-                STATUS_V1 => v1_role(&pattern),
-                STATUS_MTP => Role::ExcludedMtp,
-                STATUS_VISION => Role::ExcludedVision,
-                other => bail!(
-                    "{}: v1-status {other:?} is not one of {STATUS_V1:?} / {STATUS_MTP:?} / \
-                     {STATUS_VISION:?}. If this is the COLUMN-HEADER row then its `#` prefix \
-                     was dropped, and every tally below is off by one row",
-                    FAMILIES.path()
-                ),
-            };
-            let f = Family {
-                status,
-                example: row.str_at(COL_EXAMPLE)?.to_string(),
-                shape: row.dims_at(COL_SHAPE)?,
-                dtype: dtype_of(row.str_at(COL_DTYPE)?)?,
-                count: row.u64_at(COL_COUNT, "count-of-tensors-in-family")?,
-                bytes_per_tensor: row.u64_at(COL_BYTES_PER, "bytes-per-tensor")?,
-                total_bytes: row.u64_at(COL_TOTAL, "total-bytes")?,
-                role,
-                pattern,
-            };
-            check_role_layout(&f)?;
+        for row in table.families.rows(COLS)? {
+            let f = parse_family(table, &row)?;
+            check_role_layout(&f, table.routed_scale)?;
             // Patterns are the converter's lookup keys, so a duplicate would leave one of two
             // rows unreachable while every sum still balanced.
             ensure!(
@@ -457,7 +523,7 @@ impl Census {
                     .insert(f.pattern.clone(), families.len())
                     .is_none(),
                 "{}: duplicate name-pattern {}",
-                FAMILIES.path(),
+                table.families.path(),
                 f.pattern
             );
             families.push(f);
@@ -465,12 +531,19 @@ impl Census {
         ensure!(
             !families.is_empty(),
             "{}: no data rows parsed — the file or the comment filter moved",
-            FAMILIES.path()
+            table.families.path()
         );
         Ok(Census {
+            table,
             families,
             by_pattern,
         })
+    }
+
+    /// The member table this census was parsed from — the header a gate reads its expected
+    /// values off.
+    pub fn table(&self) -> &'static Table {
+        self.table
     }
 
     pub fn families(&self) -> &[Family] {
@@ -478,10 +551,8 @@ impl Census {
     }
 
     /// `(tensors, bytes)` the census records for one role — the arm totals a converter prints
-    /// and a gate scores. Here because jscpd said so: `qwen_names.rs` and
-    /// `crates/cli/tests/qwen_convert.rs` each grew the same `filter(role).map(bytes).sum()` run.
-    /// Unlike [`Summary::of`] it reads the CENSUS rather than one confrontation's tally — what the
-    /// pinned revision holds, against what a run observed.
+    /// and a gate scores. Unlike [`Summary::of`] it reads the CENSUS rather than one
+    /// confrontation's tally — what the pinned revision holds, against what a run observed.
     pub fn role_totals(&self, role: Role) -> (u64, u64) {
         self.families
             .iter()
@@ -504,7 +575,7 @@ impl Census {
                  changed and `collapse` no longer recognises it. Refusing rather than guessing \
                  a role",
                 self.families.len(),
-                FAMILIES.path()
+                self.table.families.path()
             )
         })?;
         self.families
@@ -620,7 +691,7 @@ impl Census {
             let i = *self.by_pattern.get(&pattern).with_context(|| {
                 format!(
                     "{name} collapses to {pattern:?}, which is no family in {}",
-                    FAMILIES.path()
+                    self.table.families.path()
                 )
             })?;
             let f = self
