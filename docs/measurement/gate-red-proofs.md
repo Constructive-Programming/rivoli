@@ -3623,3 +3623,23 @@ has 24 rows.
   move the boundary itself (the `[0, 41)` case is the one `range-plus1` lets through).
 - The conservation check is a count: a name swap at equal count is outside it, and none of the
   `conserved-*` plants tests that.
+
+## 34-sexies. The Qwen4-MoE segment door and the CPU anchor golden writer (added 2026-12-15, deviceless)
+
+Numbered 34-sexies for the reason §34-bis gives: §35 and §36 stay reserved. Two plant populations, both
+deviceless, recorded as the plan's Round 8 reports them. Receipts are in
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
+
+**Segment door, commit `53b7eac`** (`SpecialMode`, `Vocab::encode_as`, `Vocab::encode_capped`,
+`Tokenizer::encode_segments`). 10 code plants observed red, plus one control that holds. Scripts and
+output: `q5-plants.sh` and `q5-plants.out`, `q5-plants2.sh` and `q5-plants2.out`, `q5-plants3.sh` and
+`q5-plants3.out`. The deviceless battery that scores the unplanted tree is `q5-b4/` (every step rc 0, 170
+test results ok, 0 failed). The K3 armed gate (`RIVOLI_K3_REQUIRED=1`) read 9 passed
+(`q5-k3-armed3.log`).
+
+**Golden writer, commit `05bf1c7`** (`qwen4_moe_anchor_golden.py` and its class, parse and test files).
+47 plants, all red, with a clean green; the self-test is rc 0 both plain and under `python -O`. Receipt:
+`golden-selftest4.log`.
+
+Not recorded here: a per-plant table for either population (the receipts hold them), and the ids file's
+`cases` and `driver` sha256 stamps, which are OWED a comparison with the vendored files.

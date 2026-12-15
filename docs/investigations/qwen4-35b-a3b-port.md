@@ -2178,3 +2178,33 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
     `/var/cache/rivoli/scratch/qwen4-35b-work/review/r3/` and `r4/`.
   - Not done: nothing writes goldens yet. The golden writer, the defect matrix, the tolerance floors and
     the Rust anchor test are the next slices.
+- **2026-12-15, Round 8 — segment door and golden writer.** Two commits on the branch, none pushed.
+  - `53b7eac` (`feat(artifact): specials-off encode and segment door`). `SpecialMode::{Allowed,
+    Ordinary}`, `Vocab::encode_as`, one `Vocab::encode_capped(text, caps, mode)` and
+    `Tokenizer::encode_segments(&[Segment{text, specials}])`. Files: `crates/artifact/src/tiktoken.rs`,
+    `tiktoken/special_mode.rs`, `tokenizer.rs`, `tokenizer/segment.rs`, `tests/k3_tokenizer.rs`,
+    `tests/qwen4_moe_tokenizer.rs`.
+    - Evidence: deviceless battery, every step rc 0, 170 test results ok, 0 failed (receipts
+      `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/q5-b4/`); 10 code plants observed red plus
+      one control that holds (`q5-plants*.out` in `round5/`); K3 armed gate (`RIVOLI_K3_REQUIRED=1`)
+      9 passed (`q5-k3-armed3.log`). Red proofs: `docs/measurement/gate-red-proofs.md` §34-sexies.
+    - OWED: the ids file's `cases` and `driver` sha256 stamps are not yet compared with the vendored
+      files.
+  - `05bf1c7` (`feat(oracles): golden writer for the CPU anchor`). Files:
+    `crates/oracles/tests/qwen4_moe_anchor_golden.py`, `qwen4_moe_anchor_golden_class.py`,
+    `qwen4_moe_anchor_golden_parse.py`, `test_qwen4_moe_anchor_golden.py`. Container magic `RIVQ4GLD`;
+    record classes `exact`, `ordered_selection`, `selection_mask`, `report`; `selection_gaps` metadata;
+    selection `representative-layers-v1` (layers 0, 1, 3); parameter-alias drops pinned by sha256 of the
+    drawn tensors.
+    - Evidence: self-test rc 0 plain and under `python -O`, 47 plants all red with a clean green
+      (`golden-selftest4.log`); an independent coordinator run reproduced the author's four files byte
+      for byte; a non-empty `--out` is refused; CodeScene 10.0 on all four files.
+    - Three review passes; findings fixed: fp rope records had been labelled exact; release-diff sides
+      could be mislabelled or skipped; output could be left half-written (now judged first, written to a
+      temp dir and renamed); top-k integer records moved from exact to ordered_selection, with an order
+      check and gaps.
+    - The four `.bin` goldens (3,101,925 / 3,101,910 / 2,739,821 / 2,739,759 bytes, 11.65 MB total,
+      about twice Glimmer's 5.4 MB) are NOT in this commit; they land with the Rust reader. Every run
+      needs the pinned environment already recorded in §7's dated note.
+  - State: the chat encoder port and the Rust anchor reader are in review, uncommitted. Device arms are
+    still blocked (card GTT 34,083,708,928 bytes held by another tenant, sampled 2026-12-16 00:20).
