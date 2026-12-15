@@ -288,6 +288,13 @@ fn every_qwen_field_is_required_except_the_seven_named_absences() {
 /// `qwen4_exp` row, i.e. the ROOT string sitting in `text_config`, producing a config whose every
 /// dimension came from a dict that might have been the vision tower's. That is the case root-only
 /// reading cannot see from inside.
+///
+/// > **CORRECTED 2026-12-15 (Q4, member config).** The text-half check moved from
+/// > `QwenTextConfig::validate` to the member wrapper (`ensure_text_half` in `qwen_config.rs`,
+/// > reading the member's `TEXT_MODEL_TYPE`), so plant P2 as written above no longer reddens these
+/// > rows. The descent rows are now reddened by making the text-half check always pass: observed
+/// > 2026-12-15, `a_wrong_descent_or_a_padded_architecture_list_is_refused` FAILED under that
+/// > plant, and the file was restored.
 #[test]
 fn a_wrong_descent_or_a_padded_architecture_list_is_refused() {
     refused(&[
@@ -308,8 +315,8 @@ fn a_wrong_descent_or_a_padded_architecture_list_is_refused() {
     // architecture. What it deliberately admits is an `architectures` LIST longer than one entry,
     // where the extra entries also resolve; a manifest hand-edited or merged that way has more
     // than one statement of identity and this is the check that says so. Kept also because
-    // `validate` is a `pub` trait method on a `pub` type with `pub` fields, so a caller can reach
-    // it without `parse_config` at all — the hazard `K3TextConfig`'s doc names.
+    // `validate` is a `pub` trait method on a `pub` type that serde can build directly, so a caller
+    // can reach it without `parse_config` at all — the hazard `K3TextConfig`'s doc names.
     common::padded_architectures_refusal::<QwenConfig>(common::Object::root(SHIPPED));
 }
 

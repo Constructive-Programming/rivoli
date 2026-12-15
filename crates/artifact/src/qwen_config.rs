@@ -1,6 +1,12 @@
 //! Qwen3.8-Flash-Next's config schema — one architecture, one file, per the rule that
 //! per-model config types stay separate ([`crate::schema`]'s header carries the argument).
 //!
+//! **Two members, one schema.** Qwen4-35B-A3B (`qwen4_moe`) is the arm's second member: its
+//! `text_config` has the sibling's key set exactly (plan `qwen4-35b-a3b-port.md` §1), so it is a
+//! second instance of [`QwenWrapper`] over the same [`QwenTextConfig`], told apart only by
+//! [`member`]'s identity data. The paragraphs below were written for the first member, and every
+//! value they quote is the sibling's.
+//!
 //! **The nesting is not optional here, and it is not the K3 nesting either.** K3 wraps a text
 //! model whose `text_config` re-declares BOTH identity fields; this file's `text_config`
 //! declares `model_type` alone (`qwen4_exp_text`) and no `architectures`, and the wrapper's
@@ -39,12 +45,17 @@
 /// refuses a document; that one answers how wide a tensor is. The methods stay inherent on
 /// [`QwenTextConfig`], so no call site knows about the split.
 pub mod geometry;
+/// Which member of the Qwen arm a document is: the root pair and the text half's spelling, as
+/// data per member rather than as a second wrapper type. Split out by JOB, as `geometry` is.
+pub mod member;
 
 use crate::arch::Arch;
 use crate::quant::FP8_BLOCK;
 use crate::schema::{self, ArchConfig, ensure_f32_positive};
 use anyhow::{Result, ensure};
+use member::{FlashNext, Qwen4Moe, QwenMember};
 use serde::Deserialize;
+use std::marker::PhantomData;
 
 /// The checkpoint's spelling for a layer that runs GatedDeltaNet.
 pub const LINEAR_ATTENTION: &str = "linear_attention";
@@ -67,7 +78,7 @@ pub const FULL_ATTENTION_ALIAS: &str = "full_attention";
 /// exposing half of it invites the arm to take the rest from reference defaults.
 ///
 /// It also carries the only cross-check the file offers for free: `partial_rotary_factor`
-/// appears BOTH here and directly on `text_config`, so [`QwenTextConfig::validate`] can compare
+/// appears BOTH here and directly on `text_config`, so `QwenTextConfig::validate` can compare
 /// two independent statements of the same number instead of trusting one.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QwenRopeParameters {
@@ -90,38 +101,54 @@ pub struct QwenRopeParameters {
     pub mrope_section: Vec<usize>,
 }
 
-/// Qwen3.8-Flash-Next, as its `config.json` ships it: a `Qwen4ExpForConditionalGeneration`
-/// multimodal wrapper around the text model.
+/// A member of the Qwen arm, as its `config.json` ships it: a `…ForConditionalGeneration`
+/// multimodal wrapper around the text model. `M` names the member; what differs between members
+/// at this boundary is [`QwenMember`]'s constants, three spellings and an [`Arch`], and nothing
+/// else — plan `qwen4-35b-a3b-port.md` §1 read 0 added and 0 removed `text_config` keys between
+/// the two, so one text schema serves both and a second wrapper struct would be a copy of this.
 ///
-/// **Hold a [`QwenConfig`], not a [`QwenTextConfig`]** — the nesting is what separates them, and
-/// only the outer type is evidence that [`crate::schema::parse_config`] ran both the
-/// architecture check and `validate`. `K3Config`'s doc carries the same warning for the same
-/// reason; here it is sharper, because a bare `QwenTextConfig` could also be deserialized out of
-/// `vision_config` if that block ever grew the text half's keys.
+/// **Hold a [`QwenConfig`] or a [`Qwen4MoeConfig`], not a [`QwenTextConfig`]** — the nesting is
+/// what separates them, and only the outer type is evidence that
+/// [`crate::schema::parse_config`] ran both the architecture check and `validate`. `K3Config`'s
+/// doc carries the same warning for the same reason; here it is sharper, because a bare
+/// `QwenTextConfig` could also be deserialized out of `vision_config` if that block ever grew the
+/// text half's keys.
+///
+/// `bound = ""`: the marker is never deserialized (it is uninhabited), so serde's default
+/// `M: Deserialize` bound would only refuse the two members for a property they need not have.
 #[derive(Debug, Clone, Deserialize)]
-pub struct QwenConfig {
-    /// The ROOT `model_type`, `qwen4_exp`. Carried so `validate` can assert the WRAPPER
-    /// spelling as well as the nested one: `parse_config` resolves it through
-    /// [`crate::arch::from_manifest_str`], which maps four other strings to four other
-    /// architectures, so "this resolved to `Arch::QwenFlashNext`" and "this document says
-    /// `qwen4_exp`" are not the same claim once a manifest can be hand-edited.
+#[serde(bound = "")]
+pub struct QwenWrapper<M> {
+    /// The ROOT `model_type` (`qwen4_exp`, `qwen4_moe`). Carried so `validate` can assert the
+    /// WRAPPER spelling as well as the nested one: `parse_config` resolves it through
+    /// [`crate::arch::from_manifest_str`], which maps other strings to other architectures, so
+    /// "this resolved to the member's `Arch`" and "this document carries the member's exact
+    /// spelling" are not the same claim once a manifest can be hand-edited.
     pub model_type: String,
-    /// The other half of the root pair, `["Qwen4ExpForConditionalGeneration"]`. Both root fields
-    /// are REQUIRED by the sniff (a sub-config promoted to a document carries `model_type`
-    /// alone), and requiring them here too is what makes the manifest a converter writes
-    /// re-parse exactly as the source did.
+    /// The other half of the root pair, a one-entry list. Both root fields are REQUIRED by the
+    /// sniff (a sub-config promoted to a document carries `model_type` alone), and requiring them
+    /// here too is what makes the manifest a converter writes re-parse exactly as the source did.
     pub architectures: Vec<String>,
     #[serde(rename = "text_config")]
     pub text: QwenTextConfig,
+    /// Private, so [`crate::schema::parse_config`] stays the only constructor outside this module.
+    #[serde(skip)]
+    member: PhantomData<M>,
 }
+
+/// Qwen3.8-Flash-Next (`qwen4_exp`).
+pub type QwenConfig = QwenWrapper<FlashNext>;
+/// Qwen4-35B-A3B (`qwen4_moe`).
+pub type Qwen4MoeConfig = QwenWrapper<Qwen4Moe>;
 
 /// The `text_config` dict — every architecture dimension in the model.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QwenTextConfig {
-    /// `qwen4_exp_text` — the TEXT half's spelling, which the root-only sniff must not accept
-    /// and which this struct must find. `vision_config.model_type` is the root string verbatim,
-    /// so this field is the whole difference between "descended into the text model" and
-    /// "descended into the vision tower".
+    /// `qwen4_exp_text` / `qwen4_moe_text` — the TEXT half's spelling, which the root-only sniff
+    /// must not accept and which the wrapper must find (`ensure_text_half`). The
+    /// sibling's `vision_config.model_type` is the root string verbatim, so this field is the
+    /// whole difference between "descended into the text model" and "descended into the vision
+    /// tower".
     pub model_type: String,
 
     // --- trunk widths.
@@ -296,27 +323,43 @@ pub struct QwenTextConfig {
     pub mtp_use_dedicated_embeddings: bool,
 }
 
-impl ArchConfig for QwenConfig {
-    const ARCH: Arch = Arch::QwenFlashNext;
+impl<M: QwenMember> ArchConfig for QwenWrapper<M> {
+    const ARCH: Arch = M::ARCH;
 
+    /// Identity first, then the member-neutral text checks: a document that is not this member
+    /// is refused as itself, before any dimension is blamed for it.
     fn validate(&self) -> Result<()> {
-        schema::ensure_root_pair(
-            &self.model_type,
-            &self.architectures,
-            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
-        )?;
+        let root = (M::ROOT_MODEL_TYPE, M::ROOT_ARCHITECTURE);
+        schema::ensure_root_pair(&self.model_type, &self.architectures, root)?;
+        ensure_text_half::<M>(&self.text.model_type)?;
         self.text.validate()
     }
 }
 
+/// The descent check: `declared` is member `M`'s `text_config` and not a `vision_config` block,
+/// another member's text half, or a sub-config promoted to the root.
+fn ensure_text_half<M: QwenMember>(declared: &str) -> Result<()> {
+    ensure!(
+        declared == M::TEXT_MODEL_TYPE,
+        "text_config declares model_type {declared:?} — the text half's spelling is {:?}. A \
+         `vision_config` block or another member's text half carries a different spelling, so \
+         this refusal is what separates a descent into this model's text stack from a descent \
+         anywhere else",
+        M::TEXT_MODEL_TYPE
+    );
+    Ok(())
+}
+
 schema::inherent_load!(QwenConfig);
+schema::inherent_load!(Qwen4MoeConfig);
 
 impl QwenTextConfig {
-    /// Cross-field checks. Split into named groups for `V4Config`/`K3TextConfig`'s reason: one
-    /// body whose only structure is comment headings is the shape the CodeScene gate refuses,
-    /// and the groups are those headings.
-    pub fn validate(&self) -> Result<()> {
-        self.validate_descent()?;
+    /// Cross-field checks, member-neutral. NOT the text half's spelling: that is member data and
+    /// the wrapper's check (`ensure_text_half`), which is why this is private — its one caller is
+    /// [`QwenWrapper`]'s `validate`, and a direct caller would skip the descent check. Split into
+    /// named groups for `V4Config`/`K3TextConfig`'s reason: one body whose only structure is
+    /// comment headings is the shape the CodeScene gate refuses, and the groups are those headings.
+    fn validate(&self) -> Result<()> {
         self.validate_widths()?;
         self.validate_layer_types()?;
         self.validate_attention_geometry()?;
@@ -337,19 +380,6 @@ impl QwenTextConfig {
             ),
             ("partial_rotary_factor", self.partial_rotary_factor),
         ])
-    }
-
-    /// The descent check: this is `text_config` and not one of its siblings.
-    fn validate_descent(&self) -> Result<()> {
-        ensure!(
-            self.model_type == "qwen4_exp_text",
-            "text_config declares model_type {:?} — the text half's spelling is \
-             \"qwen4_exp_text\". `vision_config.model_type` is the ROOT string (\"qwen4_exp\") \
-             verbatim, so this refusal is what separates a descent into the text model from a \
-             descent into the vision tower",
-            self.model_type
-        );
-        Ok(())
     }
 
     /// Every width is positive: the 31 that `every_width_of_zero_is_refused` counts, one row each.
@@ -644,6 +674,20 @@ impl QwenTextConfig {
              `heads x (ple_embed_dim / heads)` and a ragged split reads each head at the wrong \
              stride",
             self.ple_embed_dim
+        );
+        // The engine's Qwen arm treats these as ONE width without saying so: the chunked path
+        // sizes `ple_embed` as `rows * hidden` (`crates/engine/src/qwen/geometry.rs`, the
+        // `ple_embed:` row) while the decode scratch sizes it as `ple_embed_dim`
+        // (`crates/engine/src/qwen/engine.rs`, `DeviceBuf::new(cfg.ple_embed_dim * f)`), and the
+        // projections read it `hidden`-wide (`decode.rs`'s SAFETY note). Both members ship them
+        // equal (2560 and 2048); a checkpoint that split them would size one buffer short and
+        // read past it, and no shape check downstream would refuse it.
+        ensure!(
+            self.ple_embed_dim == self.hidden,
+            "ple_embed_dim {} != hidden_size {} — the Qwen arm sizes and reads the gathered \
+             n-gram embedding at the trunk width, so the two must be one width",
+            self.ple_embed_dim,
+            self.hidden
         );
         Ok(())
     }
