@@ -4090,3 +4090,144 @@ new symbol `silu_mul_bf16`; `identical=157`, with `swiglu` 69 lines before and a
 
 *Standing plant not rerun.* `tests/bit-identity/plants/launch/moe.patch` was retargeted because `silu` left `moe.rs`; its device arm
 (`tests/bit-identity/build-launch-plants.sh`, which builds from `git archive HEAD`) has NOT been rerun in the new form.
+
+## 37. The routed-expert arithmetic dispatch and its chain rows (2026-12-16)
+
+Plan stage X1 commit 5 (`docs/investigations/qwen4-35b-a3b-port.md` §14), as snapshot commit `b0fd64b`. The routed experts' two
+arithmetic steps, the activation quantise and the SwiGLU, are chosen per member by `ExpertArith` from a checked table
+(`crates/artifact/src/qwen_config/member.rs`, read through `Dims::from_config(..).expert_arith`), and the engine's
+`expert_quantise` and `expert_swiglu` (`crates/engine/src/qwen/expert.rs`) launch the kernel that arm names:
+`AmaxDivBf16` for Qwen4-35B-A3B (the first-party W8A8 quantiser `act_quant_f8_amax_prefix` and `silu_mul_bf16`),
+`Pow2Prescaled` for Qwen3.8-Flash-Next (`act_quant_f8_prefix` and f32 `swiglu`). Everything below is the run of 2026-12-16;
+the receipts are under `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/` (`R` below).
+
+**What the gate scores.** `crates/engine/tests/qwen_expert_chain.rs` runs both members' up and down projections, and the
+member's SwiGLU, through those two engine helpers and the consumer launch shapes the engine uses (decode: one `m = 1`
+`gemv_fp8_bf16` per routed expert; prefill: one `gemm_fp8_bf16_rows` per distinct expert over its routed rows). The input is
+the vendored W8A8 operator goldens: both salts, the decode case (1 token) and the prefill case (5 tokens), both weight
+draws (uniform and gauss), each stage fed the golden's own upstream tap. Each member's arithmetic comes from its vendored
+config through the engine's own load door; the reference each is held to is fixed in the suite and does not follow that
+table (member: `w8a8_qdq` then `serial_fold`, golden `h`; sibling: `pow2_qdq` then `serial_fold`). So a table row mapped to
+the wrong rule, or a helper arm launching the wrong kernel, puts the device on one rule and the reference on the other. Every
+population is held bitwise (NaN as a class, aliased runs against the copy, zero examined words refused). A second assertion
+compares the member's up and down outputs with the golden's own `up.out` and `down.out`: they must differ in exactly
+`S1_MODULE_FLIPS` words per weight draw, a count and not a set of positions. The sibling runs at the member's shapes, not its
+own, and its `h` stage is not scored.
+
+**Clean result** (`R/c5-clean3.out`, `R/c5-clean3/*.out`, printed exactly). `qwen_expert_chain`: `1 passed; 0 failed`, finished
+in 47.32 s. It printed `O5's real-weight rows NOT EXAMINED: no vendored golden records one`, one launch-group line per
+salt, case and draw, then 40 population lines, `member flips against the golden out, per draw: {"gauss": 42, "uniform": 46}`
+and `40 populations, 1277952 words examined`. Every one of the 40 populations printed `0 differ, 0 NaN in both`, first
+differing `None`, aliased runs `words differing: []`. The five stage families, summed over the eight printed lines each
+(2 salts, 2 draws, decode and prefill; the run prints no per-stage total itself): member up 196,608 words, member down
+393,216, member h 98,304, sibling up 196,608, sibling down 393,216, 0 differ in all five, 1,277,952 words in all. Launch
+groups for one salt (`w8a8-anchor-1`, uniform draw, as printed): decode `8 launches: e0×1 e12×1 e2×1 e5×1 e10×1 e1×1 e8×1
+e6×1`; prefill `16 launches: e0×2 e1×3 e2×1 e3×2 e4×1 e5×3 e6×4 e7×2 e8×3 e9×2 e10×3 e11×3 e12×4 e13×3 e14×2 e15×2`. The
+gauss draw prints the same groups; salt 2 prints `8 launches: e14×1 e12×1 e3×1 e10×1 e15×1 e4×1 e0×1 e5×1` and `15
+launches: e0×3 e1×2 e2×3 e3×4 e4×2 e5×1 e6×1 e7×3 e9×2 e10×3 e11×2 e12×4 e13×3 e14×3 e15×4`.
+
+**Prediction, written before the run:** 0 differing words in all five stage families (the quantisers and the consumer are
+held bit for bit by `kernel_act_quant_amax.rs` and `kernel_v4_quant.rs`, the SwiGLU by `kernel_silu_mul_bf16.rs`), and
+member flips of 42 on the gauss draw and 46 on the uniform draw, S1's own counts. Both held.
+
+Three other suites ran in the same arms. `kernel_v4_quant`: `7 passed; 0 failed`, including the rows added in this commit for
+the fp8 dot's remainder loop (`the accumulate fused in the remainder loop, k = 1152: 8 elements, bit-identical` and `the
+accumulate fused with the unrolled body skipped, k = 512: 8 elements, bit-identical`, beside `order, striding and both fused
+sites, k = 1152`). `kernel_silu_mul_bf16`: `6 passed; 0 failed`. `kernel_act_quant_amax`: `8 passed; 0 failed`.
+
+**Arm record.** The clean arms are `c5-clean3`: test binaries built first, outside the lock (build rc 0 for all four, each
+`.err` shows only `Finished` and `Running`), then each arm under the lock after the tenant unload (`unload rc=0`), witness
+files 0 bytes for all four, `GTT 31 MiB pre-arm` for all four. Two earlier clean runs are not the evidence, and both facts
+stand. `R/c5-clean.out`: 20 arm tries (4 arms, 5 tries each) were DISCARDED by the witness, `32522 MiB GTT already held
+before the arm started`; the tenant pod had restarted and its address had changed, so the unload call failed (`curl: (7)`,
+`unload rc=7`) and the tenant kept its memory. No arm ran (`ARM ... rc=3` for all four). `R/c5-clean2.out` with `R/c5-clean/`:
+the four arms passed with the same counts and the printed lines equal `c5-clean3`'s (compared after dropping the timing
+lines), but the test binary was compiled inside the lock (each `.err` shows `Compiling rivoli-engine`), which holds the device
+for compile time; `c5-clean3` is the run that builds outside.
+
+**Tree state** (`R/c5-clean3/tree.txt`): HEAD `b0fd64b78cd185688398ccf1661845e3fd8dc37e`, a WIP snapshot to be amended; modified
+in the working tree `crates/engine/tests/kernel_v4_quant.rs`, `crates/oracles/tests/common/w8a8_s1.rs` and
+`docs/reference/kernel-inventory.md` (each a one-line wording change, 3 insertions and 3 deletions in all; the untracked
+`.envrc` is not part of the scored code); diff against HEAD sha256
+`4a61a2c4139e9dafdfd69bcfa85539a9e605d2250fa080dfd46b25074a894dd5`. The plant arms below ran just before, between 13:14 and
+13:20, and have no tree record of their own.
+
+**Plant specs** are one JSON per arm in `/var/cache/rivoli/scratch/qwen4-35b-work/engine-c5/plants/`: the one literal
+replacement (each old text must occur exactly once), a `build` argv, a `test` argv, and `predict`, per test RED or HOLD, and
+for the chain plants per population (label `<salt> <case> <draw>: member up|down|h` and `...: sibling up|down`). Word counts
+were not predicted for any chain plant, so only the verdicts are scored; the observed counts are recorded as data.
+
+| plant | patch (one line) | predicted red | predicted hold | observed |
+|---|---|---|---|---|
+| c5-l2-member-pow2 | `member.rs`: the Qwen4-35B-A3B row of the arithmetic table `AmaxDivBf16` to `Pow2Prescaled` | all 24 member populations (up, down, h) | the 16 sibling populations | RED, 24 member populations differ, 16 sibling hold, all 40 printed. Member up 186,177 of 196,608 words differ, down 372,091 of 393,216, h 78,252 of 98,304. Panic at `scoring.rs:326` `populations with words off the spec`, 24 labels. |
+| c5-sibling-quantiser-amax | `expert.rs`: the `Pow2Prescaled` arm of `expert_quantise` launches `act_quant_f8_amax_prefix` | 16 sibling populations (up, down) | 24 member populations | RED, 16 sibling differ, 24 member hold, all 40 printed. Sibling up 186,177 words, down 372,091. Panic `scoring.rs:326`, 16 labels. |
+| c5-wrong-gate | `expert.rs`: the `AmaxDivBf16` arm of `expert_swiglu` launches f32 `swiglu` | 8 member h populations | 32 (member up and down, the sibling) | RED, 8 member h differ (78,252 of 98,304 words), 32 hold, all 40 printed. Panic `scoring.rs:326`, 8 labels. |
+| c5-wrong-quantiser | `expert.rs`: the `AmaxDivBf16` arm of `expert_quantise` launches the power-of-two `act_quant_f8_prefix` | 16 member populations (up, down) | 24 (member h, the sibling) | RED, 16 member up and down differ (186,177 and 372,091 words), 24 hold, all 40 printed. Panic `scoring.rs:326`, 16 labels. |
+| c5-stub-vacuous | `qwen_expert_chain.rs`: `for spec in CASES` to `CASES.into_iter().take(0)` | the test, on `VACUOUS: no word examined` | the `Dims` assert before it | RED on that assertion: flips printed `{}`, `0 populations, 0 words examined`, panic `scoring.rs:342` `VACUOUS: no word examined`. |
+| c5-census-row-deleted-without-call | `expert.rs`: the `silu_mul_bf16` call replaced by `swiglu` with `let _ = launch_silu_mul_bf16;`, no uncalled row for it | `every_launcher_is_shipped_or_classified_uncalled` | the other four named census tests | RED: 5 passed, 1 failed, panic `kernel_coverage.rs:419`, `1 launcher(s) have no caller ... and no classified row`, naming `silu_mul_bf16`. |
+| c5-census-row-kept-with-call | `kernel-inventory.md`: the uncalled row for `act_quant_f8_amax_prefix` re-inserted, heading bumped to 12, while `expert_quantise` calls it | the same test | the same four | RED: 5 passed, 1 failed, panic `kernel_coverage.rs:406`, `carries act_quant_f8_amax_prefix as uncalled ... but production code now calls launch_act_quant_f8_amax_prefix. The classification has outlived its reason`. |
+| c5-wrong-quantiser-census | the c5-wrong-quantiser patch, run through the census | the same test | the same four | RED: 5 passed, 1 failed, panic `kernel_coverage.rs:419`, naming `act_quant_f8_amax_prefix` as having no caller and no row. |
+| c5-l2-member-pow2-unit-artifact | the c5-l2-member-pow2 patch, `rivoli-artifact` lib tests `qwen_config::member` | `vendored_configs_map_to_their_arithmetic` | `unknown_text_model_type_is_refused`, `table_keys_are_distinct` | RED: 2 passed, 1 failed; `vendored_configs_map_to_their_arithmetic` at `member.rs:109`, left `Pow2Prescaled` right `AmaxDivBf16`. |
+| c5-l2-member-pow2-unit-geometry | the same patch, `rivoli-engine` lib tests `qwen::geometry` | `expert_arith_follows_the_member` | `shipped_config_dims_and_ctx_scaling`, `context_door_refuses_zero_one_and_over_1m` | RED: 2 passed, 1 failed; `expert_arith_follows_the_member` at `geometry.rs:393`, left `Pow2Prescaled` right `AmaxDivBf16`. |
+
+The census predictions also named `every_rust_kernel_has_exactly_one_host_handle`,
+`every_rust_kernel_has_a_gate_row_and_a_launchers_row`, `every_launcher_has_an_oracle_or_a_live_deferral` and
+`every_prelude_probe_has_its_hipcc_twin` as HOLD; all four held in each of the three census arms, and the sixth test of the
+file, `oracle_validated::every_rust_only_row_instantiation_has_its_row_suite`, which the specs do not name, also passed.
+The red/hold verdicts of all ten plants equal the prediction, population by population for the four populated chain plants.
+All ten witness files (`R/c5-plants/witness-<plant>`) are 0 bytes. The scoring is from each arm's `.out` and `.err`; the
+summary `R/c5-plants1.out` lists `failed=[]` for the five `--nocapture` chain arms, which is a parser miss and not a result
+(its census and unit rows list their failing test correctly). The harness printed `ALL RESTORED`.
+
+Two things the table does not show. In every chain plant the run panicked in `hold_all` before the flip-count assertion, so
+no plant here reddens that assertion: its flips printed `279351` (gauss) and `278917` (uniform) under c5-l2-member-pow2 and
+c5-wrong-quantiser, `42` and `46` under the other two, and `{}` under the stub; the flip assertion is shown passing in the
+clean arm only. And in c5-census-row-deleted-without-call the log interleaves the test lines of the parallel harness, so the
+FAILED line sits among them.
+
+**S1 and S2 unit plants, deviceless** (`/var/cache/rivoli/scratch/qwen4-35b-work/engine-c5/s12-plants.py`, output
+`s12-plants1.out`, every plant restored by byte-compare; `ART` is the `rivoli-artifact` lib tests `qwen_config::member`, `ENG`
+the one `rivoli-engine` test `expert_arith_follows_the_member`):
+
+| plant | patch | predicted | observed |
+|---|---|---|---|
+| clean-artifact, clean-engine | none | HOLD | rc 0; the three `member` tests pass; the engine test passes |
+| l1-rows-swapped (ART) | the two table rows' arithmetics exchanged | RED `vendored_configs_map_to_their_arithmetic` only | rc 101; that test red, the other two pass |
+| l1-rows-swapped-engine (ENG) | the same | RED `expert_arith_follows_the_member` | rc 101; red at `geometry.rs:392`, left `AmaxDivBf16` right `Pow2Prescaled` |
+| duplicate-key (ART) | the Qwen4 row's key replaced by the FlashNext key | RED `table_keys_are_distinct` and `vendored_configs_map_to_their_arithmetic`; the refusal test holds | rc 101; those two red (left 1 right 2 at `member.rs:133`), refusal passes |
+| refusal-defaults (ART) | `.or(Some(Pow2Prescaled))` before the `ok_or_else` refusal | RED `unknown_text_model_type_is_refused` only | rc 101; that test red, the other two pass |
+| s2-hard-coded (ENG) | `Dims::from_config` maps the looked-up arithmetic to a constant `Pow2Prescaled` | RED `expert_arith_follows_the_member` | rc 101; red at `geometry.rs:393`, left `Pow2Prescaled` right `AmaxDivBf16` |
+
+**Deviceless batteries.** `R/q14-b1`: red, as a first run. `crates/cli/tests/codescene.rs:351`,
+`every_workspace_rust_file_scores_ten`: `crates/engine/tests/common/reference.rs: score 9.68`; the red-proof fixture test passed.
+The fix moved the fp8 helpers to `crates/engine/tests/common/fp8_fold.rs` (in `b0fd64b`). `R/q14-b2`: `build.log`, both clippy
+logs (rocm and stub arms) end in `Finished`, `fmt.log` and `fmt-check.log` are empty, `test.log` has 178 test binaries and no
+`FAILED` and no `error` line, and `codescene` reads `2 passed` (`every_workspace_rust_file_scores_ten ... ok`). There is no
+per-step exit-code file in either directory: the rc 0 reading rests on those log contents, not on a recorded rc. The same
+`test.log` prints two skips, `SKIP qwen4_moe live source half: RIVOLI_QWEN4_MOE_CKPT unset - 9 upstream files and 33 shard
+headers NOT examined` and `SKIP qwen id pin: RIVOLI_QWEN_ARTIFACT unset - 65 id-bearing cases NOT examined`.
+
+**Wrong predictions:** none. Every predicted verdict, per test and per population, equals the observation; no population was
+unprinted by a panic (the stub plant prints none by design and predicted so); no plant reddened on an assertion other than
+the predicted one; no witness was non-empty.
+
+**Not shown.**
+
+- The member's own call sites (pool offsets, the gate and up split, the widths, the order of quantise and gather) are scored by
+  nothing until member parity (plan Q6).
+- The sibling's SwiGLU arm and every call site's own arguments are held only by `tests/qwen-parity.sh`. It RAN
+  on this tree (HEAD b0fd64b plus three wording-only edits; release build with `--features teacher-forcing`
+  outside the lock; four arms, every witness empty, GTT 31 MiB pre-arm, 523 s) and is **RED, exit 1**:
+  pooled N=1020, mean dNLL +0.01114058, sd 0.17956188, half-width 0.01101971, 95% CI
+  [+0.00012087, +0.02216029] against ±0.00995033 (window +0.01443077, code +0.01295387, math −0.00194649,
+  narrative +0.01912417). That is the red `docs/investigations/qwen-flash-next-port.md` already records for the
+  sibling before this change (+0.011141, 0.179562, 0.011020, [+0.000121, +0.022160]; +0.014431, +0.012954,
+  −0.001946, +0.019124), equal in every digit that record prints. So the gate does not pass and is not
+  evidence of parity; what the run shows is that the sibling's four per-window means did not move under the
+  dispatch. The earlier record's witness was not clean; this one is. Receipts:
+  `receipts/round5/c5-sibling-parity3.out`, `c5-sibling-parity/arms/`. Two earlier attempts scored nothing:
+  three tries discarded by the witness (24,822 MiB GTT still held when the arm sampled; the unload returns
+  before the tenant's child exits), then a setup error (the stock release binary has no `--ppl`).
+- Real-weight rows are NOT EXAMINED: no vendored golden records one.
+- The rounding of the first quantise input (DE6/P7) is not in this change, and the chain suite cannot see it: its inputs are
+  bf16 by construction.

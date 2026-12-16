@@ -23,10 +23,10 @@
 //! copy, and carries a block of sentinel words past `n` that no launch may write. A non-bf16
 //! input is outside the operator (the launcher's precondition) and is printed as a datum.
 //!
-//! The goldens are read through the anchor's own list (`oracles/tests/common/w8a8_goldens.rs`).
-//! This suite checks no pin: the anchor gate holds each file to its `len` and `fnv` there and to
-//! the sha256s of `w8a8_anchor/provenance.json`. Plants: `docs/measurement/gate-red-proofs.md`
-//! §36-bis.
+//! The goldens are read through the anchor's own list (`oracles/tests/common/w8a8_goldens.rs`,
+//! included once for the engine's suites by `tests/w8a8/mod.rs`). This suite checks no pin: the
+//! anchor gate holds each file to its `len` and `fnv` there and to the sha256s of
+//! `w8a8_anchor/provenance.json`. Plants: `docs/measurement/gate-red-proofs.md` §36-bis.
 #![cfg(feature = "rocm")]
 // Tests: a failed launch, readback or golden read is the failure being reported, and the goldens
 // are pinned fixtures whose absence must be loud rather than threaded out as a `Result`; the
@@ -34,29 +34,20 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
-#[path = "../../oracles/tests/common/golden_read.rs"]
-mod golden_read;
-#[path = "../../oracles/tests/common/w8a8_goldens.rs"]
-mod w8a8_goldens;
+mod w8a8;
 
 use common::{
-    Census, Got, UNTOUCHED, Want, assert_censuses, assert_guards, back, dev, f32b, f32v,
-    guard_words_written, labels_where, nan_class_diff, rbf16, stream,
+    Census, Got, UNTOUCHED, Want, assert_guards, back, dev, f32b, f32v, guard_words_written,
+    hold_all, nan_class_diff, rbf16, stream,
 };
-use golden_read::{GoldenSet, float, read_member};
 use rivoli_backend::hip::launch_silu_mul_bf16;
-use rivoli_core::legality::Arch;
 use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::tileq::{self, Bf16, GateUp};
 use rivoli_oracles::v4oracle::weights::NamedRng;
 use std::cmp::Ordering;
-use w8a8_goldens::{SALTS, golden_bytes};
-
-/// The goldens' two weight draws.
-const DRAWS: [&str; 2] = ["uniform", "gauss"];
-
-/// The member's expert width: `up.out` rows are `[gate | up]`, each this wide.
-const INTER: usize = 512;
+use w8a8::draws::SALTS;
+use w8a8::golden_read::float;
+use w8a8::{DRAWS, golden, swiglu_tap};
 
 /// Every bf16 bit pattern.
 const PATTERNS: usize = 1 << 16;
@@ -72,11 +63,6 @@ const RANDOM_N: usize = 1024 * 256 - 3;
 /// The f32 value of bf16 pattern `p`.
 fn bf(p: u16) -> f32 {
     Bf16(p).to_f32()
-}
-
-/// The golden of `kind` (`decode`, `prefill` or `tables`) and `salt`.
-fn golden(kind: &str, salt: &str) -> GoldenSet {
-    read_member(Arch::Qwen4Moe, golden_bytes(kind, salt)).expect("vendored W8A8 golden")
 }
 
 /// One salt's measured `act_fn` table, indexed by bf16 pattern.
@@ -185,12 +171,7 @@ fn measure(p: &Pop) -> Census {
 /// reference, none whose in-place runs differ from its copy.
 fn score_all(pops: Vec<Pop>) {
     let ms: Vec<(String, Census)> = pops.iter().map(|p| (p.label.clone(), measure(p))).collect();
-    let examined: usize = ms.iter().map(|(_, m)| m.examined()).sum();
-    println!("{} populations, {examined} words examined", ms.len());
-    assert!(examined > 0, "VACUOUS: no word examined");
-    let vacuous = labels_where(&ms, |m| m.examined() == 0);
-    assert!(vacuous.is_empty(), "VACUOUS populations: {vacuous:?}");
-    assert_censuses(&ms);
+    hold_all(&ms);
 }
 
 /// Every bf16 gate times `u = 1` against one salt's table: `rbf16(rbf16(silu(g)) · 1)` is
@@ -215,23 +196,12 @@ fn golden_pops(salt: &str) -> Vec<Pop> {
     for case in ["decode", "prefill"] {
         let g = golden(case, salt);
         for draw in DRAWS {
-            let up = float(&g, &format!("{draw}.up.out")).1;
-            let h = float(&g, &format!("{draw}.h")).1;
-            assert!(
-                !h.is_empty() && h.len().is_multiple_of(INTER) && up.len() == 2 * h.len(),
-                "{salt} {case} {draw}: up.out {} against h {}",
-                up.len(),
-                h.len()
-            );
-            let rows = up.chunks_exact(2 * INTER);
+            let tap = swiglu_tap(&g, draw, &format!("{salt} {case}"));
             pops.push(Pop {
                 label: format!("{salt} {case} {draw}: golden h tap"),
-                g: rows
-                    .clone()
-                    .flat_map(|r| r[..INTER].iter().copied())
-                    .collect(),
-                u: rows.flat_map(|r| r[INTER..].iter().copied()).collect(),
-                want: h.to_vec(),
+                g: tap.gate,
+                u: tap.up,
+                want: tap.h,
             });
         }
     }

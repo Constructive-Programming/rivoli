@@ -59,6 +59,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod asserts;
+mod fp8_fold;
 mod geometry;
 mod reference;
 mod rows;
@@ -79,7 +80,10 @@ mod v4;
 // would propagate down the module tree into every submodule and suppress exactly that — the
 // same argument the `DeviceBuf` re-export in `upload.rs` makes about attributing ONE item.
 #[allow(unused_imports)]
-pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, timing::*, upload::*, v4::*};
+pub use {
+    asserts::*, fp8_fold::*, geometry::*, reference::*, rows::*, scoring::*, timing::*, upload::*,
+    v4::*,
+};
 
 #[cfg(feature = "rocm")]
 pub mod moe;

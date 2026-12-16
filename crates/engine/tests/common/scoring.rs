@@ -332,3 +332,15 @@ pub fn assert_censuses(ms: &[(String, Census)]) {
         "populations whose in-place run differs from the copy: {aliased:?}"
     );
 }
+
+/// Every census of `ms` held: none without an examined word (VACUOUS), then [`assert_censuses`].
+/// One body for every suite that holds measured populations, so a VACUOUS rule cannot drift
+/// between them.
+pub fn hold_all(ms: &[(String, Census)]) {
+    let examined: usize = ms.iter().map(|(_, m)| m.examined()).sum();
+    println!("{} populations, {examined} words examined", ms.len());
+    assert!(examined > 0, "VACUOUS: no word examined");
+    let vacuous = labels_where(ms, |m| m.examined() == 0);
+    assert!(vacuous.is_empty(), "VACUOUS populations: {vacuous:?}");
+    assert_censuses(ms);
+}

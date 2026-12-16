@@ -1,6 +1,7 @@
 //! The vendored W8A8 operator goldens, listed once for every test binary that reads them: the
 //! anchor gate (`w8a8_anchor.rs`, which holds each file to its `len` and `fnv` here and to the
-//! sha256s of `w8a8_anchor/provenance.json`) and the engine's `kernel_silu_mul_bf16.rs`.
+//! sha256s of `w8a8_anchor/provenance.json`) and the engine's suites, through
+//! `crates/engine/tests/w8a8/mod.rs`.
 //!
 //! Included with `#[path]` beside `golden_read.rs`, whose [`Vendored`] it names through the
 //! including crate's `golden_read` module.

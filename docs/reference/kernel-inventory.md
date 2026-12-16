@@ -58,11 +58,13 @@ column is a query, and a query can be wrong.
   can be re-checked by opening one file. Where the mode is decided by a dispatch rather than a
   location, the dispatch is named (e.g. `RoutedFmt::{I4,Vq3}` in `glm/mlp.rs`).
 * **The `Qwen` column is lit by the S6 engine.** `crates/engine/src/qwen/` builds and runs
-  (`QwenEngine` through the shared synchronous arm driver), so 33 launchers have a
-  production Qwen caller: S7's fourteen row-batched prefill kernels, `index_topk`/`index_topk_rows` from QSA tile
-  selection, and the eighteen S6 callers — the four kernels that landed with their oracles ahead of the engine
+  (`QwenEngine` through the shared synchronous arm driver), so the column's lit rows have a
+  production Qwen caller (CORRECTED 2026-12-16: no count, since no check derives one): S7's
+  row-batched prefill kernels, `index_topk`/`index_topk_rows` from QSA tile selection, the S6
+  callers — the four kernels that landed with their oracles ahead of the engine
   (`gdn_recurrent_f32`, `gated_residual_collapse_f32`, `index_pool_norm_f32`,
-  `index_score_blocks_f32`) plus fourteen shared kernels the GDN/QSA/MoE forward pass reaches.
+  `index_score_blocks_f32`) and the shared kernels the GDN/QSA/MoE forward pass reaches — and
+  the two W8A8 kernels of `qwen/expert.rs`.
   `argmax` is reached through `seam/helpers::device_argmax` from that shared decode arm, which
   is why its cell names `qwen/decode` rather than a call inside `qwen/`.
 * **What would make it lie.** A launcher reached only through a `dyn`/fn-pointer table or a macro
@@ -70,8 +72,13 @@ column is a query, and a query can be wrong.
   as live. Both were checked by hand for the eleven rows of 2026-12-08 (each is cited below), and
   neither was found — every one of them is referenced by a test file and by nothing that ships.
   `qk_norm` and `act_quant_f8` were checked the same way on 2026-12-19, when their callers went.
-  `act_quant_f8_amax_prefix` and `silu_mul_bf16` (2026-12-16) are uncalled by construction:
-  their caller is a later commit, named in each row.
+  (CORRECTED 2026-12-16: `act_quant_f8_amax_prefix` and `silu_mul_bf16` are called by the
+  `ExpertArith::AmaxDivBf16` arms of `qwen/expert.rs::expert_quantise` and `expert_swiglu`.)
+  Their lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
+  not a reachable path. Every CLI door refuses the member that selects that arm
+  (`crates/cli/src/main.rs:205`, `bench.rs:128`, `serve/mod.rs:336`, all bailing
+  `QWEN4_MOE_ARM_NOT_BUILT` until plan Q6), so no shipped binary reaches it; the only code that
+  reaches that arm is the chain suite `crates/engine/tests/qwen_expert_chain.rs`.
 
 ## The table
 
@@ -176,7 +183,7 @@ column is a query, and a query can be wrong.
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
 | `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/expert :: expert_swiglu; qwen/forward :: moe_shared_and_router |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | moe_shared/dense :: run |
-| `silu_mul_bf16` | *(no C twin)* | activation.rs | · | · | · | · | · | *(no production reference)* |
+| `silu_mul_bf16` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | qwen/expert :: expert_swiglu |
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v41/attn; v41/dspark/forward :: attend_launch, attend_project |
 | `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/qsa/device :: attend_and_project_out |
@@ -234,7 +241,7 @@ column is a query, and a query can be wrong.
 | `vq_encode` | `vq_encode` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/expert :: expert_quantise |
 | `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/engine; v41/dspark/forward; v41/dspark/prefill :: attend_project, grouped, main_embed_chain; qwen/expert :: fp8_proj |
-| `act_quant_f8_amax_prefix` | *(no C twin)* | mla.rs | · | · | · | · | · | *(no production reference)* |
+| `act_quant_f8_amax_prefix` | *(no C twin)* | mla.rs | · | · | · | · | **✓** | qwen/expert :: expert_quantise |
 | `mla_absorb_fp8` | `mla_absorb_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `mla_value_fp8` | `mla_value_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: output_project |
 | `qk_norm` | `qk_norm` | mla.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
@@ -268,7 +275,7 @@ column is a query, and a query can be wrong.
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
-## The 15 that no production code calls
+## The 13 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -299,8 +306,6 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `qk_norm` | mla.rs | **superseded** | its one production caller was V4-Flash-0731's `v4/attn.rs::qkv_project` (QK-norm before the rotary); V4.1's `v41/attn.rs::qkv_project` normalizes the q-lora and kv rows with `rmsnorm_batch` and never launches it. Oracle-validated (`engine/tests/headtail.rs::qk_norm_matches_the_oracle_bit_for_bit`, `bit_identity/mla.rs`) until it is deleted |
 | `act_quant_f8` | activation.rs | **superseded** | `act_quant_f8_prefix` computes the same block quantization at any block and prefix width; the shared expert (`moe_shared/dense.rs::SharedMlp::run`) calls it at block 32, the one block every V4.1 caller uses. Its one other caller branch ran at block 128, V4-Flash-0731's |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
-| `act_quant_f8_amax_prefix` | mla.rs | **wired: Qwen4-35B-A3B, plan §14 X1 commit 5** | First-party W8A8's activation quantiser, landed with its oracle suite (`kernel_act_quant_amax.rs`, bitwise against `rivoli_oracles::tileq`) in commit 3 of `docs/investigations/qwen4-35b-a3b-port.md` §14 X1; commit 5 (`ExpertArith`) adds its only caller, the `AmaxDivBf16` arm of `qwen/expert.rs::expert_quantise`, and deletes this row in the same commit as that call |
-| `silu_mul_bf16` | activation.rs | **wired: Qwen4-35B-A3B, plan §14 X1 commit 5** | First-party W8A8's SwiGLU `rbf16(rbf16(silu(g))·u)`. Commit 4 of `docs/investigations/qwen4-35b-a3b-port.md` §14 X1 adds it with its oracle suite, `kernel_silu_mul_bf16.rs`, which compares it bit for bit with the device golden's SiLU table and `h` tap; commit 5 (`ExpertArith`) adds its only caller, the `AmaxDivBf16` arm of `qwen/expert.rs::expert_swiglu`, and deletes this row in the same commit as that call |
 
 **Two near-misses worth recording, because they were classified wrong before being checked.**
 `hash_rows` and `vq_encode` both look uncalled to a scan that only looks at `crates/engine/src`:

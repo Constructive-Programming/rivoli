@@ -46,6 +46,8 @@ mod spec;
 mod tolerance;
 #[path = "common/w8a8_goldens.rs"]
 mod w8a8_goldens;
+#[path = "common/w8a8_s1.rs"]
+mod w8a8_s1;
 
 use draws::ExpertId;
 use golden_read::{GoldenSet, float, provenance, read_member};

@@ -24,6 +24,7 @@
 use super::draws::{BLOCK, Weights};
 use super::scored::{self, FLOOR_WINDOW, Routed, Scored};
 use super::spec;
+use super::w8a8_s1::S1_MODULE_FLIPS;
 use rivoli_core::num::e4m3_to_f32;
 use rivoli_oracles::fp8_consumer::{Fp8Dot, WAVE};
 use rivoli_oracles::tileq::{self, AS_WRITTEN, Bf16, Projection};
@@ -46,8 +47,18 @@ const S1_PINS: [(&str, &str, usize, f64); 10] = [
     ("cancel.down", "uniform", 11, 3.882e-1),
     ("cancel.up", "gauss", 8, 1.224e-1),
     ("cancel.up", "uniform", 10, 1.773e-1),
-    ("module", "gauss", 42, 1.069e-1),
-    ("module", "uniform", 46, 2.143e-1),
+    (
+        "module",
+        S1_MODULE_FLIPS[0].0,
+        S1_MODULE_FLIPS[0].1,
+        1.069e-1,
+    ),
+    (
+        "module",
+        S1_MODULE_FLIPS[1].0,
+        S1_MODULE_FLIPS[1].1,
+        2.143e-1,
+    ),
 ];
 
 /// The flips over every family, which [`S1_PINS`] must sum to (same provenance).

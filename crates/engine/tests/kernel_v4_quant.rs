@@ -69,7 +69,6 @@ use rivoli_backend::hip::{
     device_sync, launch_act_quant_f8, launch_act_quant_f8_prefix, launch_gemv_fp8_bf16,
 };
 use rivoli_core::num::{e4m3_to_f32, f32_to_e4m3};
-use rivoli_oracles::fp8_consumer::Fp8Dot;
 use rivoli_oracles::v4oracle::numerics::{
     FP8_MAX, act_quant_inplace, e4m3_decode, fast_round_scale,
 };
@@ -77,8 +76,8 @@ use rivoli_oracles::v4oracle::weights::{NamedRng, fixed_bf16};
 
 mod common;
 use common::{
-    DeviceBuf, assert_bits, assert_guard, assert_guards, back, byte_position_coverage, dev, f32b,
-    f32v, rbf16, stream, zeros,
+    DeviceBuf, Gemv, assert_bits, assert_guard, assert_guards, back, byte_position_coverage, dev,
+    f32b, f32v, serial_fold, stream, zeros,
 };
 
 /// `ACT_QUANT_BLOCK` — the block every quantized `Linear` runs its activation at, and the
@@ -349,20 +348,6 @@ fn act_quant_reaches_e4m3s_subnormal_ties_and_rounds_them_to_even() {
 // 2. the fp8 GEMV, and the fold it must not reassociate
 // =======================================================================================
 
-/// One `gemv_fp8_bf16` shape: `m` rows of `k`, `n_out` outputs, at scale-tile `block`, groups 1.
-///
-/// A struct because four bare `usize` in a row are each plausible in another's position at the
-/// launcher AND at [`serial_fold`], and a transposed pair moves BOTH sides identically — the
-/// comparison still agrees and the gate is blind. `common::geometry`'s `Mla` makes this argument
-/// about six.
-#[derive(Clone, Copy)]
-struct Gemv {
-    m: usize,
-    n_out: usize,
-    k: usize,
-    block: usize,
-}
-
 /// Upload `(x, w, scales)` and dispatch `launch_gemv_fp8_bf16` at `g`, groups = 1 — the device
 /// harness both fold-order tests share. WHICH kernel runs is the launcher's shape dispatch.
 fn gemv_fp8_on_device(x: &[f32], w: &[u8], scales: &[f32], g: Gemv) -> Vec<f32> {
@@ -388,30 +373,6 @@ fn gemv_fp8_on_device(x: &[f32], w: &[u8], scales: &[f32], g: Gemv) -> Vec<f32> 
     }
     .expect("gemv_fp8_bf16 dispatch");
     readback(&od)
-}
-
-/// The host reference for an `m = 1` wave-per-row fp8 launch: [`Fp8Dot::wave`] per output row,
-/// bf16-stored where the kernel stores.
-///
-/// ONE definition for both fold-order tests, and the fold itself is `rivoli_oracles`' one host
-/// model of the consumer, shared with the W8A8 anchor's S1: a drift between two copies of this
-/// arithmetic is indistinguishable from the kernel drift they exist to catch.
-fn serial_fold(x: &[f32], w: &[u8], sc: &[f32], g: Gemv) -> Vec<f32> {
-    let bsh = g.block.trailing_zeros() as usize;
-    let sc_cols = g.k.div_ceil(g.block);
-    let lut: Vec<f32> = (0..256).map(|b| e4m3_decode(b as u8)).collect();
-    (0..g.n_out)
-        .map(|j| {
-            let row = Fp8Dot {
-                x,
-                w: &w[j * g.k..(j + 1) * g.k],
-                scales: &sc[(j >> bsh) * sc_cols..],
-                lut: &lut,
-                block: g.block,
-            };
-            rbf16(row.wave())
-        })
-        .collect()
 }
 
 /// Every e4m3 code except the two NaNs, in one table — the alphabet both weight sweeps draw
@@ -446,8 +407,10 @@ fn sweep_bytes(n: usize, salt: usize) -> Vec<u8> {
 /// ascending-`j` order, and the compiler's contraction pattern did not drift.
 ///
 /// `k = 1152` = 9 per-lane dword trips — one unrolled body plus one remainder pass, so the
-/// unroll REMAINDER loop (unreachable at every engine dimension, since all real trip counts
-/// divide 8) is exercised here. The `block = 2` dispatch routes the SAME bytes through the
+/// unroll REMAINDER loop is exercised here. (CORRECTED 2026-12-16: it is reachable at engine
+/// dimensions. The W8A8 experts' down projection (`k = moe_inter = 512`) gives each lane 4 dword trips and the
+/// sibling's `k = 640` gives 5, so `for_strided::<8>` never enters its unrolled body there and
+/// every trip is the remainder loop.) The `block = 2` dispatch routes the SAME bytes through the
 /// scalar tail (`n4 = 0` below a quad-wide scale tile), covering the other loop entirely.
 ///
 /// CORRECTED 2026-12-16: on these inputs neither pin is observable after the bf16 store. An
@@ -489,63 +452,110 @@ fn the_fp8_dot_sums_in_source_order_through_both_loops() {
     }
 }
 
+/// `2^30`, whose products with a scale are exact and cancel exactly.
+const BIG: f32 = (1u32 << 30) as f32;
+
+/// `1 + 2^-20`: its product with scale 0.3 is inexact, so a fused accumulate keeps that
+/// product's rounding error (≈1.2e-8, normal) where an unfused one cancels to 0.
+const Q0: f32 = 1.0 + 1.0 / (1u32 << 20) as f32;
+
+/// The fused accumulate's residue of [`Q0`] under scale 0.3: positive and far below any term.
+fn residue(v: f32) -> bool {
+    v > 0.0 && v < 1e-7
+}
+
+/// One constructed launch: `k` columns, `(row, column, x, weight code)` entries (every other
+/// word zero; 0x38 is +1.0, 0xb8 is −1.0), tile `t`'s scale `scale(t)` on the one scale row,
+/// and the host model's own outputs the cancellation must produce.
+struct Built {
+    what: &'static str,
+    k: usize,
+    entries: &'static [(usize, usize, f32, u8)],
+    scale: fn(usize) -> f32,
+    expect: fn(&[f32]) -> bool,
+}
+
+/// * order, striding and both fused sites at `k = 1152`:
+///   * row 0, lane 0: `+2^30` and `−2^30` at dwords 0 and 32 (tiles 0 and 1, scale 0.3), then 1
+///     at dword 256 (tile 8, scale 1). Ascending, the pair cancels exactly and the 1 survives;
+///     descending, or with each lane owning 9 contiguous dwords (the pair then meets in the
+///     ladder after the 1 is absorbed), the output is 0.
+///   * row 1, lane 1: `Q0` and `−Q0` at dwords 1 and 33, both in the unrolled body. Fused,
+///     `fma(s, −q0, fl(s·q0))` leaves the residue; unfused it is 0.
+///   * row 2, lane 2: one dword `[1, 2^30, 2^30, 0]` against weights `[1, 1, −1, 0]`. The
+///     shipped quad (`x1·l1` first) absorbs the 1 and cancels to 0; the mirrored association
+///     keeps it.
+/// * the accumulate in the remainder loop at `k = 1152`: lane 1's `Q0` at dword 225 (its eighth
+///   trip, the unrolled body) and `−Q0` at dword 257 (its ninth, the remainder loop).
+/// * the accumulate with the unrolled body skipped, at the experts' `k = 512`: lane 1 has 4
+///   trips, all in the remainder loop; `Q0` and `−Q0` at dwords 1 and 33.
+const BUILT: [Built; 3] = [
+    Built {
+        what: "order, striding and both fused sites, k = 1152",
+        k: 1152,
+        entries: &[
+            (0, 0, BIG, 0x38),
+            (0, 128, BIG, 0xb8),
+            (0, 1024, 1.0, 0x38),
+            (1, 4, Q0, 0x38),
+            (1, 132, Q0, 0xb8),
+            (2, 8, 1.0, 0x38),
+            (2, 9, BIG, 0x38),
+            (2, 10, BIG, 0xb8),
+        ],
+        scale: |t| if t < 2 { 0.3 } else { 1.0 },
+        expect: |w| w[0] == 1.0 && residue(w[1]) && w[2] == 0.0,
+    },
+    Built {
+        what: "the accumulate fused in the remainder loop, k = 1152",
+        k: 1152,
+        entries: &[(0, 900, Q0, 0x38), (0, 1028, Q0, 0xb8)],
+        scale: |_| 0.3,
+        expect: |w| residue(w[0]),
+    },
+    Built {
+        what: "the accumulate fused with the unrolled body skipped, k = 512",
+        k: 512,
+        entries: &[(0, 4, Q0, 0x38), (0, 132, Q0, 0xb8)],
+        scale: |_| 0.3,
+        expect: |w| residue(w[0]),
+    },
+];
+
 /// Order, lane striding and contraction, each made visible through the bf16 store by
-/// constructed cancellation (every other column and weight zero, one scale row):
-/// * row 0, lane 0: `+2^30` and `−2^30` at dwords 0 and 32 (tiles 0 and 1, scale 0.3), then 1 at
-///   dword 256 (tile 8, scale 1). Ascending, the pair cancels exactly and the 1 survives;
-///   descending, or with each lane owning 9 contiguous dwords (the pair then meets in the
-///   ladder after the 1 is absorbed), the output is 0.
-/// * row 1, lane 1: `q0 = 1 + 2^-20` and `−q0` under scale 0.3, whose product is inexact. Fused,
-///   `fma(s, −q0, fl(s·q0))` leaves the product's rounding error (≈1.2e-8, normal); unfused it
-///   is 0.
-/// * row 2, lane 2: one dword `[1, 2^30, 2^30, 0]` against weights `[1, 1, −1, 0]`. The shipped
-///   quad (`x1·l1` first) absorbs the 1 and cancels to 0; the mirrored association keeps it.
+/// constructed cancellation ([`BUILT`]), in both of `for_strided`'s loops.
 ///
-/// Expected, from the CPU replay: clean `[1, ≈1.19e-8, 0, 0, …]`; a descending chain or
-/// contiguous lanes move rows 0 and 1, an unfused accumulate row 1, a mirrored quad row 2. The
-/// host model's own values are asserted first, so a fixture edit that lost the cancellation
-/// fails here rather than passing vacuously.
+/// Expected, from the CPU replay: row outputs `[1, ≈1.19e-8, 0, 0, …]` for the first launch and
+/// `[≈1.19e-8, 0, …]` for the other two; a descending chain or contiguous lanes move rows 0 and
+/// 1 of the first, an unfused accumulate every residue, a mirrored quad row 2. The host model's
+/// own values are asserted first, so a fixture edit that lost the cancellation fails here rather
+/// than passing vacuously.
 #[test]
 fn the_fp8_dot_order_striding_and_fusion_are_each_observable() {
-    const K: usize = 1152;
     const N_OUT: usize = 8;
-    let big = 2f32.powi(30);
-    let q0 = 1.0 + 2f32.powi(-20);
-    let mut x = vec![0.0f32; K];
-    let mut w = vec![0u8; N_OUT * K];
-    // (row, column, x, weight code): 0x38 is +1.0, 0xb8 is −1.0.
-    for (row, col, v, code) in [
-        (0, 0, big, 0x38),
-        (0, 128, big, 0xb8),
-        (0, 1024, 1.0, 0x38),
-        (1, 4, q0, 0x38),
-        (1, 132, q0, 0xb8),
-        (2, 8, 1.0, 0x38),
-        (2, 9, big, 0x38),
-        (2, 10, big, 0xb8),
-    ] {
-        x[col] = v;
-        w[row * K + col] = code;
+    for b in &BUILT {
+        let mut x = vec![0.0f32; b.k];
+        let mut w = vec![0u8; N_OUT * b.k];
+        for &(row, col, v, code) in b.entries {
+            x[col] = v;
+            w[row * b.k + col] = code;
+        }
+        let scales: Vec<f32> = (0..b.k / ACT_BLOCK).map(b.scale).collect();
+        let g = Gemv {
+            m: 1,
+            n_out: N_OUT,
+            k: b.k,
+            block: ACT_BLOCK,
+        };
+        let want = serial_fold(&x, &w, &scales, g);
+        assert!(
+            (b.expect)(&want),
+            "{}: the constructed cancellations: {:?}",
+            b.what,
+            &want[..3]
+        );
+        assert_bits(&want, &gemv_fp8_on_device(&x, &w, &scales, g), b.what);
     }
-    let mut scales = vec![1.0f32; K / ACT_BLOCK];
-    scales[..2].fill(0.3);
-    let g = Gemv {
-        m: 1,
-        n_out: N_OUT,
-        k: K,
-        block: ACT_BLOCK,
-    };
-    let want = serial_fold(&x, &w, &scales, g);
-    assert!(
-        want[0] == 1.0 && want[1] > 0.0 && want[1] < 1e-7 && want[2] == 0.0,
-        "the constructed cancellations: {:?}",
-        &want[..3]
-    );
-    assert_bits(
-        &want,
-        &gemv_fp8_on_device(&x, &w, &scales, g),
-        "fp8 dot order, striding and contraction",
-    );
 }
 
 /// The `[wkv ‖ wq_a]` concat at the ENGINE's shapes — the per-row oracle coverage for the fused

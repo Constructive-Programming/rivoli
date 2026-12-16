@@ -29,14 +29,16 @@
 
 use rivoli_backend::hip::{device_sync, launch_act_quant_f8_amax_prefix};
 use rivoli_oracles::tileq::{self, AS_WRITTEN, Quantiser};
-use rivoli_oracles::v4oracle::numerics::act_quant_inplace;
 use rivoli_oracles::v4oracle::weights::NamedRng;
 use std::ffi::c_void;
 
 mod common;
+// The spec: `tileq`'s as-written quantiser over whole tiles, each code times its tile's
+// unguarded scale.
+use common::w8a8_qdq as spec;
 use common::{
     Census, Got, NanClassDiff, UNTOUCHED, Want, assert_censuses, assert_guard, assert_guards, back,
-    dev, f32b, f32v, guard_words_written, nan_class_diff, rbf16, stream, zeros,
+    dev, f32b, f32v, guard_words_written, nan_class_diff, pow2_qdq, rbf16, stream, zeros,
 };
 
 /// The quantiser tile, `AS_WRITTEN`'s 128: the production `FP8_BLOCK` of every expert input.
@@ -94,12 +96,6 @@ unsafe fn launch(
     stream: *mut c_void,
 ) -> anyhow::Result<()> {
     unsafe { launch_act_quant_f8_amax_prefix(src, dst, s.rows, s.stride, s.n, s.block, stream) }
-}
-
-/// The spec: `tileq`'s as-written quantiser over whole tiles, each code times its tile's
-/// unguarded scale.
-fn spec(x: &[f32]) -> Vec<f32> {
-    tileq::qdq_rows(x, AS_WRITTEN).dequantised(BLOCK)
 }
 
 /// `words` f32 of the sentinel pattern.
@@ -201,8 +197,7 @@ fn rule_separations(x: &[f32]) -> [usize; 2] {
         .chunks_exact(BLOCK)
         .filter(|t| tileq::amax_scale(t).to_bits() != tileq::amax_scale_recip(t).to_bits())
         .count();
-    let mut pow2 = x.to_vec();
-    act_quant_inplace(&mut pow2, BLOCK, true);
+    let pow2 = pow2_qdq(x);
     let want = spec(x);
     let old = pow2
         .chunks_exact(BLOCK)
