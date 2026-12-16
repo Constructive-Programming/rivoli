@@ -218,3 +218,55 @@ pub fn f32_dir(x: f64, down: bool) -> f32 {
         _ => f,
     }
 }
+
+/// Bit equality with NaN as a class: both sides NaN count equal however their payloads differ
+/// (owner decision 2026-11-18, `bit_identity/device.rs`), and every other pair must match bit
+/// for bit, so `-0.0` against `0.0` differs — the point of comparing bits rather than floats.
+pub fn nan_class_eq(want: f32, got: f32) -> bool {
+    want.to_bits() == got.to_bits() || (want.is_nan() && got.is_nan())
+}
+
+/// What a comparison by [`nan_class_eq`] found, word by word.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct NanClassDiff {
+    /// Words compared.
+    pub words: usize,
+    /// Words that differ.
+    pub differing: usize,
+    /// Words where both sides are NaN: a count the caller can hold to the rows built to make
+    /// NaNs, because a kernel that computes only NaN would otherwise match a NaN reference.
+    pub nan: usize,
+    /// The first differing word: `(index, want bits, got bits)`.
+    pub first: Option<(usize, u32, u32)>,
+}
+
+/// [`NanClassDiff`] of `got` against `want`; the lengths must agree.
+pub fn nan_class_diff(want: Want, got: Got) -> NanClassDiff {
+    assert_eq!(want.0.len(), got.0.len(), "want and got lengths differ");
+    let mut d = NanClassDiff {
+        words: want.0.len(),
+        ..NanClassDiff::default()
+    };
+    for (i, (&w, &g)) in want.0.iter().zip(got.0).enumerate() {
+        if !nan_class_eq(w, g) {
+            d.differing += 1;
+            d.first.get_or_insert((i, w.to_bits(), g.to_bits()));
+        } else if w.is_nan() {
+            d.nan += 1;
+        }
+    }
+    d
+}
+
+/// The word a guard region holds before a launch that must not reach it.
+#[derive(Clone, Copy)]
+pub struct Sentinel(pub f32);
+
+/// Words of the guard region `tail` that no longer hold `fill`, compared as bits so a NaN
+/// sentinel works.
+pub fn guard_words_written(tail: Got, fill: Sentinel) -> usize {
+    tail.0
+        .iter()
+        .filter(|w| w.to_bits() != fill.0.to_bits())
+        .count()
+}

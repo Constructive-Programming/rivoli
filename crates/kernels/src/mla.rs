@@ -21,11 +21,10 @@
 //! blockDim is never read: each block size is a `geom` constant its launcher launches with.
 
 use crate::gpu::{bid, elementwise_id, fma, for_i32, fp8_lut, lds, tid};
-use crate::prelude::actquant::{
-    ACT_QUANT_AMAX_FLOOR, FP8_MAX_INV, act_quant_roundtrip, fast_round_scale,
-};
+use crate::prelude::actquant::{ACT_QUANT_AMAX_FLOOR, act_quant_roundtrip_by};
 use crate::prelude::dot_fp8::{FP8_SINGLE_ROW_UNROLL, Fp8Row, dot_fp8_wave_r};
 use crate::prelude::formats::rbf16;
+use crate::prelude::group_scale::{self, GroupScale};
 use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, block_sum_lds, sync_threads};
 use crate::prelude::rowview::{RowsView, blk_shift};
@@ -214,9 +213,12 @@ kernels! {
     mla_value_fp8_r2(a: MlaValue) => value::<2>(a);
 }
 
-/// One thread per `block`-wide group of a row's first `n`; `src` may be `dst`.
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn act_quant_f8_prefix(a: ActQuantPrefix) {
+/// One thread per `block`-wide group of a row's first `n`; `src` may be `dst`: each thread reads
+/// its whole group (the amax pass, then each element once more) before writing that element, and
+/// no other thread touches the group. Generic over the scale rule: the group's amax starts at
+/// `seed`, and `scales(amax)` gives the divisor and multiplier of the round trip.
+#[inline(always)]
+unsafe fn act_quant_prefix(a: ActQuantPrefix, seed: f32, scales: impl Fn(f32) -> GroupScale) {
     // SAFETY: `block > 0`, `n > 0` and `n % block == 0` (1001, 1004), so `nb >= 1`.
     let nb = unchecked_div(a.n, a.block) as usize;
     // `as u32 as usize`: the unsigned 32-bit index widened, which equals the C's `size_t` product
@@ -228,14 +230,25 @@ pub unsafe extern "gpu-kernel" fn act_quant_f8_prefix(a: ActQuantPrefix) {
     let off =
         unchecked_div(id, nb) * a.row_stride as usize + unchecked_rem(id, nb) * a.block as usize;
     let (seg, out) = (a.src.add(off), a.dst.add(off));
-    let mut amax = ACT_QUANT_AMAX_FLOOR;
+    let mut amax = seed;
     for i in 0..a.block as usize {
         amax = maxnum(amax, (*seg.add(i)).abs());
     }
-    let s = fast_round_scale(amax, FP8_MAX_INV);
+    let g = scales(amax);
     for i in 0..a.block as usize {
-        *out.add(i) = act_quant_roundtrip(*seg.add(i), s);
+        *out.add(i) = act_quant_roundtrip_by(*seg.add(i), g);
     }
+}
+
+kernels! {
+    /// `kernel.py::act_quant`'s rule: amax floored at 1e-4, one power-of-two scale both ways.
+    /// V4, V4.1, DSpark and the Qwen3.8 sibling's experts (`docs/reference/kernel-inventory.md`).
+    act_quant_f8_prefix(a: ActQuantPrefix) => act_quant_prefix(a, ACT_QUANT_AMAX_FLOOR, group_scale::pow2_scales);
+    /// First-party W8A8's rule (`group_scale::amax_div_scales`): amax from zero, `s = amax / 448`,
+    /// divide by `max(s, 1e-12)`, multiply back by `s`. Same kernarg and guard as the entry above.
+    /// Qwen4-35B-A3B's routed experts. Scored bitwise against
+    /// `rivoli_oracles::tileq::AS_WRITTEN` by `kernel_act_quant_amax.rs`.
+    act_quant_f8_amax_prefix(a: ActQuantPrefix) => act_quant_prefix(a, 0.0, group_scale::amax_div_scales);
 }
 
 /// `row`'s block-wide `Σ term(x)` through the `red` tree (`block_sum_lds`).

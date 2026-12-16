@@ -28,7 +28,9 @@
 #![allow(clippy::expect_used)]
 
 mod common;
-use common::{Mix, back, dev, f32_dir, f32b, f32v, rbf16, token_rows};
+use common::{
+    Got, Mix, Sentinel, back, dev, f32_dir, f32b, f32v, guard_words_written, rbf16, token_rows,
+};
 use rivoli_backend::hip::{gemm_fp8_w16_fits, launch_gemm_fp8_bf16_w16, launch_gemv_fp8_bf16};
 use rivoli_oracles::v4oracle::numerics::{act_quant_inplace, e4m3_decode};
 use std::ptr::{null, null_mut};
@@ -139,7 +141,7 @@ fn run(w16: bool, s: (usize, usize, usize, usize, usize), d: &Draw) -> (Vec<f32>
     let rc = unsafe { launch(xp, w.ptr(), sp, m, n_out, k, block, groups, dst, null_mut()) };
     rc.expect("launch");
     let mut all = f32v(&back(&out));
-    let guards = all[m * n_out..].iter().all(|&g| g == SENTINEL);
+    let guards = guard_words_written(Got(&all[m * n_out..]), Sentinel(SENTINEL)) == 0;
     all.truncate(m * n_out);
     (all, guards)
 }

@@ -9,28 +9,28 @@
 
 use crate::hip::{ensure_hip_status, launchers};
 use crate::launch::{
-    Rows, rivoli_act_quant_f4_rotated, rivoli_act_quant_f8, rivoli_act_quant_f8_prefix,
-    rivoli_bf16_scale_inplace_f32, rivoli_engram_gate_f32, rivoli_grouped_dyn_conv_f32,
-    rivoli_kv_scatter, rivoli_l2_clip, rivoli_layernorm, rivoli_log_scaled_l2_clip,
-    rivoli_logit_softcap, rivoli_message_gate, rivoli_mxfp8_dequant, rivoli_nvfp4_dequant,
-    rivoli_qk_norm, rivoli_rel_bias_gather, rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single,
-    rivoli_rmsnorm_single, rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent,
-    rivoli_rope_interleave, rivoli_rope_split_half, rivoli_row_topk16_f32, rivoli_scaled_l2_clip,
-    rivoli_sconv, rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_sink_attend,
-    rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
+    Rows, rivoli_act_quant_f4_rotated, rivoli_act_quant_f8, rivoli_bf16_scale_inplace_f32,
+    rivoli_engram_gate_f32, rivoli_grouped_dyn_conv_f32, rivoli_kv_scatter, rivoli_l2_clip,
+    rivoli_layernorm, rivoli_log_scaled_l2_clip, rivoli_logit_softcap, rivoli_message_gate,
+    rivoli_mxfp8_dequant, rivoli_nvfp4_dequant, rivoli_qk_norm, rivoli_rel_bias_gather,
+    rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single, rivoli_rmsnorm_single,
+    rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent, rivoli_rope_interleave,
+    rivoli_rope_split_half, rivoli_row_topk16_f32, rivoli_scaled_l2_clip, rivoli_sconv,
+    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_sink_attend, rivoli_situ_glu_f32,
+    rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
-    ActQuantPrefix, Axpy, Bf16Scale, EngramGate, F4Rotate, Gate, GateClamped, GateSitu,
-    GroupedDynConv, InPlaceBinary, KvScatter, L2Clip, LayerNorm, LogScaledL2Clip, MessageGate,
-    Mxfp8Dequant, Nvfp4Dequant, QkNorm, RelBiasGather, RmsNormRows, Rope, RopeAdjacent, RowNorm,
-    RowTopK16, ScaledL2Clip, Sconv, SconvDynamic, SinkAttend, Softcap, WeightlessNorm,
+    Axpy, Bf16Scale, EngramGate, F4Rotate, Gate, GateClamped, GateSitu, GroupedDynConv,
+    InPlaceBinary, KvScatter, L2Clip, LayerNorm, LogScaledL2Clip, MessageGate, Mxfp8Dequant,
+    Nvfp4Dequant, QkNorm, RelBiasGather, RmsNormRows, Rope, RopeAdjacent, RowNorm, RowTopK16,
+    ScaledL2Clip, Sconv, SconvDynamic, SinkAttend, Softcap, WeightlessNorm,
 };
 use std::ffi::c_void;
 
 // Doc links only — see the same block in `hip_linalg.rs` for why these are imports.
 #[allow(unused_imports)]
-use crate::hip::device_sync;
+use crate::hip::{device_sync, launch_act_quant_f8_prefix};
 
 // jscpd:ignore-start
 //
@@ -464,32 +464,6 @@ launchers! {
         v: *mut f32,
         n_rows: usize,
         row_len: usize,
-        stream: *mut c_void,
-    );
-
-    /// `kernel.py::act_quant(x, block, "ue8m0", inplace=True)` over `rows` rows of
-    /// `row_stride` floats, quantizing the first `n` of each — reading `src`, writing
-    /// `dst` at the same offsets. `src == dst` is the reference's in-place form;
-    /// `n < row_stride` is then the KV entry's PARTIAL quantization (model.py:512, dims
-    /// `[0, head_dim - rope_head_dim)` at block 64). `src != dst` is the M10 fused
-    /// quantize-copy — one launch where the qkv chain ran `memcpy_dtod_async` + this,
-    /// leaving `src` untouched for its other readers — and the launcher REFUSES it at
-    /// `n != row_stride` (code 1002), because a partial-width quant-from-source would
-    /// leave `dst`'s row tails stale where the copy it replaces filled them.
-    /// `n == row_stride` at block 128 is what every quantized `Linear` does to its
-    /// activation before the GEMM.
-    ///
-    /// # Safety
-    /// `src` and `dst` are device buffers of at least `rows * row_stride` f32 (the same
-    /// buffer, or non-overlapping ones), and must outlive `stream`'s completion. `stream`
-    /// is a live `hipStream_t`, or null for the default stream.
-    launch_act_quant_f8_prefix => rivoli_act_quant_f8_prefix(ActQuantPrefix { src, dst, rows: rows as i32, row_stride: row_stride as i32, n: n as i32, block: block as i32 }, stream), "act_quant_f8_prefix" (
-        src: *const f32,
-        dst: *mut f32,
-        rows: usize as i32,
-        row_stride: usize as i32,
-        n: usize as i32,
-        block: usize as i32,
         stream: *mut c_void,
     );
 

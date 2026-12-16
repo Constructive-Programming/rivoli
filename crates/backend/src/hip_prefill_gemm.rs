@@ -8,14 +8,21 @@
 //! Read `hip.rs` for the `launchers!` DSL and the return-code check. This file is both halves of
 //! the wall for its family — the `rivoli_*` launchers and the `launch_*` rows — because the
 //! family arrived after the `launch/` split and is small enough to stay one file.
+//!
+//! The two fp8 activation quantisers' rows live here too, emitted by
+//! `act_quant_prefix_launchers!` from one parameter list: they are one ABI
+//! (`ActQuantPrefix`, one guard in `launch/mla.rs`) and differ only in the scale rule, so
+//! the engine can hold either behind one `unsafe fn` pointer type. Their host halves stay
+//! with the MLA family that introduced the first of them.
 
 use crate::hip::{ensure_hip_status, launchers};
+use crate::launch::{rivoli_act_quant_f8_amax_prefix, rivoli_act_quant_f8_prefix};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use anyhow::Result;
 use rivoli_abi::geom::{
     ELEMENTWISE_BLOCK, FP8_LUT_LDS_BYTES, GEMM_BF16_BLOCK, ROWS_PER_BLOCK, WAVE, WAVE_ROWS_BLOCK,
 };
-use rivoli_abi::kernarg::{FP8_WMMA_COLS, GemmBf16, GemvFp8Bf16};
+use rivoli_abi::kernarg::{ActQuantPrefix, FP8_WMMA_COLS, GemmBf16, GemvFp8Bf16};
 use rivoli_abi::prefill_gemm::MoeCombineRows;
 use std::ffi::c_void;
 
@@ -158,6 +165,61 @@ pub(crate) unsafe fn rivoli_moe_combine_rows(a: MoeCombineRows, stream: *mut c_v
         blocks(elems, ELEMENTWISE_BLOCK, ELEMENTWISE_BLOCK, 0)
     };
     unsafe { run(&MOE_COMBINE_ROWS, checked, stream, &a) }
+}
+
+/// `launchers!` rows for the prefix quantisers, all over one parameter list.
+///
+/// Each row names a launcher, its host half and its status tag; every row gets the same
+/// parameter list and the same `ActQuantPrefix` block. The emitted fn items are distinct types,
+/// but all coerce to one `unsafe fn(*const f32, *mut f32, usize, usize, usize, usize, *mut
+/// c_void) -> Result<()>` pointer type, so a caller picks a scale rule without touching its
+/// argument list. The `i32` casts are in the block: a `=>` row's call is its block alone.
+macro_rules! act_quant_prefix_launchers {
+    ($($(#[$m:meta])* $rust:ident => $sym:ident(ActQuantPrefix), $tag:literal;)*) => {
+        launchers! {$(
+            $(#[$m])*
+            $rust => $sym(ActQuantPrefix { src, dst, rows: rows as i32, row_stride: row_stride as i32, n: n as i32, block: block as i32 }, stream), $tag (
+                src: *const f32,
+                dst: *mut f32,
+                rows: usize,
+                row_stride: usize,
+                n: usize,
+                block: usize,
+                stream: *mut c_void,
+            );
+        )*}
+    };
+}
+
+act_quant_prefix_launchers! {
+    /// `kernel.py::act_quant(x, block, "ue8m0", inplace=True)` over `rows` rows of
+    /// `row_stride` floats, quantizing the first `n` of each — reading `src`, writing
+    /// `dst` at the same offsets. `src == dst` is the reference's in-place form;
+    /// `n < row_stride` is then the KV entry's PARTIAL quantization (model.py:512, dims
+    /// `[0, head_dim - rope_head_dim)` at block 64). `src != dst` is the M10 fused
+    /// quantize-copy — one launch where the qkv chain ran `memcpy_dtod_async` + this,
+    /// leaving `src` untouched for its other readers — and the launcher REFUSES it at
+    /// `n != row_stride` (code 1002), because a partial-width quant-from-source would
+    /// leave `dst`'s row tails stale where the copy it replaces filled them.
+    /// `n == row_stride` at block 128 is what every quantized `Linear` does to its
+    /// activation before the GEMM.
+    ///
+    /// # Safety
+    /// `src` and `dst` are device buffers of at least `rows * row_stride` f32 (the same
+    /// buffer, or non-overlapping ones), and must outlive `stream`'s completion. `stream`
+    /// is a live `hipStream_t`, or null for the default stream.
+    launch_act_quant_f8_prefix => rivoli_act_quant_f8_prefix(ActQuantPrefix), "act_quant_f8_prefix";
+
+    /// [`launch_act_quant_f8_prefix`] under first-party W8A8's scale rule (hub `utils.py:440-441`
+    /// at kernels-community/finegrained-fp8 @ 3c8fcc86): per `block`-wide group, `s = amax / 448`
+    /// with the amax taken from zero (no floor), each element divided by `max(s, 1e-12)`, cast
+    /// RNE to e4m3 and multiplied back by `s` — `rivoli_oracles::tileq::AS_WRITTEN`, bitwise
+    /// (`crates/engine/tests/kernel_act_quant_amax.rs`). Qwen4-35B-A3B's routed experts. No C
+    /// twin.
+    ///
+    /// # Safety
+    /// [`launch_act_quant_f8_prefix`]'s.
+    launch_act_quant_f8_amax_prefix => rivoli_act_quant_f8_amax_prefix(ActQuantPrefix), "act_quant_f8_amax_prefix";
 }
 
 launchers! {

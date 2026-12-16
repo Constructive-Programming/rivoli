@@ -43,7 +43,8 @@ use rivoli_abi::kernarg::{
 #[allow(unused_imports)]
 use crate::{
     hip::{attend_scratch_floats, device_sync},
-    hip_activation::{launch_act_quant_f8_prefix, launch_sigmoid_gate},
+    hip_activation::launch_sigmoid_gate,
+    hip_prefill_gemm::launch_act_quant_f8_prefix,
 };
 
 // jscpd:ignore-start

@@ -44,7 +44,8 @@ use rivoli_core::num::{e4m3_to_f32, f32_to_bf16, f32_to_e4m3};
 
 mod common;
 use common::{
-    DeviceBuf, Lcg, back, block_scales, dev, draws, f32b, f32v, fill, ok, stream, u16b, zeros,
+    DeviceBuf, Lcg, back, block_scales, dev, draws, f32b, f32v, fill, nan_class_eq, ok, stream,
+    u16b, zeros,
 };
 
 /// The row counts every differential arm walks — see the file header for what each one probes.
@@ -64,12 +65,6 @@ struct Got<'a>(&'a [f32]);
 #[derive(Clone, Copy)]
 struct Label<'a>(&'a str);
 
-/// Bit equality with NaN as a class. `-0.0` and `0.0` are DIFFERENT, which is the point of
-/// comparing bits rather than floats.
-fn same(want: f32, got: f32) -> bool {
-    want.to_bits() == got.to_bits() || (want.is_nan() && got.is_nan())
-}
-
 /// The number of elements that differ, panicking on a length mismatch or an empty case. An
 /// empty case is a FAILURE: a row that examined nothing is not a pass.
 fn mismatches(want: Want, got: Got, label: Label) -> usize {
@@ -85,7 +80,7 @@ fn mismatches(want: Want, got: Got, label: Label) -> usize {
     want.0
         .iter()
         .zip(got.0)
-        .filter(|(a, b)| !same(**a, **b))
+        .filter(|(a, b)| !nan_class_eq(**a, **b))
         .count()
 }
 
@@ -96,7 +91,7 @@ fn assert_identical(want: Want, got: Got, label: Label) {
         .0
         .iter()
         .zip(got.0)
-        .position(|(a, b)| !same(*a, *b))
+        .position(|(a, b)| !nan_class_eq(*a, *b))
         .map(|i| (i, want.0[i].to_bits(), got.0[i].to_bits()));
     assert_eq!(
         n,

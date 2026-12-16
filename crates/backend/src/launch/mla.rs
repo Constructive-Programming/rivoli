@@ -17,6 +17,7 @@ static MLA_ABSORB_FP8_R2: Kernel<MlaAbsorb> = Kernel::new(c"mla_absorb_fp8_r2");
 static MLA_VALUE_FP8: Kernel<MlaValue> = Kernel::new(c"mla_value_fp8");
 static MLA_VALUE_FP8_R2: Kernel<MlaValue> = Kernel::new(c"mla_value_fp8_r2");
 static ACT_QUANT_F8_PREFIX: Kernel<ActQuantPrefix> = Kernel::new(c"act_quant_f8_prefix");
+static ACT_QUANT_F8_AMAX_PREFIX: Kernel<ActQuantPrefix> = Kernel::new(c"act_quant_f8_amax_prefix");
 static RMSNORM_BATCH: Kernel<RmsNormRows> = Kernel::new(c"rmsnorm_batch");
 static QK_NORM: Kernel<QkNorm> = Kernel::new(c"qk_norm");
 static ROPE_ADJACENT: Kernel<RopeAdjacent> = Kernel::new(c"rope_adjacent");
@@ -98,13 +99,10 @@ pub(crate) unsafe fn rivoli_mla_value_fp8(nrow: i32, a: MlaValue) -> i32 {
     }
 }
 
-/// Extents and `row_stride >= n` (1001), a strided copy (1002: `src != dst` needs contiguous
-/// rows), whole groups (1004). One thread per group.
-///
-/// # Safety
-/// The `launch_act_quant_f8_prefix` contract.
-pub(crate) unsafe fn rivoli_act_quant_f8_prefix(a: ActQuantPrefix, stream: *mut c_void) -> i32 {
-    let checked = if any_nonpositive(&[a.rows, a.n, a.block]) || a.row_stride < a.n {
+/// The prefix quantisers' one guard: extents and `row_stride >= n` (1001), a strided copy (1002:
+/// `src != dst` needs contiguous rows), whole groups (1004). One thread per group.
+fn act_quant_prefix_geometry(a: &ActQuantPrefix) -> Checked {
+    if any_nonpositive(&[a.rows, a.n, a.block]) || a.row_stride < a.n {
         Err(1001)
     } else if a.src != a.dst.cast_const() && a.n != a.row_stride {
         Err(1002)
@@ -112,8 +110,29 @@ pub(crate) unsafe fn rivoli_act_quant_f8_prefix(a: ActQuantPrefix, stream: *mut 
         Err(1004)
     } else {
         elementwise(i64::from(a.rows) * i64::from(a.n / a.block))
-    };
-    unsafe { run(&ACT_QUANT_F8_PREFIX, checked, stream, &a) }
+    }
+}
+
+/// The prefix quantisers' host halves: each launches its own kernel behind
+/// [`act_quant_prefix_geometry`], under one signature.
+macro_rules! act_quant_prefix_hosts {
+    ($($(#[$m:meta])* $name:ident => $kernel:ident;)*) => {$(
+        $(#[$m])*
+        pub(crate) unsafe fn $name(a: ActQuantPrefix, stream: *mut c_void) -> i32 {
+            unsafe { run(&$kernel, act_quant_prefix_geometry(&a), stream, &a) }
+        }
+    )*};
+}
+
+act_quant_prefix_hosts! {
+    /// # Safety
+    /// The `launch_act_quant_f8_prefix` contract.
+    rivoli_act_quant_f8_prefix => ACT_QUANT_F8_PREFIX;
+    /// No C twin (the kernel is new in the rewrite).
+    ///
+    /// # Safety
+    /// The `launch_act_quant_f8_amax_prefix` contract.
+    rivoli_act_quant_f8_amax_prefix => ACT_QUANT_F8_AMAX_PREFIX;
 }
 
 /// One block of `ROW_BLOCK` per row, `lds` bytes; `rows, d` positive (1001).

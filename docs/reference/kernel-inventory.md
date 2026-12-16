@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 111 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 111/111/0 (111 launchers, 111 with oracles, 0 deferred; its liveness census reads 98 with production callers and 13 classified uncalled, while the kernel census reads 159 Rust kernels, 66 C-twin rows, 45 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 13 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling (among them `qk_norm` and `act_quant_f8`, whose callers went with V4-Flash-0731), ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4.1 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — the same population `crates/cli/tests/kernel_coverage.rs` censuses, which prints its launcher, oracle, deferred, production-caller and uncalled counts on every run and holds this table to its launcher population at both ends — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling (among them `qk_norm` and `act_quant_f8`, whose callers went with V4-Flash-0731), wired ahead of the commit that calls it, ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists, and derives its heading's count from the table itself.
 ---
 
 # The kernel inventory
@@ -19,10 +19,11 @@ column is a query, and a query can be wrong.
   four were, until `hash_rows` (L1), the two block scorers (L3) and `gdn_recurrent_f32` (L2)
   became `launchers!` rows when their kernels moved to Rust — the scorers' rows live in
   `hip.rs`. The TU column names the Rust file for every launcher, every kernel being Rust after
-  the Phase 1 integration.) **111** in total, which is the same population
-  `kernel_coverage.rs` prints (`111 launchers: 111 with oracles, 0 deferred`, measured by
-  `--nocapture` on a deviceless run) — two independent derivations agreeing is the only reason
-  the count is stated rather than counted. (CORRECTED 2026-11-25: the sentence read 66, the
+  the Phase 1 integration.) The count is not stated here: `kernel_coverage.rs` prints it on
+  every run (`N launchers: N with oracles, 0 deferred`) and holds this table to the same
+  population at both ends, so a stated copy could only drift. (CORRECTED 2026-12-16, with
+  `act_quant_f8_amax_prefix`'s row: the sentence stated 107 and is deleted rather than bumped;
+  the corrections below record what it read before.) (CORRECTED 2026-11-25: the sentence read 66, the
   population before the inkling rows and S6's MXFP8 expert range landed — the census figure is
   is the one to trust when the two disagree, which is what it is for. CORRECTED 2026-12-01:
   97 — S7's fourteen layer-major prefill launchers, the batched QSA top-k, and indexed attention landed with differential oracles.
@@ -37,8 +38,10 @@ column is a query, and a query can be wrong.
 * **Model columns.** A cell is lit only by a **production** reference: an import from or a call
   through the ABI wall inside `crates/engine/src/**` or `crates/cli/src/**`. Test files never
   light a cell. That distinction is the table's whole point: `kernel_coverage.rs` asks *"does an
-  oracle exercise this launcher?"* and answers yes for all 111, while 13 of them have no caller in
-  any binary anyone ships. Coverage and liveness are different questions, and only this table
+  oracle exercise this launcher?"* and answers yes for every one, while the uncalled table below
+  lists those with no caller in any binary anyone ships (CORRECTED 2026-12-16: the bullet stated
+  "all 107" and "11"; both counts are the census's and the table's, so they are deleted, not
+  bumped). Coverage and liveness are different questions, and only this table
   asks the second one. (CORRECTED 2026-11-25: 66/13, from the same stale pair the Rows bullet
   records. CORRECTED 2026-11-30: 70/11 — S6's Qwen engine shipped, its forward pass calls 18
   launchers, and the four rows still classified "qwen S3 ahead of S6" moved to the Qwen column;
@@ -64,10 +67,11 @@ column is a query, and a query can be wrong.
   is why its cell names `qwen/decode` rather than a call inside `qwen/`.
 * **What would make it lie.** A launcher reached only through a `dyn`/fn-pointer table or a macro
   that synthesises the name would read as uncalled; a `#[cfg]`-compiled-out call site would read
-  as live. Both were checked by hand for the 11 (each is cited below), and for `qk_norm` and
-  `act_quant_f8` on 2026-12-19 (no `launch_` reference to either under `crates/engine/src` or
-  `crates/cli/src`), and neither was found —
-  every one of them is referenced by a test file and by nothing that ships.
+  as live. Both were checked by hand for the eleven rows of 2026-12-08 (each is cited below), and
+  neither was found — every one of them is referenced by a test file and by nothing that ships.
+  `qk_norm` and `act_quant_f8` were checked the same way on 2026-12-19, when their callers went.
+  `act_quant_f8_amax_prefix` (2026-12-16) is uncalled by construction: its caller is a later
+  commit, named in its row.
 
 ## The table
 
@@ -229,6 +233,7 @@ column is a query, and a query can be wrong.
 | `vq_encode` | `vq_encode` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/expert :: expert_quantise |
 | `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/engine; v41/dspark/forward; v41/dspark/prefill :: attend_project, grouped, main_embed_chain; qwen/expert :: fp8_proj |
+| `act_quant_f8_amax_prefix` | *(no C twin)* | mla.rs | · | · | · | · | · | *(no production reference)* |
 | `mla_absorb_fp8` | `mla_absorb_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `mla_value_fp8` | `mla_value_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: output_project |
 | `qk_norm` | `qk_norm` | mla.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
@@ -262,7 +267,7 @@ column is a query, and a query can be wrong.
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
-## The 13 that no production code calls
+## The 14 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -293,6 +298,7 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `qk_norm` | mla.rs | **superseded** | its one production caller was V4-Flash-0731's `v4/attn.rs::qkv_project` (QK-norm before the rotary); V4.1's `v41/attn.rs::qkv_project` normalizes the q-lora and kv rows with `rmsnorm_batch` and never launches it. Oracle-validated (`engine/tests/headtail.rs::qk_norm_matches_the_oracle_bit_for_bit`, `bit_identity/mla.rs`) until it is deleted |
 | `act_quant_f8` | activation.rs | **superseded** | `act_quant_f8_prefix` computes the same block quantization at any block and prefix width; the shared expert (`moe_shared/dense.rs::SharedMlp::run`) calls it at block 32, the one block every V4.1 caller uses. Its one other caller branch ran at block 128, V4-Flash-0731's |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
+| `act_quant_f8_amax_prefix` | mla.rs | **wired: Qwen4-35B-A3B, plan §14 X1 commit 5** | First-party W8A8's activation quantiser, landed with its oracle suite (`kernel_act_quant_amax.rs`, bitwise against `rivoli_oracles::tileq`) in commit 3 of `docs/investigations/qwen4-35b-a3b-port.md` §14 X1; commit 5 (`ExpertArith`) adds its only caller, the `AmaxDivBf16` arm of `qwen/expert.rs::expert_quantise`, and deletes this row in the same commit as that call |
 
 **Two near-misses worth recording, because they were classified wrong before being checked.**
 `hash_rows` and `vq_encode` both look uncalled to a scan that only looks at `crates/engine/src`:

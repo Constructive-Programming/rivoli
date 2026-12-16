@@ -86,6 +86,10 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // to `gemv_fp8_bf16`; scored per output against an f64 oracle at the measured accumulator
     // bound, with three planted defects shown red (`gate-red-proofs.md` §30).
     ("gemm_fp8_bf16_w16", "kernel_gemm_fp8_w16.rs"),
+    // First-party W8A8's activation quantiser (Qwen4-35B-A3B): new in the rewrite, so there is
+    // no C twin; scored bit for bit against `rivoli_oracles::tileq`'s as-written rule, which the
+    // device W8A8 golden selects bitwise (gate-red-proofs.md §36).
+    ("act_quant_f8_amax_prefix", "kernel_act_quant_amax.rs"),
     ("moe_gather_rows", "kernel_qwen_prefill_ops.rs"),
     ("moe_scatter_rows", "kernel_qwen_prefill_ops.rs"),
     ("gated_residual_write_rows", "kernel_qwen_prefill_gr.rs"),

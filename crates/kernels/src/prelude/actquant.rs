@@ -3,6 +3,7 @@
 //! (`fp4_act_quant`, block 32). Port of `actquant.hpp` at tag `archive/hip-kernels`.
 
 use super::formats::{e2m1f, e4m3f, f2e2m1, f2e4m3_rne};
+use super::group_scale::GroupScale;
 
 pub const FP8_MAX: f32 = 448.0;
 pub const FP8_MAX_INV: f32 = 1.0 / FP8_MAX;
@@ -43,7 +44,13 @@ fn clamp_nan_propagating(q: f32, max: f32) -> f32 {
 /// One element of a block-128 group through e4m3 and back.
 #[inline(always)]
 pub fn act_quant_roundtrip(x: f32, s: f32) -> f32 {
-    e4m3f(f2e4m3_rne(clamp_nan_propagating(x / s, FP8_MAX))) * s
+    act_quant_roundtrip_by(x, GroupScale { div: s, mul: s })
+}
+
+/// One element through e4m3 and back under `g`.
+#[inline(always)]
+pub fn act_quant_roundtrip_by(x: f32, g: GroupScale) -> f32 {
+    e4m3f(f2e4m3_rne(clamp_nan_propagating(x / g.div, FP8_MAX))) * g.mul
 }
 
 /// One element of a block-32 group through e2m1 and back.

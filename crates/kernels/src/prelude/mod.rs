@@ -6,6 +6,7 @@
 //! |----------------|---------------------------|--------------------------------------------|
 //! | `formats`      | formats.hpp               | scalar codecs: bf16, e4m3, e2m1            |
 //! | `actquant`     | actquant.hpp              | block activation quantization              |
+//! | `group_scale`  | (no C twin)               | the fp8 quantisers' scale rules            |
 //! | `activation`   | common.hpp                | clamped SwiGLU, SiTU-GLU (+ ocml tanh)     |
 //! | `reduce`       | reduce.hpp                | geometry, barrier, wave/block reductions   |
 //! | `rowview`      | rowview.hpp               | by-value views, the shared quad, unrolling |
@@ -28,6 +29,7 @@ pub mod dot_mxfp8;
 pub mod dot_nib;
 pub mod dot_vq;
 pub mod formats;
+pub mod group_scale;
 pub mod llvm;
 pub mod reduce;
 pub mod rowview;
