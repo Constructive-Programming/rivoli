@@ -37,6 +37,11 @@ const MATRIX_A: u32 = 0x9908_b0df;
 const UPPER_MASK: u32 = 0x8000_0000;
 const LOWER_MASK: u32 = 0x7fff_ffff;
 
+/// sha256 of a byte string as lowercase hex, the form the anchor and tolerance pins record.
+pub fn sha256_of(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// The standard MT19937 stream, as `at::mt19937` runs it on the CPU.
 ///
 /// Deliberately NOT a `rand` dependency: the crate ecosystem's `mt19937` wrappers differ in
@@ -152,7 +157,9 @@ pub fn uniform(seed: u64, n: usize, family: Family) -> Vec<f32> {
 }
 
 /// The low 24 bits of each word of the seed's stream: what `uniform_` maps before its float step.
-fn r24_words(seed: u64) -> impl Iterator<Item = u32> {
+/// Public for the W8A8 operator anchor's `codes_gauss` (`tests/w8a8_anchor/draws.rs`), which sums
+/// twelve words per code and must not materialise the stream.
+pub fn r24_words(seed: u64) -> impl Iterator<Item = u32> {
     let mut rng = Mt19937::new(seed);
     std::iter::repeat_with(move || rng.next_u32() & 0x00ff_ffff)
 }

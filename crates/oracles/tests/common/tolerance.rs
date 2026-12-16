@@ -533,6 +533,30 @@ pub const QWEN4_MOE: &[Tol] = &[
     rel_row("topk_mask", 1.1625e-6, 1.1953e0, 1.16e-5),
 ];
 
+/// **The W8A8 operator anchor's accumulator floors, in units of its tolerance** (port doc §14 O5
+/// row T1). The tolerance is `B_oracle = (8·C + (tiles + 2)·2^-24)·M`, per output
+/// (`rivoli_oracles::tileq::Projection::bound`): analytic in form around a measured `C`. Each row
+/// is its measured floor on the pinned Hub kernel, `(family, weight draw, worst |acc − d| / B)`:
+/// the worst over both salts of one tap family (`module` is both cases' up and down projections),
+/// measured 2026-12-16 with numpy in f64 on the vendored goldens
+/// (`/var/cache/rivoli/scratch/qwen4-35b-w8a8/tmp/rev/t1fam.py`, output `t1fam.out` beside it),
+/// sorted by family then draw. The worst row, `cancel.down` under the uniform draw, puts B 8.2x
+/// above its floor. Not a [`Tol`]: B is a per-output bound, not a relative difference, and the
+/// 10x rule of [`tolerances_leave_room`] does not price it. `w8a8_anchor`'s T1 recomputes every
+/// row and holds it to the record, so B moving either way reddens there.
+pub const W8A8_ACC: &[(&str, &str, f64)] = &[
+    ("adv.h", "gauss", 1.027e-2),
+    ("adv.h", "uniform", 3.334e-2),
+    ("adv.x", "gauss", 1.959e-2),
+    ("adv.x", "uniform", 3.558e-2),
+    ("cancel.down", "gauss", 4.064e-2),
+    ("cancel.down", "uniform", 1.217e-1),
+    ("cancel.up", "gauss", 2.712e-2),
+    ("cancel.up", "uniform", 1.128e-1),
+    ("module", "gauss", 1.187e-2),
+    ("module", "uniform", 3.446e-2),
+];
+
 /// The tolerance for one operator in one model's table, or `None` if that table does not cover it.
 pub fn tolerance(table: &'static [Tol], operator: &str) -> Option<&'static Policy> {
     table

@@ -10,5 +10,6 @@ pub mod dflash;
 pub mod engram;
 pub mod golden;
 pub mod inkling;
+pub mod tileq;
 pub mod torchdraw;
 pub mod v4oracle;

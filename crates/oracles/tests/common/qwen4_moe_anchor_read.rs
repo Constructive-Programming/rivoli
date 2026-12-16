@@ -51,7 +51,6 @@ use golden_read::{GoldenSet, fnv1a, lookup, meta_json, names, provenance, read_m
 use rivoli_core::legality::Arch;
 use rivoli_oracles::torchdraw::{self, Family};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 // A re-export no consumer reaches through is an unused import in that binary, and with
@@ -60,6 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use golden_read::{Vendored, check_pinned_bytes, object_keys};
 #[allow(unused_imports)]
 pub use report::{RowMap, Scored};
+pub use rivoli_oracles::torchdraw::sha256_of;
 #[allow(unused_imports)]
 pub use selection_gaps::{GapKind, Gaps, Side};
 
@@ -407,11 +407,6 @@ impl ClassedGolden {
 pub fn sha256_hex(values: &[f32]) -> String {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     sha256_of(&bytes)
-}
-
-/// sha256 of a byte string as lowercase hex, the form the anchor and tolerance pins record.
-pub fn sha256_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The first name `names` repeats, refused: a lookup by name would read only one of the two.
