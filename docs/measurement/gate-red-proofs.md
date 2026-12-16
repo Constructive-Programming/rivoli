@@ -3643,3 +3643,23 @@ test results ok, 0 failed). The K3 armed gate (`RIVOLI_K3_REQUIRED=1`) read 9 pa
 
 Not recorded here: a per-plant table for either population (the receipts hold them), and the ids file's
 `cases` and `driver` sha256 stamps, which are OWED a comparison with the vendored files.
+
+## 34-septies. The Qwen4-MoE anchor golden reader, commit `525f9b0` (added 2026-12-16, deviceless)
+
+Numbered 34-septies for the reason §34-bis gives: §35 and §36 stay reserved. Recorded as the plan's Round 9
+reports it. Receipts are in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
+
+**Matrix.** 29 defect rows against the four vendored RIVQ4GLD goldens, read by
+`crates/oracles/tests/qwen4_moe_anchor_golden.rs` and `common/qwen4_moe_anchor_read.rs`.
+
+**Code plants.** Two rounds. The first, `q2r-plants1.out` and `q2r-plants2.out`: 18 of 19 plants red; the
+19th plant was itself wrong, its corrected form reddened, and the unproven half of the pairs/null rule it
+exposed got its own matrix row. The second, `q2r-plants3.out` and `q2r-plants4.out`: 35 code plants observed
+red and restored byte for byte. Six of them (a01, a06, a29, a30, a31, a32) redden with the digest's message
+rather than the row's own fragment; the reviewer judged this valid evidence because the digest check runs
+last. The deviceless battery that scores the
+unplanted tree is `q5c-b9/` (172 test results ok).
+
+Not recorded here: a per-plant table (the receipts hold it), and the three items the last review left OWED
+(a mask entry's rows/kind/source/boundary not held equal to its derived_from entry; eight reader refusals
+without a plant; gap minima checked for consistency, not recomputed).
