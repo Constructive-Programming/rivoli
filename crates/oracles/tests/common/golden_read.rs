@@ -17,6 +17,20 @@
 /// have fewer imports rather than an exemption saying the copy is the point.
 pub use rivoli_oracles::golden::GoldenSet;
 
+/// One member's anchor golden out of its whole file: read as `arch`'s anchor (the magic `golden.rs`'s
+/// table demands for it), with nothing after the last tensor — the reader stops at its last count,
+/// so a trailing byte is otherwise invisible.
+pub fn read_member(arch: rivoli_core::legality::Arch, bytes: &[u8]) -> anyhow::Result<GoldenSet> {
+    let mut rest = bytes;
+    let set = GoldenSet::read_anchor_for(arch, &mut rest)?;
+    anyhow::ensure!(
+        rest.is_empty(),
+        "{} trailing bytes after the last tensor",
+        rest.len()
+    );
+    Ok(set)
+}
+
 /// One float tensor's shape and values, by name. Panics with the file's own contents, because "not
 /// found" is almost always a renamed capture and the next question is always "then what IS in
 /// there".
@@ -39,8 +53,9 @@ pub fn ints<'g>(g: &'g GoldenSet, name: &str) -> &'g [i64] {
 /// code-health reviewer scored the pair as duplicated code and the file sank to 9.38; only the
 /// element type and one noun in the message differ, so the type is generic and the noun is an
 /// argument. Neither message moved, and neither did the contract: an absent name is a refusal
-/// that names what IS present, never a default.
-fn lookup<'g, X>(
+/// that names what IS present, never a default. Public for readers that refuse by `Result`
+/// rather than by panic, so a defect matrix can name which check spoke.
+pub fn lookup<'g, X>(
     rows: &'g [(String, Vec<usize>, Vec<X>)],
     name: &str,
 ) -> Option<(&'g [usize], &'g [X])> {
@@ -151,6 +166,14 @@ pub fn json_usize(c: &Value, key: &str) -> usize {
     c[key]
         .as_u64()
         .unwrap_or_else(|| panic!("{key} is not an integer in the recorded config")) as usize
+}
+
+/// One metadata value parsed as JSON. Panics naming the key, because every caller's next question
+/// on absence is "then what does the file say". Here rather than in one member's reader since two
+/// members' anchors carry their tables as JSON metadata.
+pub fn meta_json(g: &GoldenSet, key: &str) -> Value {
+    serde_json::from_str(g.meta_get(key).unwrap_or_else(|| panic!("{key} metadata")))
+        .unwrap_or_else(|e| panic!("{key} is not valid json: {e}"))
 }
 
 /// **What produced this golden, by value** — the unperturbed-run claim, the salt, and every

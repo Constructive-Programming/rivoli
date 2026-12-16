@@ -39,8 +39,8 @@ use serde_json::Value;
 pub use golden_read::{
     GoldenSet, Vendored, capture_census, captured_layers, check_pinned_bytes,
     decay_rates_are_not_all_equal, declared_fields, draws_are_independent, float, ints,
-    json_usize as field, logits_are_finite_and_spread, names, one_row_of_logits, provenance,
-    shape_of, top_k_is_in_range_and_distinct,
+    json_usize as field, logits_are_finite_and_spread, meta_json, names, one_row_of_logits,
+    provenance, shape_of, top_k_is_in_range_and_distinct,
 };
 
 /// **The two decode draws.** Everything that says "both draws" means these.
@@ -98,7 +98,7 @@ pub fn all() -> Vec<&'static Vendored> {
 
 /// A vendored golden read as `arch`'s anchor; the magic `arch` demands is `golden.rs`'s table.
 pub fn load_member(arch: Arch, v: &Vendored) -> anyhow::Result<GoldenSet> {
-    GoldenSet::read_anchor_for(arch, &mut &v.bytes[..])
+    golden_read::read_member(arch, v.bytes)
 }
 
 /// The sibling's goldens. Kept as the one-argument form so the sibling's consumers do not name
@@ -106,13 +106,6 @@ pub fn load_member(arch: Arch, v: &Vendored) -> anyhow::Result<GoldenSet> {
 pub fn load(v: &Vendored) -> GoldenSet {
     load_member(Arch::QwenFlashNext, v)
         .unwrap_or_else(|e| panic!("the vendored {} golden must load: {e:#}", v.name))
-}
-
-/// One metadata value parsed as JSON. Panics naming the key, because every caller's next question
-/// on absence is "then what does the file say".
-pub fn meta_json(g: &GoldenSet, key: &str) -> Value {
-    serde_json::from_str(g.meta_get(key).unwrap_or_else(|| panic!("{key} metadata")))
-        .unwrap_or_else(|e| panic!("{key} is not valid json: {e}"))
 }
 
 /// A width out of a golden's recorded `widths` or `real_widths` map. Derived at generation time
