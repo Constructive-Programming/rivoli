@@ -13,6 +13,8 @@ subject of `gate-red-proofs.md` §34-septies; this file is the tolerance slice o
 path. It scores the tiny-config fp32 CPU anchor's `report` records. The release-diff question
 stays open until a device golden is vendored.
 
+(Note 2026-12-16: W8A8 operator goldens are now vendored, see the W8A8 section below. They are operator-level taps, not a model-level golden of the FP8 checkpoint; this file's verdict is unchanged, and whether they close the release-diff question is not ruled here.)
+
 ## What is measured, and how
 
 Script: `crates/oracles/tests/qwen4_moe_anchor_floors.py`, run from `crates/oracles/tests` under
@@ -153,3 +155,48 @@ equal to five significant figures.
 - The fp16 pass counts in `tolerance.rs` are dated measurements, not gated.
 - The last small batch of fixes before commit was not re-reviewed.
 - The release-diff question is OPEN (device golden not vendored).
+
+## W8A8 operator anchor (added 2026-12-16)
+
+Plan Round 12 reports the capture; the red proofs are `gate-red-proofs.md` §34-decies. This section
+is the record of what is vendored and what the deviceless gate scores. It makes no claim beyond them.
+
+**Capture.** Device rh-anine gfx1151, arms `w8a8-gold3-A` and `w8a8-gold3-B` through
+`crates/oracles/tests/w8a8-anchor.sh` under flock and witness (each rc 0, witness CLEAN); stack
+transformers v5.27.0 with the Hub kernel `kernels-community/finegrained-fp8` at
+`3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8`, torch 2.14.1+rocm7.2, triton-rocm 3.8.0, in the bwrap
+sandbox. The six goldens are byte-identical across the two arms (`repeat A B`: examined 6, holds 6,
+differing 0). Not proven: that the loaded Triton `.so` is the compile of the admitted `driver.c`
+(the `.so` bytes differ between arms).
+
+**Vendored goldens** (magic `RIVQ4GLD`), in `crates/oracles/tests/`:
+
+| golden (`w8a8-anchor-<kind>-w8a8-anchor-<n>.bin`) | sha256 |
+|---|---|
+| decode-1 | `e1e8180f6a40e33dc65ff50d34cc645663aede4252eeb0511cf1dec0ca90a8a0` |
+| decode-2 | `e5935748758159b90ebac594150c965e52059ee41d4536f801cdbd7474861f27` |
+| prefill-1 | `5c174df21d71f5bcc3f9b922643f410d516a03077eec37f19e9be0ed04a72ad1` |
+| prefill-2 | `cf1c7d82f342e29306f1ecaf175cc119f9d1c0ae9e0e206a02647b8099c63322` |
+| tables-1 | `d60f86f2ba7387891c99464d78626dd2aecfea64a169ed8a1817f859a080027b` |
+| tables-2 | `d8220a5995743190d45ed24d5443f10c678a6554f75600efaaa4630e33189662` |
+
+**What the deviceless gate scores** (`crates/oracles/tests/w8a8_anchor.rs` and `w8a8_anchor/`, model
+in `crates/oracles/src/tileq.rs`; armed run 18 passed, 0 failed, 0 ignored in 73 s, `tileq` lib tests
+15 passed):
+
+- T0 pins the quantiser rule set bitwise against the taps (exactly one rule set survives).
+- The qdq test holds the matmul-side qdq tap to 0 to 2 fp32 steps below fl(code x a_s), with pinned
+  miss populations (salt 1: 21,426; salt 2: 21,407). This is a bound, not bitwise equality: the S0
+  ruling, plan section 14 owner item 8. The qdq tap is a matmul output; the drift is position-dependent
+  (6,613 of 22,165 same-tile same-code groups differ).
+- T1 and T2 hold the accumulator within the analytic bound B and to the measured floor within a 0.01
+  window (worst measured ratio 0.1217, so B is about 8.2x the floor; 10 `W8A8_ACC` rows in
+  `common/tolerance.rs`).
+- T3 holds the activation table twice rounded.
+- Plus fixture, provenance-pin and census tests, with an empty ignore allow-list.
+
+**Owed.** The capture drivers are not vendored (their CodeScene scores are under the bar and their
+hashes are stamped in the bins, so vendoring after a refactor needs a recapture decision); the qdq
+mechanism probe; the capability plant (withheld pending owner item 6); the unexplained post-arm GTT
+rise (455,827,456 B after a 31 MiB start); the `.so` provenance; the last fix batch of the gate was
+not re-reviewed.

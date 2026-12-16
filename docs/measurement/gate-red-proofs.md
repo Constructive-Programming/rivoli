@@ -3755,3 +3755,44 @@ the floors script's own self-test (twelve, in `test_qwen4_moe_anchor_floors.py`)
 cites; and the two items the commit leaves OWED (nothing checks that `RowMap::report` returns the named
 record's own values; the fp16 pass counts in `tolerance.rs` are dated, not gated). The last small batch of
 fixes was not re-reviewed.
+
+## 34-decies. The W8A8 operator anchor gate, `w8a8_anchor.rs` (added 2026-12-16, deviceless gate; device path plants)
+
+Numbered 34-decies for the reason §34-bis gives: §35 and §36 stay reserved. Recorded as the plan's Round 12
+reports it. Receipts are in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`. The gate is
+`crates/oracles/tests/w8a8_anchor.rs` with `w8a8_anchor/`, its model `crates/oracles/src/tileq.rs`; what it
+scores is in `docs/measurement/qwen4-35b-a3b-reference/anchor.md`, W8A8 section. The armed run
+(`q8-armed3.log`) is 18 passed, 0 failed, 0 ignored; `tileq` lib tests 15 passed.
+
+**Deviceless plants before vendoring: 15 of 15 red** (`q8-plants1.out`, `q8-plant15.log`).
+
+**Plants after vendoring, first form: 17 text plants, 16 red and one GREEN.** The GREEN one, H4b, was the
+coordinator's own plant and it was flawed: `+ 0.0` turns -0 into +0, a different defect from the one
+intended, so the gate was right to hold. The faithful form, H4c, reddened. A proof that refuses to go red was
+debugged in the plant, not the gate.
+
+**A gate red for a real reason on its first armed run.** T3 reddened because the `SingleRounding` plant was
+identical to the clean model once the measured activation table was used, so it was not a plant. It was
+rewritten.
+
+**After the review fix batch: 22 of 22 text plants red** (`q8-plants5.out`: P1 to P6, R1, H4, Q1 to Q14). P1
+to P6 are the six plants the correctness review predicted would stay GREEN; each now reddens.
+
+**One-byte plants on the vendored bins: 7 of 7 red** (`q8-byteplants2.out`; generator `q8-byteplants.py`).
+
+**Device path plants** (`w8a8-plants-dev1.out`, via `crates/oracles/tests/w8a8-anchor.sh` under flock and
+witness, each rc 0, witness CLEAN, neither wrote a golden):
+
+| plant | checks red | check 8 names |
+|---|---|---|
+| `w8a8-plant-grouped` | {4, 8} | `w8a8_block_dynamic_fp8_matmul_grouped_kernel` |
+| `w8a8-plant-eager` | {4, 8} | `w8a8_block_dynamic_fp8_matmul_kernel` |
+
+Check 4 is red by construction under a path plant, so check 8 is the proof. Clean capture arms
+(`w8a8-capture3.out`): checks 1, 2, 3, 4, 5r (8/8), 6r, 8 (batched kernel 72, act-quant 2) and 9 GREEN; 7 and
+10 NOT APPLICABLE; `repeat A B` examined 6, holds 6, differing 0.
+
+**Not recorded as proof.** The capability plant (`plant <arm> capability --owner-item-6`) was NOT run: it is
+withheld pending owner item 6, so the capability path check has no recorded red. The last fix batch of the gate
+and the move of `sha256_of` into `rivoli_oracles::torchdraw` were not re-reviewed. The per-plant table beyond
+the families above is in the receipts, not here.
