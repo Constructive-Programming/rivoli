@@ -5,13 +5,9 @@ use super::thinking::{ChatArgs, Effort};
 use super::turns::{Role, Turn};
 use super::{ChatSegment, Writer, checked_text, string_or_absent, tool_calls};
 use crate::py_str;
+use crate::qwen_encoding::{IM_END, IM_START, THINK_CLOSE, THINK_OPEN};
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
-
-const IM_START: &str = "<|im_start|>";
-const IM_END: &str = "<|im_end|>";
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
 
 /// `_render_tool` closes with a newline before `<|im_end|>`; `_render_user` does not.
 const TOOL_END_PAD: &str = "\n";

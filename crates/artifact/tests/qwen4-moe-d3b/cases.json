@@ -1,5 +1,5 @@
 {
- "_comment": "D3b round-2 cases: every round-1 case unchanged (the driver requires every REQUIRED_CLASS and a case per THINKING_MAPPING row), then the r2_* cases, inputs only (expect observe): upstream branches no round-1 case exercised, and the inputs where the Rust port refuses on purpose (non-string non-integer call ids, numbers whose json.dumps rendering it does not reproduce). Round 3 (r3_*, 2026-12-16): floats the Rust port accepts, so their rendering has a first-party anchor, and the argument types python_type names.",
+ "_comment": "D3b round-2 cases: every round-1 case unchanged (the driver requires every REQUIRED_CLASS and a case per THINKING_MAPPING row), then the r2_* cases, inputs only (expect observe): upstream branches no round-1 case exercised, and the inputs where the Rust port refuses on purpose (non-string non-integer call ids, numbers whose json.dumps rendering it does not reproduce). Round 3 (r3_*, 2026-12-16): floats the Rust port accepts, so their rendering has a first-party anchor, and the argument types python_type names. Round 4 (r4_reply_*, 2026-12-16): reply inputs for the branches of parse_assistant_response_ids no earlier case exercised; reply cases admit only parsed/refusal in the driver (KIND_EXPECTS), so each states its expected outcome, and a wrong expectation is a recorded mismatch, not a lost case. Round 5 (r5_reply_*, 2026-12-16): the fullmatch tail, the plain-token faces of the D8 conflation (</tool_call> in a value, </think> in content and reasoning, <|im_end|>, a leading <think>), a malformed block before a valid one, and a character split across byte tokens; each states its expected outcome.",
  "cases": [
   {
    "name": "effort_xhigh_history_gen",
@@ -3055,6 +3055,832 @@
     "options": {
      "add_generation_prompt": false
     }
+   }
+  },
+  {
+   "name": "r4_reply_crlf_framing",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: \\r\\n framing at every \\r?\\n of _TOOLCALL_RE and _PARAMETER_RE.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\r\n<function=f>\r\n<parameter=k>\r\nv\r\n</parameter>\r\n</function>\r\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "v"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_text_between_and_after_calls",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: text between and after tool-call blocks is dropped (encoding_qwen4.py:810-813).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "between",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "after",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "a",
+      "arguments": {}
+     },
+     {
+      "name": "b",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_open_inside_block",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: a <tool_call> control inside an open block is body text; the block closes at the first </tool_call>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_tool_call_inside_think",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: a <tool_call> before </think> is reasoning.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "c",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": "a<tool_call>b",
+    "content": "c",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r4_reply_im_end_inside_think",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "missing </think>",
+   "note": "Round 4: <|im_end|> cuts before the think block closes.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "<|im_end|>",
+     true
+    ],
+    [
+     "b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "r4_reply_think_not_first",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: <think> is read only at position 0.",
+   "reply": [
+    [
+     "x",
+     false
+    ],
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "y",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "x<think>a</think>y",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r4_reply_param_value_holds_close_tag",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: a value ends at the first \\n</parameter>, not the first </parameter>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na</parameter>b\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a</parameter>b"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_junk_before_parameter",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: text before a parameter is skipped by finditer.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\njunk\n<parameter=k>\n1\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_function_close_twice",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: fullmatch takes the body to the LAST </function>\\n.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\nx</function>\n\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "x</function>\n"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_missing_newline_after_open",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 4: _TOOLCALL_RE needs \\r?\\n after <tool_call>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "<function=f>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "r4_reply_json_values",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: schema-less json.loads per value (encoding_qwen4.py:736-739).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=t>\ntrue\n</parameter>\n<parameter=n>\nnull\n</parameter>\n<parameter=l>\n[1, 2]\n</parameter>\n<parameter=o>\n{\"a\": 1}\n</parameter>\n<parameter=x>\n1.5\n</parameter>\n<parameter=q>\n\"quoted\"\n</parameter>\n<parameter=neg>\n-3\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "t": true,
+       "n": null,
+       "l": [
+        1,
+        2
+       ],
+       "o": {
+        "a": 1
+       },
+       "x": 1.5,
+       "q": "quoted",
+       "neg": -3
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_duplicate_parameter",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: a repeated key keeps the last value.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\n1\n</parameter>\n<parameter=k>\n2\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": 2
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_empty",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: an empty reply.",
+   "reply": [],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r4_reply_empty_think_only",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: an empty think block and nothing after it.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "</think>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r4_reply_unclosed_second_call",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "missing </tool_call>",
+   "note": "Round 4: a complete first call does not save an unclosed second.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n",
+     false
+    ]
+   ]
+  },
+  {
+   "name": "r4_reply_invalid_second_block",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 4: a valid first call does not save an invalid second.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "junk",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "r4_reply_name_padded",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: the id-level reader keeps the name unstripped; qwen4_detector.py:107 strips it, and the text-level reader follows the detector (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function= f >\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": " f ",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_name_empty",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: the id-level reader keeps an empty name; qwen4_detector.py:108-109 drops the call (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "",
+      "arguments": {}
+     }
+    ]
+   }
+  },
+  {
+   "name": "r4_reply_crlf_inside_value",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 4: the id-level reader keeps \\r\\n inside a value; qwen4_detector.py:105 normalises it to \\n (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na\r\nb\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a\r\nb"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r5_reply_junk_before_tool_close",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 5: text between </function>\\n and </tool_call> fails fullmatch (encoding_qwen4.py:799).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n</function>\nJUNK",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "r5_reply_literal_tool_close_in_value",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5 (D8 face): a </tool_call> spelled as plain tokens inside a value; the control id closes the block.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na</tool_call>b\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a</tool_call>b"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_close_in_content",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5 (D8 face): a plain </think> after the control one is content.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "r",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "a</think>b",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": "r",
+    "content": "a</think>b",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_close_in_reasoning",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5 (D8 face): a plain </think> inside the reasoning; the text-level reader ends the reasoning there (expected DEPARTURE).",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a</think>b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "c",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": "a</think>b",
+    "content": "c",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r5_reply_literal_im_end_in_content",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5 (D8 face): <|im_end|> as plain tokens; the text-level reader cuts there (expected DEPARTURE).",
+   "reply": [
+    [
+     "ok <|im_end|> more",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "ok <|im_end|> more",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_open_first",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5 (D8 face): <think> as plain tokens at position 0; the text-level reader opens reasoning (expected DEPARTURE).",
+   "reply": [
+    [
+     "<think>a</think>b",
+     false
+    ]
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "<think>a</think>b",
+    "tool_calls": []
+   }
+  },
+  {
+   "name": "r5_reply_malformed_block_then_call",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 5: a malformed block before a valid one; the text-level reader, like the detector's _CALL_RE, reads one call a (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\nX",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ]
+  },
+  {
+   "name": "r5_reply_utf8_split_across_tokens",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "note": "Round 5: one character split across two byte tokens decodes strictly as a whole sequence.",
+   "reply": [
+    {
+     "token_hex": "c3"
+    },
+    {
+     "token_hex": "a9"
+    }
+   ],
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "é",
+    "tool_calls": []
    }
   }
  ],

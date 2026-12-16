@@ -36,7 +36,7 @@
 //! `<|open|>`/`<|sep|>`/`<|close|>` framing) and is a separate, still-refused milestone. This
 //! module is text ↔ ids only.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use std::collections::{HashMap, HashSet};
 
@@ -296,8 +296,23 @@ impl Vocab {
     /// **Lossy UTF-8, matching the reference**, and that is required rather than tolerated:
     /// byte-level BPE splits one codepoint across several tokens, so any prefix of a sequence
     /// can end mid-character. Decoding the whole sequence at once is what keeps multi-token
-    /// characters intact — the same argument `Tokenizer::decode_all` carries.
+    /// characters intact — the same argument `Tokenizer::decode_all` carries. A COMPLETE reply
+    /// read back for parsing wants [`Vocab::decode_strict`] instead.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.decode_bytes(ids)?).into_owned())
+    }
+
+    /// Decode a complete id sequence, refusing bytes that are not UTF-8 rather than replacing
+    /// them: a finished reply is parsed from this, as `encoding_qwen4.py:750` requires a
+    /// lossless decode and plan D3 refuses a span that does not decode strictly. The lossy
+    /// [`Vocab::decode`] stays for streaming prefixes, which can end mid-character.
+    pub fn decode_strict(&self, ids: &[u32]) -> Result<String> {
+        String::from_utf8(self.decode_bytes(ids)?)
+            .map_err(|e| anyhow!("can't decode the ids as UTF-8: {}", e.utf8_error()))
+    }
+
+    /// The bytes of an id sequence, a special id as its spelling.
+    fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for &id in ids {
             match self.bytes_of.get(id as usize) {
@@ -312,7 +327,7 @@ impl Vocab {
                 },
             }
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(bytes)
     }
 }
 

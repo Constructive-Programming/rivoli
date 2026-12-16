@@ -10,6 +10,9 @@ pub mod arch;
 /// The vendored tensor-family censuses and the reader they share. Library code rather than a
 /// test helper because `convert_qwen` reads one at runtime — its exclusion list IS the census.
 pub mod census;
+/// Reading a ChatML reply back from its decoded text: the leading `<think>` block, the content,
+/// and the `<tool_call>` + `<function=…>`/`<parameter=…>` calls typed by the tool schemas.
+pub mod chatml_reply;
 /// Segment-tagged ChatML chat encoding: a reasoning-effort system turn, one tight `<think>`
 /// block per assistant turn, the `<tool_call>` + `<function=…>`/`<parameter=…>` tool grammar,
 /// and specials allowed on protocol delimiters only, every piece of data encoded with them off.

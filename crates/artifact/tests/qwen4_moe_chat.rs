@@ -14,9 +14,8 @@
 //! * **observe** (round 2, every other class) — scored by what upstream did: its ids where it
 //!   rendered, its whole message where it refused; and where it rendered but this port refuses
 //!   on purpose, the case is NAMED in [`DELIBERATE_REFUSALS`] with its reason and our fragment;
-//! * **reply** cases belong to the reply parser (decision D8, text-level), not to this module:
-//!   counted and
-//!   NAMED as owed in [`OWED_REPLY`], never skipped silently.
+//! * **reply** cases belong to the reply parser (decision D8, text-level) and are scored by
+//!   `qwen4_moe_reply.rs`; here they are counted and held to [`REPLY_CASES`] by name.
 //!
 //! Two populations are derived and must be non-empty, because a passing ids case proves
 //! nothing about tagging unless a control spelling sits in its data: the cases a flat
@@ -27,7 +26,10 @@
 
 mod common;
 
-use common::qwen4_moe::{REFERENCE_DIR, reference_tokenizer};
+use common::qwen4_moe::{
+    REFERENCE_DIR, REPLY_CASES, case_name as name, d3b_file as file, d3b_results as results, field,
+    reference_tokenizer, score_rows,
+};
 use rivoli_artifact::chatml_segments::{
     self, ChatArgs, ChatRequest, ChatSegment, Effort, THINKING_MAPPING,
 };
@@ -36,30 +38,9 @@ use rivoli_artifact::tokenizer::{Tokenizer, segment::Segment};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
-use std::sync::OnceLock;
-
-/// The D3b driver's output, vendored byte-for-byte.
-const D3B_CASES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/qwen4-moe-d3b-cases.json"
-);
 
 /// The encoder the driver executed, in [`REFERENCE_DIR`]; its stamp's byte count must match.
 const ENCODER: &str = "encoding_qwen4.py.upstream";
-
-/// The reply cases, in file order: `parse_assistant_response_ids`'s, owed by the reply parser.
-const OWED_REPLY: [&str; 10] = [
-    "reply_think_and_content",
-    "reply_no_think_prefix_no_im_end",
-    "reply_one_tool_call_typed_by_json",
-    "reply_content_then_two_tool_calls",
-    "reply_d8_literal_tool_call_as_text",
-    "reply_text_after_im_end_ignored",
-    "reply_incomplete_think",
-    "reply_incomplete_tool_call",
-    "reply_invalid_tool_markup",
-    "reply_not_strict_utf8",
-];
 
 /// The observe cases upstream renders and this port refuses on purpose, in file order:
 /// `(case, reason, our refusal's fragment)`. Checked both ends: a listed case that is accepted,
@@ -114,39 +95,14 @@ enum Category {
     Refusal,
     MediaRefusedByName,
     DeliberateRefusal,
-    OwedReply,
-}
-
-fn file() -> &'static Value {
-    static FILE: OnceLock<Value> = OnceLock::new();
-    FILE.get_or_init(|| {
-        let raw = std::fs::read_to_string(D3B_CASES).unwrap_or_else(|e| {
-            panic!("{D3B_CASES}: {e} — the D3b goldens are required; absence is a failure")
-        });
-        serde_json::from_str(&raw).expect("the D3b cases file parses")
-    })
-}
-
-fn results() -> &'static [Value] {
-    file()["results"].as_array().expect("a results array")
-}
-
-/// A string field; its absence is a change in the file this reader must see.
-fn field<'v>(v: &'v Value, key: &str) -> &'v str {
-    v[key]
-        .as_str()
-        .unwrap_or_else(|| panic!("field {key} is not a string"))
-}
-
-fn name(row: &Value) -> &str {
-    field(row, "name")
+    Reply,
 }
 
 /// The scoring a row gets, from its `kind` and `expect`. An unknown pair panics rather than
 /// falling through to any scorer.
 fn category(row: &Value) -> Category {
     match (field(row, "kind"), field(row, "expect")) {
-        ("reply", _) => Category::OwedReply,
+        ("reply", _) => Category::Reply,
         (_, "ids") => Category::Ids,
         (_, "refusal") => Category::Refusal,
         ("chat", "observe") => observed(row),
@@ -386,22 +342,10 @@ fn score_media(row: &Value) -> Result<(), String> {
 
 /// Score every row of one category; zero rows and any wrong row both fail.
 fn score_all(category_wanted: Category, score: impl Fn(&Value) -> Result<(), String>) {
-    let cases = rows(category_wanted);
-    let wrong: Vec<String> = cases
-        .iter()
-        .copied()
-        .filter_map(|row| score(row).err())
-        .collect();
-    eprintln!(
-        "{category_wanted:?}: {} of {} scored green",
-        cases.len() - wrong.len(),
-        cases.len()
-    );
-    assert!(!cases.is_empty(), "{category_wanted:?}: zero cases parsed");
-    assert_eq!(
-        wrong,
-        Vec::<String>::new(),
-        "{category_wanted:?} cases that differ"
+    score_rows(
+        &format!("{category_wanted:?}"),
+        &rows(category_wanted),
+        score,
     );
 }
 
@@ -441,7 +385,7 @@ fn outcome_agrees(category: Category, outcome: &str) -> bool {
             outcome == "ids"
         }
         Category::Refusal => outcome == "refusal",
-        Category::OwedReply => matches!(outcome, "parsed" | "refusal"),
+        Category::Reply => matches!(outcome, "parsed" | "refusal"),
     }
 }
 
@@ -470,7 +414,7 @@ fn check_file_census(f: &Value) {
             "{}: {cat:?} recorded {outcome}",
             name(row)
         );
-        let side = if cat == Category::OwedReply {
+        let side = if cat == Category::Reply {
             "reply"
         } else {
             "encode"
@@ -481,18 +425,18 @@ fn check_file_census(f: &Value) {
 }
 
 /// Every row lands in exactly one category, the file's own census holds
-/// ([`check_file_census`]), every scored category is non-empty, and the owed rows are exactly
-/// [`OWED_REPLY`].
+/// ([`check_file_census`]), every scored category is non-empty, and the reply rows are exactly
+/// [`REPLY_CASES`].
 #[test]
-fn the_census_partitions_every_case_and_names_the_owed_ones() {
+fn the_census_partitions_every_case_and_names_the_reply_ones() {
     let f = file();
     let mut per: BTreeMap<Category, Vec<&str>> = BTreeMap::new();
     for row in results() {
         per.entry(category(row)).or_default().push(name(row));
     }
     let counts: Vec<(Category, usize)> = per.iter().map(|(c, v)| (*c, v.len())).collect();
-    let owed = per.get(&Category::OwedReply).cloned().unwrap_or_default();
-    eprintln!("D3b census {counts:?}; owed to the reply parser: {owed:?}");
+    let reply = per.get(&Category::Reply).cloned().unwrap_or_default();
+    eprintln!("D3b census {counts:?}; scored by the reply gate: {reply:?}");
     let total: usize = per.values().map(Vec::len).sum();
     assert_eq!(total, results().len(), "every row in exactly one category");
     check_file_census(f);
@@ -507,7 +451,7 @@ fn the_census_partitions_every_case_and_names_the_owed_ones() {
             "{scored:?}: zero cases"
         );
     }
-    assert_eq!(owed, OWED_REPLY, "the reply cases owed to the reply parser");
+    assert_eq!(reply, REPLY_CASES, "the reply cases the reply gate scores");
     let stamp = &f["inputs"]["encoder"];
     assert_eq!(
         stamp["sha256"], f["pinned"]["encoder_sha256"],

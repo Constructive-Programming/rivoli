@@ -38,12 +38,12 @@ mkdir -p /var/cache/rivoli/scratch/qwen4-35b-work/d3b/out
   /var/cache/rivoli/scratch/qwen4-35b-work/d3b \
   /var/cache/rivoli/scratch/qwen4-35b-work/d3b/out \
   92dc0de04e054ebfa83bb2aa0233538ba2bfa9ffd0b9bff3d2f3de24a868702f \
-  a2e11c20cfdeddb12c0701db20531a72a5600bbfd56e306ffe82f823aed7d430 \
+  ee20456a3ae91f8d8b68b0712960425b01c895ed08641f521bf7a45111e62078 \
   > /var/cache/rivoli/scratch/qwen4-35b-work/d3b/run.out 2> /var/cache/rivoli/scratch/qwen4-35b-work/d3b/run.err
 echo "exit=$?"
 ```
 
-Expected wall-clock: under 30 s (the 248,044-rank vocabulary parse dominates; 100 small cases).
+Expected wall-clock: under 30 s (the 248,044-rank vocabulary parse dominates; 127 small cases).
 
 | exit | meaning | written |
 |---|---|---|

@@ -4,12 +4,9 @@
 use super::{Writer, numbers, string_or_absent};
 use crate::py_str;
 use crate::tokenizer::{json_truthy, python_json};
-use crate::tool_call_markup::function_block;
+use crate::tool_call_markup::{TOOL_CALL_CLOSE, TOOL_CALL_OPEN, function_block};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
-
-const TOOL_CALL_OPEN: &str = "<tool_call>\n";
-const TOOL_CALL_CLOSE: &str = "</tool_call>";
 
 /// `_render_tools_block`'s prose before the schemas.
 const TOOLS_PREAMBLE: &str = "# Tools\n\n\
@@ -65,7 +62,7 @@ pub(super) fn tools_block(w: &mut Writer, tools: &[Value]) {
         w.sp("\n");
     }
     w.sp(TOOLS_FORMAT_INTRO);
-    w.sp(TOOL_CALL_OPEN);
+    w.sp(format!("{TOOL_CALL_OPEN}\n"));
     w.dt(TOOL_CALL_EXAMPLE);
     w.sp(TOOL_CALL_CLOSE);
 }
@@ -92,7 +89,7 @@ pub(super) fn call(w: &mut Writer, call: &Value) -> Result<()> {
         .iter()
         .try_for_each(|(_, v)| numbers::require_python_repr(v))?;
     let body = function_block(name, pairs.iter().map(|(k, v)| (k.as_str(), v)));
-    w.sp(TOOL_CALL_OPEN);
+    w.sp(format!("{TOOL_CALL_OPEN}\n"));
     w.dt(body);
     w.sp(TOOL_CALL_CLOSE);
     Ok(())

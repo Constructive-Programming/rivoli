@@ -84,8 +84,8 @@
   },
   "cases": {
    "path": "cases.json",
-   "sha256": "a2e11c20cfdeddb12c0701db20531a72a5600bbfd56e306ffe82f823aed7d430",
-   "bytes": 57309
+   "sha256": "ee20456a3ae91f8d8b68b0712960425b01c895ed08641f521bf7a45111e62078",
+   "bytes": 72814
   },
   "driver": {
    "path": "d3b_cases.py",
@@ -128,8 +128,8 @@
   "reserved_name_template": "<|reserved_token_{id}|>"
  },
  "census": {
-  "parsed": 100,
-  "scored": 100,
+  "parsed": 127,
+  "scored": 127,
   "by_class": {
    "call_id_type": 3,
    "control_strings": 3,
@@ -144,7 +144,7 @@
    "number_repr": 7,
    "off_long_user": 1,
    "readme": 1,
-   "reply": 10,
+   "reply": 37,
    "tool_calls_results": 11,
    "tools_one": 2,
    "tools_several": 2,
@@ -17517,6 +17517,1683 @@
     "kind": "refusal",
     "type": "ValueError",
     "message": "unsupported arguments type: <class 'int'>"
+   }
+  },
+  {
+   "name": "r4_reply_crlf_framing",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "v"
+      }
+     }
+    ]
+   },
+   "note": "Round 4: \\r\\n framing at every \\r?\\n of _TOOLCALL_RE and _PARAMETER_RE.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\r\n<function=f>\r\n<parameter=k>\r\nv\r\n</parameter>\r\n</function>\r\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": "v"
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     317,
+     27,
+     1628,
+     17572,
+     29,
+     317,
+     27,
+     15704,
+     43650,
+     29,
+     317,
+     85,
+     317,
+     510,
+     15704,
+     29,
+     317,
+     510,
+     1628,
+     29,
+     317,
+     248059
+    ],
+    "input_text": "<tool_call>\r\n<function=f>\r\n<parameter=k>\r\nv\r\n</parameter>\r\n</function>\r\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_text_between_and_after_calls",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "a",
+      "arguments": {}
+     },
+     {
+      "name": "b",
+      "arguments": {}
+     }
+    ]
+   },
+   "note": "Round 4: text between and after tool-call blocks is dropped (encoding_qwen4.py:810-813).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "between",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "after",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "a",
+       "arguments": {}
+      },
+      {
+       "name": "b",
+       "arguments": {}
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     23478,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059,
+     40486,
+     248058,
+     198,
+     27,
+     1628,
+     21402,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059,
+     10378
+    ],
+    "input_text": "<tool_call>\n<function=a>\n</function>\n</tool_call>between<tool_call>\n<function=b>\n</function>\n</tool_call>after"
+   }
+  },
+  {
+   "name": "r4_reply_open_inside_block",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {}
+     }
+    ]
+   },
+   "note": "Round 4: a <tool_call> control inside an open block is body text; the block closes at the first </tool_call>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {}
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     248058,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<tool_call>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_tool_call_inside_think",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": "a<tool_call>b",
+    "content": "c",
+    "tool_calls": []
+   },
+   "note": "Round 4: a <tool_call> before </think> is reasoning.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "c",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": "a<tool_call>b",
+     "content": "c",
+     "tool_calls": []
+    },
+    "input_ids": [
+     248068,
+     64,
+     248058,
+     65,
+     248069,
+     66
+    ],
+    "input_text": "<think>a<tool_call>b</think>c"
+   }
+  },
+  {
+   "name": "r4_reply_im_end_inside_think",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "missing </think>",
+   "note": "Round 4: <|im_end|> cuts before the think block closes.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "<|im_end|>",
+     true
+    ],
+    [
+     "b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "incomplete assistant block: missing </think> control ID",
+    "input_ids": [
+     248068,
+     64,
+     248046,
+     65,
+     248069
+    ],
+    "input_text": "<think>a<|im_end|>b</think>"
+   }
+  },
+  {
+   "name": "r4_reply_think_not_first",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "x<think>a</think>y",
+    "tool_calls": []
+   },
+   "note": "Round 4: <think> is read only at position 0.",
+   "reply": [
+    [
+     "x",
+     false
+    ],
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "y",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": "x<think>a</think>y",
+     "tool_calls": []
+    },
+    "input_ids": [
+     87,
+     248068,
+     64,
+     248069,
+     88
+    ],
+    "input_text": "x<think>a</think>y"
+   }
+  },
+  {
+   "name": "r4_reply_param_value_holds_close_tag",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a</parameter>b"
+      }
+     }
+    ]
+   },
+   "note": "Round 4: a value ends at the first \\n</parameter>, not the first </parameter>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na</parameter>b\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": "a</parameter>b"
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     64,
+     510,
+     15704,
+     49677,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=k>\na</parameter>b\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_junk_before_parameter",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": 1
+      }
+     }
+    ]
+   },
+   "note": "Round 4: text before a parameter is skipped by finditer.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\njunk\n<parameter=k>\n1\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": 1
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     235190,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     16,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\njunk\n<parameter=k>\n1\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_function_close_twice",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "x</function>\n"
+      }
+     }
+    ]
+   },
+   "note": "Round 4: fullmatch takes the body to the LAST </function>\\n.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\nx</function>\n\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": "x</function>\n"
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     87,
+     510,
+     1628,
+     29,
+     271,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=k>\nx</function>\n\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_missing_newline_after_open",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 4: _TOOLCALL_RE needs \\r?\\n after <tool_call>.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "<function=f>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "invalid tool-call function/parameter markup",
+    "input_ids": [
+     248058,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call><function=f>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_json_values",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "t": true,
+       "n": null,
+       "l": [
+        1,
+        2
+       ],
+       "o": {
+        "a": 1
+       },
+       "x": 1.5,
+       "q": "quoted",
+       "neg": -3
+      }
+     }
+    ]
+   },
+   "note": "Round 4: schema-less json.loads per value (encoding_qwen4.py:736-739).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=t>\ntrue\n</parameter>\n<parameter=n>\nnull\n</parameter>\n<parameter=l>\n[1, 2]\n</parameter>\n<parameter=o>\n{\"a\": 1}\n</parameter>\n<parameter=x>\n1.5\n</parameter>\n<parameter=q>\n\"quoted\"\n</parameter>\n<parameter=neg>\n-3\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "t": true,
+        "n": null,
+        "l": [
+         1,
+         2
+        ],
+        "o": {
+         "a": 1
+        },
+        "x": 1.5,
+        "q": "quoted",
+        "neg": -3
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     23251,
+     29,
+     198,
+     1802,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     21076,
+     29,
+     198,
+     2827,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     39287,
+     29,
+     198,
+     58,
+     16,
+     11,
+     220,
+     17,
+     60,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     82911,
+     29,
+     198,
+     4754,
+     64,
+     763,
+     220,
+     16,
+     92,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     24582,
+     29,
+     198,
+     16,
+     13,
+     20,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     60922,
+     29,
+     198,
+     1,
+     61574,
+     1,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     21076,
+     766,
+     29,
+     198,
+     12,
+     18,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=t>\ntrue\n</parameter>\n<parameter=n>\nnull\n</parameter>\n<parameter=l>\n[1, 2]\n</parameter>\n<parameter=o>\n{\"a\": 1}\n</parameter>\n<parameter=x>\n1.5\n</parameter>\n<parameter=q>\n\"quoted\"\n</parameter>\n<parameter=neg>\n-3\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_duplicate_parameter",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": 2
+      }
+     }
+    ]
+   },
+   "note": "Round 4: a repeated key keeps the last value.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\n1\n</parameter>\n<parameter=k>\n2\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": 2
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     16,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     17,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=k>\n1\n</parameter>\n<parameter=k>\n2\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_empty",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": []
+   },
+   "note": "Round 4: an empty reply.",
+   "reply": [],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": []
+    },
+    "input_ids": [],
+    "input_text": ""
+   }
+  },
+  {
+   "name": "r4_reply_empty_think_only",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": "",
+    "content": null,
+    "tool_calls": []
+   },
+   "note": "Round 4: an empty think block and nothing after it.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "</think>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": "",
+     "content": null,
+     "tool_calls": []
+    },
+    "input_ids": [
+     248068,
+     248069
+    ],
+    "input_text": "<think></think>"
+   }
+  },
+  {
+   "name": "r4_reply_unclosed_second_call",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "missing </tool_call>",
+   "note": "Round 4: a complete first call does not save an unclosed second.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "incomplete assistant block: missing </tool_call> control ID",
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     23478,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059,
+     248058,
+     198,
+     27,
+     1628,
+     21402,
+     29,
+     198
+    ],
+    "input_text": "<tool_call>\n<function=a>\n</function>\n</tool_call><tool_call>\n<function=b>\n"
+   }
+  },
+  {
+   "name": "r4_reply_invalid_second_block",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 4: a valid first call does not save an invalid second.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "junk",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "invalid tool-call function/parameter markup",
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     23478,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059,
+     248058,
+     235190,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=a>\n</function>\n</tool_call><tool_call>junk</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_name_padded",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": " f ",
+      "arguments": {}
+     }
+    ]
+   },
+   "note": "Round 4: the id-level reader keeps the name unstripped; qwen4_detector.py:107 strips it, and the text-level reader follows the detector (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function= f >\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": " f ",
+       "arguments": {}
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     28,
+     281,
+     835,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function= f >\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_name_empty",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "",
+      "arguments": {}
+     }
+    ]
+   },
+   "note": "Round 4: the id-level reader keeps an empty name; qwen4_detector.py:108-109 drops the call (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "",
+       "arguments": {}
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     2110,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r4_reply_crlf_inside_value",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a\r\nb"
+      }
+     }
+    ]
+   },
+   "note": "Round 4: the id-level reader keeps \\r\\n inside a value; qwen4_detector.py:105 normalises it to \\n (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na\r\nb\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": "a\r\nb"
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     64,
+     317,
+     65,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=k>\na\r\nb\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r5_reply_junk_before_tool_close",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 5: text between </function>\\n and </tool_call> fails fullmatch (encoding_qwen4.py:799).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n</function>\nJUNK",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "invalid tool-call function/parameter markup",
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     41,
+     30837,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n</function>\nJUNK</tool_call>"
+   }
+  },
+  {
+   "name": "r5_reply_literal_tool_close_in_value",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "f",
+      "arguments": {
+       "k": "a</tool_call>b"
+      }
+     }
+    ]
+   },
+   "note": "Round 5 (D8 face): a </tool_call> spelled as plain tokens inside a value; the control id closes the block.",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=f>\n<parameter=k>\na</tool_call>b\n</parameter>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": null,
+     "tool_calls": [
+      {
+       "name": "f",
+       "arguments": {
+        "k": "a</tool_call>b"
+       }
+      }
+     ]
+    },
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     17572,
+     29,
+     198,
+     27,
+     15704,
+     43650,
+     29,
+     198,
+     64,
+     510,
+     13766,
+     13042,
+     49677,
+     198,
+     510,
+     15704,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=f>\n<parameter=k>\na</tool_call>b\n</parameter>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_close_in_content",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": "r",
+    "content": "a</think>b",
+    "tool_calls": []
+   },
+   "note": "Round 5 (D8 face): a plain </think> after the control one is content.",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "r",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "a</think>b",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": "r",
+     "content": "a</think>b",
+     "tool_calls": []
+    },
+    "input_ids": [
+     248068,
+     81,
+     248069,
+     64,
+     510,
+     26003,
+     49677
+    ],
+    "input_text": "<think>r</think>a</think>b"
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_close_in_reasoning",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": "a</think>b",
+    "content": "c",
+    "tool_calls": []
+   },
+   "note": "Round 5 (D8 face): a plain </think> inside the reasoning; the text-level reader ends the reasoning there (expected DEPARTURE).",
+   "reply": [
+    [
+     "<think>",
+     true
+    ],
+    [
+     "a</think>b",
+     false
+    ],
+    [
+     "</think>",
+     true
+    ],
+    [
+     "c",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": "a</think>b",
+     "content": "c",
+     "tool_calls": []
+    },
+    "input_ids": [
+     248068,
+     64,
+     510,
+     26003,
+     49677,
+     248069,
+     66
+    ],
+    "input_text": "<think>a</think>b</think>c"
+   }
+  },
+  {
+   "name": "r5_reply_literal_im_end_in_content",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "ok <|im_end|> more",
+    "tool_calls": []
+   },
+   "note": "Round 5 (D8 face): <|im_end|> as plain tokens; the text-level reader cuts there (expected DEPARTURE).",
+   "reply": [
+    [
+     "ok <|im_end|> more",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": "ok <|im_end|> more",
+     "tool_calls": []
+    },
+    "input_ids": [
+     547,
+     79790,
+     316,
+     6018,
+     91,
+     29,
+     777
+    ],
+    "input_text": "ok <|im_end|> more"
+   }
+  },
+  {
+   "name": "r5_reply_literal_think_open_first",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "<think>a</think>b",
+    "tool_calls": []
+   },
+   "note": "Round 5 (D8 face): <think> as plain tokens at position 0; the text-level reader opens reasoning (expected DEPARTURE).",
+   "reply": [
+    [
+     "<think>a</think>b",
+     false
+    ]
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": "<think>a</think>b",
+     "tool_calls": []
+    },
+    "input_ids": [
+     13314,
+     741,
+     42424,
+     510,
+     26003,
+     49677
+    ],
+    "input_text": "<think>a</think>b"
+   }
+  },
+  {
+   "name": "r5_reply_malformed_block_then_call",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "refusal",
+   "refusal_match": "invalid tool-call function/parameter markup",
+   "note": "Round 5: a malformed block before a valid one; the text-level reader, like the detector's _CALL_RE, reads one call a (expected DEPARTURE).",
+   "reply": [
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=a>\nX",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ],
+    [
+     "<tool_call>",
+     true
+    ],
+    [
+     "\n<function=b>\n</function>\n",
+     false
+    ],
+    [
+     "</tool_call>",
+     true
+    ]
+   ],
+   "outcome": {
+    "kind": "refusal",
+    "type": "ValueError",
+    "message": "invalid tool-call function/parameter markup",
+    "input_ids": [
+     248058,
+     198,
+     27,
+     1628,
+     23478,
+     29,
+     198,
+     55,
+     248059,
+     248058,
+     198,
+     27,
+     1628,
+     21402,
+     29,
+     198,
+     510,
+     1628,
+     29,
+     198,
+     248059
+    ],
+    "input_text": "<tool_call>\n<function=a>\nX</tool_call><tool_call>\n<function=b>\n</function>\n</tool_call>"
+   }
+  },
+  {
+   "name": "r5_reply_utf8_split_across_tokens",
+   "class": "reply",
+   "kind": "reply",
+   "expect": "parsed",
+   "expect_result": {
+    "reasoning_content": null,
+    "content": "\u00e9",
+    "tool_calls": []
+   },
+   "note": "Round 5: one character split across two byte tokens decodes strictly as a whole sequence.",
+   "reply": [
+    {
+     "token_hex": "c3"
+    },
+    {
+     "token_hex": "a9"
+    }
+   ],
+   "outcome": {
+    "kind": "parsed",
+    "result": {
+     "reasoning_content": null,
+     "content": "\u00e9",
+     "tool_calls": []
+    },
+    "input_ids": [
+     127,
+     102
+    ],
+    "input_text": "\u00e9"
    }
   }
  ],
