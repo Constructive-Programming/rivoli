@@ -3803,7 +3803,7 @@ the families above is in the receipts, not here.
 `crates/kernels/src/mla.rs::act_quant_f8_amax_prefix`, an instantiation of the prefix quantiser's body
 (`act_quant_prefix`) under `prelude/group_scale.rs::amax_div_scales`. Its launcher
 `launch_act_quant_f8_amax_prefix` and `launch_act_quant_f8_prefix` are emitted together by
-`act_quant_prefix_launchers!` in `crates/backend/src/hip_prefill_gemm.rs` from one parameter list, and their host
+`launcher_family!` (renamed and generalised by c223f90; it was `act_quant_prefix_launchers!` when this ran) in `crates/backend/src/hip_prefill_gemm.rs` from one parameter list, and their host
 halves by `act_quant_prefix_hosts!` in `launch/mla.rs` behind one guard (`act_quant_prefix_geometry`). Its gate is
 `crates/engine/tests/kernel_act_quant_amax.rs`: bit for bit against `rivoli_oracles::tileq::AS_WRITTEN` dequantised
 by the unguarded scale, NaN as a class with the NaN words counted and held to the rows built to make them, a
