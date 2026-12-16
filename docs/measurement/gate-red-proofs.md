@@ -3686,3 +3686,72 @@ comparison itself, one byte of `cases.json`, one byte of `d3a_ids.py`. Receipts:
 those 4 rewritten into a compiling form, 4 of 4 red; `q6-plants3.out` 7 of 7 red.
 
 Not recorded here: a per-plant table for any of the three populations (the receipts hold them).
+
+## 34-nonies. The Qwen4-MoE anchor tolerances and scorer matrix, commit `3f94410` (added 2026-12-16, deviceless)
+
+Numbered 34-nonies for the reason §34-bis gives: §35 and §36 stay reserved. One plant population plus the
+four plants that were GREEN first, all deviceless, recorded as the plan's Round 11 reports them. Receipts are
+in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
+
+**Matrix.** `crates/oracles/tests/qwen4_moe_anchor_tolerance.rs` scores every report record of the four
+vendored goldens under its own row of `QWEN4_MOE` through `RowMap::report`, under ten perturbations. The
+unplanted tree is scored by battery `q7-b6/` (fmt, clippy both arms, cli build and tests, all steps rc 0,
+175 ok results).
+
+**Plant population, 27 plants.** `q7-plants5.out` holds 27 plants: 26 red and one, `elsenop`, a compile error
+(5 errors, no test executed). `q7-plants6.out` holds that plant rewritten as `elsenop2`, which compiles and is
+red. The failing test per family, as the receipts print it:
+
+- the scorer's own arithmetic, in `common/qwen4_moe_report.rs`: `gA` (bound doubled), `getter` (the bound
+  accessor returns twice the bound) and `t03` (the non-finite check off) redden
+  `the_kernel_oracle_matrix_reddens_where_it_should_and_holds_where_it_should`; `gA` and `getter` with `the
+  scorer's bound is not the table's`, `t03` with `the largest element NaN (Reddens)`. `gB` (score scaled 0.6)
+  and `gC` (admits at 1.9x the bound) redden the same test with `the largest element moved by 1.1x the table
+  bound (Reddens)`. `t04` (zero hold off, scale floored at 1e-30) with `an all-zero golden admits a subnormal`;
+- the scorer's refusals: `gD` (class check removed, in `qwen4_moe_anchor_read.rs`) reddens
+  `only_a_report_record_is_scored`; `wrongrow` (row check removed) reddens
+  `a_report_record_is_scored_only_under_its_own_row`; `len` (length check removed) reddens
+  `a_candidate_of_another_length_is_refused`; `empty` (empty-record check removed) reddens
+  `read::report::an_empty_record_is_refused`;
+- the perturbation constants, in the matrix itself: `t06` (the sign flip also negates a zero), `t07` (0.9x moved to 1.05x), `else09` and `else11` (the off-largest moves 0.9x and 1.1x changed to
+  1.05x and 0.95x) and `elsenop2` (the off-largest move multiplied by 0.0) redden the matrix test, the last
+  with `the smallest element moved by 0.9x the table bound of the scale: no record examined`;
+- the pinned censuses: `t08` and `t09` (the bf16 pass count 4 changed to 5 and 3) and `t11` (emptied) redden the
+  matrix test with `projection: stored as bf16 (PassesThrough(...))`; `t10` (zero-record count 8 changed to 7)
+  with `compress_groups: all-zero records`;
+- the pin and the table: `t05` (projection's tolerance 7e-5, 9.289x its floor) reddens
+  `every_row_is_the_measurement_its_pin_records` with `outside the 9.9..10.2x the rule places it at`, and `t12`
+  (the last digit of `floor_max`) the same test; `t13` (`lm_head` filed under `router`) reddens
+  `every_report_record_has_one_row_and_each_row_its_pinned_count`; `t14` (one byte of a golden's stamp) and
+  `t15` (the floors script edited) redden `the_pin_measured_these_goldens_with_this_script`
+  with `re-vendored since the pin was measured` and `qwen4_moe_anchor_floors.py changed since the pin was
+  written` respectively;
+- `Gaps::hold_derived` in `selection_gaps.rs`: `unit` and `boundary` (their comparisons replaced by `true`) and
+  `t02` (the call replaced by `Ok(())`) redden `the_defect_matrix_reddens_where_it_should_and_holds_where_it_should`
+  in `qwen4_moe_anchor_golden.rs`, each `expected refusal ..., got None`.
+
+**Compile-error plants and their compiling reruns.** A plant that does not compile reddens the build with
+no test executed, so it is not a red proof. Two occurred. `t11` in `q7-plants2.out` (3 compile errors) was
+rewritten as `t11c` and re-run in `q7-plants4.out`, where it is red
+(`projection: stored as bf16 (PassesThrough([]))`). `elsenop` in `q7-plants5.out` (5 compile errors) was
+rewritten as `elsenop2` and re-run in `q7-plants6.out`, red as above. Each receipt ends `ALL RESTORED`.
+
+**The four plants that were GREEN first.** `q7-green-probe.out`, run on the matrix as the first correctness
+review found it: `gA` (bound doubled), `gB` (score scaled by 0.6), `gC` (admits at 1.9x the bound) and `gD`
+(class check removed) each ran the golden and tolerance suites with `rc=0 failed=[]`, so all four stayed GREEN.
+That is the recorded proof that the first matrix could not see a loose scorer: it scored the scorer against
+the scorer's own bound, and its moves were taken from that same bound, so a scorer looser or stricter than the table
+still passed. What was changed to make them red: the matrix now asserts the scorer's bound equals the table's
+before it scores anything (`the scorer's bound is not the table's`), and it moves the largest and a
+non-largest element by 0.9x (must hold) and 1.1x (must redden) of the TABLE bound, the off-largest moves with a
+derived examined count. In `q7-plants5.out` the same four edits (the first three retargeted at
+`common/qwen4_moe_report.rs`, where the scorer now lives) are all red: `gA` on the bound assertion, `gB` and
+`gC` on `the largest element moved by 1.1x the table bound (Reddens)`, `gD` on
+`only_a_report_record_is_scored`. The stated resolution is a tenth of the bound: a scorer loose or strict by
+less than that still passes.
+
+Not recorded here: a per-plant table beyond the families above (the receipts hold it); the Python plants of
+the floors script's own self-test (twelve, in `test_qwen4_moe_anchor_floors.py`), which the anchor doc
+cites; and the two items the commit leaves OWED (nothing checks that `RowMap::report` returns the named
+record's own values; the fp16 pass counts in `tolerance.rs` are dated, not gated). The last small batch of
+fixes was not re-reviewed.
