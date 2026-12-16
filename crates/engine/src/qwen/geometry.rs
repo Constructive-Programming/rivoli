@@ -9,6 +9,7 @@ use super::indexer::YARN_1M_MAX_CTX;
 use super::qsa::QsaGeom;
 use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
+use rivoli_artifact::qwen_config::member::ExpertArith;
 
 /// Bytes per f32 element (device activations, recurrent states, widened norms).
 const F32: usize = 4;
@@ -39,6 +40,8 @@ pub struct Dims {
     pub top_k: usize,
     pub moe_inter: usize,
     pub shared_inter: usize,
+    /// The member's routed-expert arithmetic; part of the pin so a config swap is refused.
+    pub expert_arith: ExpertArith,
 }
 
 impl Dims {
@@ -62,6 +65,7 @@ impl Dims {
         );
         let n_qsa = cfg.sparse_attention_layers();
         let n_gdn = cfg.n_layers - n_qsa;
+        let expert_arith = cfg.expert_arith()?;
         let ple_host = cfg.ple_host_layer()?;
         let ple_conv_dilation = cfg.ngram_size;
         let ple_conv_state_len = (cfg.ple_conv_kernel_size - 1) * ple_conv_dilation;
@@ -89,6 +93,7 @@ impl Dims {
             top_k: cfg.top_k,
             moe_inter: cfg.moe_inter,
             shared_inter: cfg.shared_expert_intermediate_size,
+            expert_arith,
         })
     }
 
@@ -373,6 +378,19 @@ mod tests {
             kv_1m,
             12 * (2 * YARN_1M_MAX_CTX * 512 * 4 + idx_bytes(YARN_1M_MAX_CTX))
         );
+    }
+
+    #[test]
+    fn expert_arith_follows_the_member() {
+        let flash = shipped_test_config();
+        let qwen4: rivoli_artifact::qwen_config::Qwen4MoeConfig =
+            rivoli_artifact::schema::parse_config(include_str!(
+                "../../../../docs/measurement/qwen4-35b-a3b-reference/config.json"
+            ))
+            .expect("qwen4 config parses");
+        let arith = |t| Dims::from_config(t).expect("dims derive").expert_arith;
+        assert_eq!(arith(&flash.text), ExpertArith::Pow2Prescaled);
+        assert_eq!(arith(&qwen4.text), ExpertArith::AmaxDivBf16);
     }
 
     #[test]
