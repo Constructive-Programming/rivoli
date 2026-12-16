@@ -161,6 +161,15 @@ impl Qdq {
     /// `fl(code · scale)` per element for `tile`-wide tiles: what the consumer multiplies back,
     /// by the tile's own scale and not the guarded divisor (`dot · a_s`, hub `batched.py:149-160`).
     pub fn dequantised(&self, tile: usize) -> Vec<f32> {
+        // A wrong tile width would pair codes with another tile's scale and `zip` would drop the
+        // surplus without a word.
+        assert_eq!(
+            self.codes.len(),
+            self.scales.len() * tile,
+            "{} codes are not {} tiles of {tile}",
+            self.codes.len(),
+            self.scales.len()
+        );
         self.codes
             .chunks_exact(tile)
             .zip(&self.scales)

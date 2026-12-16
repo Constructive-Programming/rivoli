@@ -114,6 +114,41 @@ pub(super) fn read_back(generation: &Generation, ask: &Ask) -> ReadBack {
     }
 }
 
+/// What the stream has sent on each channel so far.
+#[derive(Default)]
+pub(super) struct Streamed {
+    pub(super) reasoning: String,
+    pub(super) content: String,
+}
+
+impl Streamed {
+    /// The deltas a decoded prefix `full` adds, each beside its field, with what was sent
+    /// advanced past them. A partial marker at the prefix's end is held back until the next
+    /// token settles it, so text after the generation's LAST token that is still held back is
+    /// never sent: the finished read is not replayed into the stream.
+    pub(super) fn advance(&mut self, full: &str, ask: &Ask) -> Vec<(&'static str, String)> {
+        let (reasoning, content) = split_channels(full, ask, false);
+        let mut deltas = Vec::new();
+        for (field, sent, target) in [
+            ("reasoning_content", &mut self.reasoning, reasoning.as_str()),
+            // Prose only. Tool calls leave as one structured delta once the whole
+            // reply is parseable — streaming their markup would hand the client
+            // `<tool_call>` to render as text.
+            (
+                "content",
+                &mut self.content,
+                tool_calls::streamable(&content),
+            ),
+        ] {
+            if let Some(d) = oai::delta(sent, target) {
+                sent.push_str(d);
+                deltas.push((field, d.to_string()));
+            }
+        }
+        deltas
+    }
+}
+
 /// Decode with an SSE delta per token, returning the generation and whether the client hung
 /// up mid-stream.
 pub(super) fn stream_decode(
@@ -135,23 +170,13 @@ pub(super) fn stream_decode(
     // `reasoning_content` is the field Open WebUI and the OpenAI-compatible
     // ecosystem already read for a collapsible thinking section.
     let mut acc = Vec::with_capacity(ask.ngen);
-    let (mut sent_r, mut sent_c, mut live) = (String::new(), String::new(), true);
+    let (mut sent, mut live) = (Streamed::default(), true);
     let mut on_tok = |t: u32| {
         acc.push(t);
         let Ok(full) = tok.decode_all(&acc) else {
             return true;
         };
-        let (reasoning, content) = split_channels(&full, ask, false);
-        for (field, sent, target) in [
-            ("reasoning_content", &mut sent_r, reasoning.as_str()),
-            // Prose only. Tool calls leave as one structured delta once the whole
-            // reply is parseable — streaming their markup would hand the client
-            // `<tool_call>` to render as text.
-            ("content", &mut sent_c, tool_calls::streamable(&content)),
-        ] {
-            let Some(d) = oai::delta(sent, target) else {
-                continue;
-            };
+        for (field, d) in sent.advance(&full, ask) {
             // A write failure IS the client hanging up. Stop the decode: the GPU is
             // sole tenant, so finishing a generation nobody will read is time stolen
             // from the next request.
@@ -159,7 +184,6 @@ pub(super) fn stream_decode(
                 live = false;
                 break;
             }
-            sent.push_str(d);
         }
         live
     };

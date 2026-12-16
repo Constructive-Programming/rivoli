@@ -17,7 +17,7 @@
 //! the block at effort `off` (`encoding_qwen4.py:309-316`) whatever `enable_thinking` said.
 //!
 //! **Departure: the whole generation is decoded strictly.** The first-party reader decodes only
-//! the spans it reads (`encoding_qwen4.py:773-774`) and never the text after the last
+//! the spans it reads (`encoding_qwen4.py:765-766`) and never the text after the last
 //! `</tool_call>`; this decodes everything before parsing. A reply whose calls are complete and
 //! whose token budget then cut a character in half after them is therefore refused here, and its
 //! calls dropped, where the first-party reader returns them.
@@ -55,16 +55,19 @@ fn control(tok: &Tokenizer, spelling: &str) -> Result<u32> {
 /// refused reply's text: the text up to the first `<|im_end|>`, and, when the prompt left
 /// `<think>` open, the reasoning up to the first `</think>`. The content keeps its leading
 /// whitespace, as both first-party readers do (`encoding_qwen4.py:786-789`,
-/// `qwen4_detector.py:155`). A prefix holds back a partial `<|im_end|>`, which the next token may
-/// complete into the cut.
+/// `qwen4_detector.py:155`). A prefix holds back a partial `<|im_end|>`, and inside the
+/// reasoning a partial `</think>`, either of which the next token may complete: each is one
+/// control id, but the parser reads text (D8), so a plain-token spelling ends the span too.
 pub(super) fn split(text: &str, think: bool, complete: bool) -> (String, String) {
     let text = match complete {
         true => text.find(IM_END).map_or(text, |end| &text[..end]),
         false => Opener(IM_END).streamable(text),
     };
-    let (reasoning, content) = match think {
-        true => text.split_once(THINK_CLOSE).unwrap_or((text, "")),
-        false => ("", text),
+    let (reasoning, content) = match (think, text.split_once(THINK_CLOSE)) {
+        (false, _) => ("", text),
+        (true, Some(channels)) => channels,
+        (true, None) if !complete => (Opener(THINK_CLOSE).streamable(text), ""),
+        (true, None) => (text, ""),
     };
     (reasoning.to_string(), content.to_string())
 }

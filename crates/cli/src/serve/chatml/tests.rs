@@ -14,7 +14,7 @@
 #[path = "../../../../artifact/tests/common/qwen4_moe.rs"]
 mod qwen4_moe;
 
-use super::super::reply::{finish, read_generation};
+use super::super::reply::{Streamed, finish, read_generation};
 use super::super::tool_calls::streamable;
 use super::super::{Framing, Opts, ask_from, tests::ask_for};
 use super::*;
@@ -40,6 +40,17 @@ const REFUSED_OPEN: [(&str, &str, &str); 3] = [
 
 fn ask(think: bool) -> Ask {
     ask_for(Arch::Qwen4Moe, think, ID)
+}
+
+/// The member's ask behind the prefill `tail`, its think flag read off the tail
+/// as the request parse reads it, the request having asked to think.
+fn behind(tok: &Tokenizer, tail: Vec<u32>) -> Ask {
+    let think = Framing::Qwen4Moe.reply_think(tok, &tail, true);
+    Ask {
+        think: think.expect("a prompt ending in a think prefill"),
+        prompt_ids: tail,
+        ..ask(true)
+    }
 }
 
 /// What the client is told, as one value: the reasoning, the prose, and each call's name and
@@ -194,12 +205,7 @@ fn outcome(row: &Value, (text, rb): (String, ReadBack), ask: &Ask) -> Result<Rea
 fn the_server_reads_each_reply_behind_the_prefill_its_prompt_ended_with() {
     let tok = reference_tokenizer();
     for arm in arms(&tok) {
-        let think = Framing::Qwen4Moe.reply_think(&tok, &arm.tail, true);
-        let ask = Ask {
-            prompt_ids: arm.tail.clone(),
-            think: think.expect("a prompt ending in a think prefill"),
-            ..ask(true)
-        };
+        let ask = behind(&tok, arm.tail.clone());
         score_rows(arm.label, &arm.rows, |row| {
             let ids = recorded_ids(row);
             let generated = ids.strip_prefix(arm.tail.as_slice()).unwrap_or(&ids);
@@ -247,20 +253,83 @@ fn the_prompts_tail_decides_where_the_reply_starts() {
 #[test]
 fn whitespace_after_the_think_close_is_content() {
     let tok = reference_tokenizer();
-    let ids = tok
-        .encode("r</think>\n\nanswer")
-        .expect("the reply encodes");
     let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
-    let ask = Ask {
-        prompt_ids: vec![open],
-        ..ask(true)
-    };
-    let (text, rb) = read_generation(&tok, &ids, &ask).expect("the generation decodes");
-    assert_eq!(
-        (rb.reasoning.as_str(), rb.prose.as_str()),
-        ("r", "\n\nanswer")
-    );
-    assert_eq!(split(&text, ask.think, false).1, "\n\nanswer", "streamed");
+    let text = "r</think>\n\nanswer";
+    let (ask, read) = finished_read(&tok, vec![open], text);
+    assert_eq!(read, owned(("r", "\n\nanswer")));
+    assert_eq!(split(text, ask.think, false).1, "\n\nanswer", "streamed");
+}
+
+/// The member's finished read of `text` generated behind the prefill `tail`, through the step
+/// `chat` takes: the ask it was read with, and the reasoning and prose the client is told.
+fn finished_read(tok: &Tokenizer, tail: Vec<u32>, text: &str) -> (Ask, (String, String)) {
+    let ask = behind(tok, tail);
+    let ids = tok.encode(text).expect("the reply encodes");
+    let (_, rb) = read_generation(tok, &ids, &ask).expect("the generation decodes");
+    (ask, (rb.reasoning, rb.prose))
+}
+
+/// A `(reasoning, prose)` pair owned, to compare with what a reader returns.
+fn owned((reasoning, prose): (&str, &str)) -> (String, String) {
+    (reasoning.to_string(), prose.to_string())
+}
+
+/// The stream over `text` arriving a character at a time (every prefix a token boundary could
+/// make, and more) through the server's own per-token step, [`Streamed::advance`]. At every
+/// step each channel must be a prefix of the finished read's: so nothing the finished read
+/// drops is ever sent, neither the end marker, nor a proper prefix of it that later completes,
+/// nor anything after it. Returns what the stream sent in all.
+fn stream_against(text: &str, ask: &Ask, finished: (&str, &str)) -> (String, String) {
+    let mut sent = Streamed::default();
+    let ends = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+    for end in ends {
+        sent.advance(&text[..end], ask);
+        let held = finished.0.starts_with(&sent.reasoning) && finished.1.starts_with(&sent.content);
+        let streamed = (&sent.reasoning, &sent.content);
+        assert!(
+            held,
+            "{:?} streamed {streamed:?}, finished {finished:?}",
+            &text[..end]
+        );
+    }
+    (sent.reasoning, sent.content)
+}
+
+/// CONSTRUCTED, not recorded: a literal `<|im_end|>` with more text after it, behind each
+/// prefill, read a character at a time as a plain-token spelling would arrive. The stream cuts
+/// where the finished read cuts, the reasoning never carries a partial `</think>`, and what it
+/// sends in all is what the finished read reports.
+#[test]
+fn the_stream_never_sends_the_end_marker_or_what_follows_it() {
+    let tok = reference_tokenizer();
+    let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
+    let close = control(&tok, THINK_CLOSE).expect("</think> is one control id");
+    for (tail, text, finished) in [
+        (vec![open, close], "a<|im_end|>b", ("", "a")),
+        (vec![open], "r</think>a<|im_end|>b", ("r", "a")),
+    ] {
+        let (ask, read) = finished_read(&tok, tail, text);
+        assert_eq!(read, owned(finished), "{text}: the finished read");
+        let sent = stream_against(text, &ask, finished);
+        assert_eq!(sent, owned(finished), "{text}: streamed in all");
+    }
+}
+
+/// PINS TODAY'S BEHAVIOUR, CONSTRUCTED: a generation the budget cut inside `<think>` on a proper
+/// prefix of `<|im_end|>` streams its reasoning without that tail, and the tail is never sent.
+/// The finished read keeps it (the refused reply's text), but nothing replays the finished read
+/// into the stream: a flush at the stream's end would take `split_channels(.., complete)` for
+/// every framing, and Glimmer's finished split is not an extension of its streamed one.
+#[test]
+fn a_partial_end_marker_ending_the_reasoning_is_never_streamed() {
+    let tok = reference_tokenizer();
+    let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
+    for text in ["r<", "r<|"] {
+        let (ask, read) = finished_read(&tok, vec![open], text);
+        assert_eq!(read, owned((text, "")), "{text}: the finished read");
+        let sent = stream_against(text, &ask, (text, ""));
+        assert_eq!(sent, owned(("r", "")), "{text}: streamed in all");
+    }
 }
 
 /// The request's `tools` reach the member's reader through the real request parse: the
@@ -294,10 +363,8 @@ fn the_requests_tool_schemas_type_the_arguments() {
         let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
         let close = control(&tok, THINK_CLOSE).expect("</think> is one control id");
         let ask = Ask {
-            prompt_ids: vec![open, close],
-            think: false,
             tools,
-            ..ask(false)
+            ..behind(&tok, vec![open, close])
         };
         let (_, rb) = read_generation(&tok, &generated, &ask).ok()?;
         Some(as_told(&rb)["calls"][0]["arguments"]["zip"].clone())
