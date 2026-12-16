@@ -157,6 +157,18 @@ pub fn qdq_rows(x: &[f32], q: Quantiser) -> Qdq {
     Qdq { codes, scales }
 }
 
+impl Qdq {
+    /// `fl(code · scale)` per element for `tile`-wide tiles: what the consumer multiplies back,
+    /// by the tile's own scale and not the guarded divisor (`dot · a_s`, hub `batched.py:149-160`).
+    pub fn dequantised(&self, tile: usize) -> Vec<f32> {
+        self.codes
+            .chunks_exact(tile)
+            .zip(&self.scales)
+            .flat_map(|(c, &s)| c.iter().map(move |&k| e4m3_to_f32(k) * s))
+            .collect()
+    }
+}
+
 /// Why a row cannot be scored against the bound.
 #[derive(Debug, PartialEq)]
 pub enum RowError {
@@ -323,7 +335,7 @@ mod tests {
         amax_scale, amax_scale_recip, div_recip, div_true, project_exact, qdq_rows, quantise_tile,
         silu_mul_bf16,
     };
-    use rivoli_core::num::{e4m3_to_f32, f32_to_e4m3, silu};
+    use rivoli_core::num::{f32_to_e4m3, silu};
 
     /// The source's quantiser on `w`-wide tiles.
     fn tiles_of(w: usize) -> Quantiser {
@@ -333,14 +345,9 @@ mod tests {
         }
     }
 
-    /// `fl(code · scale)` per element, as bit patterns so a comparison separates -0 from +0:
-    /// what the consumer multiplies back.
+    /// The dequantised row as bit patterns, so a comparison separates -0 from +0.
     fn dequantised(q: &Qdq, tile: usize) -> Vec<u32> {
-        q.codes
-            .chunks_exact(tile)
-            .zip(&q.scales)
-            .flat_map(|(c, &s)| c.iter().map(move |&k| (e4m3_to_f32(k) * s).to_bits()))
-            .collect()
+        q.dequantised(tile).iter().map(|v| v.to_bits()).collect()
     }
 
     #[test]

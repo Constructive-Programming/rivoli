@@ -9,7 +9,7 @@ use super::spec::{self, COMBINES, Gate};
 use super::tolerance::W8A8_ACC;
 use super::{
     CASES, Case, DRAWS, Expert, GoldenSet, ROW_SETS, bf16_tap, bf16s, golden, pins, quantised,
-    route_index, route_weight,
+    route_index, route_weight, x_f32,
 };
 use rivoli_oracles::tileq::{Bf16, RowError, TiledRow};
 use std::collections::BTreeMap;
@@ -19,52 +19,94 @@ use std::collections::BTreeMap;
 /// rounding (under 0.05%) and summation order (near 1e-11); 1% admits both and reddens a change
 /// to B larger than that: the reviewed 8x plants on either side, or a dropped rounding term (at
 /// least 4.5% of B at 4 tiles).
-const FLOOR_WINDOW: f64 = 0.01;
+pub(super) const FLOOR_WINDOW: f64 = 0.01;
 
-/// What one projection's rows put through T1 and T2.
+/// What one projection's rows put through a scorer (T1 and T2, or S1).
 #[derive(Default)]
-struct Scored {
+pub(super) struct Scored {
     /// Outputs scored, NaN-code rows excluded.
-    examined: usize,
-    /// The worst `|acc − d| / B` among them (a `B = 0` output, `0 / 0`, never raises it).
-    worst: f64,
+    pub(super) examined: usize,
+    /// The worst error over its bound among them (a `B = 0` output, `0 / 0`, never raises it).
+    pub(super) worst: f64,
+    /// Outputs whose bf16 differs from the golden's (S1 counts them; T1 leaves 0).
+    pub(super) flips: usize,
 }
 
 impl Scored {
-    fn add(&mut self, other: Scored) {
+    pub(super) fn add(&mut self, other: Scored) {
         self.examined += other.examined;
         self.worst = self.worst.max(other.worst);
+        self.flips += other.flips;
     }
 }
 
-/// One projection's scored rows: activation codes and scales per routed row, the expert of each.
-struct Routed<'a> {
+/// One projection's scored rows: the activation input per routed row, the device's codes and
+/// scales of it, the expert of each.
+pub(super) struct Routed<'a> {
+    /// The activation rows the device quantised, fp32.
+    pub(super) x: Vec<f32>,
     a_codes: Vec<u8>,
     a_scales: Vec<f32>,
     experts: Vec<ExpertId>,
-    acc: &'a [f32],
-    out: &'a [f32],
+    pub(super) acc: &'a [f32],
+    pub(super) out: &'a [f32],
+    acc_shape: &'a [usize],
+    /// Rows the golden's `adversarial` stamp marks `nonfinite`, which no scorer examines.
+    nan_rows: usize,
 }
 
 impl<'a> Routed<'a> {
-    /// The quantised activation at `{quant}codes`/`{quant}scale`, the device's projection of it at
-    /// `{taps}acc` (fp32) and `{taps}out` (bf16).
+    /// The quantisation at `{quant}codes`/`{quant}scale`, the device's projection of it at
+    /// `{taps}acc` (fp32) and `{taps}out` (bf16), no row marked nonfinite; its input arrives by
+    /// [`Routed::with_x`].
     fn read(g: &'a GoldenSet, quant: &str, taps: &str, experts: Vec<ExpertId>) -> Self {
         let (a_codes, a_scales) = quantised(g, quant);
+        let (acc_shape, acc) = float(g, &format!("{taps}acc"));
         Self {
+            x: Vec::new(),
             a_codes,
             a_scales,
             experts,
-            acc: float(g, &format!("{taps}acc")).1,
+            acc,
             out: float(g, &format!("{taps}out")).1,
+            acc_shape,
+            nan_rows: 0,
         }
     }
 
-    /// T1 and T2 over every output: `|acc − d| <= B` and `out` inside the directed bracket.
-    fn score(&self, w: &Weights, what: &str) -> Scored {
+    /// These rows against `w` through `score`, the examined count held to the records.
+    fn check(&self, score: &mut Scorer, w: &Weights, label: &str) -> Scored {
+        let s = score(self, w, label);
+        assert_eq!(s.examined, self.examinable(w.proj.n), "{label}: examined");
+        s
+    }
+
+    /// These rows with the activation input the device quantised, `x`.
+    fn with_x(self, x: Vec<f32>) -> Self {
+        Self { x, ..self }
+    }
+
+    /// The outputs `acc` holds at `n` a row, less those of the nonfinite rows: the count a
+    /// scorer must examine, derived from the records rather than from the scorer.
+    fn examinable(&self, n: usize) -> usize {
+        assert!(
+            n > 0 && self.acc_shape == [self.acc.len() / n, n],
+            "acc shape {:?} against n = {n}",
+            self.acc_shape
+        );
+        self.acc.len() - self.nan_rows * n
+    }
+
+    /// `f(row, expert, a)` for every routed row free of NaN codes, `a` the device's quantisation
+    /// of it; a row holding one is held to [`Routed::nan_row`] instead. The outputs examined.
+    pub(super) fn each_row(
+        &self,
+        w: &Weights,
+        what: &str,
+        mut f: impl FnMut(usize, &Expert, TiledRow),
+    ) -> usize {
         let (k, tiles) = (w.proj.k, w.proj.k / draws::BLOCK);
-        let out = bf16s(self.out);
-        let mut s = Scored::default();
+        let mut examined = 0;
         for (row, &e) in self.experts.iter().enumerate() {
             let expert = Expert::new(w, e);
             let a = TiledRow {
@@ -75,6 +117,17 @@ impl<'a> Routed<'a> {
                 self.nan_row(w.proj.n, row, &format!("{what} ({code:#04x})"));
                 continue;
             }
+            f(row, &expert, a);
+            examined += w.proj.n;
+        }
+        examined
+    }
+
+    /// T1 and T2 over every output: `|acc − d| <= B` and `out` inside the directed bracket.
+    fn score(&self, w: &Weights, what: &str) -> Scored {
+        let out = bf16s(self.out);
+        let mut worst = 0.0f64;
+        let examined = self.each_row(w, what, |row, expert, a| {
             for n in 0..w.proj.n {
                 let d = expert
                     .dot(a, n)
@@ -91,10 +144,14 @@ impl<'a> Routed<'a> {
                     spec::bracketed(out[at], &d),
                     "{what} row {row} n {n}: out outside the bracket"
                 );
-                s.worst = s.worst.max(err / d.bound());
+                worst = worst.max(err / d.bound());
             }
-            s.examined += w.proj.n;
-        }
+        });
+        let s = Scored {
+            examined,
+            worst,
+            flips: 0,
+        };
         eprintln!(
             "{what}: {} outputs, worst |acc - d|/B = {:.4e}",
             s.examined, s.worst
@@ -133,34 +190,34 @@ fn nonfinite_rows(g: &GoldenSet, tensor: &str) -> usize {
         .count()
 }
 
-/// The outputs `acc` holds, less those of `nan_rows` rows: the count T1 must examine, derived
-/// from the records rather than from the scorer.
-fn examinable(g: &GoldenSet, acc: &str, n: usize, nan_rows: usize) -> usize {
-    let (shape, v) = float(g, acc);
-    assert!(
-        n > 0 && shape == [v.len() / n, n],
-        "{acc}: shape {shape:?} against n = {n}"
-    );
-    v.len() - nan_rows * n
+/// A scorer of one projection's rows against its weights, under a label; [`each_projection`]
+/// holds its examined count to the records.
+pub(super) type Scorer<'s> = dyn FnMut(&Routed, &Weights, &str) -> Scored + 's;
+
+/// One weight draw under one salt: its name and both projections' weights, held to their pins.
+pub(super) struct Draw {
+    salt: &'static str,
+    pub(super) name: &'static str,
+    w: [Weights; 2],
 }
 
 /// The module taps of both cases under one draw: the up projection of each token repeated over
-/// its `TOPK` routed rows, the down projection of each routed row.
-fn module_rows(salt: &str, w: &[Weights; 2], draw: &str) -> Scored {
+/// its `TOPK` routed rows, the down projection of each routed row (its input the draw's `h`).
+fn module_rows(d: &Draw, score: &mut Scorer) -> Scored {
     let mut scored = Scored::default();
     for case in CASES {
-        let g = golden(case.name(), salt);
-        let experts = route_index(salt, case);
-        let mut up = Routed::read(&g, "up.", &format!("{draw}.up."), experts.clone());
+        let g = golden(case.name(), d.salt);
+        let experts = route_index(d.salt, case);
+        let x = repeat_rows(&x_f32(d.salt, case), HIDDEN, TOPK);
+        let up_taps = format!("{}.up.", d.name);
+        let mut up = Routed::read(&g, "up.", &up_taps, experts.clone()).with_x(x);
         up.a_codes = repeat_rows(&up.a_codes, HIDDEN, TOPK);
         up.a_scales = repeat_rows(&up.a_scales, HIDDEN / draws::BLOCK, TOPK);
-        let down_taps = format!("{draw}.down.");
-        let down = Routed::read(&g, &down_taps, &down_taps, experts);
-        for (r, wp, taps) in [(up, &w[0], format!("{draw}.up.")), (down, &w[1], down_taps)] {
-            let s = r.score(wp, &format!("{salt}/{case}/{taps}"));
-            let want = examinable(&g, &format!("{taps}acc"), wp.proj.n, 0);
-            assert_eq!(s.examined, want, "{salt}/{case}/{taps}: examined");
-            scored.add(s);
+        let down_taps = format!("{}.down.", d.name);
+        let h = float(&g, &format!("{}.h", d.name)).1.to_vec();
+        let down = Routed::read(&g, &down_taps, &down_taps, experts).with_x(h);
+        for (proj, r, taps) in [(0, up, up_taps), (1, down, down_taps)] {
+            scored.add(r.check(score, &d.w[proj], &format!("{}/{case}/{taps}", d.salt)));
         }
     }
     scored
@@ -168,7 +225,8 @@ fn module_rows(salt: &str, w: &[Weights; 2], draw: &str) -> Scored {
 
 /// The adversarial and cancellation rows (a cancellation row is drawn for one weight draw only),
 /// each with its family: `adv.x`, `adv.h`, `cancel.up`, `cancel.down`.
-fn adversarial_rows(salt: &str, w: &[Weights; 2], draw: &str) -> Vec<(String, Scored)> {
+fn adversarial_rows(d: &Draw, score: &mut Scorer) -> Vec<(String, Scored)> {
+    let (salt, draw) = (d.salt, d.name);
     let g = golden("tables", salt);
     let mut all: Vec<&str> = g
         .floats
@@ -186,11 +244,12 @@ fn adversarial_rows(salt: &str, w: &[Weights; 2], draw: &str) -> Vec<(String, Sc
         let experts = ints(&g, &format!("{name}.experts"));
         let experts = experts.iter().map(|&e| ExpertId::from_record(e)).collect();
         let taps = format!("{name}.{draw}.");
-        let routed = Routed::read(&g, &format!("{name}."), &taps, experts);
-        let s = routed.score(&w[proj], &format!("{salt}/{taps}"));
-        let nan_rows = nonfinite_rows(&g, name);
-        let want = examinable(&g, &format!("{taps}acc"), w[proj].proj.n, nan_rows);
-        assert_eq!(s.examined, want, "{salt}/{taps}: examined");
+        let rows = float(&g, &format!("{name}.rows")).1.to_vec();
+        let routed = Routed {
+            nan_rows: nonfinite_rows(&g, name),
+            ..Routed::read(&g, &format!("{name}."), &taps, experts).with_x(rows)
+        };
+        let s = routed.check(score, &d.w[proj], &format!("{salt}/{taps}"));
         let family = name.strip_suffix(&format!(".{draw}")).unwrap_or(name);
         scored.push((family.to_owned(), s));
     }
@@ -203,26 +262,42 @@ fn adversarial_rows(salt: &str, w: &[Weights; 2], draw: &str) -> Vec<(String, Sc
     scored
 }
 
-/// T1 and T2 over every module tap and row set, both salts, both draws; the eight weight draws
-/// held to their pins as they are drawn. Each family's worst `|acc − d| / B`, max over the salts,
-/// must sit within [`FLOOR_WINDOW`] of its measured record in [`W8A8_ACC`]: B is analytic in form,
-/// so a B scaled either way would still hold every output and only the floor sees it move.
+/// Every projection one draw puts through the bound under `salt`, each through `score` with its
+/// examined count held to the records: family `module` (both cases' module taps), then each row
+/// set's family.
+pub(super) fn each_projection(d: &Draw, score: &mut Scorer) -> Vec<(String, Scored)> {
+    let module = ("module".to_owned(), module_rows(d, score));
+    std::iter::once(module)
+        .chain(adversarial_rows(d, score))
+        .collect()
+}
+
+/// The eight weight draws, salt by salt and draw by draw, held to their pins as they are drawn.
+pub(super) fn each_draw(mut each: impl FnMut(&Draw)) {
+    for salt in SALTS {
+        for name in DRAWS {
+            let w = [
+                pins::weights(salt, UP, name),
+                pins::weights(salt, DOWN, name),
+            ];
+            each(&Draw { salt, name, w });
+        }
+    }
+}
+
+/// T1 and T2 over every module tap and row set, both salts, both draws. Each family's worst
+/// `|acc − d| / B`, max over the salts, must sit within [`FLOOR_WINDOW`] of its measured record in
+/// [`W8A8_ACC`]: B is analytic in form, so a B scaled either way would still hold every output
+/// and only the floor sees it move.
 #[test]
 fn t1_t2_every_accumulator_inside_b_at_its_measured_floor_and_every_output_in_its_bracket() {
     let mut worst = BTreeMap::<(String, &str), f64>::new();
-    for salt in SALTS {
-        for draw in DRAWS {
-            let w = [
-                pins::weights(salt, UP, draw),
-                pins::weights(salt, DOWN, draw),
-            ];
-            let module = ("module".to_owned(), module_rows(salt, &w, draw));
-            for (family, s) in std::iter::once(module).chain(adversarial_rows(salt, &w, draw)) {
-                let at = worst.entry((family, draw)).or_default();
-                *at = at.max(s.worst);
-            }
+    each_draw(|d| {
+        for (family, s) in each_projection(d, &mut |r, wp, what| r.score(wp, what)) {
+            let at = worst.entry((family, d.name)).or_default();
+            *at = at.max(s.worst);
         }
-    }
+    });
     let recorded: Vec<(String, &str)> = W8A8_ACC
         .iter()
         .map(|&(f, d, _)| (f.to_owned(), d))

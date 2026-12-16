@@ -15,7 +15,8 @@
 //!   bitwise taps, and the one-hot `qdq` tap's measured bound, T0) and `w8a8_anchor/scored.rs`
 //!   (the accumulator bound and its measured floor T1, the output bracket T2, the SwiGLU,
 //!   weighting and slot combine against the device's own measured tables T3-T5, with their plants
-//!   scored against the golden's taps).
+//!   scored against the golden's taps), and `w8a8_anchor/consumer.rs` (S1 of §14 E2: candidate
+//!   A through the engine's shipped fp8 consumer, emulated, inside `B_oracle + B_engine`).
 //!
 //! [`the_vendored_set_is_complete_and_every_ignore_is_allowed`] holds the vendored set to exactly
 //! the six files, and every `#[ignore` in this file and every `.rs` under `tests/w8a8_anchor/`
@@ -23,6 +24,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
+#[path = "w8a8_anchor/consumer.rs"]
+mod consumer;
 #[path = "w8a8_anchor/draws.rs"]
 mod draws;
 #[path = "w8a8_anchor/fixture.rs"]

@@ -8,6 +8,7 @@
 
 pub mod dflash;
 pub mod engram;
+pub mod fp8_consumer;
 pub mod golden;
 pub mod inkling;
 pub mod tileq;

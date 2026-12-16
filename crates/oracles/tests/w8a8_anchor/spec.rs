@@ -300,7 +300,12 @@ pub fn bf16_step(b: Bf16, dir: Toward) -> Bf16 {
 /// O5 row T2: `bf16_down(d − B) <= out <= bf16_up(d + B)` for `d` and `B` of `p`, by stepping
 /// from RNE to the directed neighbour (exact: bf16 values are exact in f64).
 pub fn bracketed(out: Bf16, p: &Projection) -> bool {
-    let (d, bound) = (p.value, p.bound());
+    bracketed_around(out, p.value, p.bound())
+}
+
+/// `bf16_down(d − bound) <= out <= bf16_up(d + bound)`: [`bracketed`] about any centre, which
+/// S1's explained-flip rule puts at the golden's own `acc`.
+pub fn bracketed_around(out: Bf16, d: f64, bound: f64) -> bool {
     let val = |b: Bf16| f64::from(b.to_f32());
     let mut lo = Bf16::from_f32((d - bound) as f32);
     while val(lo) > d - bound {
