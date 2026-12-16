@@ -213,6 +213,9 @@ fn numeric_rendering_diverges_from_python() {
         ("0.1", "0.1"),
         ("2.0", "2.0"),
         ("9007199254740993", "9007199254740993"),
+        // Diverged as `9.999999999999999e-31` until 2026-12-16: a parse ULP, closed by
+        // serde_json's `float_roundtrip`.
+        ("1e-30", "1e-30"),
     ] {
         assert_eq!(
             render(lit),
@@ -225,7 +228,6 @@ fn numeric_rendering_diverges_from_python() {
         ("1e-5", "0.00001", "1e-05"),
         ("1e-7", "1e-7", "1e-07"),
         ("2.5e-8", "2.5e-8", "2.5e-08"),
-        ("1e-30", "9.999999999999999e-31", "1e-30"),
         (
             "123456789012345678901234567890",
             "1.2345678901234568e+29",

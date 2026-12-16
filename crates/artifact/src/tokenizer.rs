@@ -289,10 +289,7 @@ pub fn tool_call_markup(name: &str, arguments: &Value) -> String {
     let mut s = format!("<tool_call>{name}");
     if let Some(args) = arguments.as_object() {
         for (k, v) in args {
-            let rendered = match v {
-                Value::String(t) => t.clone(),
-                other => python_json(other),
-            };
+            let rendered = crate::py_str::str_or_dumps(v);
             s.push_str(&format!(
                 "<arg_key>{k}</arg_key><arg_value>{rendered}</arg_value>"
             ));

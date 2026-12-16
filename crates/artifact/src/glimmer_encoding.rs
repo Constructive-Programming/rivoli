@@ -170,8 +170,9 @@ impl<'a> GlimmerChatOpts<'a> {
 /// neither has been ported yet**, so on this tree the divergence is recorded here and gated
 /// nowhere (PORT NOTE 2026-08-16). It arrives with M8, which owns that file.
 ///
-/// **Not fixed here, on that file's own argument.** Two of its four diverging rows are PARSE
-/// precision (`1e-30` → `9.999999999999999e-31`, and an integer past `f64`), which no formatter
+/// **Not fixed here, on that file's own argument.** One of its diverging rows is PARSE
+/// precision (an integer past `f64`; the second, `1e-30` → `9.999999999999999e-31`, closed
+/// 2026-12-16 when serde_json's `float_roundtrip` was enabled), which no formatter
 /// can reach; the complete fix is `serde_json/arbitrary_precision`, a crate-wide feature that
 /// changes `Value::Number` for `format.rs`, the configs and GLM's `tools_system_turn`.
 /// Overriding `write_f64` to call this function would close two rows of four and, in that

@@ -21,11 +21,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
+mod common;
+
+use common::qwen4_moe::reference_tokenizer;
 use rivoli_artifact::tiktoken::{
     EncodeCaps, MAX_ENCODE_CHARS, MAX_SAME_CLASS_RUN, PAT_STR, PAT_STR_SINGLE_DIGIT, SpecialMode,
     Vocab, split_by,
 };
-use rivoli_artifact::tokenizer::{Tokenizer, segment::Segment};
+use rivoli_artifact::tokenizer::segment::Segment;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -47,13 +50,6 @@ const RANKS: &str =
 /// `num_reserved_special_tokens` and its hard-coded size check are parsed out of these bytes.
 const TOKENIZATION: &str = include_str!(
     "../../../docs/measurement/qwen4-35b-a3b-reference/tokenization_qwen4.py.upstream"
-);
-
-/// The vendored reference directory, which holds `tiktoken.model` and its config and no
-/// `tokenizer.json`, so `Tokenizer::load` opens it on the tiktoken arm as it would an artifact.
-const REFERENCE_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/measurement/qwen4-35b-a3b-reference"
 );
 
 /// The D3a driver's ids. Read at RUN time, not `include_str!`, so its absence reddens one test
@@ -627,7 +623,7 @@ fn the_segment_door_reproduces_the_readme_ids() {
     const USER_OPEN: &str = "<|im_start|>user\n";
     const TURN_END: &str = "<|im_end|>";
     let ids = readme_ids(README);
-    let tok = Tokenizer::load(REFERENCE_DIR).unwrap();
+    let tok = reference_tokenizer();
     let text = tok.decode_all(&ids).unwrap();
     let start = text.find(USER_OPEN).expect("README user turn") + USER_OPEN.len();
     let end = start
@@ -673,7 +669,7 @@ fn a_segment_boundary_stops_a_merge() {
         text,
         specials: SpecialMode::Ordinary,
     });
-    let tok = Tokenizer::load(REFERENCE_DIR).unwrap();
+    let tok = reference_tokenizer();
     assert_eq!(
         tok.encode_segments(&segments).unwrap(),
         want,

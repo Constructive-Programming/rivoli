@@ -1,0 +1,5 @@
+# D3b driver venv: tiktoken + regex only, system Python 3.13 venv outside /home; installed with
+#   <venv>/bin/pip install --no-deps -r requirements.txt
+# --no-deps because tiktoken's `requests` import is only in its download helper, which the driver never calls.
+tiktoken==0.13.0
+regex==2026.12.10

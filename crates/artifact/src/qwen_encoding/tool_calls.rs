@@ -10,6 +10,7 @@ use serde_json::Value;
 
 // Qualified through the module, for the reason `qwen_encoding.rs` gives at its own `use`.
 use crate::tokenizer;
+use crate::tool_call_markup::function_block;
 
 /// The `tojson` lines a truthy `tools` contributes, or `None` when the template's guard
 /// `tools and tools is iterable and tools is not mapping` is false.
@@ -36,19 +37,6 @@ pub(super) fn tool_json_lines(tools: Option<&Value>) -> Option<Vec<String>> {
                 .collect(),
         ),
         _ => None,
-    }
-}
-
-/// One argument of one call: a JSON string raw, everything else through `tojson`.
-///
-/// The template's `args_value | string if args_value is string else args_value | tojson | safe`
-/// — filters bind tighter than the inline `if`, so a string is emitted unquoted and every other
-/// shape is `json.dumps`'d. A port that quoted strings would put `"Oslo"` where the model was
-/// trained on `Oslo`.
-fn argument_value(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => tokenizer::python_json(other),
     }
 }
 
@@ -84,20 +72,15 @@ fn function_of(call: &Value) -> &Value {
 pub(super) fn tool_call_block(call: &Value, lead: &str) -> String {
     let f = function_of(call);
     let name = f.get("name").and_then(Value::as_str).unwrap_or("");
-    let mut s = format!("{lead}<tool_call>\n<function={name}>\n");
-    for (k, v) in call_arguments(f)
+    let arguments = call_arguments(f);
+    let pairs = arguments
         .as_ref()
         .and_then(Value::as_object)
         .into_iter()
-        .flatten()
-    {
-        s.push_str(&format!(
-            "<parameter={k}>\n{}\n</parameter>\n",
-            argument_value(v)
-        ));
-    }
-    s.push_str("</function>\n</tool_call>");
-    s
+        .flatten();
+    // The template's `args_value | string if args_value is string else args_value | tojson`.
+    let body = function_block(name, pairs.map(|(k, v)| (k.as_str(), v)));
+    format!("{lead}<tool_call>\n{body}</tool_call>")
 }
 
 /// The calls a message carries — empty unless the template's

@@ -64,7 +64,7 @@
 //!   is normal.
 //! - **Python's `repr` for floats inside `tojson`.** [`crate::tokenizer::python_json`] is `serde_json` with
 //!   Python's separators, and its number path diverges from `json.dumps` on small-magnitude
-//!   exponent forms (`1e-5` → `0.00001` against `1e-05`) and on parse-precision extremes. That
+//!   exponent forms (`1e-5` → `0.00001` against `1e-05`) and on an integer past `f64` (the `1e-30` parse ULP closed 2026-12-16 with `float_roundtrip`). That
 //!   table is already measured and gated by
 //!   `v4_encoding::tests::boundary::numeric_rendering_diverges_from_python`; it is cited rather
 //!   than re-derived, and this module's fixture pins only the agreeing rows (`2.0`, `0.1`,
@@ -241,23 +241,6 @@ impl Default for QwenChatOpts<'_> {
     }
 }
 
-/// Jinja's `trim` filter, which is Python's `str.strip()` — **not** Rust's `str::trim()`.
-///
-/// The two differ on exactly four codepoints: U+001C–U+001F (the ASCII file/group/record/unit
-/// separators) satisfy Python's `str.isspace()` because their bidirectional class is `B`/`S`,
-/// and are NOT in Unicode's `White_Space` property, so Rust leaves them. Everything else
-/// agrees, NBSP and the ideographic space included. Measured against CPython 3.14.6 by
-/// `qwen_template_driver.py`'s `whitespace_trim` case, which puts all four in a user turn so
-/// the reference's own answer is what this is scored against.
-///
-/// This matters at every content site: the template applies `|trim` to **all four**
-/// `render_content` call sites — the system turn, the reverse user-query scan, and every
-/// message in the main loop — plus to `reasoning_content`. A port that skipped it would
-/// diverge on any content with a trailing newline, which is most content pasted by a human.
-fn jinja_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
-}
-
 /// The render-wide vision state: the two counters the template keeps in `namespace()`s, plus
 /// the `add_vision_id` kwarg that decides whether they are ever printed.
 ///
@@ -418,7 +401,7 @@ fn trimmed_content(
         None | Some(Value::Null) => String::new(),
         Some(_) => bail!("Unexpected content type."),
     };
-    Ok(jinja_trim(&rendered).to_string())
+    Ok(crate::py_str::strip(&rendered).to_string())
 }
 
 /// The render context of one message: the vision counter, whether this pass counts, and whose
@@ -549,7 +532,7 @@ fn python_repr(v: &Value) -> String {
 /// every number — so JSON carries everything else and there is nothing for a `Number` arm to do.
 /// (`python_json` is this crate's `json.dumps`, with the float gap the header names; a number in
 /// a refusal message is the least consequential place that gap can land.) Which is also
-/// why the variant form was a 24-token jscpd clone against [`argument_value`]: two matches over
+/// why the variant form was a 24-token jscpd clone against `str_or_dumps`: two matches over
 /// `Value` both tailing into `python_json` are the same five tokens twice.
 fn python_str(v: &Value) -> String {
     match v.as_bool() {
@@ -660,7 +643,7 @@ fn assistant_turn(message: &Value, content: &str, replay_thinking: bool) -> Stri
     let reasoning = message
         .get("reasoning_content")
         .and_then(Value::as_str)
-        .map_or("", jinja_trim);
+        .map_or("", crate::py_str::strip);
     // The block is emitted even when the reasoning is empty, as `<think>\n\n</think>\n\n` —
     // the template concatenates unconditionally inside the branch. A port that skipped it for
     // an empty string would frame every history turn differently from the way the model was

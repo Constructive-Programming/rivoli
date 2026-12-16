@@ -14,7 +14,12 @@ half = "2"
 libc = "0.2"
 memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+# `float_roundtrip`: a decimal literal parses to the correctly rounded f64, as CPython's
+# `float()` does. Without it serde_json rounds twice on long-digit literals
+# (`0.15838287025480557` read back as `...555`, `1e-30` as `9.999999999999999e-31`), and a
+# chat template's `tojson` then writes bytes the first-party encoder does not. Features
+# unify, so every binary that links this crate parses this way (2026-12-16).
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 safetensors = { version = "0.8.0", default-features = false, features = ["alloc"] }
 # Bundled C zstd (CI has no `libzstd-dev`) with direct control over
 # `ZSTD_c_checksumFlag = 1` and `ZSTD_getFrameHeader` verification, and zero intermediate

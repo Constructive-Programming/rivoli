@@ -195,7 +195,7 @@
 //! | `9007199254740993` | exact | exact | agree (`u64`, not `f64`) |
 //! | `1e-5` | `1e-05` | `0.00001` | **differs** |
 //! | `1e-7`, `2.5e-8` | `1e-07`, `2.5e-08` | `1e-7`, `2.5e-8` | **differs** |
-//! | `1e-30` | `1e-30` | `9.999999999999999e-31` | **differs** (a parse ULP, not a format) |
+//! | `1e-30` | `1e-30` | `1e-30` | agree (CORRECTED 2026-12-16: read `9.999999999999999e-31`, a parse ULP, until serde_json's `float_roundtrip` was enabled) |
 //! | `123456789012345678901234567890` | exact digits | `1.2345678901234568e+29` | **differs** |
 //!
 //! So: Python switches to exponential below `1e-4` and zero-pads the exponent to two digits;

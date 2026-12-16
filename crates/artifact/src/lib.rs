@@ -10,6 +10,10 @@ pub mod arch;
 /// The vendored tensor-family censuses and the reader they share. Library code rather than a
 /// test helper because `convert_qwen` reads one at runtime — its exclusion list IS the census.
 pub mod census;
+/// Segment-tagged ChatML chat encoding: a reasoning-effort system turn, one tight `<think>`
+/// block per assistant turn, the `<tool_call>` + `<function=…>`/`<parameter=…>` tool grammar,
+/// and specials allowed on protocol delimiters only, every piece of data encoded with them off.
+pub mod chatml_segments;
 pub mod drafter_config;
 /// DeepSeek-V4.1's Engram n-gram tables: the 48 bucket primes, the per-layer offsets and the
 /// rolling-XOR hash, derived in Rust from the checkpoint's four scalars. A separate module
@@ -43,6 +47,8 @@ pub mod inkling_draws;
 /// out-of-range effort).
 pub mod inkling_encoding;
 pub mod k3_config;
+/// Python string semantics (`str.strip` family, string-or-`json.dumps`) the encoders share.
+mod py_str;
 pub mod quant;
 pub mod qwen_config;
 /// Qwen3.8-Flash-Next's prompt encoding. A sibling of [`tokenizer`]'s GLM surface for the same
@@ -57,6 +63,8 @@ pub mod rans_mxfp8;
 pub mod schema;
 pub mod tiktoken;
 pub mod tokenizer;
+/// The `<function=…>`/`<parameter=…>` tool-call body the Qwen-family encoders share.
+mod tool_call_markup;
 /// DeepSeek-V4.1-Flash-1017's config schema — its own wrapper (`text_config`,
 /// `quantization_config`, `vision_config`) because V4.1 is a new architecture, not a V4
 /// revision. The port plan is `docs/investigations/v41-port.md`.
