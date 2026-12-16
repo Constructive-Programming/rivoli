@@ -162,7 +162,8 @@ mod tests {
     // `unwrap` names the fixture that failed to parse; the workspace denies it outside tests.
     #![allow(clippy::unwrap_used)]
 
-    use super::super::{Ask, read_back, tests::ask_for};
+    use super::super::reply::read_back;
+    use super::super::{Ask, tests::ask_for, tests::generated};
     use super::*;
     use rivoli_core::legality::Arch;
 
@@ -205,7 +206,7 @@ mod tests {
             "{prompt:?}"
         );
 
-        let rb = read_back(REPLY, &ask(true));
+        let rb = read_back(&generated(REPLY), &ask(true));
         assert_eq!(
             (rb.reasoning.as_str(), rb.prose.as_str()),
             ("plan", "Let me look.")

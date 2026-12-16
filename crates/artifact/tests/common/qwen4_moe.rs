@@ -1,17 +1,24 @@
 //! Qwen4-35B-A3B's vendored reference directory and D3b goldens, shared by its tokenizer, chat
-//! and reply gates.
+//! and reply gates, and by the server's read-back gate (`crates/cli/src/serve/chatml/tests.rs`),
+//! which compiles this file in by `#[path]`: one reader of the record for the parser and for the
+//! server that answers with it.
 
 use rivoli_artifact::tiktoken::Vocab;
 use rivoli_artifact::tokenizer::Tokenizer;
 use serde_json::Value;
 use std::sync::OnceLock;
 
+/// A path under the workspace root, from either includer: the artifact and cli manifests both
+/// sit two levels below the root, so `CARGO_MANIFEST_DIR/../..` is the root for each.
+macro_rules! in_workspace {
+    ($path:literal) => {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../", $path)
+    };
+}
+
 /// The vendored reference directory, which holds `tiktoken.model` and its config and no
 /// `tokenizer.json`, so `Tokenizer::load` opens it on the tiktoken arm as it would an artifact.
-pub const REFERENCE_DIR: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/measurement/qwen4-35b-a3b-reference"
-);
+pub const REFERENCE_DIR: &str = in_workspace!("docs/measurement/qwen4-35b-a3b-reference");
 
 /// The vendored tokenizer, through the public door.
 pub fn reference_tokenizer() -> Tokenizer {
@@ -24,10 +31,7 @@ pub fn reference_vocab() -> Vocab {
 }
 
 /// The D3b driver's output, vendored byte-for-byte.
-const D3B_CASES: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/qwen4-moe-d3b-cases.json"
-);
+const D3B_CASES: &str = in_workspace!("crates/artifact/tests/data/qwen4-moe-d3b-cases.json");
 
 /// The D3b reply cases, in file order: `parse_assistant_response_ids`'s outcomes. The chat gate
 /// holds its reply rows to this list and the reply gate scores exactly these, so a reply row
@@ -86,6 +90,101 @@ pub fn d3b_file() -> &'static Value {
 /// The file's executed rows.
 pub fn d3b_results() -> &'static [Value] {
     d3b_file()["results"].as_array().expect("a results array")
+}
+
+/// The file's data-only entries: cases read as data, with no executed outcome.
+pub fn data_only() -> &'static [Value] {
+    d3b_file()["data_only"]
+        .as_array()
+        .expect("a data_only array")
+}
+
+/// The file's reply rows, in file order.
+pub fn reply_rows() -> Vec<&'static Value> {
+    d3b_results()
+        .iter()
+        .filter(|r| field(r, "kind") == "reply")
+        .collect()
+}
+
+/// A reply row's recorded body ids, think prefill included.
+pub fn recorded_ids(row: &Value) -> Vec<u32> {
+    serde_json::from_value(row["outcome"]["input_ids"].clone()).expect("outcome.input_ids")
+}
+
+/// The reply cases the text-level reader departs from on purpose, in file order: `(case,
+/// reason, our result)`. The parser's gate holds each to its listed result; the server's gate
+/// holds each to disagreeing with its record.
+pub static DEPARTURES: [(&str, &str, &str); 7] = [
+    (
+        "reply_d8_literal_tool_call_as_text",
+        "KNOWN DEVIATION (D8, ruled text-level 2026-12-14): a <tool_call> spelled as plain \
+         tokens decodes to the control's text, so it parses as a call",
+        r#"{"reasoning_content": "", "content": "Use ",
+            "tool_calls": [{"name": "get_weather", "arguments": {"city": "Paris"}}]}"#,
+    ),
+    (
+        "r4_reply_name_padded",
+        "qwen4_detector.py:107 strips the name; the id-level reader keeps it",
+        r#"{"reasoning_content": null, "content": null,
+            "tool_calls": [{"name": "f", "arguments": {}}]}"#,
+    ),
+    (
+        "r4_reply_name_empty",
+        "qwen4_detector.py:108-109 drops a call whose name strips empty; the id-level reader \
+         keeps it",
+        r#"{"reasoning_content": null, "content": null, "tool_calls": []}"#,
+    ),
+    (
+        "r4_reply_crlf_inside_value",
+        "qwen4_detector.py:105 normalises \\r\\n in the body; the id-level reader keeps it",
+        r#"{"reasoning_content": null, "content": null,
+            "tool_calls": [{"name": "f", "arguments": {"k": "a\nb"}}]}"#,
+    ),
+    (
+        "r5_reply_literal_think_close_in_reasoning",
+        "KNOWN DEVIATION (D8): a </think> spelled as plain tokens inside the reasoning ends it",
+        r#"{"reasoning_content": "a", "content": "b</think>c", "tool_calls": []}"#,
+    ),
+    (
+        "r5_reply_literal_im_end_in_content",
+        "KNOWN DEVIATION (D8): an <|im_end|> spelled as plain tokens cuts the reply",
+        r#"{"reasoning_content": null, "content": "ok ", "tool_calls": []}"#,
+    ),
+    (
+        "r5_reply_literal_think_open_first",
+        "KNOWN DEVIATION (D8): a <think> spelled as plain tokens at position 0 opens reasoning",
+        r#"{"reasoning_content": "a", "content": "b", "tool_calls": []}"#,
+    ),
+];
+
+/// The listed departure for `case`, if it is one.
+pub fn departure(case: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
+    DEPARTURES.iter().find(|(c, _, _)| *c == case)
+}
+
+/// Whether `got` is the row's recorded outcome: `Ok(result)` that `same` holds equal to the
+/// recorded result, or `Err(message)` carrying the row's `refusal_match`. Each reader compares
+/// results in its own shape through `same`; an outcome kind neither knows panics.
+pub fn agrees(
+    row: &Value,
+    got: Result<&Value, &str>,
+    same: impl Fn(&Value, &Value) -> bool,
+) -> bool {
+    let outcome = &row["outcome"];
+    match field(outcome, "kind") {
+        "parsed" => got.is_ok_and(|result| same(result, &outcome["result"])),
+        "refusal" => {
+            let fragment = field(row, "refusal_match");
+            assert!(
+                field(outcome, "message").contains(fragment),
+                "{}: the row's own outcome lacks its fragment",
+                case_name(row)
+            );
+            got.is_err_and(|message| message.contains(fragment))
+        }
+        other => panic!("{}: unknown reply outcome {other}", case_name(row)),
+    }
 }
 
 /// A string field; its absence is a change in the file this reader must see.

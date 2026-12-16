@@ -38,6 +38,8 @@
 //!   parsing, think splitting, streaming deltas. Pure functions, and where the tests are.
 //! - [`reply`] — the reply half of a request: the SSE decode loop, the stream epilogue, the
 //!   JSON body and the per-request log line.
+//! - [`chatml`] — a finished ChatML reply read whole by `chatml_reply::parse_reply`, for the
+//!   framing whose reasoning, prose and calls that parser reads.
 //! - this file — the socket loop, request parsing and framing.
 //!
 //! Deliberately absent, so nobody goes looking:
@@ -58,6 +60,7 @@
 //! ceiling is read back from the engine (`Engine::max_ctx`) rather than carried here a
 //! second time — see that method for why a copy would be free to drift.
 
+mod chatml;
 mod glimmer;
 mod http;
 mod inkling;
@@ -74,7 +77,7 @@ pub(crate) use {
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reply::{finish, report, stream_decode};
+use reply::{finish, read_generation, report, stream_decode};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
 use rivoli_core::legality::Arch;
 use rivoli_engine::{Engine, GenSpec};
@@ -191,7 +194,8 @@ struct Ask {
     stream: bool,
     /// Whether the prompt left `<think>` open, which on GLM's framing is the only way to
     /// know how to read the generation back — see `oai::split_think`. Inert on Glimmer, whose
-    /// channels are named in the generated text (`oai::split_glimmer`).
+    /// channels are named in the generated text (`oai::split_glimmer`). Read off the prompt's
+    /// own ids where the framing allows it ([`Framing::reply_think`]).
     think: bool,
     /// Which template framed this request, carried so the reply is read back with the SAME
     /// one. On `Ask` rather than threaded through `reply`'s `stream_epilogue`/`json_reply`/the streaming
@@ -201,6 +205,11 @@ struct Ask {
     /// user's screen. A [`Framing`] rather than the `Arch`, so the readers match on templates
     /// and the architecture grouping is stated once, in [`Framing::of`].
     framing: Framing,
+    /// The request's `tools` as [`tool_declarations`] leaves them, kept for the reader: the
+    /// member's parser types each argument by the named tool's parameter schema
+    /// (`qwen4_detector.py:69-72` returns a `string`-typed `75001` as text), so the schemas must
+    /// outlive the parsed body.
+    tools: Option<Value>,
     /// Who is answering — see [`oai::Completion`] for why the three fields travel together.
     who: oai::Completion,
 }
@@ -344,8 +353,9 @@ fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result
 
 /// **Which chat template frames a request and reads its reply back**, resolved from the
 /// architecture ONCE, by [`Framing::of`], and carried on [`Ask`] so [`split_channels`] and
-/// [`read_back`] read the reply with the template [`frame_prompt`] framed it in. The matches used
-/// to repeat the architecture grouping each; now none of them names an architecture.
+/// `reply::read_back` read the reply with the template [`frame_prompt`] framed it in. The
+/// matches used to repeat the architecture grouping each; now none of them names an
+/// architecture.
 ///
 /// Which architectures take which template is the data in [`Framing::of`]'s exhaustive match
 /// (GLM's template serves three), so a new architecture is a compile error there until it states
@@ -361,8 +371,8 @@ enum Framing {
     /// Qwen's `<|im_start|>` string with `<think>` channels and `<function=…>` tool calls.
     Qwen,
     /// Qwen4-35B-A3B's `encoding_qwen4.py` framing: its own variant so no match hands it the
-    /// sibling's renderer by grouping. Read back at text level, as the sibling is; D8 (the plan's
-    /// §5) is where the id-level alternative is weighed, and an id-level ruling rewrites the arm.
+    /// sibling's renderer or reader by grouping. Read back at text level (D8, the plan's §5,
+    /// ruled 2026-12-14) by its own parser, `chatml_reply::parse_reply`, through [`chatml`].
     Qwen4Moe,
     /// V4.1's dialect of the V4 encoder; read back by `split_v41` and its DSML tool calls.
     V41,
@@ -386,11 +396,22 @@ impl Framing {
             Arch::Inkling2Loop | Arch::Inkling2 => Self::Inkling,
         }
     }
+
+    /// Whether the reply is read as starting inside `<think>`: the request's `requested` flag,
+    /// except where the prompt's tail says it outright. The member's renderer closes the block
+    /// at effort `off` whatever `enable_thinking` asked (`encoding_qwen4.py:309-316`), so its
+    /// readers take what the prompt ended with ([`chatml::leaves_think_open`]).
+    fn reply_think(self, tok: &Tokenizer, prompt: &[u32], requested: bool) -> Result<bool> {
+        match self {
+            Self::Qwen4Moe => chatml::leaves_think_open(tok, prompt),
+            Self::GlmChat | Self::Glimmer | Self::Inkling | Self::Qwen | Self::V41 => Ok(requested),
+        }
+    }
 }
 
 /// Split a generation into `(reasoning, content)` using the CHECKPOINT's own channel marking.
 ///
-/// Feeds [`ReadBack`], which then asks the tool-call question on top.
+/// Feeds `reply::ReadBack`, which then asks the tool-call question on top.
 ///
 /// The mirror of [`frame_prompt`], and it has to be: a reply framed with one model's markers
 /// and read with another's yields either an empty `content` (the split looks for a `</think>`
@@ -400,7 +421,7 @@ impl Framing {
 /// at all.
 ///
 /// **`complete` is the parameter the P0 was made of.** `false` comes from `stream_decode`,
-/// once per generated token, on a PREFIX; `true` from [`read_back`], once, on the finished
+/// once per generated token, on a PREFIX; `true` from `reply::read_back`, once, on the finished
 /// text. `oai::split_glimmer`'s doc carries why a prefix must not take the whole-text fallback
 /// — it streamed the raw turn header and then wedged the channel for the rest of the request.
 ///
@@ -413,9 +434,7 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
         Framing::Glimmer => glimmer::split_glimmer(text, complete),
         Framing::V41 => v41::split_v41(text, ask.think, complete),
         // Qwen's template closes reasoning with GLM's `</think>`, so one reader serves both.
-        // So does the member's (`THINK_C`, `encoding_qwen4.py:65`, `:312-317`); its arm is unreachable while
-        // `prompt_text` bails and goes live at the plan's Q6 door flip.
-        Framing::GlmChat | Framing::Qwen | Framing::Qwen4Moe => {
+        Framing::GlmChat | Framing::Qwen => {
             let (r, c) = oai::split_think(text, ask.think);
             (r.to_string(), c.to_string())
         }
@@ -423,11 +442,19 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
         // `<|message_model|><|content_thinking|>…` and `split_inkling` reads exactly those
         // markers back. Wiring one without the other is the M11b revert this pair prevents.
         Framing::Inkling => inkling::split_inkling(text, complete),
+        // The member's channels split where its parser splits them, so the stream says what the
+        // finished read says. Unreachable while `prompt_text` bails; live at the plan's Q6.
+        Framing::Qwen4Moe => chatml::split(text, ask.think, complete),
     }
 }
 
 fn parse_ask(body: &[u8], cx: &Ctx<'_, '_>) -> Result<Ask> {
-    let (tok, opts) = (cx.tok, cx.opts);
+    ask_from(body, cx.tok, cx.opts, cx.engine.max_ctx())
+}
+
+/// [`parse_ask`] given the context window rather than the engine that owns it: the request's
+/// whole reading, callable without a device (`Engine` is uninhabited in the deviceless build).
+fn ask_from(body: &[u8], tok: &Tokenizer, opts: &Opts, max_ctx: usize) -> Result<Ask> {
     let body: Value = serde_json::from_slice(body).context("body is not JSON")?;
     let tools = tool_declarations(&body)?;
     let (think, effort) = thinking_mode(&body, opts.think);
@@ -455,11 +482,12 @@ fn parse_ask(body: &[u8], cx: &Ctx<'_, '_>) -> Result<Ask> {
     }
     let created = oai::now_secs();
     Ok(Ask {
-        ngen: asked.min(room_for(prompt_ids.len(), cx.engine.max_ctx())?),
+        ngen: asked.min(room_for(prompt_ids.len(), max_ctx)?),
         stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        think: framing.reply_think(tok, &prompt_ids, think)?,
         prompt_ids,
-        think,
         framing,
+        tools: tools.cloned(),
         who: oai::Completion {
             id: format!("chatcmpl-{created}"),
             created,
@@ -521,51 +549,14 @@ fn chat(w: &mut impl Write, body: &[u8], cx: &mut Ctx<'_, '_>) -> Result<()> {
         true => stream_decode(w, cx, &ask)?,
         false => (cx.engine.generate(ask.spec(tok), &mut |_| true)?, false),
     };
-    let text = tok.decode_all(&out.ids)?;
+    let (text, rb) = read_generation(tok, &out.ids, &ask)?;
     report(&out, &text, t0.elapsed().as_secs_f64(), hung_up);
     // Nothing more to say to a socket that stopped reading, and the prose already went out
     // chunk by chunk.
     if hung_up {
         return Ok(());
     }
-    finish(w, &ask, &text, out.ids.len())
-}
-
-/// The generation, read back the way the protocol reports it.
-///
-/// ONE reader for both arms: the streaming epilogue and the JSON body ask the same three
-/// questions of the same text, and answering them twice is how the two would come to
-/// disagree about where the reasoning ended.
-struct ReadBack {
-    /// Owned, not borrowed, since M11b: Glimmer's reasoning is CONCATENATED from however many
-    /// `to=self` turns the model emitted, so there is no single slice of the generation to
-    /// point at. GLM's one span pays a copy per reply on a path that spends seconds per token.
-    reasoning: String,
-    prose: String,
-    calls: Vec<Value>,
-}
-
-fn read_back(text: &str, ask: &Ask) -> ReadBack {
-    let (reasoning, content) = split_channels(text, ask, true);
-    let (prose, calls) = match ask.framing {
-        // The member's calls are the sibling's `<tool_call>\n<function=…>\n<parameter=…>` markup
-        // (`qwen4_detector.py:19-29`), read at text level per D8; unreachable until Q6, as above.
-        Framing::Qwen | Framing::Qwen4Moe => {
-            tool_calls::parse_qwen_tool_calls(&content, &ask.who.id)
-        }
-        Framing::V41 => v41::v41_tool_calls(&content, &ask.who.id),
-        // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer and Inkling withhold
-        // `tools` from their templates (`glimmer::glimmer_prompt`, `inkling::inkling_prompt`), so
-        // this finds nothing and passes prose through there.
-        Framing::GlmChat | Framing::Glimmer | Framing::Inkling => {
-            tool_calls::parse_tool_calls(&content, &ask.who.id)
-        }
-    };
-    ReadBack {
-        reasoning,
-        prose,
-        calls,
-    }
+    finish(w, &ask, &rb, out.ids.len())
 }
 
 #[cfg(test)]
@@ -574,6 +565,7 @@ mod tests {
     // expected. `unwrap_used` stays denied.
     #![allow(clippy::expect_used)]
 
+    use super::reply::{Generation, read_back};
     use super::*;
 
     pub(super) fn ask_for(arch: Arch, think: bool, id: &str) -> Ask {
@@ -583,11 +575,20 @@ mod tests {
             stream: false,
             think,
             framing: Framing::of(arch),
+            tools: None,
             who: oai::Completion {
                 id: id.to_string(),
                 created: 0,
                 model: String::new(),
             },
+        }
+    }
+
+    /// A finished generation whose strict decode, where its framing asks for one, succeeded.
+    pub(super) fn generated(text: &str) -> Generation {
+        Generation {
+            text: text.to_string(),
+            undecodable: None,
         }
     }
 
@@ -655,7 +656,7 @@ mod tests {
         let qwen_ask = ask_for(Arch::QwenFlashNext, false, "D");
         let qwen_reply = "<tool_call>\n<function=wx>\n<parameter=city>\nParis\n</parameter>\n\
                           </function>\n</tool_call>";
-        let rb = read_back(qwen_reply, &qwen_ask);
+        let rb = read_back(&generated(qwen_reply), &qwen_ask);
         assert_eq!(
             (
                 rb.prose.as_str(),
@@ -669,7 +670,7 @@ mod tests {
         // GLM `<arg_key>` markup is refused on the Qwen arm rather than returning XML as the name.
         let glm_reply =
             "<tool_call>wx<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>";
-        let rb_bad = read_back(glm_reply, &qwen_ask);
+        let rb_bad = read_back(&generated(glm_reply), &qwen_ask);
         assert_eq!(
             (rb_bad.calls.is_empty(), rb_bad.prose.as_str()),
             (true, glm_reply)

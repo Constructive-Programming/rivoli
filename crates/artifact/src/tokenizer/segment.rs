@@ -57,6 +57,7 @@ mod tests {
         let hf = Tokenizer {
             vocab: Vocabulary::Hf(Box::new(tokenizers::Tokenizer::new(model))),
             eos: Vec::new(),
+            literal: std::sync::OnceLock::new(),
         };
         let err = hf
             .encode_segments(&[])

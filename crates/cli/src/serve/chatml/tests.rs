@@ -1,0 +1,351 @@
+//! The member's read-back scored against the first-party record: every D3b reply case in
+//! `crates/artifact/tests/data/qwen4-moe-d3b-cases.json`, its recorded ids decoded through the
+//! vendored vocabulary by the server's own decode, read back by the server's reader, and compared
+//! with what `parse_assistant_response_ids` returned, as the client would be told it. The record
+//! and its readers are the parser gate's own (`qwen4_moe` below); the population is the file's,
+//! read at run time, and zero rows fail.
+
+// `expect_used` only, as in the parent module's tests: every panic names what it expected.
+#![allow(clippy::expect_used)]
+
+// The parser's gates compile this file too, and no includer uses every helper in it: the
+// allowance `crates/artifact/tests/common/mod.rs` carries for the same file, for the same reason.
+#[allow(dead_code)]
+#[path = "../../../../artifact/tests/common/qwen4_moe.rs"]
+mod qwen4_moe;
+
+use super::super::reply::{finish, read_generation};
+use super::super::tool_calls::streamable;
+use super::super::{Framing, Opts, ask_from, tests::ask_for};
+use super::*;
+use qwen4_moe::{
+    agrees, case_name, data_only, departure, field, recorded_ids, reference_tokenizer, reply_rows,
+    score_rows,
+};
+use rivoli_core::legality::Arch;
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+
+/// The completion id every call's envelope is derived from.
+const ID: &str = "Q";
+
+/// The refusal rows behind an open `<think>` prefill, each with the reasoning and prose the
+/// client is answered with, written out rather than recomputed: the text after the prefill up to
+/// a `<|im_end|>`, all of it reasoning, since no `</think>` closed it.
+const REFUSED_OPEN: [(&str, &str, &str); 3] = [
+    ("reply_incomplete_think", "unfinished", ""),
+    ("reply_not_strict_utf8", "\u{FFFD}", ""),
+    ("r4_reply_im_end_inside_think", "a", ""),
+];
+
+fn ask(think: bool) -> Ask {
+    ask_for(Arch::Qwen4Moe, think, ID)
+}
+
+/// What the client is told, as one value: the reasoning, the prose, and each call's name and
+/// decoded arguments, read off the calls as the stream sends them.
+fn as_told(rb: &ReadBack) -> Value {
+    let calls = rb.streamed_calls();
+    let indices: Vec<u64> = calls.iter().filter_map(|c| c["index"].as_u64()).collect();
+    let in_order: Vec<u64> = (0..calls.len() as u64).collect();
+    assert_eq!(indices, in_order, "the streamed calls are indexed in order");
+    let calls: Vec<Value> = calls.iter().map(call_as_told).collect();
+    json!({"reasoning": rb.reasoning, "prose": rb.prose, "calls": calls})
+}
+
+/// One streamed call's name and arguments, its envelope held on the way: `call_{id}_{index}`, a
+/// function, arguments a JSON string.
+fn call_as_told(call: &Value) -> Value {
+    let want = format!("call_{ID}_{}", call["index"]);
+    let envelope = (call["id"].as_str(), call["type"].as_str());
+    assert_eq!(envelope, (Some(want.as_str()), Some("function")), "{call}");
+    let arguments = call["function"]["arguments"].as_str();
+    let arguments = arguments.expect("arguments is a JSON string");
+    let arguments: Value = serde_json::from_str(arguments).expect("arguments parse");
+    json!({"name": call["function"]["name"], "arguments": arguments})
+}
+
+/// A recorded result as the protocol reports it: an absent reasoning or content is empty.
+fn as_recorded(result: &Value) -> Value {
+    json!({
+        "reasoning": result["reasoning_content"].as_str().unwrap_or_default(),
+        "prose": result["content"].as_str().unwrap_or_default(),
+        "calls": result["tool_calls"],
+    })
+}
+
+/// A row scored: a listed departure must disagree with its record, every other row agree.
+fn score(row: &Value, got: &Result<ReadBack, String>) -> Result<(), String> {
+    let told = got.as_ref().map(as_told);
+    let same = |ours: &Value, recorded: &Value| *ours == as_recorded(recorded);
+    let departs = departure(case_name(row)).is_some();
+    if agrees(row, told.as_ref().map_err(|m| m.as_str()), same) != departs {
+        return Ok(());
+    }
+    let why = match departs {
+        true => "a listed departure agrees",
+        false => "differs",
+    };
+    let recorded = &row["outcome"];
+    Err(format!(
+        "{}: {why}; ours {told:?}, recorded {recorded}",
+        case_name(row)
+    ))
+}
+
+/// Every reply case, its whole recorded body decoded by the server's decode and parsed by the
+/// server's reader, against the record.
+#[test]
+fn every_first_party_reply_body_reads_back_as_recorded() {
+    let tok = reference_tokenizer();
+    score_rows("reply body", &reply_rows(), |row| {
+        let generation = Generation::decode(&tok, &recorded_ids(row), Framing::Qwen4Moe)
+            .expect("the reference vocabulary holds every recorded id");
+        let body = generation.strict().map(str::to_string);
+        score(row, &read(body, &ask(true)).map_err(|e| format!("{e:#}")))
+    });
+}
+
+/// Whether the row's recorded outcome is a refusal.
+fn refuses(row: &Value) -> bool {
+    field(&row["outcome"], "kind") == "refusal"
+}
+
+/// One arm of the end-to-end gate: the prompt's tail, and the rows read behind it, each having
+/// generated its recorded ids after the tail.
+struct Arm {
+    label: &'static str,
+    tail: Vec<u32>,
+    rows: Vec<&'static Value>,
+}
+
+/// The two prefills a generation prompt ends with, and the rows each arm reads. Behind
+/// `<think>`: every row whose body opens with that control id. Behind `<think></think>`: every
+/// row whose body opens with both, and, DERIVED rather than recorded, every refusal row with no
+/// prefill at all: the id-level reader takes the closed block as an empty reasoning and reads on
+/// from its close (`encoding_qwen4.py:779-783`), so it meets the same block and refuses alike.
+fn arms(tok: &Tokenizer) -> [Arm; 2] {
+    let open = control(tok, THINK_OPEN).expect("<think> is one control id");
+    let close = control(tok, THINK_CLOSE).expect("</think> is one control id");
+    let opens_with = |tail: &[u32], row: &Value| recorded_ids(row).starts_with(tail);
+    let rows = reply_rows();
+    let closed = rows.iter().copied().filter(|row| {
+        opens_with(&[open, close], row) || (refuses(row) && !opens_with(&[open], row))
+    });
+    [
+        Arm {
+            label: "behind <think>",
+            tail: vec![open],
+            rows: rows
+                .iter()
+                .copied()
+                .filter(|row| opens_with(&[open], row))
+                .collect(),
+        },
+        Arm {
+            label: "behind <think></think>",
+            tail: vec![open, close],
+            rows: closed.collect(),
+        },
+    ]
+}
+
+/// The reader's outcome from a [`ReadBack`], after holding what the client sees beside it. A
+/// read reply's reasoning and streamed content are what the stream's split gives the same text,
+/// so stream and body agree. A refused reply is answered with no calls and the pinned text:
+/// [`REFUSED_OPEN`]'s behind an open prefill, and behind a closed one no reasoning and the whole
+/// recorded text as prose.
+fn outcome(row: &Value, (text, rb): (String, ReadBack), ask: &Ask) -> Result<ReadBack, String> {
+    let name = case_name(row);
+    let Some(refusal) = rb.refusal.clone() else {
+        let (reasoning, content) = split(&text, ask.think, true);
+        let streamed = (reasoning.as_str(), streamable(&content));
+        assert_eq!(
+            streamed,
+            (rb.reasoning.as_str(), rb.prose.as_str()),
+            "{name}"
+        );
+        return Ok(rb);
+    };
+    let pinned = match ask.think {
+        true => REFUSED_OPEN.iter().find(|(case, _, _)| *case == name),
+        false => None,
+    };
+    let want = pinned.map_or(("", field(&row["outcome"], "input_text")), |p| (p.1, p.2));
+    let answered = (
+        rb.reasoning.as_str(),
+        rb.prose.as_str(),
+        rb.calls.is_empty(),
+    );
+    assert_eq!(
+        answered,
+        (want.0, want.1, true),
+        "{name} refused: {refusal}"
+    );
+    Err(refusal)
+}
+
+/// The server end to end, through the function `chat` calls ([`read_generation`]): each arm's
+/// rows read behind the prefill their prompt ended with, the request having asked to think in
+/// both (the first-party mapping closes the block at effort `off` whatever the request said), so
+/// the prefill comes from the prompt's tail and nowhere else. Every refusal behind an open
+/// prefill is one [`REFUSED_OPEN`] names.
+#[test]
+fn the_server_reads_each_reply_behind_the_prefill_its_prompt_ended_with() {
+    let tok = reference_tokenizer();
+    for arm in arms(&tok) {
+        let think = Framing::Qwen4Moe.reply_think(&tok, &arm.tail, true);
+        let ask = Ask {
+            prompt_ids: arm.tail.clone(),
+            think: think.expect("a prompt ending in a think prefill"),
+            ..ask(true)
+        };
+        score_rows(arm.label, &arm.rows, |row| {
+            let ids = recorded_ids(row);
+            let generated = ids.strip_prefix(arm.tail.as_slice()).unwrap_or(&ids);
+            let read = read_generation(&tok, generated, &ask).expect("the generation decodes");
+            score(row, &outcome(row, read, &ask))
+        });
+        if ask.think {
+            let refused = arm.rows.iter().copied();
+            let refused = refused.filter(|row| refuses(row));
+            let names: Vec<&str> = refused.map(case_name).collect();
+            let pinned: Vec<&str> = REFUSED_OPEN.iter().map(|(case, _, _)| *case).collect();
+            assert_eq!(names, pinned, "every refusal behind <think> is pinned");
+        }
+    }
+}
+
+/// The prompt's tail decides where the member's reply starts, whatever the request asked; a
+/// prompt ending in neither prefill is refused. The sibling keeps the request's flag.
+#[test]
+fn the_prompts_tail_decides_where_the_reply_starts() {
+    let tok = reference_tokenizer();
+    let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
+    let close = control(&tok, THINK_CLOSE).expect("</think> is one control id");
+    for requested in [true, false] {
+        let think = |tail: &[u32]| Framing::Qwen4Moe.reply_think(&tok, tail, requested).ok();
+        assert_eq!(think(&[7, open]), Some(true), "requested {requested}");
+        assert_eq!(
+            think(&[7, open, close]),
+            Some(false),
+            "requested {requested}"
+        );
+        assert_eq!(think(&[open, 7]), None, "requested {requested}");
+        assert_eq!(think(&[]), None, "requested {requested}");
+        let sibling = Framing::Qwen
+            .reply_think(&tok, &[open, close], requested)
+            .ok();
+        assert_eq!(sibling, Some(requested));
+    }
+}
+
+/// CONSTRUCTED, not recorded: no reply case in the file has whitespace after `</think>`. Both
+/// first-party readers keep it — `parse_assistant_response_ids` returns the decoded span as the
+/// content (`encoding_qwen4.py:786-789`, `prefix or None`) and the detector's normal text is
+/// `text[:open_pos]` (`qwen4_detector.py:155`) — so neither the read nor the stream trims it.
+#[test]
+fn whitespace_after_the_think_close_is_content() {
+    let tok = reference_tokenizer();
+    let ids = tok
+        .encode("r</think>\n\nanswer")
+        .expect("the reply encodes");
+    let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
+    let ask = Ask {
+        prompt_ids: vec![open],
+        ..ask(true)
+    };
+    let (text, rb) = read_generation(&tok, &ids, &ask).expect("the generation decodes");
+    assert_eq!(
+        (rb.reasoning.as_str(), rb.prose.as_str()),
+        ("r", "\n\nanswer")
+    );
+    assert_eq!(split(&text, ask.think, false).1, "\n\nanswer", "streamed");
+}
+
+/// The request's `tools` reach the member's reader through the real request parse: the
+/// detector returns a `string`-typed `75001` as text (`qwen4_detector.py:69-72`, the data-only
+/// case `d8_schema_string_typing`), and without a schema it is `json.loads`'s number, as
+/// `reply_one_tool_call_typed_by_json` records. The parse frames the request in the sibling's
+/// template, because the member's renderer is still the door bail.
+#[test]
+fn the_requests_tool_schemas_type_the_arguments() {
+    let tok = reference_tokenizer();
+    let entry = data_only()
+        .iter()
+        .find(|e| case_name(e) == "d8_schema_string_typing")
+        .expect("the schema-typing case is vendored");
+    let body = json!({"messages": [{"role": "user", "content": "zip?"}], "tools": entry["tools"]});
+    let opts = Opts {
+        port: 0,
+        model_id: String::new(),
+        think: false,
+        arch: Arch::QwenFlashNext,
+    };
+    let parsed = ask_from(body.to_string().as_bytes(), &tok, &opts, 1 << 20);
+    let parsed = parsed.expect("the request parses");
+    assert_eq!(
+        parsed.tools.as_ref(),
+        Some(&entry["tools"]),
+        "the parse keeps tools"
+    );
+    let generated = tok.encode(field(entry, "text")).expect("the reply encodes");
+    let zip_read_with = |tools: Option<Value>| {
+        let open = control(&tok, THINK_OPEN).expect("<think> is one control id");
+        let close = control(&tok, THINK_CLOSE).expect("</think> is one control id");
+        let ask = Ask {
+            prompt_ids: vec![open, close],
+            think: false,
+            tools,
+            ..ask(false)
+        };
+        let (_, rb) = read_generation(&tok, &generated, &ask).ok()?;
+        Some(as_told(&rb)["calls"][0]["arguments"]["zip"].clone())
+    };
+    assert_eq!(
+        zip_read_with(parsed.tools),
+        Some(json!("75001")),
+        "string-typed"
+    );
+    assert_eq!(zip_read_with(None), Some(json!(75001)), "no schema");
+}
+
+/// A log sink: what the `tracing` subscriber below writes, kept for the assertion.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut log = self.0.lock().expect("the log is not poisoned");
+        log.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A refused reply's parser message reaches the operator's log, the only place a malformed call
+/// is reported as malformed (the client is answered with text). Captured on this thread through
+/// `tracing_subscriber`, already the cli's logger.
+#[test]
+fn a_refused_reply_is_logged_with_the_parsers_message() {
+    let rb = ReadBack {
+        reasoning: String::new(),
+        prose: String::new(),
+        calls: Vec::new(),
+        refusal: Some("incomplete assistant block: missing </tool_call>".to_string()),
+    };
+    let log = Log::default();
+    let sink = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    let mut reply = Vec::new();
+    tracing::subscriber::with_default(subscriber, || finish(&mut reply, &ask(true), &rb, 1))
+        .expect("the reply writes");
+    let log = String::from_utf8_lossy(&log.0.lock().expect("the log is not poisoned")).into_owned();
+    assert!(log.contains("missing </tool_call>"), "{log:?}");
+}

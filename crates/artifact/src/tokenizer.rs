@@ -34,10 +34,14 @@
 //! > this function's own doc was written against. The prediction that two ports would otherwise
 //! > get Python's truth table right independently is now a fact with three witnesses.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
+use eos::stop_ids;
 use serde_json::Value;
 use std::io::{self, Write};
+mod eos;
 pub mod segment;
+
+pub use eos::eos_token_ids;
 
 /// Announce a survivable defect in the artifact's tokenizer files.
 ///
@@ -79,86 +83,6 @@ enum Vocabulary {
     Hf(Box<tokenizers::Tokenizer>),
     /// Kimi-K3: `tiktoken.model` plus a positional special block — see [`crate::tiktoken`].
     Tiktoken(Box<crate::tiktoken::Vocab>),
-}
-
-/// The snapshot's stop tokens, as the engine reads them: `generation_config.json`'s
-/// `eos_token_id`, either an array of ints or a bare one.
-///
-/// **`pub` and free rather than private to [`Tokenizer`], because a second caller needs to read
-/// this file the SAME way.** `bin/convert_glimmer` refuses a checkpoint whose ids are unusable —
-/// Muse Glimmer carries two (`[200001, 200008]`) and an artifact with none cannot terminate a
-/// decode at all. That converter had its own copy of this parse for one commit, with a comment
-/// asserting the two "match"; a claim a shared function makes structural instead (review,
-/// 2026-08-13). A gate that reads the file differently from the engine certifies a file the engine
-/// then rejects, or passes one it cannot use.
-///
-/// > **PORT NOTE 2026-08-16. That second caller does not exist in this tree yet**, so the
-/// > paragraph above is the reference's reason, not a description of today. The rewrite's
-/// > converter (`crates/cli/src/bin/convert.rs`) refuses a *missing* `generation_config.json`
-/// > structurally at `format::meta::finish_artifact` without parsing its ids; the Glimmer
-/// > converter that reads them lands with M7. The item stays `pub` and free because that is
-/// > the shape the second caller needs, and moving it later is the change that invites the
-/// > second copy.
-/// >
-/// > **UPDATED 2026-08-16, same day: the anticipated shape arrived.**
-/// > `crates/cli/src/bin/convert_glimmer.rs::eos_ids` is the second caller, and it is exactly
-/// > the one described — it wraps this in a non-empty `ensure!` and a vocabulary-bound check,
-/// > because a Glimmer artifact whose only stop tokens are unusable cannot terminate a decode
-/// > at all. It calls this rather than re-parsing the file, so the gate and the engine read
-/// > `eos_token_id` the same way by construction rather than by a comment claiming they
-/// > "match". The `pub`-and-free shape is now load-bearing rather than anticipatory.
-///
-/// **A MISSING key is `Ok(vec![])`, not an error.** It is the same outcome as an empty array — no
-/// stop tokens — and both callers act on the outcome rather than on how it was spelled. Only an
-/// unreadable or non-JSON file is an `Err`, and each says which. (It was `Err` until 2026-08-13,
-/// which made `Tokenizer::load` report a missing key as "could not read eos ids" and would have
-/// given the converter two messages for one condition.)
-pub fn eos_token_ids(dir: &str) -> Result<Vec<u32>> {
-    let p = format!("{dir}/generation_config.json");
-    let text = std::fs::read_to_string(&p).with_context(|| format!("read {p}"))?;
-    let v: Value = serde_json::from_str(&text).with_context(|| format!("{p} is not JSON"))?;
-    Ok(match v.get("eos_token_id") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_u64().map(|n| n as u32))
-            .collect(),
-        Some(other) => other.as_u64().map(|n| vec![n as u32]).unwrap_or_default(),
-        None => Vec::new(),
-    })
-}
-
-/// `tokenizer_config.json`'s `eos_token` (a string, or an `AddedToken` object's `content`)
-/// resolved through `id_of`. Absent is `Ok(vec![])`, as [`eos_token_ids`] treats a missing key;
-/// a name the vocabulary lacks is an `Err` — the two files disagree. **DeepSeek-V4.1 ships no
-/// `generation_config.json`**, so without this a live serve request ran past
-/// `<｜end▁of▁sentence｜>` to its budget (2026-12-09); `tests/v41_encoding_gold.rs` gates it.
-fn tokenizer_config_eos(dir: &str, id_of: impl Fn(&str) -> Option<u32>) -> Result<Vec<u32>> {
-    let p = format!("{dir}/tokenizer_config.json");
-    let text = std::fs::read_to_string(&p).with_context(|| format!("read {p}"))?;
-    let v: Value = serde_json::from_str(&text).with_context(|| format!("{p} is not JSON"))?;
-    let name = match v.get("eos_token") {
-        None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::String(s)) => s.as_str(),
-        Some(other) => other
-            .get("content")
-            .and_then(Value::as_str)
-            .with_context(|| format!("{p}: eos_token {other} has no string `content`"))?,
-    };
-    let id = id_of(name).with_context(|| format!("{p}: eos_token {name:?} not in the vocab"))?;
-    Ok(vec![id])
-}
-
-/// The stop ids: [`eos_token_ids`] whenever `generation_config.json` exists — it stays the
-/// authority, so a broken one is reported, not papered over — else [`tokenizer_config_eos`].
-fn stop_ids(dir: &str, vocab: &Vocabulary) -> Result<Vec<u32>> {
-    if std::fs::metadata(format!("{dir}/generation_config.json")).is_ok() {
-        return eos_token_ids(dir);
-    }
-    tokenizer_config_eos(dir, |name| match vocab {
-        Vocabulary::Hf(t) => t.token_to_id(name),
-        // The eos is a special token on this arm, and `special` is its only by-name lookup.
-        Vocabulary::Tiktoken(v) => v.special(name),
-    })
 }
 
 /// Thinking control for [`Tokenizer::encode_chat_turns`], named after the parameters of the
@@ -646,6 +570,25 @@ impl Tokenizer {
         match &self.vocab {
             Vocabulary::Hf(t) => t.decode(ids, false).map_err(|e| anyhow!("decode: {e}")),
             Vocabulary::Tiktoken(v) => v.decode(ids),
+        }
+    }
+
+    /// A COMPLETE id sequence decoded with bytes that are not UTF-8 refused rather than replaced:
+    /// what a finished reply is parsed from, because `chatml_reply::parse_reply` takes its text
+    /// from a strict decode as `encoding_qwen4.py:750` takes a lossless one (the vendored case
+    /// `reply_not_strict_utf8` is a first-party refusal). [`Self::decode_all`] stays the decode
+    /// for streaming prefixes, which can end mid-character.
+    ///
+    /// The HuggingFace arm refuses: the `tokenizers` crate's byte-level decoder replaces invalid
+    /// bytes inside `decode`, so it has no strict answer to give, and lossy text under this name
+    /// would be the substitution the method exists to refuse.
+    pub fn decode_strict(&self, ids: &[u32]) -> Result<String> {
+        match &self.vocab {
+            Vocabulary::Hf(_) => bail!(
+                "a strict decode needs a tiktoken vocabulary; this artifact carries \
+                 tokenizer.json, whose byte-level decoder replaces bytes that are not UTF-8"
+            ),
+            Vocabulary::Tiktoken(v) => v.decode_strict(ids),
         }
     }
 }

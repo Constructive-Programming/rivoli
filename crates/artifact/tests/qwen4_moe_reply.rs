@@ -23,58 +23,12 @@
 mod common;
 
 use common::qwen4_moe::{
-    REPLY_CASES, case_name, d3b_file, d3b_results, field, reference_vocab, score_rows,
+    DEPARTURES, REPLY_CASES, agrees as agrees_by, case_name, data_only, departure, field,
+    recorded_ids, reference_vocab, reply_rows, score_rows,
 };
 use rivoli_artifact::chatml_reply::parse_reply;
 use rivoli_artifact::tiktoken::Vocab;
 use serde_json::{Value, json};
-
-/// The reply cases this reader departs from on purpose, in file order: `(case, reason, our
-/// result)`. Checked both ends: a listed case that is not a reply row, whose decoded text is
-/// not the record's, whose parse is not the listed result, or whose parse agrees with the
-/// record, reddens.
-static DEPARTURES: [(&str, &str, &str); 7] = [
-    (
-        "reply_d8_literal_tool_call_as_text",
-        "KNOWN DEVIATION (D8, ruled text-level 2026-12-14): a <tool_call> spelled as plain \
-         tokens decodes to the control's text, so it parses as a call",
-        r#"{"reasoning_content": "", "content": "Use ",
-            "tool_calls": [{"name": "get_weather", "arguments": {"city": "Paris"}}]}"#,
-    ),
-    (
-        "r4_reply_name_padded",
-        "qwen4_detector.py:107 strips the name; the id-level reader keeps it",
-        r#"{"reasoning_content": null, "content": null,
-            "tool_calls": [{"name": "f", "arguments": {}}]}"#,
-    ),
-    (
-        "r4_reply_name_empty",
-        "qwen4_detector.py:108-109 drops a call whose name strips empty; the id-level reader \
-         keeps it",
-        r#"{"reasoning_content": null, "content": null, "tool_calls": []}"#,
-    ),
-    (
-        "r4_reply_crlf_inside_value",
-        "qwen4_detector.py:105 normalises \\r\\n in the body; the id-level reader keeps it",
-        r#"{"reasoning_content": null, "content": null,
-            "tool_calls": [{"name": "f", "arguments": {"k": "a\nb"}}]}"#,
-    ),
-    (
-        "r5_reply_literal_think_close_in_reasoning",
-        "KNOWN DEVIATION (D8): a </think> spelled as plain tokens inside the reasoning ends it",
-        r#"{"reasoning_content": "a", "content": "b</think>c", "tool_calls": []}"#,
-    ),
-    (
-        "r5_reply_literal_im_end_in_content",
-        "KNOWN DEVIATION (D8): an <|im_end|> spelled as plain tokens cuts the reply",
-        r#"{"reasoning_content": null, "content": "ok ", "tool_calls": []}"#,
-    ),
-    (
-        "r5_reply_literal_think_open_first",
-        "KNOWN DEVIATION (D8): a <think> spelled as plain tokens at position 0 opens reasoning",
-        r#"{"reasoning_content": "a", "content": "b", "tool_calls": []}"#,
-    ),
-];
 
 /// What `qwen4_detector.py` returns for each data-only case, read as data: `(case, our result)`.
 /// Its `normal_text` is the text before the first `<tool_call>` (`:153-155`), written here as
@@ -110,23 +64,11 @@ fn parsed_json(text: &str) -> Value {
     serde_json::from_str(text).expect("a table's JSON parses")
 }
 
-/// The file's reply rows, in file order.
-fn reply_rows() -> Vec<&'static Value> {
-    d3b_results()
-        .iter()
-        .filter(|r| field(r, "kind") == "reply")
-        .collect()
-}
-
-fn departure(case: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
-    DEPARTURES.iter().find(|(c, _, _)| *c == case)
-}
-
 /// The recorded reply ids, decoded strictly, or our outcome for a decode that refuses.
 fn decoded(vocab: &Vocab, row: &Value) -> Result<String, Value> {
-    let ids: Vec<u32> =
-        serde_json::from_value(row["outcome"]["input_ids"].clone()).expect("outcome.input_ids");
-    vocab.decode_strict(&ids).map_err(|e| refusal(&e))
+    vocab
+        .decode_strict(&recorded_ids(row))
+        .map_err(|e| refusal(&e))
 }
 
 /// Our outcome for a reply row: the decode's refusal, or the parse of the decoded text after it
@@ -146,23 +88,14 @@ fn read_back(vocab: &Vocab, row: &Value) -> Result<Value, String> {
     Ok(ours(&text, None))
 }
 
-/// Whether `got` is the recorded `outcome`: the same result, or a refusal carrying the row's
-/// `refusal_match`. An outcome kind this reader does not know panics.
+/// Whether `got`, in the driver's shape, is the recorded outcome: the same result exactly, or a
+/// refusal carrying the row's `refusal_match`.
 fn agrees(row: &Value, got: &Value) -> bool {
-    let outcome = &row["outcome"];
-    match field(outcome, "kind") {
-        "parsed" => got["kind"] == "parsed" && got["result"] == outcome["result"],
-        "refusal" => {
-            let fragment = field(row, "refusal_match");
-            assert!(
-                field(outcome, "message").contains(fragment),
-                "{}: the row's own outcome lacks its fragment",
-                case_name(row)
-            );
-            got["kind"] == "refusal" && field(got, "message").contains(fragment)
-        }
-        other => panic!("{}: unknown reply outcome {other}", case_name(row)),
-    }
+    let got = match field(got, "kind") {
+        "parsed" => Ok(&got["result"]),
+        _ => Err(field(got, "message")),
+    };
+    agrees_by(row, got, |ours, recorded| ours == recorded)
 }
 
 /// The rows' names are a table's first column, in order: both ends at once.
@@ -248,11 +181,7 @@ fn the_reply_population_is_the_named_one() {
 /// entry's own tools; the table and the entries agree both ends.
 #[test]
 fn every_detector_case_is_read_as_the_detector_reads_it() {
-    let entries: Vec<&Value> = d3b_file()["data_only"]
-        .as_array()
-        .expect("a data_only array")
-        .iter()
-        .collect();
+    let entries: Vec<&Value> = data_only().iter().collect();
     assert_listed(
         &entries,
         DETECTOR_READS.iter().map(|(c, _)| *c),
