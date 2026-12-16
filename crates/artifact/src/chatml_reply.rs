@@ -131,9 +131,8 @@ pub struct ToolCall {
 /// asks of its ids, and decodes the ids strictly. Refuses an unclosed `<think>` or `<tool_call>`
 /// and a block whose markup does not match the call grammar.
 ///
-/// Its production caller arrives with the serve wiring (`read_back`,
-/// `crates/cli/src/serve/mod.rs`), and for this member it REPLACES the cli's
-/// `parse_qwen_tool_calls` path rather than sitting beside it.
+/// Its production caller is `read_back` in `crates/cli/src/serve/chatml.rs`, and for this member
+/// it replaces the cli's `parse_qwen_tool_calls` path rather than sitting beside it.
 pub fn parse_reply(text: &str, tools: Option<&Value>) -> Result<Reply> {
     let body = text.find(IM_END).map_or(text, |end| &text[..end]);
     let (reasoning_content, rest) = split_reasoning(body)?;
