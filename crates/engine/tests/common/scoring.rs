@@ -15,6 +15,8 @@
 //! travelled verbatim, and `mod.rs` re-exports both with a glob, so every
 //! `use common::{err_tol, rel, report, …}` is untouched.
 
+use rivoli_oracles::v4oracle::numerics::{bf16_decode, bf16_encode};
+
 ///
 /// A newtype, with [`Got`] as its opposite, because this module spells the pair in **both**
 /// orders: `rel(got, want)` and [`worst_rel`]`(got, want)` against [`report`]`(want, got)`,
@@ -200,4 +202,19 @@ fn max_err(want: Want, got: Got) -> f32 {
         .iter()
         .zip(got.0)
         .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()))
+}
+
+/// `x` through bf16 and back, round to nearest even.
+pub fn rbf16(x: f32) -> f32 {
+    bf16_decode(bf16_encode(x))
+}
+
+/// `x` rounded to f32 toward −∞ (`down`) or +∞.
+pub fn f32_dir(x: f64, down: bool) -> f32 {
+    let f = x as f32;
+    match (down, f64::from(f).partial_cmp(&x)) {
+        (true, Some(std::cmp::Ordering::Greater)) => f.next_down(),
+        (false, Some(std::cmp::Ordering::Less)) => f.next_up(),
+        _ => f,
+    }
 }

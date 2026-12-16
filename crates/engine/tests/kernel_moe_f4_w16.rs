@@ -49,11 +49,9 @@
 
 mod common;
 use common::moe::{TileRow, desc_buf, f4_desc_table, f4_matrix, routes, tiles};
-use common::{DeviceBuf, Mix, back, dev, f32b, stream, token_rows, zeros};
+use common::{DeviceBuf, Mix, back, dev, f32b, rbf16, stream, token_rows, zeros};
 use rivoli_backend::hip::{ExpertDescF4, device_sync, launch_moe_expert_range_f4_gather};
-use rivoli_oracles::v4oracle::numerics::{
-    act_quant_inplace, bf16_decode, bf16_encode, e2m1_decode, e8m0_decode,
-};
+use rivoli_oracles::v4oracle::numerics::{act_quant_inplace, e2m1_decode, e8m0_decode};
 
 // 52 and 28 groups of 32: multiples of act_quant's 128-wide blocks but not of the kernel's
 // 8-group line burst, so both passes run the full-line body AND the one-group tail.
@@ -120,10 +118,6 @@ fn dequant([w, s]: &[Vec<u8>; 2], k: usize) -> Vec<f32> {
             e2m1_decode(nib) * e8m0_decode(s[row * k / 32 + col / 32])
         })
         .collect()
-}
-
-fn rbf16(x: f32) -> f32 {
-    bf16_decode(bf16_encode(x))
 }
 
 /// The bound on one kernel dot of pass 1 (over `HIDDEN`) and pass 2 (over `INTER`), per unit

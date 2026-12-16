@@ -28,11 +28,9 @@
 #![allow(clippy::expect_used)]
 
 mod common;
-use common::{Mix, back, dev, f32b, f32v, token_rows};
+use common::{Mix, back, dev, f32_dir, f32b, f32v, rbf16, token_rows};
 use rivoli_backend::hip::{gemm_fp8_w16_fits, launch_gemm_fp8_bf16_w16, launch_gemv_fp8_bf16};
-use rivoli_oracles::v4oracle::numerics::{
-    act_quant_inplace, bf16_decode, bf16_encode, e4m3_decode,
-};
+use rivoli_oracles::v4oracle::numerics::{act_quant_inplace, e4m3_decode};
 use std::ptr::{null, null_mut};
 
 /// One WMMA's error over its terms' magnitudes (module header).
@@ -52,20 +50,6 @@ const SHAPES: [(usize, usize, usize, usize, usize); 6] = [
     (150, 128, 256, 32, 1),
 ];
 const SEEDS: [u64; 2] = [0x8101, 0x8102];
-
-fn rbf16(x: f32) -> f32 {
-    bf16_decode(bf16_encode(x))
-}
-
-/// `x` rounded to f32 toward −∞ (`down`) or +∞.
-fn f32_dir(x: f64, down: bool) -> f32 {
-    let f = x as f32;
-    match (down, f64::from(f).partial_cmp(&x)) {
-        (true, Some(std::cmp::Ordering::Greater)) => f.next_down(),
-        (false, Some(std::cmp::Ordering::Less)) => f.next_up(),
-        _ => f,
-    }
-}
 
 /// One draw: fp8 codes (NaN codes stepped to their finite neighbours), tile scales over
 /// `2^-10..2^1` that are not powers of two, and act-quantized activation rows.

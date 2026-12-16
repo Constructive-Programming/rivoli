@@ -73,13 +73,12 @@
 use rivoli_backend::hip::{launch_hc_post, launch_hc_pre, launch_rmsnorm_single};
 use rivoli_engine::device::DeviceBuf;
 use rivoli_oracles::v4oracle::forward::{Capture, LayerW};
-use rivoli_oracles::v4oracle::numerics::{bf16_decode, bf16_encode};
 use rivoli_oracles::v4oracle::weights::{V4Config, fixed_bf16};
 
 mod common;
 use common::{
     Got, Prefill, Want, assert_bits, assert_guard, assert_guards, assert_rel, back, dev, f32b,
-    f32v, prefill, report_rel, stream, toy_fixture, zeros,
+    f32v, prefill, rbf16, report_rel, stream, toy_fixture, zeros,
 };
 
 /// Two bf16 ulps, relative to the largest expected element — the tolerance the golden-chain
@@ -286,7 +285,7 @@ fn gpu_rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
 /// stopped mattering.
 fn norm(v: &[f32], w: &[f32], eps: f32, label: &str) -> Vec<f32> {
     let raw = gpu_rmsnorm(v, w, eps);
-    let rounded: Vec<f32> = raw.iter().map(|x| bf16_decode(bf16_encode(*x))).collect();
+    let rounded: Vec<f32> = raw.iter().map(|x| rbf16(*x)).collect();
     let (err, _) = report_rel(
         Want(&raw),
         Got(&rounded),

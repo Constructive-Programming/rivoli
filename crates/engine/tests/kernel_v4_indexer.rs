@@ -68,12 +68,10 @@ use rivoli_backend::abi::ScoreDims;
 use rivoli_backend::hip::{
     ScoreBufs, device_sync, launch_act_quant_f4_rotated, launch_index_score_blocks,
 };
-use rivoli_oracles::v4oracle::numerics::{
-    bf16_decode, bf16_encode, fp4_act_quant_inplace, hadamard_rotate,
-};
+use rivoli_oracles::v4oracle::numerics::{fp4_act_quant_inplace, hadamard_rotate};
 
 mod common;
-use common::{DeviceBuf, assert_bits, assert_guard, back, dev, f32b, f32v, fixed_bf16};
+use common::{DeviceBuf, assert_bits, assert_guard, back, dev, f32b, f32v, fixed_bf16, rbf16};
 
 /// The indexer's head width — a POWER OF TWO, because the indexer Hadamard-rotates rows of it,
 /// and a multiple of the fp4 block of 32.
@@ -120,8 +118,7 @@ fn any_bits_differ(a: &[f32], b: &[f32]) -> bool {
 /// `bf16_decode(bf16_encode(x))` the other way round, which is the identity and would make every
 /// store silently absent.
 fn store_bf16(row: &mut [f32]) {
-    row.iter_mut()
-        .for_each(|x| *x = bf16_decode(bf16_encode(*x)));
+    row.iter_mut().for_each(|x| *x = rbf16(*x));
 }
 
 /// `Oracle::indexer_spread` on the host, over `rows` rows of `d` — the value
@@ -241,7 +238,7 @@ fn fp4_block_scale_covers_sixty_binades_not_two() {
     let host_in: Vec<f32> = base
         .iter()
         .enumerate()
-        .map(|(i, v)| bf16_decode(bf16_encode(v * (2.0f32).powi(i as i32 / d as i32 - 30))))
+        .map(|(i, v)| rbf16(v * (2.0f32).powi(i as i32 / d as i32 - 30)))
         .collect();
     // The fixture must actually SPREAD, or this is the shipped coverage under a new name. A
     // PROXY, and a loose one — stated precisely because it is not "counted from the oracle's own
@@ -354,7 +351,7 @@ fn device_score(c: ScoreCase<'_>) -> Vec<f32> {
 /// relu order, the summation order, and the head/block indexing.
 fn host_score(c: ScoreCase<'_>) -> Vec<f32> {
     let ScoreCase { q, kv, w, d } = c;
-    let rbf = |x: f32| bf16_decode(bf16_encode(x));
+    let rbf = rbf16;
     let mut out = vec![0.0f32; d.s * d.n_comp];
     for t in 0..d.s {
         for c in 0..d.n_comp {
@@ -540,7 +537,7 @@ fn host_score_accumulates_in_f32_not_bf16() {
     );
     // The negative control, computed inline so the claim above is executable rather than asserted:
     // the fold this reference used to implement really does return 1.0 on this input.
-    let rbf = |x: f32| bf16_decode(bf16_encode(x));
+    let rbf = rbf16;
     let mut fold = 0.0f32;
     for hh in 0..d.heads {
         fold = rbf(fold + rbf(q[hh * d.hd]));

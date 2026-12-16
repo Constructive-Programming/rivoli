@@ -71,14 +71,14 @@ use rivoli_backend::hip::{
 use rivoli_core::num::{e4m3_to_f32, f32_to_e4m3};
 use rivoli_oracles::v4oracle::forward::wave_ladder;
 use rivoli_oracles::v4oracle::numerics::{
-    FP8_MAX, act_quant_inplace, bf16_decode, bf16_encode, e4m3_decode, fast_round_scale,
+    FP8_MAX, act_quant_inplace, e4m3_decode, fast_round_scale,
 };
 use rivoli_oracles::v4oracle::weights::{NamedRng, fixed_bf16};
 
 mod common;
 use common::{
     DeviceBuf, assert_bits, assert_guard, assert_guards, back, byte_position_coverage, dev, f32b,
-    f32v, stream, zeros,
+    f32v, rbf16, stream, zeros,
 };
 
 /// `ACT_QUANT_BLOCK` — the block every quantized `Linear` runs its activation at, and the
@@ -465,7 +465,7 @@ fn serial_fold(x: &[f32], w: &[u8], sc: &[f32], g: Gemv) -> Vec<f32> {
                 n4,
                 k: g.k,
             };
-            bf16_decode(bf16_encode(row.serial()))
+            rbf16(row.serial())
         })
         .collect()
 }
