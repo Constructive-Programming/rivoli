@@ -15,6 +15,7 @@ use rivoli_abi::kernarg::{
 use std::{ffi::c_void, ptr::null_mut};
 
 static SWIGLU: Kernel<Gate> = Kernel::new(c"swiglu");
+static SILU_MUL_BF16: Kernel<Gate> = Kernel::new(c"silu_mul_bf16");
 static SWIGLU_CLAMPED_BF16: Kernel<GateClamped> = Kernel::new(c"swiglu_clamped_bf16");
 static SITU_GLU_F32: Kernel<GateSitu> = Kernel::new(c"situ_glu_f32");
 static L2_CLIP: Kernel<L2Clip> = Kernel::new(c"l2_clip");
@@ -45,10 +46,26 @@ fn gate_checked(a: &Gate, operands: &[f32]) -> Checked {
     Ok(geom)
 }
 
+/// A bare [`Gate`] combine on `kernel`: [`gate_checked`] with no extra operand.
+///
+/// # Safety
+/// The contract of the launcher whose kernel `kernel` is.
+unsafe fn gate_plain(kernel: &Kernel<Gate>, a: Gate, stream: *mut c_void) -> i32 {
+    unsafe { run(kernel, gate_checked(&a, &[]), stream, &a) }
+}
+
 /// # Safety
 /// The `launch_swiglu` contract.
 pub(crate) unsafe fn rivoli_swiglu(a: Gate, stream: *mut c_void) -> i32 {
-    unsafe { run(&SWIGLU, gate_checked(&a, &[]), stream, &a) }
+    unsafe { gate_plain(&SWIGLU, a, stream) }
+}
+
+/// No C twin (the kernel is new in the rewrite).
+///
+/// # Safety
+/// The `launch_silu_mul_bf16` contract.
+pub(crate) unsafe fn rivoli_silu_mul_bf16(a: Gate, stream: *mut c_void) -> i32 {
+    unsafe { gate_plain(&SILU_MUL_BF16, a, stream) }
 }
 
 /// # Safety

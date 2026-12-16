@@ -366,17 +366,24 @@ fn diff_section<T>(
         .collect()
 }
 
+/// Words where `a` and `b` differ in any bit, NaN payloads and the sign of zero included: the
+/// measure of a bitwise comparison (an in-place run against its copy, a rule against a golden
+/// tap). The two must be the same length.
+pub fn bits_differ(a: &[f32], b: &[f32]) -> usize {
+    assert_eq!(a.len(), b.len(), "compared lengths");
+    a.iter()
+        .zip(b)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count()
+}
+
 /// Compare two captures tensor by tensor.
 pub fn diff(a: &Capture, b: &Capture) -> Vec<Diff> {
     let mut out = diff_section(&a.floats, &b.floats, |x, y| {
         // Relative to the tensor's own scale: activations span several orders of magnitude
         // between layers, so one absolute epsilon would be both too tight and too loose.
         let scale = y.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
-        let changed = x
-            .iter()
-            .zip(y)
-            .filter(|(p, q)| p.to_bits() != q.to_bits())
-            .count();
+        let changed = bits_differ(x, y);
         // Non-finite pairs are skipped rather than folded: the indexer's masked scores are
         // `-inf` on both sides and `(-inf) - (-inf)` is NaN, which `f32::max` would silently
         // swallow. `changed` still counts them bit-for-bit, so nothing is lost.

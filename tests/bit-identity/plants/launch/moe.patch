@@ -1,11 +1,20 @@
 --- a/crates/kernels/src/moe.rs
 +++ b/crates/kernels/src/moe.rs
-@@ -27,7 +27,7 @@
- /// `x / (1 + e^-x)` — `moe.hip::siluf`, the division form.
- #[inline(always)]
- fn silu(x: f32) -> f32 {
--    x / (1.0 + exp(-x))
-+    x * (1.0 / (1.0 + exp(-x))) // PLANT: silu in the multiply form
- }
+@@ -18,11 +18,16 @@
+ use crate::prelude::dot_vq::{VQ_DIM, VQ_GROUP, VQ_INDEX_BITS, VqRow, dot_vq_wave_r};
+ use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE};
+ use crate::prelude::rowview::{Rows, RowsView};
+-use crate::prelude::{MOE_ACC_SCALE, moe_fixed, silu};
++use crate::prelude::{MOE_ACC_SCALE, moe_fixed};
+ use rivoli_abi::ExpertDesc;
+ use rivoli_abi::geom::ELEMENTWISE_BLOCK;
+ use rivoli_abi::kernarg::{AccDrain, AccDrainTo, MoeI4, MoeRange, MoeSpan, MoeVq};
  
++#[inline(always)]
++fn silu(x: f32) -> f32 {
++    x * (1.0 / (1.0 + core::intrinsics::exp(-x))) // PLANT: silu in the multiply form
++}
++
  /// The wave's `(lane, e, j)`: wave `r` of the grid is row `j = r % len` of absolute expert
+ /// `e = e_start + r / len`, in the C's `size_t` arithmetic (an unsigned 64-bit divide, as
+ /// hipcc emits). `None` for the waves past `e_count · len` (uniform per wave).

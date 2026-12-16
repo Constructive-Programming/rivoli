@@ -304,8 +304,8 @@ impl Text {
             .collect()
     }
 
-    /// Every name that follows `opener`, up to `close` (trimmed), sorted.
-    fn names_after(&self, opener: &str, close: char) -> Vec<String> {
+    /// Every name that follows `opener`, up to the first of `close` (trimmed), sorted.
+    fn names_after(&self, opener: &str, close: &[char]) -> Vec<String> {
         let mut names: Vec<String> = self
             .0
             .split(opener)
@@ -509,7 +509,7 @@ fn shipped_kernels() -> Vec<String> {
 /// them).
 fn host_handles() -> Vec<String> {
     Text::corpus(Path::new("crates/backend/src"))
-        .names_after(&format!("{}::new(c\"", "Kernel"), '"')
+        .names_after(&format!("{}::new(c\"", "Kernel"), &['"'])
 }
 
 /// Both ends of a pairing: what `a` has that `b` lacks, and the reverse.
@@ -570,7 +570,7 @@ fn gate_rows() -> Vec<(String, bool)> {
     let dir = Path::new("crates/engine/tests/bit_identity");
     let table = Text::read(&dir.join("main.rs")).dense_between("const ROWS: &[Row] = &[", "];");
     table
-        .names_after("(\"", ')')
+        .names_after("(\"", &[')'])
         .iter()
         .map(|entry| {
             // `name",module::row`
@@ -619,7 +619,9 @@ fn every_rust_kernel_has_a_gate_row_and_a_launchers_row() {
         .filter(|l| l.starts_with(LAUNCH_STEM))
         .collect::<Vec<_>>()
         .join("\n");
-    let arrows = Text(decls).names_after(ARROW, '(');
+    // A `launcher_family!` row has no call of its own (`launch_x => rivoli_x, "x";`), so a
+    // name ends at its call's `(` or at the row's `,`.
+    let arrows = Text(decls).names_after(ARROW, &['(', ',']);
     let entries = gate_rows();
     let unbound: Vec<&String> = entries.iter().filter(|(_, b)| !b).map(|(n, _)| n).collect();
     let rows: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
@@ -680,7 +682,7 @@ fn hip_globals() -> Vec<String> {
     Text::read(Path::new(
         "crates/engine/tests/bit_identity/probes/probe.hip",
     ))
-    .names_after("__global__ void ", '(')
+    .names_after("__global__ void ", &['('])
 }
 
 /// Every prelude probe kernel in `crates/kernels/src/probes` has a same-named hipcc twin in

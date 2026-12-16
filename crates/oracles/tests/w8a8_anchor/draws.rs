@@ -18,7 +18,7 @@ pub const TOPK: usize = 8;
 pub const EXPERTS: usize = 16;
 /// The quantiser's tile and the weights' scale block, one width in the source.
 pub const BLOCK: usize = AS_WRITTEN.tile.0;
-pub const SALTS: [&str; 2] = ["w8a8-anchor-1", "w8a8-anchor-2"];
+pub use super::w8a8_goldens::SALTS;
 /// Activation exponents `[2^-8, 2^5)`, the Python `ACT_EXP`.
 pub const ACT_EXP: (i32, i32) = (-8, 4);
 /// The weight-scale exponent range, MEASURED 2026-12-16 over the checkpoint's 1,966,080

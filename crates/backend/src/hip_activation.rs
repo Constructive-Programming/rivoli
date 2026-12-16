@@ -8,6 +8,7 @@
 //! Read `hip.rs` first for the DSL, the descriptor structs and the return-code check.
 
 use crate::hip::{ensure_hip_status, launchers};
+use crate::hip_prefill_gemm::launcher_family;
 use crate::launch::{
     Rows, rivoli_act_quant_f4_rotated, rivoli_act_quant_f8, rivoli_bf16_scale_inplace_f32,
     rivoli_engram_gate_f32, rivoli_grouped_dyn_conv_f32, rivoli_kv_scatter, rivoli_l2_clip,
@@ -16,8 +17,8 @@ use crate::launch::{
     rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single, rivoli_rmsnorm_single,
     rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent, rivoli_rope_interleave,
     rivoli_rope_split_half, rivoli_row_topk16_f32, rivoli_scaled_l2_clip, rivoli_sconv,
-    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_sink_attend, rivoli_situ_glu_f32,
-    rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
+    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_silu_mul_bf16, rivoli_sink_attend,
+    rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -32,6 +33,34 @@ use std::ffi::c_void;
 #[allow(unused_imports)]
 use crate::hip::{device_sync, launch_act_quant_f8_prefix};
 
+// The gated combines whose operands are exactly [`Gate`]'s: one
+// `unsafe fn(*const f32, *const f32, usize, *mut f32, *mut c_void) -> Result<()>` family.
+launcher_family! {
+    (g: *const f32, u: *const f32, n: usize, h: *mut f32, stream: *mut c_void,)
+        => (Gate { g, u, h, n: n as i32 }, stream);
+
+    /// SwiGLU combine `h = silu(g)·u` (GLM's dense fp8 MLP, and V4's shared-expert chain;
+    /// safe in place, `h` may alias `g`).
+    ///
+    /// `stream` is trailing and null is the null stream, per the `mla.hip` (tag
+    /// `archive/hip-kernels`) V4-launcher contract: V4's shared-expert chain is stream-ordered as a SET (§M7), and GLM's one
+    /// call site passes null — unchanged to the byte.
+    ///
+    /// # Safety
+    /// Device pointers (`g`, `u`, `h` each `n` f32) live until the next [`device_sync`];
+    /// `stream` is null or a live stream ordering every producer of `g`/`u`.
+    launch_swiglu => rivoli_swiglu, "swiglu";
+
+    /// First-party W8A8's SwiGLU `h = rbf16(rbf16(silu(g))·u)`, [`launch_swiglu`]'s arguments.
+    /// `g` and `u` must hold bf16 values; they are not rounded. Safe in place: `h` may alias `g`
+    /// or `u`. Scored by `crates/engine/tests/kernel_silu_mul_bf16.rs` against the device
+    /// golden's SiLU table and `h` tap. No C twin.
+    ///
+    /// # Safety
+    /// [`launch_swiglu`]'s.
+    launch_silu_mul_bf16 => rivoli_silu_mul_bf16, "silu_mul_bf16";
+}
+
 // jscpd:ignore-start
 //
 // EXEMPT FROM THE DUPLICATION GATE — the declarations below, and nothing else in this file.
@@ -45,24 +74,6 @@ use crate::hip::{device_sync, launch_act_quant_f8_prefix};
 //
 launchers! {
     // ── activations and gates ───────────────────────────────────────────────────────────────
-
-    /// SwiGLU combine `h = silu(g)·u` (GLM's dense fp8 MLP, and V4's shared-expert chain;
-    /// safe in place, `h` may alias `g`).
-    ///
-    /// `stream` is trailing and null is the null stream, per the `mla.hip` (tag
-    /// `archive/hip-kernels`) V4-launcher contract: V4's shared-expert chain is stream-ordered as a SET (§M7), and GLM's one
-    /// call site passes null — unchanged to the byte.
-    ///
-    /// # Safety
-    /// Device pointers (`g`, `u`, `h` each `n` f32) live until the next [`device_sync`];
-    /// `stream` is null or a live stream ordering every producer of `g`/`u`.
-    launch_swiglu => rivoli_swiglu(Gate { g, u, h, n: n as i32 }, stream), "swiglu" (
-        g: *const f32,
-        u: *const f32,
-        n: usize,
-        h: *mut f32,
-        stream: *mut c_void,
-    );
 
     /// inkling's per-head L2 clip `y = x·min(threshold/(‖x‖+1e-6), 1)` (the q/k/rel norm clips).
     /// No C twin — oracle-validated against `rivoli_oracles::inkling` (owner direction 2026-11-24).

@@ -17,7 +17,7 @@ use crate::prelude::actquant::{
 use crate::prelude::formats::{e2m1f, rbf16};
 use crate::prelude::llvm::{ldexp, maxnum, minnum};
 use crate::prelude::reduce::{block_sum_lds, sync_threads, tree, wave_max};
-use crate::prelude::{situ_glu, swiglu_clamped};
+use crate::prelude::{silu, situ_glu, swiglu_clamped};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{ACT_QUANT_BLOCK, ACT_QUANT_THREADS, ELEMENTWISE_BLOCK, ROW_BLOCK, WAVE};
 // The whole kernarg namespace, globbed. This file takes the activation family, the same 19 names
@@ -34,7 +34,17 @@ unsafe fn gate_map(a: Gate, f: impl FnOnce(f32, f32) -> f32) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn swiglu(a: Gate) {
-    gate_map(a, |g, u| (g / (1.0 + exp(-g))) * u);
+    gate_map(a, |g, u| silu(g) * u);
+}
+
+/// First-party W8A8's SwiGLU, `act_fn(gate) * up` on bf16 tensors (transformers
+/// `integrations/finegrained_fp8.py:821`): `rbf16(rbf16(silu(g)) · u)`, two roundings, as the
+/// device golden's `h` tap shows (`crates/oracles/tests/w8a8_anchor/scored.rs`, T3). `g` and `u`
+/// must hold bf16 values (the fp8 GEMMs' bf16 store); the operands are not rounded here. `h` may
+/// be `g` or `u`: [`gate_map`] reads both operands of element `i` before its one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn silu_mul_bf16(a: Gate) {
+    gate_map(a, |g, u| rbf16(rbf16(silu(g)) * u));
 }
 
 #[unsafe(no_mangle)]

@@ -11,7 +11,7 @@ use super::{
     CASES, Case, DRAWS, Expert, GoldenSet, ROW_SETS, bf16_tap, bf16s, golden, pins, quantised,
     route_index, route_weight, x_f32,
 };
-use rivoli_oracles::tileq::{Bf16, RowError, TiledRow};
+use rivoli_oracles::tileq::{self, Bf16, RowError, TiledRow};
 use std::collections::BTreeMap;
 
 /// How far T1's recomputed floor may sit from [`W8A8_ACC`]'s record, relative. It is the same f64
@@ -339,7 +339,7 @@ fn clean_and_planted(off_clean: usize, off_planted: usize, what: &str) {
 fn t3_h_is_the_measured_act_table_applied_twice_rounded() {
     for salt in SALTS {
         let table = bf16_tap(&golden("tables", salt), "act_fn.out");
-        let act = spec::table_act(&table);
+        let act = tileq::table_act(&table);
         each_module(salt, |case, g, draw| {
             let up = bf16_tap(g, &format!("{draw}.up.out"));
             let h = bf16_tap(g, &format!("{draw}.h"));

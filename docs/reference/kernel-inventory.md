@@ -70,8 +70,8 @@ column is a query, and a query can be wrong.
   as live. Both were checked by hand for the eleven rows of 2026-12-08 (each is cited below), and
   neither was found — every one of them is referenced by a test file and by nothing that ships.
   `qk_norm` and `act_quant_f8` were checked the same way on 2026-12-19, when their callers went.
-  `act_quant_f8_amax_prefix` (2026-12-16) is uncalled by construction: its caller is a later
-  commit, named in its row.
+  `act_quant_f8_amax_prefix` and `silu_mul_bf16` (2026-12-16) are uncalled by construction:
+  their caller is a later commit, named in each row.
 
 ## The table
 
@@ -176,6 +176,7 @@ column is a query, and a query can be wrong.
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
 | `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/expert :: expert_swiglu; qwen/forward :: moe_shared_and_router |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | moe_shared/dense :: run |
+| `silu_mul_bf16` | *(no C twin)* | activation.rs | · | · | · | · | · | *(no production reference)* |
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v41/attn; v41/dspark/forward :: attend_launch, attend_project |
 | `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/qsa/device :: attend_and_project_out |
@@ -267,7 +268,7 @@ column is a query, and a query can be wrong.
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
-## The 14 that no production code calls
+## The 15 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -299,6 +300,7 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `act_quant_f8` | activation.rs | **superseded** | `act_quant_f8_prefix` computes the same block quantization at any block and prefix width; the shared expert (`moe_shared/dense.rs::SharedMlp::run`) calls it at block 32, the one block every V4.1 caller uses. Its one other caller branch ran at block 128, V4-Flash-0731's |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
 | `act_quant_f8_amax_prefix` | mla.rs | **wired: Qwen4-35B-A3B, plan §14 X1 commit 5** | First-party W8A8's activation quantiser, landed with its oracle suite (`kernel_act_quant_amax.rs`, bitwise against `rivoli_oracles::tileq`) in commit 3 of `docs/investigations/qwen4-35b-a3b-port.md` §14 X1; commit 5 (`ExpertArith`) adds its only caller, the `AmaxDivBf16` arm of `qwen/expert.rs::expert_quantise`, and deletes this row in the same commit as that call |
+| `silu_mul_bf16` | activation.rs | **wired: Qwen4-35B-A3B, plan §14 X1 commit 5** | First-party W8A8's SwiGLU `rbf16(rbf16(silu(g))·u)`. Commit 4 of `docs/investigations/qwen4-35b-a3b-port.md` §14 X1 adds it with its oracle suite, `kernel_silu_mul_bf16.rs`, which compares it bit for bit with the device golden's SiLU table and `h` tap; commit 5 (`ExpertArith`) adds its only caller, the `AmaxDivBf16` arm of `qwen/expert.rs::expert_swiglu`, and deletes this row in the same commit as that call |
 
 **Two near-misses worth recording, because they were classified wrong before being checked.**
 `hash_rows` and `vq_encode` both look uncalled to a scan that only looks at `crates/engine/src`:

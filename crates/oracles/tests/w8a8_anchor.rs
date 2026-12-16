@@ -44,55 +44,15 @@ mod scored;
 mod spec;
 #[path = "common/tolerance.rs"]
 mod tolerance;
+#[path = "common/w8a8_goldens.rs"]
+mod w8a8_goldens;
 
 use draws::ExpertId;
-use golden_read::{GoldenSet, Vendored, float, provenance, read_member};
+use golden_read::{GoldenSet, float, provenance, read_member};
 use rivoli_core::legality::Arch;
 use rivoli_oracles::tileq::{Bf16, TiledRow};
 use spec::DotInput;
-
-/// The vendored goldens: arm w8a8-gold3-A's six files (2026-12-16), byte-identical to arm B's.
-/// `len` and `fnv` recomputed from the copies in the tree; their sha256s, the witness verdict of
-/// each arm and the repeat verdict are in `w8a8_anchor/provenance.json`, which `fixture.rs`
-/// holds to these bytes.
-const GOLDENS: &[Vendored] = &[
-    Vendored {
-        name: "w8a8-anchor-decode-w8a8-anchor-1.bin",
-        bytes: include_bytes!("w8a8-anchor-decode-w8a8-anchor-1.bin"),
-        len: 709_413,
-        fnv: 0x18af_8b6d_bac5_ef26,
-    },
-    Vendored {
-        name: "w8a8-anchor-decode-w8a8-anchor-2.bin",
-        bytes: include_bytes!("w8a8-anchor-decode-w8a8-anchor-2.bin"),
-        len: 709_410,
-        fnv: 0x98c1_2ccd_918b_8500,
-    },
-    Vendored {
-        name: "w8a8-anchor-prefill-w8a8-anchor-1.bin",
-        bytes: include_bytes!("w8a8-anchor-prefill-w8a8-anchor-1.bin"),
-        len: 3_496_103,
-        fnv: 0x12f5_1da8_d1db_2b21,
-    },
-    Vendored {
-        name: "w8a8-anchor-prefill-w8a8-anchor-2.bin",
-        bytes: include_bytes!("w8a8-anchor-prefill-w8a8-anchor-2.bin"),
-        len: 3_496_100,
-        fnv: 0xd44a_5bad_fd71_614f,
-    },
-    Vendored {
-        name: "w8a8-anchor-tables-w8a8-anchor-1.bin",
-        bytes: include_bytes!("w8a8-anchor-tables-w8a8-anchor-1.bin"),
-        len: 2_978_986,
-        fnv: 0xa49b_0668_a43d_1b70,
-    },
-    Vendored {
-        name: "w8a8-anchor-tables-w8a8-anchor-2.bin",
-        bytes: include_bytes!("w8a8-anchor-tables-w8a8-anchor-2.bin"),
-        len: 2_978_983,
-        fnv: 0x847c_ad83_d068_ce35,
-    },
-];
+use w8a8_goldens::GOLDENS;
 
 const FILES: [&str; 3] = ["decode", "prefill", "tables"];
 /// The two module cases: one token, and five tokens whose first is the decode token.
@@ -154,12 +114,7 @@ fn expected_names() -> Vec<String> {
 
 /// One golden, read as the qwen4_moe anchor container and held to its provenance by value.
 fn golden(file: &str, salt: &str) -> GoldenSet {
-    let name = format!("w8a8-anchor-{file}-{salt}.bin");
-    let v = GOLDENS
-        .iter()
-        .find(|v| v.name == name)
-        .unwrap_or_else(|| panic!("{name} is not in GOLDENS"));
-    let g = read_member(Arch::Qwen4Moe, v.bytes).unwrap();
+    let g = read_member(Arch::Qwen4Moe, w8a8_goldens::golden_bytes(file, salt)).unwrap();
     let pairs = [
         ("member", "qwen4_moe"),
         ("anchor", "w8a8-operator"),
@@ -201,14 +156,6 @@ fn quantised(g: &GoldenSet, prefix: &str) -> (Vec<u8>, Vec<f32>) {
         codes(golden_read::ints(g, &format!("{prefix}codes"))),
         float(g, &format!("{prefix}scale")).1.to_vec(),
     )
-}
-
-fn differing_bits(a: &[f32], b: &[f32]) -> usize {
-    assert_eq!(a.len(), b.len(), "tap lengths");
-    a.iter()
-        .zip(b)
-        .filter(|(x, y)| x.to_bits() != y.to_bits())
-        .count()
 }
 
 fn x_f32(salt: &str, case: Case) -> Vec<f32> {

@@ -15,6 +15,7 @@
 //! travelled verbatim, and `mod.rs` re-exports both with a glob, so every
 //! `use common::{err_tol, rel, report, …}` is untouched.
 
+use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::v4oracle::numerics::{bf16_decode, bf16_encode};
 
 ///
@@ -269,4 +270,65 @@ pub fn guard_words_written(tail: Got, fill: Sentinel) -> usize {
         .iter()
         .filter(|w| w.to_bits() != fill.0.to_bits())
         .count()
+}
+
+/// A quiet NaN whose payload no kernel produces, the guard word the elementwise suites fill past
+/// every launch: "untouched" then reads differently from "written".
+pub const UNTOUCHED: Sentinel = Sentinel(f32::from_bits(0x7fc0_5a5a));
+
+/// The labels of the entries of `ms` that `bad` selects.
+pub fn labels_where<M>(ms: &[(String, M)], bad: impl Fn(&M) -> bool) -> Vec<&str> {
+    ms.iter()
+        .filter(|(_, m)| bad(m))
+        .map(|(label, _)| label.as_str())
+        .collect()
+}
+
+/// One scored population of a bitwise kernel suite: the copy against its reference by
+/// [`nan_class_diff`], and each aliased (in-place) run against the copy by [`bits_differ`].
+pub struct Census {
+    pub diff: NanClassDiff,
+    pub aliasing: Vec<usize>,
+}
+
+impl Census {
+    /// `got` against `want`, and every run of `aliased` against `got`, printed under `label`
+    /// before anything is asserted, so a plant's record carries every population's counts.
+    pub fn measure(label: &str, want: Want, got: Got, aliased: &[&[f32]]) -> Self {
+        let diff = nan_class_diff(want, got);
+        let aliasing: Vec<usize> = aliased.iter().map(|a| bits_differ(got.0, a)).collect();
+        println!(
+            "{label}: {} words, {} differ, {} NaN in both, first differing (index, want, got) \
+             {:?}; aliased runs against the copy, words differing: {aliasing:?}",
+            diff.words, diff.differing, diff.nan, diff.first
+        );
+        Self { diff, aliasing }
+    }
+
+    /// Words compared that are not NaN on both sides: NaN against NaN is not evidence.
+    pub fn examined(&self) -> usize {
+        self.diff.words - self.diff.nan
+    }
+
+    /// This census alone through [`assert_censuses`], its comparison returned.
+    pub fn held(self, label: &str) -> NanClassDiff {
+        let d = self.diff;
+        assert_censuses(&[(label.to_owned(), self)]);
+        d
+    }
+}
+
+/// Every census of `ms` without a word off its reference, and with every aliased run
+/// bit-identical to its copy.
+pub fn assert_censuses(ms: &[(String, Census)]) {
+    let off_spec = labels_where(ms, |m| m.diff.differing > 0);
+    let aliased = labels_where(ms, |m| m.aliasing.iter().any(|&c| c > 0));
+    assert!(
+        off_spec.is_empty(),
+        "populations with words off the spec: {off_spec:?}"
+    );
+    assert!(
+        aliased.is_empty(),
+        "populations whose in-place run differs from the copy: {aliased:?}"
+    );
 }

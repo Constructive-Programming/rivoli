@@ -10,7 +10,7 @@
 //! family arrived after the `launch/` split and is small enough to stay one file.
 //!
 //! The two fp8 activation quantisers' rows live here too, emitted by
-//! `act_quant_prefix_launchers!` from one parameter list: they are one ABI
+//! `launcher_family!` from one parameter list: they are one ABI
 //! (`ActQuantPrefix`, one guard in `launch/mla.rs`) and differ only in the scale rule, so
 //! the engine can hold either behind one `unsafe fn` pointer type. Their host halves stay
 //! with the MLA family that introduced the first of them.
@@ -167,31 +167,25 @@ pub(crate) unsafe fn rivoli_moe_combine_rows(a: MoeCombineRows, stream: *mut c_v
     unsafe { run(&MOE_COMBINE_ROWS, checked, stream, &a) }
 }
 
-/// `launchers!` rows for the prefix quantisers, all over one parameter list.
-///
-/// Each row names a launcher, its host half and its status tag; every row gets the same
-/// parameter list and the same `ActQuantPrefix` block. The emitted fn items are distinct types,
-/// but all coerce to one `unsafe fn(*const f32, *mut f32, usize, usize, usize, usize, *mut
-/// c_void) -> Result<()>` pointer type, so a caller picks a scale rule without touching its
-/// argument list. The `i32` casts are in the block: a `=>` row's call is its block alone.
-macro_rules! act_quant_prefix_launchers {
-    ($($(#[$m:meta])* $rust:ident => $sym:ident(ActQuantPrefix), $tag:literal;)*) => {
-        launchers! {$(
-            $(#[$m])*
-            $rust => $sym(ActQuantPrefix { src, dst, rows: rows as i32, row_stride: row_stride as i32, n: n as i32, block: block as i32 }, stream), $tag (
-                src: *const f32,
-                dst: *mut f32,
-                rows: usize,
-                row_stride: usize,
-                n: usize,
-                block: usize,
-                stream: *mut c_void,
-            );
-        )*}
+/// `launchers!` rows sharing one parameter list and one call, written once: `(p: T, ..,) =>
+/// (Block { .. }, stream);`, then `launch_x => rivoli_x, "tag";` per row. Both come from the
+/// invocation, so hygiene lets the call see the parameters (a `stream` spelled here could not).
+macro_rules! launcher_family {
+    ($params:tt => $call:tt; $($(#[$m:meta])* $rust:ident => $sym:ident, $tag:literal;)*) => {
+        launchers! {$($(#[$m])* $rust => $sym $call, $tag $params;)*}
     };
 }
 
-act_quant_prefix_launchers! {
+pub(crate) use launcher_family;
+
+// The prefix quantisers: one parameter list and one `ActQuantPrefix` block, so a caller picks a
+// scale rule through one `unsafe fn` pointer type. The `i32` casts are in the block: a `=>`
+// row's call is its block alone.
+launcher_family! {
+    (src: *const f32, dst: *mut f32, rows: usize, row_stride: usize, n: usize, block: usize,
+     stream: *mut c_void,)
+        => (ActQuantPrefix { src, dst, rows: rows as i32, row_stride: row_stride as i32, n: n as i32, block: block as i32 }, stream);
+
     /// `kernel.py::act_quant(x, block, "ue8m0", inplace=True)` over `rows` rows of
     /// `row_stride` floats, quantizing the first `n` of each — reading `src`, writing
     /// `dst` at the same offsets. `src == dst` is the reference's in-place form;
@@ -208,7 +202,7 @@ act_quant_prefix_launchers! {
     /// `src` and `dst` are device buffers of at least `rows * row_stride` f32 (the same
     /// buffer, or non-overlapping ones), and must outlive `stream`'s completion. `stream`
     /// is a live `hipStream_t`, or null for the default stream.
-    launch_act_quant_f8_prefix => rivoli_act_quant_f8_prefix(ActQuantPrefix), "act_quant_f8_prefix";
+    launch_act_quant_f8_prefix => rivoli_act_quant_f8_prefix, "act_quant_f8_prefix";
 
     /// [`launch_act_quant_f8_prefix`] under first-party W8A8's scale rule (hub `utils.py:440-441`
     /// at kernels-community/finegrained-fp8 @ 3c8fcc86): per `block`-wide group, `s = amax / 448`
@@ -219,7 +213,7 @@ act_quant_prefix_launchers! {
     ///
     /// # Safety
     /// [`launch_act_quant_f8_prefix`]'s.
-    launch_act_quant_f8_amax_prefix => rivoli_act_quant_f8_amax_prefix(ActQuantPrefix), "act_quant_f8_amax_prefix";
+    launch_act_quant_f8_amax_prefix => rivoli_act_quant_f8_amax_prefix, "act_quant_f8_amax_prefix";
 }
 
 launchers! {

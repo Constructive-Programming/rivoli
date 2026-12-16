@@ -5,8 +5,9 @@
 
 use super::draws::{self, SALTS};
 use super::golden_read::float;
-use super::{CASES, DRAWS, GoldenSet, ROW_SETS, differing_bits, golden, quantised, x_f32};
+use super::{CASES, DRAWS, GoldenSet, ROW_SETS, golden, quantised, x_f32};
 use rivoli_core::num::e4m3_to_f32;
+use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::tileq::{self, Quantiser, TiledRow};
 
 /// The four quantiser rules T0 decides between.
@@ -113,7 +114,7 @@ impl Tap {
     /// Whether rule `q` requantises the rows to exactly the device's codes and scale bits.
     fn reproduced_by(&self, q: Quantiser) -> bool {
         let got = tileq::qdq_rows(&self.x, q);
-        got.codes == self.codes && differing_bits(&got.scales, &self.scales) == 0
+        got.codes == self.codes && bits_differ(&got.scales, &self.scales) == 0
     }
 
     /// O4's one-hot tap against `fl(code · a_s)`: every element of a NaN-free row at most

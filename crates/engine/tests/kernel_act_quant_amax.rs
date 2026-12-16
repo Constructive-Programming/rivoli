@@ -35,8 +35,8 @@ use std::ffi::c_void;
 
 mod common;
 use common::{
-    Got, NanClassDiff, Sentinel, Want, assert_guard, assert_guards, back, dev, f32b, f32v,
-    guard_words_written, nan_class_diff, rbf16, stream, zeros,
+    Census, Got, NanClassDiff, UNTOUCHED, Want, assert_censuses, assert_guard, assert_guards, back,
+    dev, f32b, f32v, guard_words_written, nan_class_diff, rbf16, stream, zeros,
 };
 
 /// The quantiser tile, `AS_WRITTEN`'s 128: the production `FP8_BLOCK` of every expert input.
@@ -44,9 +44,6 @@ const BLOCK: usize = AS_WRITTEN.tile.0;
 
 /// Rows past every launch, which no thread may write.
 const SENTINEL_ROWS: usize = 2;
-
-/// A quiet NaN whose payload no kernel produces: "untouched" reads differently from "written".
-const SENTINEL: Sentinel = Sentinel(f32::from_bits(0x7fc0_5a5a));
 
 /// `(rows, n)`: the plan's row counts {1, 3, 37} at the widths {512, 2048, 2560} (E4 item 6),
 /// plus single-tile rows, the shape on which one scale per ROW and one per TILE agree (P6).
@@ -107,12 +104,12 @@ fn spec(x: &[f32]) -> Vec<f32> {
 
 /// `words` f32 of the sentinel pattern.
 fn sentinels(words: usize) -> Vec<f32> {
-    vec![SENTINEL.0; words]
+    vec![UNTOUCHED.0; words]
 }
 
 /// Every word of `tail` still holds the sentinel.
 fn assert_sentinels(tail: &[f32], label: &str) {
-    let written = guard_words_written(Got(tail), SENTINEL);
+    let written = guard_words_written(Got(tail), UNTOUCHED);
     assert_eq!(
         written, 0,
         "{label}: {written} words a launch must not touch were written"
@@ -153,71 +150,28 @@ fn device_qdq(x: &[f32], rows: usize) -> (Vec<f32>, Vec<f32>) {
     (got, aliased)
 }
 
-/// One population's result: the copy's census against the spec, and the words where the
-/// in-place run differs from the copy in any bit.
+/// `x` against the spec, its census printed and returned with the device's words. A plant's
+/// record needs every population's count, the holding ones included, so this does not assert;
+/// [`score`] and the multi-population tests do, after printing.
 ///
 /// The aliasing argument is the kernel's (`crates/kernels/src/mla.rs::act_quant_prefix`): each
 /// thread reads its whole group, then each element again, before writing that element, and no
 /// other thread touches the group — so aliasing can change nothing, and the in-place run is held
 /// to the copy BIT-IDENTICAL, NaN payloads included, not to a tolerance.
-#[derive(Clone, Copy)]
-struct Measured {
-    diff: NanClassDiff,
-    aliasing: usize,
-}
-
-/// `x` against the spec, its census printed and returned with the device's words. A plant's
-/// record needs every population's count, the holding ones included, so this does not assert;
-/// [`score`] and the multi-population tests do, after printing.
-fn measure(label: &str, x: &[f32], rows: usize) -> (Measured, Vec<f32>) {
+fn measure(label: &str, x: &[f32], rows: usize) -> (Census, Vec<f32>) {
     let want = spec(x);
     assert!(
         want.iter().zip(x).any(|(w, v)| w.to_bits() != v.to_bits()),
         "{label}: the spec leaves the input unchanged — a kernel that wrote nothing would pass"
     );
     let (got, aliased) = device_qdq(x, rows);
-    let d = nan_class_diff(Want(&want), Got(&got));
-    let aliasing = got
-        .iter()
-        .zip(&aliased)
-        .filter(|(c, a)| c.to_bits() != a.to_bits())
-        .count();
-    println!(
-        "{label}: {} words, {} differ, {} NaN in both, first differing (index, want, got) {:?}; \
-         in place against copy: {aliasing} words differ",
-        d.words, d.differing, d.nan, d.first
-    );
-    (Measured { diff: d, aliasing }, got)
-}
-
-/// Every population in `ms` without a word off the spec, and with its in-place run
-/// bit-identical to its copy.
-fn assert_none_differ(ms: &[(String, Measured)]) {
-    let labels_where = |count: fn(&Measured) -> usize| -> Vec<&str> {
-        ms.iter()
-            .filter(|(_, m)| count(m) > 0)
-            .map(|(label, _)| label.as_str())
-            .collect()
-    };
-    let (off_spec, aliased) = (
-        labels_where(|m| m.diff.differing),
-        labels_where(|m| m.aliasing),
-    );
-    assert!(
-        off_spec.is_empty(),
-        "populations with words off the spec: {off_spec:?}"
-    );
-    assert!(
-        aliased.is_empty(),
-        "populations whose in-place run differs from the copy: {aliased:?}"
-    );
+    let m = Census::measure(label, Want(&want), Got(&got), &[&aliased]);
+    (m, got)
 }
 
 /// [`measure`] of one population, asserted.
 fn score(label: &str, x: &[f32], rows: usize) -> NanClassDiff {
-    let (m, _) = measure(label, x, rows);
-    assert_none_differ(&[(label.to_owned(), m)]);
-    m.diff
+    measure(label, x, rows).0.held(label)
 }
 
 /// Refuse a population that compared no finite word: NaN against NaN is not evidence.
@@ -271,10 +225,7 @@ fn tiled_draws_are_bitwise_the_spec() {
                 .for_each(|(s, c)| *s += c);
         }
     }
-    examined(
-        "tiled draws",
-        ds.iter().map(|(_, m)| m.diff.words - m.diff.nan).sum(),
-    );
+    examined("tiled draws", ds.iter().map(|(_, m)| m.examined()).sum());
     println!(
         "tiles where amax/448 and amax*fl(1/448) differ: {}; tiles the power-of-two rule \
          quantises differently: {}",
@@ -284,7 +235,7 @@ fn tiled_draws_are_bitwise_the_spec() {
         seps.iter().all(|&c| c > 0),
         "the draws cannot tell the spec from a neighbouring rule: {seps:?}"
     );
-    assert_none_differ(&ds);
+    assert_censuses(&ds);
 }
 
 /// One named constructed tile.
@@ -426,8 +377,7 @@ fn constructed_tiles_reach_every_branch_of_the_rule() {
             t.name, td.differing, td.nan
         );
     }
-    assert_none_differ(&[("constructed row".to_owned(), m)]);
-    let d = m.diff;
+    let d = m.held("constructed row");
     // One NaN from the NaN element; every word of the infinite tile is NaN (inf / inf, and
     // finite codes times an infinite scale).
     assert_eq!(d.nan, 1 + BLOCK, "NaN words in the constructed row");
@@ -464,8 +414,8 @@ fn a_signalling_nan_element_is_scored_on_its_own() {
         nans(&want[..]),
         nans(&got[..])
     );
-    assert_none_differ(&[(t.name.to_owned(), m)]);
-    examined(t.name, m.diff.words - m.diff.nan);
+    let d = m.held(t.name);
+    examined(t.name, d.words - d.nan);
 }
 
 /// One row of 2048 small draws with a single spike 2^16 times their scale in its seventh tile:

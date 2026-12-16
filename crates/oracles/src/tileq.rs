@@ -322,17 +322,31 @@ pub struct GateUp {
 /// read as data) splits the bf16 `gate_up` at line 800 and returns `self.act_fn(gate) * up`
 /// at line 821; the softcap, alpha and limit branches above it are off for this member (O4,
 /// line 1581). `act_fn` on a bf16 tensor yields a bf16 tensor, and the product of two bf16
-/// tensors is bf16: two roundings. The product rounding is exact to model: two 8-bit
-/// significands multiply exactly in f32, so one f32-to-bf16 RNE is `bf16_rne(sb·u)`.
+/// tensors is bf16: two roundings. The product is the f32 product rounded once to bf16, as
+/// torch's bf16 multiply computes it in f32 (T4 measured that rule with no mismatch on its
+/// drawn range). That is `bf16_rne` of the exact product wherever the product is a normal
+/// f32, since two 8-bit significands multiply exactly there. Where it falls in the f32
+/// subnormal range the f32 product is rounded first, and that rounding never moves the bf16
+/// result: a product of 16 significant bits cannot lie within half an f32 subnormal quantum
+/// (2^-150) of a bf16 midpoint without lying on it. This function rounds in f32 first as torch
+/// does; no golden covers that range (T4's draws stay normal), and the engine's
+/// `kernel_silu_mul_bf16.rs` prints the subnormal count where the two orders differ.
 ///
 /// `act` is the f32 activation before its bf16 rounding, so the anchor can score against the
-/// device golden's measured 65,536-entry `act_fn` table (O4 line 1586, O5 row T3). Today's
-/// callers pass `rivoli_core::num::silu` (`x·sigmoid(x)`), which ASSUMES torch's bf16 SiLU
-/// widens to f32, computes there and rounds once; torch writes `x / (1 + exp(-x))`, and the
-/// two can differ by an f32 ulp before the bf16 rounding.
+/// device golden's measured 65,536-entry `act_fn` table ([`table_act`]; O4 line 1586, O5 row
+/// T3). Other callers pass `rivoli_core::num::silu` (`x·sigmoid(x)`); torch writes
+/// `x / (1 + exp(-x))`. Rounded to bf16, the two forms, each f32 operation correctly rounded,
+/// agree with each other and with the table on all 65,536 inputs (host count,
+/// `docs/measurement/gate-red-proofs.md` §36-bis).
 pub fn silu_mul_bf16(pair: GateUp, act: impl Fn(f32) -> f32) -> Bf16 {
     let gate = Bf16::from_f32(act(pair.gate.to_f32())).to_f32();
     Bf16::from_f32(gate * pair.up.to_f32())
+}
+
+/// A measured `act_fn` table as an activation for [`silu_mul_bf16`]: `table[p]` is the device's
+/// bf16 output for bf16 pattern `p`, and the argument is rounded to its pattern first.
+pub fn table_act(table: &[Bf16]) -> impl Fn(f32) -> f32 + '_ {
+    move |x| table[usize::from(Bf16::from_f32(x).0)].to_f32()
 }
 
 #[cfg(test)]

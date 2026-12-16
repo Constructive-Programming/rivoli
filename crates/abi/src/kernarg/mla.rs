@@ -40,8 +40,10 @@ pub struct MlaValue {
 }
 const _: () = assert!(size_of::<MlaValue>() == 56);
 
-/// `act_quant_f8_prefix` — the first `n` of each `row_stride`-wide row, block-quantized through
-/// fp8 into `dst` (which may BE `src`; the launcher refuses a strided copy).
+/// The prefix quantisers `act_quant_f8_prefix` (power-of-two scale, amax floored at 1e-4) and
+/// `act_quant_f8_amax_prefix` (`amax / 448`, divisor `max(s, 1e-12)`) — the first `n` of each
+/// `row_stride`-wide row, block-quantized through fp8 into `dst` (which may BE `src`; both
+/// launchers refuse a strided copy).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ActQuantPrefix {

@@ -90,6 +90,10 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // no C twin; scored bit for bit against `rivoli_oracles::tileq`'s as-written rule, which the
     // device W8A8 golden selects bitwise (gate-red-proofs.md §36).
     ("act_quant_f8_amax_prefix", "kernel_act_quant_amax.rs"),
+    // First-party W8A8's SwiGLU (Qwen4-35B-A3B): no C twin; the suite compares it bit for bit
+    // with the device golden's own SiLU table and `h` tap, and with `rivoli_oracles::tileq`
+    // through that table elsewhere (gate-red-proofs.md §36-bis).
+    ("silu_mul_bf16", "kernel_silu_mul_bf16.rs"),
     ("moe_gather_rows", "kernel_qwen_prefill_ops.rs"),
     ("moe_scatter_rows", "kernel_qwen_prefill_ops.rs"),
     ("gated_residual_write_rows", "kernel_qwen_prefill_gr.rs"),

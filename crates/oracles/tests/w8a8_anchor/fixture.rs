@@ -5,7 +5,8 @@
 use super::draws::{self, SALTS};
 use super::golden_read::{check_pinned_bytes, float, meta_json};
 use super::pins::{PINS, pin};
-use super::{DRAWS, FILES, GOLDENS, ROW_SETS, bf16_tap, differing_bits, expected_names, golden};
+use super::{DRAWS, FILES, GOLDENS, ROW_SETS, bf16_tap, expected_names, golden};
+use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::torchdraw::sha256_of;
 use serde_json::Value;
 
@@ -281,7 +282,7 @@ fn decode_is_the_first_token_of_prefill_bit_for_bit() {
                 let name = format!("{draw}.{tap}");
                 let dv = float(&d, &name).1;
                 assert_eq!(
-                    differing_bits(dv, &float(&p, &name).1[..dv.len()]),
+                    bits_differ(dv, &float(&p, &name).1[..dv.len()]),
                     0,
                     "{salt}: {name}"
                 );

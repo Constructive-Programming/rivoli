@@ -18,17 +18,10 @@ use crate::prelude::dot_nib::{I4, NIBBLE_BATCHED_UNROLL as U, NibFormat, NibRow,
 use crate::prelude::dot_vq::{VQ_DIM, VQ_GROUP, VQ_INDEX_BITS, VqRow, dot_vq_wave_r};
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE};
 use crate::prelude::rowview::{Rows, RowsView};
-use crate::prelude::{MOE_ACC_SCALE, moe_fixed};
-use core::intrinsics::exp;
+use crate::prelude::{MOE_ACC_SCALE, moe_fixed, silu};
 use rivoli_abi::ExpertDesc;
 use rivoli_abi::geom::ELEMENTWISE_BLOCK;
 use rivoli_abi::kernarg::{AccDrain, AccDrainTo, MoeI4, MoeRange, MoeSpan, MoeVq};
-
-/// `x / (1 + e^-x)` — `moe.hip::siluf`, the division form.
-#[inline(always)]
-fn silu(x: f32) -> f32 {
-    x / (1.0 + exp(-x))
-}
 
 /// The wave's `(lane, e, j)`: wave `r` of the grid is row `j = r % len` of absolute expert
 /// `e = e_start + r / len`, in the C's `size_t` arithmetic (an unsigned 64-bit divide, as

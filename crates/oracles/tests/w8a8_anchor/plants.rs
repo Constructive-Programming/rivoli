@@ -5,8 +5,9 @@
 use super::draws::{self, HIDDEN, SALTS, TOPK, UP};
 use super::spec::{self, COMBINES, Dot, DotInput, Gate};
 use super::tolerance::W8A8_ACC;
-use super::{Case, Expert, differing_bits, pins, route_index, route_weight, x_f32};
+use super::{Case, Expert, pins, route_index, route_weight, x_f32};
 use rivoli_core::num::silu;
+use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::tileq::{self, AS_WRITTEN, Bf16, Projection, Qdq, Quantiser, TiledRow, Width};
 
 /// Differing `(scales, codes)` between a clean quantisation and a planted one of the same rows;
@@ -24,7 +25,7 @@ fn diff(clean: &Qdq, planted: &Qdq) -> (usize, usize) {
         .zip(&planted.codes)
         .filter(|(x, y)| x != y)
         .count();
-    (differing_bits(&clean.scales, &scales), codes)
+    (bits_differ(&clean.scales, &scales), codes)
 }
 
 /// O6's quantiser plants: `(name, plant, reddens the scale tap, reddens the codes tap)`; a

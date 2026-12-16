@@ -273,11 +273,6 @@ pub fn combine(terms: &[Bf16], model: Combine) -> Bf16 {
     }
 }
 
-/// The measured `act_fn` table as an activation: bf16 pattern in, the device's bf16 out.
-pub fn table_act(table: &[Bf16]) -> impl Fn(f32) -> f32 + '_ {
-    move |x| table[usize::from(Bf16::from_f32(x).0)].to_f32()
-}
-
 /// A direction along the bf16 line.
 #[derive(Clone, Copy, Debug)]
 pub enum Toward {

@@ -34,7 +34,7 @@ pub mod llvm;
 pub mod reduce;
 pub mod rowview;
 
-pub use activation::{situ_glu, swiglu_clamped};
+pub use activation::{silu, situ_glu, swiglu_clamped};
 
 use llvm::{maxnum, minnum, rint};
 
