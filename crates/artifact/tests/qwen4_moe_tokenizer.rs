@@ -389,12 +389,14 @@ struct D3aFile {
 
 #[derive(serde::Deserialize)]
 struct Inputs {
-    vocab: VocabStamp,
+    vocab: FileStamp,
+    cases: FileStamp,
+    driver: FileStamp,
 }
 
-/// The vocabulary file the driver hashed before use.
+/// A file the driver hashed before use.
 #[derive(serde::Deserialize)]
-struct VocabStamp {
+struct FileStamp {
     sha256: String,
     bytes: usize,
 }
@@ -419,8 +421,8 @@ struct D3aRow {
     separates: String,
     mode: Mode,
     text_chars: usize,
-    /// Required and known, but not recomputed: this crate carries no sha256, and `text_chars`
-    /// is the guard on the generator expansion.
+    /// Required and known, but not recomputed: the per-row text is rebuilt by the generator, and
+    /// `text_chars` is the guard on the generator expansion.
     #[serde(rename = "text_utf8_sha256")]
     _text_utf8_sha256: serde::de::IgnoredAny,
     n_ids: usize,
@@ -682,4 +684,24 @@ fn a_segment_boundary_stops_a_merge() {
         want,
         "joining the two segments changes no id: the row separates nothing"
     );
+}
+
+/// The ids file's `cases` and `driver` stamps against the vendored files, recomputed from disk.
+#[test]
+fn d3a_stamps_match_vendored_cases_and_driver() {
+    use sha2::{Digest, Sha256};
+    let inputs = d3a_file().inputs;
+    for (label, stamp, file) in [
+        ("inputs.cases", inputs.cases, "cases.json"),
+        ("inputs.driver", inputs.driver, "d3a_ids.py"),
+    ] {
+        let path = format!("{}/tests/qwen4-moe-d3a/{file}", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            stamp.sha256,
+            "{label}.sha256 ({path})"
+        );
+        assert_eq!(bytes.len(), stamp.bytes, "{label}.bytes ({path})");
+    }
 }
