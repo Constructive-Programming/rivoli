@@ -3663,3 +3663,26 @@ unplanted tree is `q5c-b9/` (172 test results ok).
 Not recorded here: a per-plant table (the receipts hold it), and the three items the last review left OWED
 (a mask entry's rows/kind/source/boundary not held equal to its derived_from entry; eight reader refusals
 without a plant; gap minima checked for consistency, not recomputed).
+
+## 34-octies. The Qwen4-MoE chat encoder, D3a stamp check and reply parser, commits `8b611c1`, `a6a649f` and `696741f` (added 2026-12-16, deviceless)
+
+Numbered 34-octies for the reason §34-bis gives: §35 and §36 stay reserved. Three plant populations, all
+deviceless, recorded as the plan's Round 10 reports them. Receipts are in
+`/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
+
+**Chat encoder, commit `8b611c1`** (`chatml_segments`). 64 planted defects, all observed red, in four
+receipts: `q5c-plants3.out` (44), `q5c-plants4.out` (12 red), `q5c-plants5.out` (2 red), `q5c-plants6.out`
+(4 red). Two plants in `q5c-plants4.out` were lying: r4 was a compile error, so it reddened the build with no
+test executed, and r6 did not apply, so the suite ran against an unmodified tree. Both were rewritten into a
+compiling, applying form and re-run in `q5c-plants5.out`, where both are red. The deviceless batteries that
+score the unplanted tree are `q5c-b9/`, `q5c-b10/` and `q5c-b11/` (all steps rc 0).
+
+**D3a stamp check, commit `a6a649f`** (`d3a_stamps_match_vendored_cases_and_driver`). 3 plants, all red: the
+comparison itself, one byte of `cases.json`, one byte of `d3a_ids.py`. Receipts: `q4tok-plants.out` and
+`q4tok-plants2.out`. This closes the item §34-sexies left OWED.
+
+**Reply parser, commit `696741f`** (`chatml_reply::parse_reply`). 29 distinct plants red, in three receipts:
+`q6-plants1.out` 18 of 22 red, where the other 4 were compile errors and so lying plants; `q6-plants2.out`
+those 4 rewritten into a compiling form, 4 of 4 red; `q6-plants3.out` 7 of 7 red.
+
+Not recorded here: a per-plant table for any of the three populations (the receipts hold them).
