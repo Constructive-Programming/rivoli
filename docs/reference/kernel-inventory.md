@@ -73,8 +73,8 @@ column is a query, and a query can be wrong.
   neither was found — every one of them is referenced by a test file and by nothing that ships.
   `qk_norm` and `act_quant_f8` were checked the same way on 2026-12-19, when their callers went.
   (CORRECTED 2026-12-16: `act_quant_f8_amax_prefix` and `silu_mul_bf16` are called by the
-  `ExpertArith::AmaxDivBf16` arms of `qwen/expert.rs::expert_quantise` and `expert_swiglu`.)
-  Their lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
+  `ExpertArith::AmaxDivBf16` arms of `qwen/expert.rs::expert_quantise_on_grid` and
+  `expert_swiglu`.) Their lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
   not a reachable path. Every CLI door refuses the member that selects that arm
   (`crates/cli/src/main.rs:205`, `bench.rs:128`, `serve/mod.rs:336`, all bailing
   `QWEN4_MOE_ARM_NOT_BUILT` until plan Q6), so no shipped binary reaches it; the only code that
@@ -239,9 +239,9 @@ column is a query, and a query can be wrong.
 | `gemv_i8` | `gemv_i8` | linalg.rs | **✓** | · | · | · | · | glm/forward :: tail |
 | `gemv_vq` | `gemv_vq` | linalg.rs | · | · | · | · | · | *(no production reference)* |
 | `vq_encode` | `vq_encode` | linalg.rs | · | · | · | · | · | *(no production reference)* |
-| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/expert :: expert_quantise |
+| `act_quant_f8_prefix` | `act_quant_f8_prefix` | mla.rs | · | **✓** | · | · | **✓** | moe_shared; moe_shared/dense; v41/attn; v41/compress; v41/dspark/forward; v41/dspark/prefill; v41/forward :: apply_engram, attend_project, finish_prefill, finish_row, gate, kv_rows, main_embed_chain, moe, output_project, qkv_chain, qkv_project, run, run_ratio_one; qwen/expert :: expert_quantise_on_grid |
 | `gemv_fp8_bf16` | `gemv_fp8_bf16` | mla.rs | · | **✓** | · | · | **✓** | v4/engine; v41/dspark/forward; v41/dspark/prefill :: attend_project, grouped, main_embed_chain; qwen/expert :: fp8_proj |
-| `act_quant_f8_amax_prefix` | *(no C twin)* | mla.rs | · | · | · | · | **✓** | qwen/expert :: expert_quantise |
+| `act_quant_f8_amax_prefix` | *(no C twin)* | mla.rs | · | · | · | · | **✓** | qwen/expert :: expert_quantise_on_grid |
 | `mla_absorb_fp8` | `mla_absorb_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
 | `mla_value_fp8` | `mla_value_fp8` | mla.rs | **✓** | · | · | · | · | glm/attn :: output_project |
 | `qk_norm` | `qk_norm` | mla.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
@@ -272,7 +272,7 @@ column is a query, and a query can be wrong.
 | `index_score_blocks` | `index_score_blocks` | blockindex.rs | · | **✓** | · | · | · | v41/attn :: index_scores |
 | `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: select_for_query |
 | `engram_gate_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/forward :: apply_engram |
-| `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
+| `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | **✓** | v41/attn :: fold_weight_scale; qwen/expert :: expert_quantise |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
 ## The 13 that no production code calls

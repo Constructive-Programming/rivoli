@@ -37,8 +37,8 @@ mod common;
 mod w8a8;
 
 use common::{
-    Census, Got, UNTOUCHED, Want, assert_guards, back, dev, f32b, f32v, guard_words_written,
-    hold_all, nan_class_diff, rbf16, stream,
+    Census, Got, UNTOUCHED, Want, assert_guards, back, dev, f32b, f32v, hold_all, launched_prefix,
+    nan_class_diff, padded, rbf16, stream,
 };
 use rivoli_backend::hip::launch_silu_mul_bf16;
 use rivoli_oracles::golden::bits_differ;
@@ -51,10 +51,6 @@ use w8a8::{DRAWS, golden, swiglu_tap};
 
 /// Every bf16 bit pattern.
 const PATTERNS: usize = 1 << 16;
-
-/// Words past every launch, which no thread may write: one whole 256-thread block
-/// (`ELEMENTWISE_BLOCK`), so every idle thread of the grid's last block lands on a sentinel.
-const TAIL: usize = 256;
 
 /// The random population's length: three short of a whole number of 256-thread blocks
 /// (`ELEMENTWISE_BLOCK`), so the grid's last block has three idle threads.
@@ -121,18 +117,12 @@ enum Out {
     OnUp,
 }
 
-/// `v` followed by [`TAIL`] sentinel words, as bytes.
-fn padded(v: &[f32]) -> Vec<u8> {
-    let tail = [UNTOUCHED.0; TAIL];
-    f32b(&v.iter().copied().chain(tail).collect::<Vec<f32>>())
-}
-
 /// The device's `h` for `(g, u)` with the output placed by `out`; the words past `n` are checked
 /// untouched and dropped.
 fn run_as(out: Out, g: &[f32], u: &[f32]) -> Vec<f32> {
     let n = g.len();
-    let (mut gb, mut ub) = (dev(&padded(g)), dev(&padded(u)));
-    let mut hb = dev(&padded(&vec![UNTOUCHED.0; n]));
+    let (mut gb, mut ub) = (dev(&f32b(&padded(g))), dev(&f32b(&padded(u))));
+    let mut hb = dev(&f32b(&padded(&vec![UNTOUCHED.0; n])));
     let h = match out {
         Out::Fresh => hb.ptr_mut(),
         Out::OnGate => gb.ptr_mut(),
@@ -149,14 +139,7 @@ fn run_as(out: Out, g: &[f32], u: &[f32]) -> Vec<f32> {
         Out::OnGate => &gb,
         Out::OnUp => &ub,
     };
-    let mut got = f32v(&back(written));
-    let touched = guard_words_written(Got(&got[n..]), UNTOUCHED);
-    assert_eq!(
-        touched, 0,
-        "{out:?}: {touched} words past n = {n} were written"
-    );
-    got.truncate(n);
-    got
+    launched_prefix(f32v(&back(written)), n, &format!("{out:?}"))
 }
 
 /// `p` on the device: the copy against the reference, and the in-place runs over `g` and over
@@ -396,7 +379,7 @@ fn a_non_bf16_input_is_printed_as_a_datum() {
 #[test]
 fn malformed_launches_are_refused() {
     const REFUSALS: [(u32, &str, usize); 2] = [(1001, "n = 0", 0), (1001, "n = 2^31", 1 << 31)];
-    let mut b = dev(&padded(&[0.0]));
+    let mut b = dev(&f32b(&padded(&[0.0])));
     let s = stream();
     let p = b.ptr_mut().cast::<f32>();
     // SAFETY: every case is refused before a launch, so nothing reads or writes `b`.

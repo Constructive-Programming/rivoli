@@ -18,7 +18,7 @@
 //! |---|---|---|---|
 //! | Qwen4-35B-A3B | up | `x` → `expert_quantise` → consumer | `w8a8_qdq` → `serial_fold` |
 //! | Qwen4-35B-A3B | h | golden `up.out` halves → `expert_swiglu` | golden `h` |
-//! | Qwen4-35B-A3B | down | golden `h` → `expert_quantise` → consumer | `w8a8_qdq` → `serial_fold` |
+//! | Qwen4-35B-A3B | down | golden `h` → `expert_quantise_on_grid` → consumer | `w8a8_qdq` → `serial_fold` |
 //! | Qwen3.8-Flash-Next | up, down | as above | `pow2_qdq` → `serial_fold` |
 //!
 //! The consumer is the engine's per path (`qwen/expert.rs`): the decode case runs one
@@ -50,6 +50,11 @@
 //! stage is not scored; the sibling's SwiGLU arm and every call site's own arguments are seen
 //! only by `tests/qwen-parity.sh`. O5's real-weight rows are NOT EXAMINED: no vendored golden
 //! records one.
+//!
+//! **S5.** A second test scores the first quantise, `expert_quantise`, on the goldens' `x`
+//! moved off the bf16 grid (`off_grid`): the member rounds to bf16 before quantising, the
+//! sibling does not, and each arm's inputs are shown on the host to move its own rule, so a
+//! rounding removed from the member or added to the sibling reddens.
 #![cfg(feature = "rocm")]
 // Tests: a failed launch, readback, golden read or config parse is the failure being reported,
 // and the goldens are pinned fixtures whose absence must be loud rather than threaded out as a
@@ -60,16 +65,19 @@ mod common;
 mod w8a8;
 
 use common::{
-    Census, DeviceBuf, Gemv, Got, Want, back, dev, f32b, f32v, hold_all, pow2_qdq, serial_fold,
-    w8a8_qdq, zeros,
+    Census, DeviceBuf, Gemv, Got, Want, back, dev, f32b, f32v, hold_all, launched_prefix, padded,
+    pow2_qdq, rbf16, serial_fold, w8a8_qdq, zeros,
 };
 use rivoli_artifact::qwen_config::QwenWrapper;
 use rivoli_artifact::qwen_config::member::{ExpertArith, FlashNext, Qwen4Moe, QwenMember};
 use rivoli_artifact::schema::parse_config;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{launch_gemm_fp8_bf16_rows, launch_gemv_fp8_bf16};
-use rivoli_engine::qwen::expert::{expert_quantise, expert_swiglu};
+use rivoli_engine::qwen::expert::{
+    DeviceRows, expert_quantise, expert_quantise_on_grid, expert_swiglu,
+};
 use rivoli_engine::qwen::geometry::Dims;
+use rivoli_engine::resident::Shape;
 use rivoli_oracles::golden::bits_differ;
 use std::collections::BTreeMap;
 use w8a8::draws::{self, BLOCK, DOWN, ExpertId, HIDDEN, INTER, SALTS, TOPK, UP, Weights};
@@ -141,12 +149,40 @@ struct Routed<'a> {
     after_gather: bool,
 }
 
-/// `x` (rows `k` wide) quantised in place on the device by `expert_quantise(arith)`, read back.
-fn quantised(arith: ExpertArith, x: &[f32], k: usize) -> Vec<f32> {
-    let mut d = dev(&f32b(x));
-    // SAFETY: `d` holds `x.len()` f32, whole rows of `k`; `back` joins the device first.
-    unsafe { expert_quantise(arith, d.ptr_mut(), x.len() / k, k) }.expect("expert_quantise");
-    f32v(&back(&d))
+/// The engine's two quantise entries' one parameter list: `expert_quantise` (`x_in`, rounded to
+/// bf16 first on the member) and `expert_quantise_on_grid` (the SwiGLU output, already bf16).
+type Quantise = unsafe fn(ExpertArith, DeviceRows) -> anyhow::Result<()>;
+
+/// `x` (rows `k` wide) quantised in place on the device by `by(arith)`, read back; the
+/// [`padded`] words past `x` are held unwritten.
+fn quantised(by: Quantise, arith: ExpertArith, x: &[f32], k: usize) -> Vec<f32> {
+    let mut d = dev(&f32b(&padded(x)));
+    let shape = Shape {
+        i_dim: k,
+        nrow: x.len() / k,
+    };
+    // SAFETY: `d` holds `x.len()` f32, whole rows of `k`, then the guard words; `back` joins the
+    // device first.
+    unsafe {
+        by(
+            arith,
+            DeviceRows {
+                buf: d.ptr_mut(),
+                shape,
+            },
+        )
+    }
+    .expect("routed-expert quantise");
+    launched_prefix(f32v(&back(&d)), x.len(), "routed-expert quantise")
+}
+
+/// The token rows of `tokens` tokens of `salt`, `HIDDEN` wide: the goldens' `x`, on the bf16
+/// grid.
+fn token_rows(salt: &str, tokens: usize) -> Vec<f32> {
+    draws::x_rows(salt, tokens)
+        .iter()
+        .map(|b| b.to_f32())
+        .collect()
 }
 
 /// The launches of `body` over `experts`, each its output rows: decode one per routed row,
@@ -207,13 +243,14 @@ impl<'w> DevWeights<'w> {
         f32v(&back(&out))
     }
 
-    /// `r` through `expert_quantise(arith)` and `body`'s launches, scattered to its output rows.
+    /// `r` through the engine's quantise entry for it (`expert_quantise` before the gather,
+    /// `expert_quantise_on_grid` after) and `body`'s launches, scattered to its output rows.
     fn device(&self, arith: ExpertArith, r: Routed, body: Body) -> Vec<f32> {
         let (n, k) = (self.host.proj.n, self.host.proj.k);
         let src = if r.after_gather {
             r.x.to_vec()
         } else {
-            quantised(arith, r.x, k)
+            quantised(expert_quantise, arith, r.x, k)
         };
         let mut out = vec![0.0f32; r.experts.len() * n];
         for rows in launches(r.experts, body) {
@@ -222,7 +259,7 @@ impl<'w> DevWeights<'w> {
                 .flat_map(|&i| src[r.rows[i] * k..][..k].iter().copied())
                 .collect();
             let x = if r.after_gather {
-                quantised(arith, &gathered, k)
+                quantised(expert_quantise_on_grid, arith, &gathered, k)
             } else {
                 gathered
             };
@@ -301,10 +338,7 @@ impl<'d> Case<'d> {
             draw,
             g: golden(spec.name, salt),
             experts,
-            x: draws::x_rows(salt, spec.tokens)
-                .iter()
-                .map(|b| b.to_f32())
-                .collect(),
+            x: token_rows(salt, spec.tokens),
             w,
         }
     }
@@ -400,6 +434,23 @@ fn run(member: Arm, sibling: Arm) -> BTreeMap<&'static str, usize> {
     flips
 }
 
+/// The two members: each one's arithmetic from its vendored config, and the host rule its
+/// quantiser is held to, fixed here.
+fn arms() -> [Arm; 2] {
+    [
+        Arm {
+            who: "member",
+            arith: dims_of::<Qwen4Moe>(MEMBER_CONFIG).expert_arith,
+            reference: w8a8_qdq,
+        },
+        Arm {
+            who: "sibling",
+            arith: dims_of::<FlashNext>(SIBLING_CONFIG).expert_arith,
+            reference: pow2_qdq,
+        },
+    ]
+}
+
 #[test]
 fn both_members_run_their_own_arithmetic_and_the_member_flips_where_s1_does() {
     println!("O5's real-weight rows NOT EXAMINED: no vendored golden records one");
@@ -409,20 +460,85 @@ fn both_members_run_their_own_arithmetic_and_the_member_flips_where_s1_does() {
         (HIDDEN, INTER),
         "the member's (hidden, moe_inter) against the anchor's"
     );
-    let member = Arm {
-        who: "member",
-        arith: d.expert_arith,
-        reference: w8a8_qdq,
-    };
-    let sibling = Arm {
-        who: "sibling",
-        arith: dims_of::<FlashNext>(SIBLING_CONFIG).expert_arith,
-        reference: pow2_qdq,
-    };
+    let [member, sibling] = arms();
     let flips = run(member, sibling);
     assert_eq!(
         flips.into_iter().collect::<Vec<_>>(),
         S1_MODULE_FLIPS.to_vec(),
         "the member's flips against first-party's out, against S1's"
     );
+}
+
+/// `x` with a pattern in `1..=0x7fff` ORed into the low half of each nonzero word: every word
+/// off the bf16 grid, and `rbf16` of every word `x` again. The pattern is strictly below the
+/// half-way point `0x8000`, so round-to-nearest truncates it whatever the sign (bf16 rounds the
+/// magnitude) and no tie arises; the exponent field is untouched, so no word leaves its binade.
+/// Zero words stay zero (a pattern there would be a subnormal rounding back to zero, adding
+/// nothing). Refuses a word not on the bf16 grid.
+fn off_grid(x: &[f32]) -> Vec<f32> {
+    let pattern = |i: usize| 1 + (i as u32).wrapping_mul(0x2f1b) % 0x7fff;
+    let off: Vec<f32> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            assert_eq!(v.to_bits() & 0xffff, 0, "word {i} is not on the bf16 grid");
+            if v == 0.0 {
+                v
+            } else {
+                f32::from_bits(v.to_bits() | pattern(i))
+            }
+        })
+        .collect();
+    assert_eq!(
+        bits_differ(&off.iter().map(|&v| rbf16(v)).collect::<Vec<_>>(), x),
+        0,
+        "rbf16(x_off) is x"
+    );
+    off
+}
+
+/// One S5 population: `arm`'s first quantise on `x_off`, held to its reference of `x` if
+/// `rounds`, else of `x_off`; with the host words where that reference differs between `x_off`
+/// and `x`, the population's power to see a rounding added or removed.
+fn first_quantise(arm: Arm, rounds: bool, x: &[f32], label: &str) -> (Census, usize) {
+    let off = off_grid(x);
+    let got = quantised(expert_quantise, arm.arith, &off, HIDDEN);
+    let want = (arm.reference)(if rounds { x } else { off.as_slice() });
+    let census = Census::measure(label, Want(&want), Got(&got), &[]);
+    (
+        census,
+        bits_differ(&(arm.reference)(&off), &(arm.reference)(x)),
+    )
+}
+
+/// S5: the first quantise (`expert_quantise`) on inputs off the bf16 grid. The member rounds to
+/// bf16 first, so its output equals its rule on `x`; the sibling
+/// does not, so its output equals the power-of-two rule on `x_off` itself. Each arm's inputs must
+/// move its own rule between `x_off` and `x` somewhere, or a rounding added or removed on that arm
+/// could not redden it.
+#[test]
+fn the_first_quantise_rounds_to_bf16_on_the_member_only() {
+    let [member, sibling] = arms();
+    let (mut ms, mut moved) = (Vec::new(), BTreeMap::new());
+    for salt in SALTS {
+        for spec in CASES {
+            let x = token_rows(salt, spec.tokens);
+            for (arm, rounds) in [(member, true), (sibling, false)] {
+                let label = format!("{salt} {}: {} S5", spec.name, arm.who);
+                let (m, n) = first_quantise(arm, rounds, &x, &label);
+                ms.push((label, m));
+                *moved.entry(arm.who).or_insert(0) += n;
+            }
+        }
+    }
+    println!("host words where each arm's rule moves between x_off and x: {moved:?}");
+    hold_all(&ms);
+    for arm in [member, sibling] {
+        let n = moved.get(arm.who).copied().unwrap_or(0);
+        assert!(
+            n > 0,
+            "{}: no word moves its rule between x_off and x; not adversarial",
+            arm.who
+        );
+    }
 }

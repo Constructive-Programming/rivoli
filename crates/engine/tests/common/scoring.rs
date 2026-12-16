@@ -276,6 +276,27 @@ pub fn guard_words_written(tail: Got, fill: Sentinel) -> usize {
 /// every launch: "untouched" then reads differently from "written".
 pub const UNTOUCHED: Sentinel = Sentinel(f32::from_bits(0x7fc0_5a5a));
 
+/// Words past every launch, which no thread may write: one whole 256-thread block
+/// (`ELEMENTWISE_BLOCK`), so every idle thread of the grid's last block lands on a sentinel.
+pub const TAIL: usize = 256;
+
+/// `v` followed by [`TAIL`] [`UNTOUCHED`] words.
+pub fn padded(v: &[f32]) -> Vec<f32> {
+    [v, &[UNTOUCHED.0; TAIL]].concat()
+}
+
+/// The first `n` words of `got`, a [`padded`] buffer read back, after asserting that no word
+/// past `n` was written (`label` names the launch).
+pub fn launched_prefix(mut got: Vec<f32>, n: usize, label: &str) -> Vec<f32> {
+    let touched = guard_words_written(Got(&got[n..]), UNTOUCHED);
+    assert_eq!(
+        touched, 0,
+        "{label}: {touched} words past n = {n} were written"
+    );
+    got.truncate(n);
+    got
+}
+
 /// The labels of the entries of `ms` that `bad` selects.
 pub fn labels_where<M>(ms: &[(String, M)], bad: impl Fn(&M) -> bool) -> Vec<&str> {
     ms.iter()
