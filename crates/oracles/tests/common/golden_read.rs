@@ -168,6 +168,16 @@ pub fn json_usize(c: &Value, key: &str) -> usize {
         .unwrap_or_else(|| panic!("{key} is not an integer in the recorded config")) as usize
 }
 
+/// A JSON object's key set, panicking with `what` when `v` is not an object. Qwen's fixture census
+/// and Qwen4's tolerance pin both hold a key set against another set.
+pub fn object_keys<'v>(v: &'v Value, what: &str) -> std::collections::BTreeSet<&'v str> {
+    v.as_object()
+        .unwrap_or_else(|| panic!("{what} is not a JSON object"))
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
 /// One metadata value parsed as JSON. Panics naming the key, because every caller's next question
 /// on absence is "then what does the file say". Here rather than in one member's reader since two
 /// members' anchors carry their tables as JSON metadata.

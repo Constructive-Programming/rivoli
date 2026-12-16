@@ -450,6 +450,89 @@ pub const QWEN: &[Tol] = &[
     rel_row("qsa_proj", 1.0408e-5, 1.4696e0, 1.04e-4),
 ];
 
+/// Qwen4-35B-A3B (`qwen4_moe`), measured 2026-12-16 on **CPU** over the vendored `RIVQ4GLD` goldens,
+/// **both weight draws, prefill and decode**, by `tests/qwen4_moe_anchor_floors.py` (command in its
+/// module doc). Every number is that script's, vendored as `tests/qwen4-moe-anchor-tolerance.json`;
+/// `qwen4_moe_anchor_tolerance.rs` holds each row to the pin (floor = its `floor_max` to 5 s.f.,
+/// weakest = its `defect.weakest`), the pin to the golden bytes and the script it names (sha256 of
+/// each), and every report record of every golden to exactly one row.
+///
+/// **One row per record FAMILY that holds report records** (the capture's `family`, keyed in the
+/// pin by site role), 22 of them, over every report record of the family, inputs and outputs alike.
+/// Floors are the sibling's fp32-vs-fp64 whole-model method with one hole closed: a plain
+/// `.double()` twin keeps twelve in-forward float32 casts (`LIFTS` in the script), and scored the
+/// rotary table at exactly 0; the twin here lifts them, census held both ends. Being whole-model,
+/// each floor carries upstream drift (most rows' worst record is a decode input or a late layer's
+/// output), so it bounds from above what a kernel fed the golden inputs needs; the per-fixture
+/// worst a kernel suite measures sits under it, as `crates/engine/tests/kernel_qwen_harness.rs`
+/// states for the sibling.
+///
+/// Weakest defect: one plausible kernel defect per row, planted into the first-party model for an
+/// fp32 capture and scored over the row's records, min over draws and runs (the script's
+/// `DEFECTS`; each row's name below). The smallest margin is `router` at 33,680x; all rows `Rel`.
+///
+/// **What these rows do not settle.** `projection`'s floor (7.5354e-6) is set by a width-1 record,
+/// `mlp.shared_expert_gate.out` at decode, a dot product near cancellation (max |y| 4.5e-4). The
+/// pin shows it: `floor_record` names a `shared_expert_gate.out` record in both decode cells, and
+/// the two prefill cells, set by other projections, read 1.3292e-6 and 1.4836e-6, so the row is
+/// about 5x looser than the prefill projections need.
+/// Storing outputs as bf16 stays inside this row's tolerance on 4 of its 1764 records, pinned and
+/// checked by `qwen4_moe_anchor_tolerance.rs`'s matrix (`BF16_PASSES`); fp16 storage, measured once
+/// on the same goldens and not gated, on 24 (and on one `router`, one `experts` record), all of 1
+/// to 28 elements. A precision defect is therefore caught by a row's population, never by one small
+/// record, which is how `qwen4_moe_anchor_tolerance.rs`'s matrix judges it. `compress_groups`'s
+/// outputs are a rearrangement of its input bytes, so a kernel fed the golden input can be held
+/// bit-exact there; its row prices only chained comparisons. The routed-expert rows (`experts`,
+/// `moe_block`) price the CPU tiny model's fp32 expert arithmetic, not this member's W8A8 experts,
+/// whose tolerances are the device anchor's (plan §14 O5).
+pub const QWEN4_MOE: &[Tol] = &[
+    // `silu_as_sigmoid`. Floor at draw 1 decode, `shared_expert.act_fn.out`.
+    rel_row("activation", 1.2253e-6, 1.4084e0, 1.23e-5),
+    // `attention_scale_squared` (1/d for 1/sqrt(d)). Floor at draw 2 decode, `attention.out.0`.
+    rel_row("attention", 2.3048e-6, 5.5330e-1, 2.30e-5),
+    // `attention_gate_dropped` (sigmoid(gate) taken as 1). Floor at draw 1 decode, `self_attn.out.1`.
+    rel_row("attention_module", 2.0712e-6, 9.3456e-1, 2.07e-5),
+    // `group_slot_shifted`. Floor at draw 2 decode, `compress_groups.out.1`.
+    rel_row("compress_groups", 4.6326e-7, 1.9894e0, 4.63e-6),
+    // `conv_taps_reversed`. Floor at draw 2 decode, `linear_attn.conv.out`.
+    rel_row("conv", 6.4362e-7, 1.8296e0, 6.44e-6),
+    // `attention_injection_dropped`. Floor at draw 1 decode, layer 3's output.
+    rel_row("decoder_layer", 1.1441e-6, 9.8933e-1, 1.14e-5),
+    // `expert_gate_up_swapped`. Floor at draw 1 decode, `mlp.experts.out`.
+    rel_row("experts", 3.0324e-6, 3.8667e-1, 3.03e-5),
+    // `qk_l2norm_dropped`. Floor at draw 2 decode, `gated_delta_rule.out.0`.
+    rel_row("gated_delta_rule", 1.1851e-6, 1.0004e0, 1.19e-5),
+    // `dt_bias_dropped` (softplus(a) for softplus(a + dt_bias)). Floor at draw 2 decode, `linear_attn.out`.
+    rel_row("gdn", 1.1161e-6, 1.1361e0, 1.12e-5),
+    // `stream_mean_as_sum`. Floor at draw 2 decode, `hyper_connection_mixer.out`.
+    rel_row("hyper_connection", 1.9159e-6, 3.7493e0, 1.92e-5),
+    // `position_off_by_one`, which reaches this family's records through its rotary-table inputs.
+    // Floor at draw 1 decode, `indexer.in.hidden_states`. 1.00e-5 is 10x 1.0023e-6 to 3 s.f.
+    rel_row("indexer", 1.0023e-6, 9.5675e-1, 1.00e-5),
+    // `shared_gate_dropped`. Floor at draw 2 decode, layer 1's `mlp.out`.
+    rel_row("moe_block", 1.9859e-6, 7.3906e-1, 1.99e-5),
+    // `ple_gate_dropped`. Floor at draw 2 decode, `ple.in.0`. 6.00e-6 is 10x 6.0034e-7 to 3 s.f.
+    rel_row("ple", 6.0034e-7, 2.5893e-1, 6.00e-6),
+    // `weight_axis_order` ([out, in] read as [in, out]). Floor: see the block above.
+    rel_row("projection", 7.5354e-6, 2.1079e0, 7.54e-5),
+    // `norm_uncentered` (x*w for x*(1+w)). Floor at draw 2 decode, the mixer's `hc_norm.in.0`.
+    rel_row("rmsnorm", 1.8394e-6, 1.0589e0, 1.84e-5),
+    // `gate_activated_twice`. Floor at draw 2 decode, `linear_attn.norm.in.0`.
+    rel_row("rmsnorm_gated", 1.1851e-6, 6.5621e-1, 1.19e-5),
+    // `rope_interleaved` (pairs (2i, 2i+1) for (i, i + d/2)). Floor at draw 1 decode, `rope_qk.out.1`.
+    rel_row("rope", 1.8186e-6, 1.5446e0, 1.82e-5),
+    // `position_off_by_one`. Weight-free, so both draws give the same floor (draw 2 decode cited).
+    rel_row("rope_table", 4.2736e-7, 9.5675e-1, 4.27e-6),
+    // `renorm_dropped` (`norm_topk_prob` off, plan Q2's named row). Floor at draw 2 decode, `gate.out.1`.
+    rel_row("router", 2.3100e-6, 7.7801e-2, 2.31e-5),
+    // `score_relu_dropped`: this family's report record is the indexer's scores, `select.in.scores`.
+    rel_row("select", 1.5517e-6, 9.3777e-1, 1.55e-5),
+    // `shared_gate_up_swapped`. Floor at draw 2 decode, `shared_expert.out`.
+    rel_row("shared_expert", 2.1222e-6, 3.4568e-1, 2.12e-5),
+    // `rope_interleaved`, through `topk_mask.in.query_states`, the roped query.
+    rel_row("topk_mask", 1.1625e-6, 1.1953e0, 1.16e-5),
+];
+
 /// The tolerance for one operator in one model's table, or `None` if that table does not cover it.
 pub fn tolerance(table: &'static [Tol], operator: &str) -> Option<&'static Policy> {
     table

@@ -1,0 +1,1492 @@
+{
+ "draws": {
+  "qwen4-moe-anchor-1": {
+   "digest": "3c953bdea3149cc04444b685418cf97953b6d7094b0147bad4f9070adbdf3586",
+   "lifts": {
+    "modeling_qwen4_moe.py:1085": 10,
+    "modeling_qwen4_moe.py:113": 60,
+    "modeling_qwen4_moe.py:118": 60,
+    "modeling_qwen4_moe.py:1348": 20,
+    "modeling_qwen4_moe.py:1359": 40,
+    "modeling_qwen4_moe.py:1394": 20,
+    "modeling_qwen4_moe.py:286": 60,
+    "modeling_qwen4_moe.py:411": 240,
+    "modeling_qwen4_moe.py:561": 120,
+    "modeling_qwen4_moe.py:719": 80,
+    "modeling_qwen4_moe.py:92": 280,
+    "modeling_qwen4_moe.py:95": 280
+   },
+   "vendored_records_held": {
+    "decode": 2464,
+    "prefill": 301
+   }
+  },
+  "qwen4-moe-anchor-2": {
+   "digest": "4008151512fc9d557ff26675126a2e4919f1f2b48f2bb40ada3c46be714581ad",
+   "lifts": {
+    "modeling_qwen4_moe.py:1085": 10,
+    "modeling_qwen4_moe.py:113": 60,
+    "modeling_qwen4_moe.py:118": 60,
+    "modeling_qwen4_moe.py:1348": 20,
+    "modeling_qwen4_moe.py:1359": 40,
+    "modeling_qwen4_moe.py:1394": 20,
+    "modeling_qwen4_moe.py:286": 60,
+    "modeling_qwen4_moe.py:411": 240,
+    "modeling_qwen4_moe.py:561": 120,
+    "modeling_qwen4_moe.py:719": 80,
+    "modeling_qwen4_moe.py:92": 280,
+    "modeling_qwen4_moe.py:95": 280
+   },
+   "vendored_records_held": {
+    "decode": 2464,
+    "prefill": 301
+   }
+  }
+ },
+ "environment": {
+  "env": {
+   "ATEN_CPU_CAPABILITY": "avx2",
+   "MKL_CBWR": "AVX2"
+  },
+  "threads": 1,
+  "torch": "2.13.0+cpu",
+  "transformers": "5.27.0"
+ },
+ "goldens": {
+  "qwen4-moe-anchor-decode-qwen4-moe-anchor-1.bin": "35bdc8777fdd55444726b383431aba39812afae04ce7f557b38975fe929a90b0",
+  "qwen4-moe-anchor-decode-qwen4-moe-anchor-2.bin": "89dfa3d49fc015b3fdba301cbe96f420cbb83d3bbd330b307f9ea75e54d5d1bd",
+  "qwen4-moe-anchor-prefill-qwen4-moe-anchor-1.bin": "7e83896317cbee19b248b2e91217c98185bff5f822082b1245e406b08d7d3792",
+  "qwen4-moe-anchor-prefill-qwen4-moe-anchor-2.bin": "0710479eba798f902e0c7d0443d323c97246c52b16aaac6c80f9008740202ba2"
+ },
+ "method": {
+  "defect": "per draw and run, the max over a row's kept report records of the same score, a planted defect's fp32 run against the clean one (the record the defect moves most); weakest is the min of that over draws and runs; moved counts the row's records the defect changes at all",
+  "floor": "max over a row's kept report records, draws and runs of max|a-b|/max|b|, the captured fp32 run against its float64 twin with the in-forward float32 casts lifted",
+  "lifts": [
+   92,
+   95,
+   113,
+   118,
+   286,
+   411,
+   561,
+   719,
+   1085,
+   1348,
+   1359,
+   1394
+  ],
+  "rule": {
+   "floor_mult": 10.0,
+   "rel_margin": 297.0
+  }
+ },
+ "roles": {
+  "lm_head": "projection",
+  "model.hyper_connection_mixer": "hyper_connection",
+  "model.hyper_connection_mixer.hc_norm": "rmsnorm",
+  "model.hyper_connection_mixer.input_mix_weight_down": "projection",
+  "model.hyper_connection_mixer.input_mix_weight_up": "projection",
+  "model.layers.*": "decoder_layer",
+  "model.layers.*.attn_hyper_connection": "hyper_connection",
+  "model.layers.*.attn_hyper_connection.block_inject_weight": "projection",
+  "model.layers.*.attn_hyper_connection.hc_norm": "rmsnorm",
+  "model.layers.*.attn_hyper_connection.input_mix_weight_down": "projection",
+  "model.layers.*.attn_hyper_connection.input_mix_weight_up": "projection",
+  "model.layers.*.linear_attn": "gdn",
+  "model.layers.*.linear_attn.conv": "conv",
+  "model.layers.*.linear_attn.gated_delta_rule": "gated_delta_rule",
+  "model.layers.*.linear_attn.in_proj_a": "projection",
+  "model.layers.*.linear_attn.in_proj_b": "projection",
+  "model.layers.*.linear_attn.in_proj_qkv": "projection",
+  "model.layers.*.linear_attn.in_proj_z": "projection",
+  "model.layers.*.linear_attn.norm": "rmsnorm_gated",
+  "model.layers.*.linear_attn.out_proj": "projection",
+  "model.layers.*.mlp": "moe_block",
+  "model.layers.*.mlp.experts": "experts",
+  "model.layers.*.mlp.gate": "router",
+  "model.layers.*.mlp.shared_expert": "shared_expert",
+  "model.layers.*.mlp.shared_expert.act_fn": "activation",
+  "model.layers.*.mlp.shared_expert.down_proj": "projection",
+  "model.layers.*.mlp.shared_expert.gate_proj": "projection",
+  "model.layers.*.mlp.shared_expert.up_proj": "projection",
+  "model.layers.*.mlp.shared_expert_gate": "projection",
+  "model.layers.*.mlp_hyper_connection": "hyper_connection",
+  "model.layers.*.mlp_hyper_connection.block_inject_weight": "projection",
+  "model.layers.*.mlp_hyper_connection.hc_norm": "rmsnorm",
+  "model.layers.*.mlp_hyper_connection.input_mix_weight_down": "projection",
+  "model.layers.*.mlp_hyper_connection.input_mix_weight_up": "projection",
+  "model.layers.*.ple": "ple",
+  "model.layers.*.ple.conv": "conv",
+  "model.layers.*.ple.key_proj": "projection",
+  "model.layers.*.ple.norm_conv": "rmsnorm",
+  "model.layers.*.ple.norm_key": "rmsnorm",
+  "model.layers.*.ple.norm_query": "rmsnorm",
+  "model.layers.*.ple.value_proj": "projection",
+  "model.layers.*.self_attn": "attention_module",
+  "model.layers.*.self_attn.attention": "attention",
+  "model.layers.*.self_attn.indexer": "indexer",
+  "model.layers.*.self_attn.indexer.compress_groups": "compress_groups",
+  "model.layers.*.self_attn.indexer.index_qk_proj": "projection",
+  "model.layers.*.self_attn.indexer.k_layernorm": "rmsnorm",
+  "model.layers.*.self_attn.indexer.q_layernorm": "rmsnorm",
+  "model.layers.*.self_attn.indexer.rope_group_k": "rope",
+  "model.layers.*.self_attn.indexer.rope_q": "rope",
+  "model.layers.*.self_attn.indexer.select": "select",
+  "model.layers.*.self_attn.k_norm": "rmsnorm",
+  "model.layers.*.self_attn.k_proj": "projection",
+  "model.layers.*.self_attn.o_proj": "projection",
+  "model.layers.*.self_attn.q_norm": "rmsnorm",
+  "model.layers.*.self_attn.q_proj": "projection",
+  "model.layers.*.self_attn.rope_qk": "rope",
+  "model.layers.*.self_attn.topk_mask": "topk_mask",
+  "model.layers.*.self_attn.v_proj": "projection",
+  "model.rotary_emb": "rope_table"
+ },
+ "rows": {
+  "activation": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 40,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 40,
+      "prefill": 5
+     }
+    },
+    "name": "silu_as_sigmoid",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 3.5819754926813543,
+      "prefill": 1.8004934833292554
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 3.4637047971122166,
+      "prefill": 1.4083921681379303
+     }
+    },
+    "weakest": 1.4083921681379303,
+    "what": "sigmoid(x) for x*sigmoid(x)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.225342496288113e-06,
+     "prefill": 7.88776932212194e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 9.95744864973906e-07,
+     "prefill": 7.046035934557029e-07
+    }
+   },
+   "floor_max": 1.225342496288113e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.mlp.shared_expert.act_fn.out#7",
+     "prefill": "model.layers.0.mlp.shared_expert.act_fn.in.0#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.mlp.shared_expert.act_fn.out#5",
+     "prefill": "model.layers.0.mlp.shared_expert.act_fn.out#0"
+    }
+   },
+   "margin": 1149386.5367473366,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 48,
+     "prefill": 6
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 48,
+     "prefill": 6
+    }
+   },
+   "tolerance_at_10x": 1.23e-05
+  },
+  "attention": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 16,
+      "prefill": 2
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 16,
+      "prefill": 2
+     }
+    },
+    "name": "attention_scale_squared",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.8605980898534209,
+      "prefill": 0.5810029059648514
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.8255179502107705,
+      "prefill": 0.5532981604337692
+     }
+    },
+    "weakest": 0.5532981604337692,
+    "what": "scores scaled 1/d for 1/sqrt(d) (MOD:1390)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 2.071171888496737e-06,
+     "prefill": 9.55769791533001e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 2.304804032365437e-06,
+     "prefill": 8.346242793277892e-07
+    }
+   },
+   "floor_max": 2.304804032365437e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.attention.out.1#7",
+     "prefill": "model.layers.3.self_attn.attention.out.1#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.attention.out.0#1",
+     "prefill": "model.layers.3.self_attn.attention.out.1#0"
+    }
+   },
+   "margin": 240062.99566645385,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 40,
+     "prefill": 5
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 40,
+     "prefill": 5
+    }
+   },
+   "tolerance_at_10x": 2.3e-05
+  },
+  "attention_module": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 8,
+      "prefill": 1
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 8,
+      "prefill": 1
+     }
+    },
+    "name": "attention_gate_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.3168815605824298,
+      "prefill": 0.9345608224305672
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.1103262373658114,
+      "prefill": 0.9725992304046415
+     }
+    },
+    "weakest": 0.9345608224305672,
+    "what": "output gate sigmoid(gate) taken as 1 (MOD:1489)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 2.071171888496737e-06,
+     "prefill": 9.55769791533001e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.551283786394299e-06,
+     "prefill": 8.346242793277892e-07
+    }
+   },
+   "floor_max": 2.071171888496737e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.out.1#7",
+     "prefill": "model.layers.3.self_attn.out.1#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.out.0#6",
+     "prefill": "model.layers.3.self_attn.out.1#0"
+    }
+   },
+   "margin": 451223.2073161607,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 40,
+     "prefill": 5
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 40,
+     "prefill": 5
+    }
+   },
+   "tolerance_at_10x": 2.07e-05
+  },
+  "compress_groups": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 8,
+      "prefill": 1
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 8,
+      "prefill": 1
+     }
+    },
+    "name": "group_slot_shifted",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.9893679175578642,
+      "prefill": 1.9899924993515015
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.9893679175578642,
+      "prefill": 1.9899924993515015
+     }
+    },
+    "weakest": 1.9893679175578642,
+    "what": "each compression group's slots rotated by one (MOD:1343)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 4.28480747580068e-07,
+     "prefill": 4.5190152556107144e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 4.632554306076396e-07,
+     "prefill": 4.085280562449167e-07
+    }
+   },
+   "floor_max": 4.632554306076396e-07,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.indexer.compress_groups.in.states#6",
+     "prefill": "model.layers.3.self_attn.indexer.compress_groups.out.0#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.indexer.compress_groups.out.1#1",
+     "prefill": "model.layers.3.self_attn.indexer.compress_groups.out.0#0"
+    }
+   },
+   "margin": 4294321.849499884,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 32,
+     "prefill": 3
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 32,
+     "prefill": 3
+    }
+   },
+   "tolerance_at_10x": 4.63e-06
+  },
+  "conv": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 56,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 56,
+      "prefill": 5
+     }
+    },
+    "name": "conv_taps_reversed",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 2.1963286321497506,
+      "prefill": 1.9388515362912848
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 2.018972689468662,
+      "prefill": 1.829616120865382
+     }
+    },
+    "weakest": 1.829616120865382,
+    "what": "causal conv taps in reverse order (MOD:221, 227)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 5.90465217294681e-07,
+     "prefill": 4.778326726058365e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 6.436169754605207e-07,
+     "prefill": 5.082478833330009e-07
+    }
+   },
+   "floor_max": 6.436169754605207e-07,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.linear_attn.conv.in.hidden_states#7",
+     "prefill": "model.layers.1.linear_attn.conv.in.hidden_states#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.linear_attn.conv.out#0",
+     "prefill": "model.layers.1.linear_attn.conv.in.hidden_states#0"
+    }
+   },
+   "margin": 2842709.5471747858,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 80,
+     "prefill": 6
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 80,
+     "prefill": 6
+    }
+   },
+   "tolerance_at_10x": 6.44e-06
+  },
+  "decoder_layer": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 40,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 40,
+      "prefill": 5
+     }
+    },
+    "name": "attention_injection_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.0767413639746486,
+      "prefill": 0.989333905393299
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.0963710901295929,
+      "prefill": 1.024380151565066
+     }
+    },
+    "weakest": 0.989333905393299,
+    "what": "the attention branch's injection not added (MOD:1568)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.1441282920079502e-06,
+     "prefill": 8.598438883932443e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 9.245703305390464e-07,
+     "prefill": 7.657549339237896e-07
+    }
+   },
+   "floor_max": 1.1441282920079502e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.out#7",
+     "prefill": "model.layers.1.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.out#1",
+     "prefill": "model.layers.3.out#0"
+    }
+   },
+   "margin": 864705.3938828955,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 88,
+     "prefill": 11
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 88,
+     "prefill": 11
+    }
+   },
+   "tolerance_at_10x": 1.14e-05
+  },
+  "experts": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 56,
+      "prefill": 7
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 56,
+      "prefill": 7
+     }
+    },
+    "name": "expert_gate_up_swapped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.5404467694401719,
+      "prefill": 0.4131463332063743
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.4269462635777258,
+      "prefill": 0.3866650262648999
+     }
+    },
+    "weakest": 0.3866650262648999,
+    "what": "fused gate_up halves exchanged (MOD:697)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 3.0324071668959808e-06,
+     "prefill": 1.5358310123301195e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 2.3548751684253747e-06,
+     "prefill": 1.2028322115372122e-06
+    }
+   },
+   "floor_max": 3.0324071668959808e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.mlp.experts.out#1",
+     "prefill": "model.layers.3.mlp.experts.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.mlp.experts.out#1",
+     "prefill": "model.layers.1.mlp.experts.out#0"
+    }
+   },
+   "margin": 127510.91953812266,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 72,
+     "prefill": 9
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 72,
+     "prefill": 9
+    }
+   },
+   "tolerance_at_10x": 3.03e-05
+  },
+  "gated_delta_rule": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 88,
+      "prefill": 9
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 88,
+      "prefill": 9
+     }
+    },
+    "name": "qk_l2norm_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.4606485984106181,
+      "prefill": 1.0302816993014765
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 2.036846152165924,
+      "prefill": 1.0004496864929646
+     }
+    },
+    "weakest": 1.0004496864929646,
+    "what": "q/k not l2-normalised in the delta rule (MOD:564, 592)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 8.227882749116334e-07,
+     "prefill": 8.227881712498536e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.185066910914604e-06,
+     "prefill": 8.601158744386737e-07
+    }
+   },
+   "floor_max": 1.185066910914604e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.linear_attn.gated_delta_rule.out.1#7",
+     "prefill": "model.layers.1.linear_attn.gated_delta_rule.out.1#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.linear_attn.gated_delta_rule.out.0#6",
+     "prefill": "model.layers.1.linear_attn.gated_delta_rule.out.0#0"
+    }
+   },
+   "margin": 844213.670366379,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 128,
+     "prefill": 14
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 128,
+     "prefill": 14
+    }
+   },
+   "tolerance_at_10x": 1.19e-05
+  },
+  "gdn": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 24,
+      "prefill": 3
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 24,
+      "prefill": 3
+     }
+    },
+    "name": "dt_bias_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.4319473900946496,
+      "prefill": 1.2413978430692496
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.2020119488189638,
+      "prefill": 1.1361345853387539
+     }
+    },
+    "weakest": 1.1361345853387539,
+    "what": "softplus(a) for softplus(a + dt_bias) (MOD:561)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 9.471983807275388e-07,
+     "prefill": 9.580060688793186e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.1160652276097836e-06,
+     "prefill": 7.170664820472023e-07
+    }
+   },
+   "floor_max": 1.1160652276097836e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.linear_attn.out#1",
+     "prefill": "model.layers.1.linear_attn.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.linear_attn.out#0",
+     "prefill": "model.layers.1.linear_attn.out#0"
+    }
+   },
+   "margin": 1017982.2444356157,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 32,
+     "prefill": 4
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 32,
+     "prefill": 4
+    }
+   },
+   "tolerance_at_10x": 1.12e-05
+  },
+  "hyper_connection": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 184,
+      "prefill": 23
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 184,
+      "prefill": 23
+     }
+    },
+    "name": "stream_mean_as_sum",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 5.35501549913708,
+      "prefill": 4.643979390331139
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 5.5217794380133185,
+      "prefill": 3.7492729910328144
+     }
+    },
+    "weakest": 3.7492729910328144,
+    "what": "the stream mix summed, not averaged (MOD:1517)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.6100478722015816e-06,
+     "prefill": 1.013867264764025e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.9158593409143234e-06,
+     "prefill": 1.3906692732636038e-06
+    }
+   },
+   "floor_max": 1.9158593409143234e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.hyper_connection_mixer.in.0#1",
+     "prefill": "model.hyper_connection_mixer.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.hyper_connection_mixer.out#7",
+     "prefill": "model.hyper_connection_mixer.in.0#0"
+    }
+   },
+   "margin": 1956966.7307848989,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 192,
+     "prefill": 24
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 192,
+     "prefill": 24
+    }
+   },
+   "tolerance_at_10x": 1.92e-05
+  },
+  "indexer": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 16,
+      "prefill": 2
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 16,
+      "prefill": 2
+     }
+    },
+    "name": "position_off_by_one",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.13145517733395,
+      "prefill": 0.9567493144802793
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.13145517733395,
+      "prefill": 0.9567493144802793
+     }
+    },
+    "weakest": 0.9567493144802793,
+    "what": "rotary table at position + 1 (MOD:1085)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.0023300979200662e-06,
+     "prefill": 7.835130435853829e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 8.858161904209825e-07,
+     "prefill": 7.477742751107196e-07
+    }
+   },
+   "floor_max": 1.0023300979200662e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.indexer.in.hidden_states#1",
+     "prefill": "model.layers.3.self_attn.indexer.in.hidden_states#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.indexer.in.hidden_states#1",
+     "prefill": "model.layers.3.self_attn.indexer.in.hidden_states#0"
+    }
+   },
+   "margin": 954525.1773498856,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 24,
+     "prefill": 3
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 24,
+     "prefill": 3
+    }
+   },
+   "tolerance_at_10x": 1e-05
+  },
+  "moe_block": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 40,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 40,
+      "prefill": 5
+     }
+    },
+    "name": "shared_gate_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.1149955192984802,
+      "prefill": 0.7390601576916624
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.3525680157829805,
+      "prefill": 0.8055412681955012
+     }
+    },
+    "weakest": 0.7390601576916624,
+    "what": "shared-expert gate sigmoid taken as 1 (MOD:743)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.8478498157092337e-06,
+     "prefill": 1.350371757281518e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.9859149725431933e-06,
+     "prefill": 1.3308237943411825e-06
+    }
+   },
+   "floor_max": 1.9859149725431933e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.mlp.out#1",
+     "prefill": "model.layers.3.mlp.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.mlp.out#5",
+     "prefill": "model.layers.0.mlp.out#0"
+    }
+   },
+   "margin": 372150.9570700354,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 48,
+     "prefill": 6
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 48,
+     "prefill": 6
+    }
+   },
+   "tolerance_at_10x": 1.99e-05
+  },
+  "ple": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 8,
+      "prefill": 1
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 8,
+      "prefill": 1
+     }
+    },
+    "name": "ple_gate_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.33415335261192664,
+      "prefill": 0.3171665075399062
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.2589279123319145,
+      "prefill": 0.2862855066579881
+     }
+    },
+    "weakest": 0.2589279123319145,
+    "what": "PLE gate sigmoid taken as 1 (MOD:984)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 5.881921914706578e-07,
+     "prefill": 3.487921379975289e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 6.003416240994854e-07,
+     "prefill": 3.903266871553577e-07
+    }
+   },
+   "floor_max": 6.003416240994854e-07,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.ple.in.0#7",
+     "prefill": "model.layers.1.ple.in.0#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.ple.in.0#1",
+     "prefill": "model.layers.1.ple.in.0#0"
+    }
+   },
+   "margin": 431300.9492225486,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 16,
+     "prefill": 2
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 16,
+     "prefill": 2
+    }
+   },
+   "tolerance_at_10x": 6e-06
+  },
+  "projection": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 768,
+      "prefill": 96
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 768,
+      "prefill": 96
+     }
+    },
+    "name": "weight_axis_order",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 4.936289798174365,
+      "prefill": 2.2104094683662616
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 9.500728868024892,
+      "prefill": 2.107918239768658
+     }
+    },
+    "weakest": 2.107918239768658,
+    "what": "[out, in] weight read as [in, out] (MOD nn.Linear)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 7.53536580180451e-06,
+     "prefill": 1.3292146634077808e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 3.3782848064826233e-06,
+     "prefill": 1.483635636682399e-06
+    }
+   },
+   "floor_max": 7.53536580180451e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.mlp.shared_expert_gate.out#5",
+     "prefill": "model.layers.3.mlp_hyper_connection.input_mix_weight_up.in.0#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.0.mlp.shared_expert_gate.out#5",
+     "prefill": "model.hyper_connection_mixer.input_mix_weight_down.in.0#0"
+    }
+   },
+   "margin": 279736.68368745554,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 784,
+     "prefill": 98
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 784,
+     "prefill": 98
+    }
+   },
+   "tolerance_at_10x": 7.54e-05
+  },
+  "rmsnorm": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 208,
+      "prefill": 26
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 208,
+      "prefill": 26
+     }
+    },
+    "name": "norm_uncentered",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.1368830304592896,
+      "prefill": 1.0588826439042611
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.1519177871731137,
+      "prefill": 1.0827851685474124
+     }
+    },
+    "weakest": 1.0588826439042611,
+    "what": "x*w for x*(1+w) (MOD:95)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.7584985008823062e-06,
+     "prefill": 1.0610017481948894e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.8393855191283217e-06,
+     "prefill": 1.483635636682399e-06
+    }
+   },
+   "floor_max": 1.8393855191283217e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.k_norm.out#1",
+     "prefill": "model.hyper_connection_mixer.hc_norm.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.hyper_connection_mixer.hc_norm.in.0#7",
+     "prefill": "model.hyper_connection_mixer.hc_norm.out#0"
+    }
+   },
+   "margin": 575671.9474480053,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 216,
+     "prefill": 27
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 216,
+     "prefill": 27
+    }
+   },
+   "tolerance_at_10x": 1.84e-05
+  },
+  "rmsnorm_gated": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 40,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 40,
+      "prefill": 5
+     }
+    },
+    "name": "gate_activated_twice",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.6843379945511711,
+      "prefill": 0.6861420677610307
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.676711734925343,
+      "prefill": 0.6562128723963542
+     }
+    },
+    "weakest": 0.6562128723963542,
+    "what": "silu applied to an already-silu gate (MOD:118)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 7.696793773156325e-07,
+     "prefill": 7.388429652900388e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.185066910914604e-06,
+     "prefill": 8.601158744386737e-07
+    }
+   },
+   "floor_max": 1.185066910914604e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.1.linear_attn.norm.in.0#1",
+     "prefill": "model.layers.1.linear_attn.norm.in.1#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.1.linear_attn.norm.in.0#6",
+     "prefill": "model.layers.1.linear_attn.norm.in.0#0"
+    }
+   },
+   "margin": 553734.8704554632,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 48,
+     "prefill": 6
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 48,
+     "prefill": 6
+    }
+   },
+   "tolerance_at_10x": 1.19e-05
+  },
+  "rope": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 32,
+      "prefill": 4
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 32,
+      "prefill": 4
+     }
+    },
+    "name": "rope_interleaved",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.9070634851934565,
+      "prefill": 1.544624094531582
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.9224613777449844,
+      "prefill": 1.5820255831016996
+     }
+    },
+    "weakest": 1.544624094531582,
+    "what": "lane pairs (2i, 2i+1) for (i, i + d/2)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.8185598585112328e-06,
+     "prefill": 1.0475289917008884e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.7725821548314707e-06,
+     "prefill": 1.0326504062552116e-06
+    }
+   },
+   "floor_max": 1.8185598585112328e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.rope_qk.out.1#1",
+     "prefill": "model.layers.3.self_attn.indexer.rope_group_k.in.q#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.indexer.rope_group_k.out#1",
+     "prefill": "model.layers.3.self_attn.indexer.rope_q.out#0"
+    }
+   },
+   "margin": 849366.6498259184,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 112,
+     "prefill": 14
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 112,
+     "prefill": 14
+    }
+   },
+   "tolerance_at_10x": 1.82e-05
+  },
+  "rope_table": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 16,
+      "prefill": 2
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 16,
+      "prefill": 2
+     }
+    },
+    "name": "position_off_by_one",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.13145517733395,
+      "prefill": 0.9567493144802793
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.13145517733395,
+      "prefill": 0.9567493144802793
+     }
+    },
+    "weakest": 0.9567493144802793,
+    "what": "rotary table at position + 1 (MOD:1085)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 4.273585188170871e-07,
+     "prefill": 3.396948560427382e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 4.273585188170871e-07,
+     "prefill": 3.396948560427382e-07
+    }
+   },
+   "floor_max": 4.273585188170871e-07,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.rotary_emb.out.0#5",
+     "prefill": "model.rotary_emb.out.0#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.rotary_emb.out.0#5",
+     "prefill": "model.rotary_emb.out.0#0"
+    }
+   },
+   "margin": 2238751.0073006777,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 16,
+     "prefill": 2
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 16,
+     "prefill": 2
+    }
+   },
+   "tolerance_at_10x": 4.27e-06
+  },
+  "router": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 56,
+      "prefill": 7
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 56,
+      "prefill": 7
+     }
+    },
+    "name": "renorm_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.1290706704759668,
+      "prefill": 0.0877114150351406
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.14656095071042685,
+      "prefill": 0.07780083635692442
+     }
+    },
+    "weakest": 0.07780083635692442,
+    "what": "top-k weights not renormalised, norm_topk_prob (MOD:721)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.7859839277129264e-06,
+     "prefill": 1.164644811972577e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 2.30999101258434e-06,
+     "prefill": 8.625140482416862e-07
+    }
+   },
+   "floor_max": 2.30999101258434e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.mlp.gate.out.1#1",
+     "prefill": "model.layers.1.mlp.gate.out.1#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.mlp.gate.out.1#1",
+     "prefill": "model.layers.0.mlp.gate.out.1#0"
+    }
+   },
+   "margin": 33680.14677679783,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 72,
+     "prefill": 9
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 72,
+     "prefill": 9
+    }
+   },
+   "tolerance_at_10x": 2.31e-05
+  },
+  "select": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 8,
+      "prefill": 1
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 8,
+      "prefill": 1
+     }
+    },
+    "name": "score_relu_dropped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 2.075627151193921,
+      "prefill": 0.9377746123004168
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 2.673105368866297,
+      "prefill": 1.1464575219178759
+     }
+    },
+    "weakest": 0.9377746123004168,
+    "what": "indexer scores summed without relu (MOD:1360)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.551745033204255e-06,
+     "prefill": 7.932489493745146e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.129608099023164e-06,
+     "prefill": 6.842515346827217e-07
+    }
+   },
+   "floor_max": 1.551745033204255e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.indexer.select.in.scores#0",
+     "prefill": "model.layers.3.self_attn.indexer.select.in.scores#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.indexer.select.in.scores#0",
+     "prefill": "model.layers.3.self_attn.indexer.select.in.scores#0"
+    }
+   },
+   "margin": 604335.5011512244,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 8,
+     "prefill": 1
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 8,
+     "prefill": 1
+    }
+   },
+   "tolerance_at_10x": 1.55e-05
+  },
+  "shared_expert": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 40,
+      "prefill": 5
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 40,
+      "prefill": 5
+     }
+    },
+    "name": "shared_gate_up_swapped",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 0.3764691555976389,
+      "prefill": 0.550121284106534
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 0.40071668036148617,
+      "prefill": 0.3456840259622581
+     }
+    },
+    "weakest": 0.3456840259622581,
+    "what": "gate_proj and up_proj exchanged (MOD:662)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.5955752428678096e-06,
+     "prefill": 1.1405907160778086e-06
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 2.1221952569756108e-06,
+     "prefill": 9.529391814925812e-07
+    }
+   },
+   "floor_max": 2.1221952569756108e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.mlp.shared_expert.out#1",
+     "prefill": "model.layers.3.mlp.shared_expert.out#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.mlp.shared_expert.out#6",
+     "prefill": "model.layers.3.mlp.shared_expert.out#0"
+    }
+   },
+   "margin": 162889.83062515198,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 48,
+     "prefill": 6
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 48,
+     "prefill": 6
+    }
+   },
+   "tolerance_at_10x": 2.12e-05
+  },
+  "topk_mask": {
+   "defect": {
+    "moved": {
+     "qwen4-moe-anchor-1": {
+      "decode": 8,
+      "prefill": 1
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 8,
+      "prefill": 1
+     }
+    },
+    "name": "rope_interleaved",
+    "signal": {
+     "qwen4-moe-anchor-1": {
+      "decode": 1.8325774594835633,
+      "prefill": 1.3853509045196277
+     },
+     "qwen4-moe-anchor-2": {
+      "decode": 1.530623040673908,
+      "prefill": 1.1952960548244589
+     }
+    },
+    "weakest": 1.1952960548244589,
+    "what": "lane pairs (2i, 2i+1) for (i, i + d/2)"
+   },
+   "floor": {
+    "qwen4-moe-anchor-1": {
+     "decode": 1.1625337707844662e-06,
+     "prefill": 8.88998110381092e-07
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 1.0609405863817634e-06,
+     "prefill": 7.490134556164672e-07
+    }
+   },
+   "floor_max": 1.1625337707844662e-06,
+   "floor_record": {
+    "qwen4-moe-anchor-1": {
+     "decode": "model.layers.3.self_attn.topk_mask.in.query_states#1",
+     "prefill": "model.layers.3.self_attn.topk_mask.in.query_states#0"
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": "model.layers.3.self_attn.topk_mask.in.query_states#1",
+     "prefill": "model.layers.3.self_attn.topk_mask.in.query_states#0"
+    }
+   },
+   "margin": 1028181.791241974,
+   "policy": "rel",
+   "records": {
+    "qwen4-moe-anchor-1": {
+     "decode": 8,
+     "prefill": 1
+    },
+    "qwen4-moe-anchor-2": {
+     "decode": 8,
+     "prefill": 1
+    }
+   },
+   "tolerance_at_10x": 1.16e-05
+  }
+ },
+ "script": "qwen4_moe_anchor_floors.py",
+ "script_sha256": "43fe624c1e062c9b3bc07e7e8f25127de648d55aad5e42d7c3e0eae1ec8e805e",
+ "what": "Qwen4-MoE CPU anchor: per report family, the fp32-vs-lifted-fp64 floor and the weakest targeting defect, both draws, prefill and decode; common/tolerance.rs QWEN4_MOE is held to it"
+}

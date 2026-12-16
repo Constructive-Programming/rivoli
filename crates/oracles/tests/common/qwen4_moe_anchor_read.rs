@@ -7,8 +7,10 @@
 //! score it: `exact` bit for bit, `ordered_selection` and `selection_mask` by the selected set under
 //! the record's measured score gaps, `report` only under a measured tolerance row. That rule is
 //! carried by the type: [`ClassedGolden::exact`] refuses every class but `exact`, and
-//! [`Record::Report`] holds no tensor at all, so no gate can reach a report record's values through
-//! this module without the tolerance slice adding the one path that takes a row.
+//! [`Record::Report`] holds no tensor at all; the one path to a report record's values through
+//! this type is [`RowMap::report`] (`qwen4_moe_report.rs`), which resolves the record's own row through the
+//! tolerance pin's role map, refuses any other, and returns the values with the bound they are
+//! scored under ([`Scored::score`]).
 //!
 //! [`ClassedGolden::open`] refuses by `Result`, never by panic, so the defect matrix can name which
 //! check spoke. What each check holds, and against what:
@@ -23,8 +25,9 @@
 //! * `selection_gaps` against the table: exactly the selection records are keyed (the accessor's
 //!   precondition, a writer-internal consistency, not a fact independent of the writer), a score
 //!   source said to be vendored is a float record of the payload, a mask's `derived_from` is an
-//!   ordered record, and each ordered record's ids have the structure its entry describes
-//!   (`selection_gaps.rs`);
+//!   ordered record whose entry carries the mask's own `source`, `kind`, `unit`, `rows` and
+//!   `boundary` (a mask is that selection's set, so it can carry no other), and each ordered
+//!   record's ids have the structure its entry describes (`selection_gaps.rs`);
 //! * the payload against `payload_sha256`, last, so a defect a structural check names is refused by
 //!   that check: what is left for the digest is a value no structural check constrains;
 //! * the writer's own figures against the table: `selection.kept`, `record_classes.counts`, and
@@ -36,8 +39,12 @@
 
 #[path = "golden_read.rs"]
 pub mod golden_read;
+#[path = "qwen4_moe_report.rs"]
+pub mod report;
 #[path = "selection_gaps.rs"]
 mod selection_gaps;
+#[path = "tolerance.rs"]
+pub mod tolerance;
 
 use anyhow::{Context, Result, bail, ensure};
 use golden_read::{GoldenSet, fnv1a, lookup, meta_json, names, provenance, read_member};
@@ -50,7 +57,9 @@ use std::collections::{BTreeMap, BTreeSet};
 // A re-export no consumer reaches through is an unused import in that binary, and with
 // `warnings = deny` a compile error: the same argument `qwen_anchor_read.rs` writes for its list.
 #[allow(unused_imports)]
-pub use golden_read::{Vendored, check_pinned_bytes};
+pub use golden_read::{Vendored, check_pinned_bytes, object_keys};
+#[allow(unused_imports)]
+pub use report::{RowMap, Scored};
 #[allow(unused_imports)]
 pub use selection_gaps::{GapKind, Gaps, Side};
 
@@ -224,8 +233,8 @@ pub struct Tensor<'g> {
     pub values: Values<'g>,
 }
 
-/// A record by its class. A report record carries nothing: its values are scoreable only under a
-/// tolerance row, and the path that takes one belongs to the tolerance slice.
+/// A record by its class. A report record carries nothing: its values are scoreable only under its
+/// own tolerance row, through [`RowMap::report`].
 pub enum Record<'g> {
     Exact(Tensor<'g>),
     Ordered(Tensor<'g>, &'g Gaps),
@@ -296,12 +305,15 @@ impl ClassedGolden {
         Self::open(v.bytes).unwrap_or_else(|e| panic!("the vendored {} must open: {e:#}", v.name))
     }
 
-    pub fn record(&self, name: &str) -> Result<Record<'_>> {
-        let r = self
-            .rows
+    fn row(&self, name: &str) -> Result<&Row> {
+        self.rows
             .iter()
             .find(|r| r.name == name)
-            .with_context(|| format!("{name} is not a record of this golden"))?;
+            .with_context(|| format!("{name} is not a record of this golden"))
+    }
+
+    pub fn record(&self, name: &str) -> Result<Record<'_>> {
+        let r = self.row(name)?;
         Ok(match r.class {
             RecordClass::Report => Record::Report,
             RecordClass::Exact => Record::Exact(tensor(&self.set, r)?),
@@ -321,6 +333,24 @@ impl ClassedGolden {
                  a report only under a tolerance row"
             ),
         }
+    }
+
+    /// A report record's values and shape; every class but `report` refuses. Private: the one path
+    /// to them through `ClassedGolden` is [`RowMap::report`], which resolves the record's own row
+    /// first. A known gap: nothing checks that the values returned are the named record's, so a
+    /// lookup that returned another record of the same row would pass every gate over them.
+    fn report_values(&self, name: &str) -> Result<(&[f32], &[usize])> {
+        let r = self.row(name)?;
+        ensure!(
+            r.class == RecordClass::Report,
+            "{name} is a {:?} record: only a report record is scored under a tolerance row",
+            r.class
+        );
+        let t = tensor(&self.set, r)?;
+        let Values::F32(values) = t.values else {
+            bail!("{name}: a report record outside the float section");
+        };
+        Ok((values, t.shape))
     }
 
     /// The records of one class, in file order; a census counts these rather than remembering.
@@ -375,9 +405,13 @@ impl ClassedGolden {
 
 /// sha256 over the values' little-endian bytes, as the writer's `tensor_sha` hashes a tensor.
 pub fn sha256_hex(values: &[f32]) -> String {
-    let mut h = Sha256::new();
-    values.iter().for_each(|v| h.update(v.to_le_bytes()));
-    format!("{:x}", h.finalize())
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    sha256_of(&bytes)
+}
+
+/// sha256 of a byte string as lowercase hex, the form the anchor and tolerance pins record.
+pub fn sha256_of(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// The first name `names` repeats, refused: a lookup by name would read only one of the two.
@@ -394,7 +428,7 @@ fn hold_payload_digest(set: &GoldenSet, bytes: &[u8]) -> Result<()> {
     let payload = bytes
         .get(16 + meta..)
         .context("the metadata overruns the file")?;
-    let got = format!("{:x}", Sha256::digest(payload));
+    let got = sha256_of(payload);
     let want = set
         .meta_get("payload_sha256")
         .context("payload_sha256 metadata")?;
@@ -610,7 +644,22 @@ fn gaps(set: &GoldenSet, rows: &[Row]) -> Result<BTreeMap<String, Gaps>> {
 fn hold_selections(set: &GoldenSet, rows: &[Row], gaps: &BTreeMap<String, Gaps>) -> Result<()> {
     rows.iter()
         .filter_map(|r| gaps.get(&r.name).map(|g| (r, g)))
-        .try_for_each(|(r, g)| hold_selection(set, rows, r, g).with_context(|| r.name.clone()))
+        .try_for_each(|(r, g)| {
+            hold_selection(set, rows, r, g)
+                .and_then(|()| hold_derived(gaps, g))
+                .with_context(|| r.name.clone())
+        })
+}
+
+/// A mask's entry against the entry of the ordered record it is derived from.
+fn hold_derived(gaps: &BTreeMap<String, Gaps>, g: &Gaps) -> Result<()> {
+    let Some(from) = &g.derived_from else {
+        return Ok(());
+    };
+    let ordered = gaps
+        .get(from)
+        .with_context(|| format!("derived_from {from} has no selection_gaps entry"))?;
+    g.hold_derived(ordered)
 }
 
 fn hold_selection(set: &GoldenSet, rows: &[Row], r: &Row, g: &Gaps) -> Result<()> {

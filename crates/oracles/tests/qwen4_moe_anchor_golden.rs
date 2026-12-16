@@ -359,6 +359,55 @@ fn selection_plants() -> Vec<Plant> {
     ]
 }
 
+/// A mask's `selection_gaps` entry, as it opens every golden (a key only the gaps table writes).
+const MASK_ENTRY: &str = r#""model.layers.3.self_attn.topk_mask.out#0":{"#;
+
+/// Overwrites one JSON value of [`MASK_ENTRY`]'s entry, after the fields `path` names in turn.
+fn overwrite_mask(b: &mut [u8], path: &[&str], v: &[u8]) {
+    overwrite_value(b, &[&[MASK_ENTRY][..], path].concat(), v);
+}
+
+/// A mask's entry against the entry of the ordered record it derives from: each of the five fields
+/// the writer copies, changed alone to a value that parses. The kind plant nulls the boundary's
+/// `min_rel` too (a `logits` entry has none); `kind` precedes `boundary` in the comparison, so it is
+/// the field named. The unit plant blanks the text up to its first comma inside the string.
+fn derived_plants() -> Vec<Plant> {
+    vec![
+        plant(
+            "a mask's rows unlike its derived_from's",
+            |b| overwrite_mask(b, &[r#""rows":"#], b"2"),
+            "rows 2 differs from derived_from",
+        ),
+        plant(
+            "a mask's kind unlike its derived_from's",
+            |b| {
+                overwrite_mask(b, &[r#""min_rel":"#], b"null");
+                overwrite_mask(b, &[r#""kind":"#], br#""logits""#);
+            },
+            "kind Logits differs from derived_from",
+        ),
+        plant(
+            "a mask's source unlike its derived_from's, still a vendored float record",
+            |b| overwrite_mask(b, &[r#""source":"#], br#""lm_head.out#0""#),
+            r#"source "lm_head.out#0" differs from derived_from"#,
+        ),
+        plant(
+            "a mask's boundary unlike its derived_from's, still a well-formed side",
+            |b| {
+                for key in [r#""min_abs":"#, r#""min_rel":"#, r#""pairs":"#] {
+                    overwrite_mask(b, &[r#""boundary":{"#, key], b"9");
+                }
+            },
+            "boundary Side { pairs: 9,",
+        ),
+        plant(
+            "a mask's unit unlike its derived_from's, still a string",
+            |b| overwrite_mask(b, &[r#""unit":""#], b"x"),
+            r#"unit "x "#,
+        ),
+    ]
+}
+
 /// `selection_gaps`' numbers, and its vendored score sources.
 fn gap_plants() -> Vec<Plant> {
     vec![
@@ -424,6 +473,7 @@ fn plants() -> impl Iterator<Item = Plant> {
         .chain(table_plants())
         .chain(class_plants())
         .chain(selection_plants())
+        .chain(derived_plants())
         .chain(gap_plants())
         .chain(metadata_plants())
 }

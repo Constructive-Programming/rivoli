@@ -14,14 +14,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[path = "common/qwen_anchor_read.rs"]
 mod read;
 
 use read::{
     BUCKET_ORDER, DECODE, GoldenSet, bucket_of, capture_census, decay_rates_are_not_all_equal,
-    float, int_shape, ints, load, logits_are_finite_and_spread, meta_json, names,
+    float, int_shape, ints, load, logits_are_finite_and_spread, meta_json, names, object_keys,
     one_row_of_logits, shape_of, top_k_is_in_range_and_distinct, width,
 };
 
@@ -471,12 +471,7 @@ fn the_nine_plan_classes_each_carry_two_rows(classes: &Value) {
 /// Every classified row is declared and every declared row is classified, exactly once. Returns the
 /// row count so the caller can pin it.
 fn census_is_a_partition(classes: &Value, touch: &Value) -> usize {
-    let declared: BTreeSet<&str> = touch
-        .as_object()
-        .expect("first_touch")
-        .keys()
-        .map(String::as_str)
-        .collect();
+    let declared = object_keys(touch, "first_touch");
     let mut classified: BTreeMap<&str, usize> = BTreeMap::new();
     for (class, rows) in classes.as_object().expect("defect_classes") {
         for row in rows.as_array().expect("class rows") {

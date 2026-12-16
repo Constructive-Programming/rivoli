@@ -39,8 +39,8 @@ use serde_json::Value;
 pub use golden_read::{
     GoldenSet, Vendored, capture_census, captured_layers, check_pinned_bytes,
     decay_rates_are_not_all_equal, declared_fields, draws_are_independent, float, ints,
-    json_usize as field, logits_are_finite_and_spread, meta_json, names, one_row_of_logits,
-    provenance, shape_of, top_k_is_in_range_and_distinct,
+    json_usize as field, logits_are_finite_and_spread, meta_json, names, object_keys,
+    one_row_of_logits, provenance, shape_of, top_k_is_in_range_and_distinct,
 };
 
 /// **The two decode draws.** Everything that says "both draws" means these.

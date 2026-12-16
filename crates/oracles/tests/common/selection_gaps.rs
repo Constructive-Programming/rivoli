@@ -7,6 +7,8 @@
 //!   positive gap (the writer's `_gap` refuses ties and inversions, class.py `_gap`);
 //! * presence by class and kind: `selected` and `tail_columns` only on ordered records,
 //!   `derived_from` only on masks, `tail_columns` and `min_rel` exactly on `groups`;
+//! * a mask's `source`, `kind`, `unit`, `rows` and `boundary` equal to its `derived_from` entry's
+//!   ([`Gaps::hold_derived`], called by the parent once every entry is parsed);
 //! * against the payload ([`Gaps::hold_ids`]): `rows` is the number of rows of the ids' last axis,
 //!   and a grouped selection's columns are `width - tail_columns` group columns (blocks of
 //!   `tail_columns + 1` consecutive KV indices, the -1 padding a suffix of whole blocks) followed by
@@ -16,6 +18,7 @@ use super::text;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt::Debug;
 
 /// How an ordered record's ids map onto its score source.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +31,7 @@ pub enum GapKind {
 }
 
 /// One side of an entry: how many adjacent pairs were measured and their minimum gaps.
+#[derive(PartialEq, Debug)]
 pub struct Side {
     pub pairs: usize,
     /// `None` exactly when `pairs == 0`.
@@ -172,6 +176,37 @@ fn measure(e: &Value, which: &str, key: &str, pairs: u64) -> Result<Option<f64>>
 }
 
 impl Gaps {
+    /// A mask's entry held to `from`, the entry of the ordered record it is rebuilt from: the
+    /// writer copies these five fields (`mask_gaps`, class.py), and a mask is that selection's set,
+    /// so any other value describes a selection the payload does not hold. Fields compare by `==`;
+    /// the first that differs, in the writer's order, is named with both values' `Debug` text.
+    pub(super) fn hold_derived(&self, from: &Gaps) -> Result<()> {
+        let fields: [(&str, bool, &dyn Debug, &dyn Debug); 5] = [
+            (
+                "source",
+                self.source == from.source,
+                &self.source,
+                &from.source,
+            ),
+            ("kind", self.kind == from.kind, &self.kind, &from.kind),
+            ("unit", self.unit == from.unit, &self.unit, &from.unit),
+            ("rows", self.rows == from.rows, &self.rows, &from.rows),
+            (
+                "boundary",
+                self.boundary == from.boundary,
+                &self.boundary,
+                &from.boundary,
+            ),
+        ];
+        match fields.iter().find(|(_, same, _, _)| !same) {
+            None => Ok(()),
+            Some((field, _, mine, theirs)) => {
+                let from_name = self.derived_from.as_deref().unwrap_or("?");
+                bail!("{field} {mine:?} differs from derived_from {from_name}'s {theirs:?}")
+            }
+        }
+    }
+
     /// An ordered record's ids (last axis `width`) held to this entry.
     pub(super) fn hold_ids(&self, ids: &[i64], width: usize) -> Result<()> {
         let held = ids.len() / width.max(1);
