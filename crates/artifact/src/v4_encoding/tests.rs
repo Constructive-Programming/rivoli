@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 /// `messages` in, prompt out. Mirrors `encode_messages(messages, thinking_mode=…)`.
 fn enc(messages: &Value, opts: &EncodeOpts) -> Result<String> {
     encode_messages(messages_from_openai(messages.as_array().unwrap())?, opts)
+        .map(Prompt::into_string)
 }
 
 fn ok(messages: &Value, opts: &EncodeOpts) -> String {

@@ -289,7 +289,7 @@ fn frame_prompt(
             args.think_effort(),
             &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
         )?),
-        Framing::V41 => tok.encode(&v41::v41_prompt(body, args)?),
+        Framing::V41 => tok.encode_prompt(&v41::v41_prompt(body, args)?),
         Framing::GlmChat => tok.encode_chat_turns(
             &turns
                 .iter()

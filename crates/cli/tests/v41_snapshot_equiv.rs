@@ -34,7 +34,7 @@
 //! Every count is pinned: the region and e8m0 populations to the figures an independent script
 //! measured from the shard headers (2026-12-14, `/var/cache/rivoli/scratch/stdfmt-loader/
 //! regions.py` and `e8m0.py`), the sample and resident counts to this gate's first green run
-//! (`docs/measurement/gate-red-proofs.md` §34) — so no part can pass by examining nothing, or
+//! (`docs/measurement/gate-red-proofs.md` §35) — so no part can pass by examining nothing, or
 //! fewer. The resident tensors that are neither widened are the same mmap bytes on both sides:
 //! that part is a census of names, shapes and dtypes, and the widened parts are the check.
 //!

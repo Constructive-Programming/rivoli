@@ -213,6 +213,7 @@
 
 pub mod message;
 pub mod parse;
+pub mod prompt;
 pub mod render;
 pub mod v41;
 
@@ -226,6 +227,7 @@ pub use message::{
 pub use parse::{
     ParsedMessage, ParsedToolCall, parse_message_from_completion_text, parse_v41_completion_text,
 };
+pub use prompt::{Prompt, Segment};
 pub use render::{EncodeOpts, encode_messages};
 pub use v41::{EffortBudget, IMAGE, messages_from_openai_v41};
 

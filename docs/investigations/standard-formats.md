@@ -124,6 +124,18 @@ against the upstream fp8's 735 GB (9.2 vs 22.65 GB of cold expert bytes per toke
    path renders a string and runs `tok.encode` over it (`serve/mod.rs:292`), which turns
    any marker text in user input into a control token. The V4.1 renderer must carry the
    spans, gated by gold ids from 1214's own `tokenize_prompt`, including an injection case.
+   **Landed 2026-12-18** (`kryptt/stdfmt-v41tok`): the renderer emits a `Prompt` carrying its
+   control-token spans and `Tokenizer::encode_prompt` honours them; the gate is
+   `v41_encoding_gold.rs::prompt_ids_match_the_reference_tokenize_prompt` (16 cases, 10 of them
+   differing from a whole-string encode; red proof in `gate-red-proofs.md` §34). Because that
+   gate skips without the checkpoint, `v4_encoding::tests::v41::control_token_spans` holds the
+   span classification itself against the reference's own `special_spans` for one conversation,
+   and runs everywhere. The V4 (0731)
+   dialect still tokenizes the whole string and goes with that arm's teardown.
+   **Known limit:** like every V4/V4.1 gold suite, the gate skips (passes, printing SKIP) when
+   the checkpoint is absent, because `Checkpoint::dir` (`crates/artifact/tests/common/vectors.rs`)
+   skips on its default path; only an explicitly set `RIVOLI_V41_SRC` that does not resolve fails.
+   So on CI, which has no checkpoint, it checks nothing.
 
 ## 4. Order of work, and the gates that hold it
 
@@ -205,7 +217,7 @@ ids must not change.
   the resident views widen bf16 and e8m0 at load; Engram reads its split arrays in place
   (`engram::EngramRows`, two preads per row, still one row at a time — batching is not done);
   V4.1 and the DSpark drafter open the snapshot. The equivalence gate (§4) is green on the cold
-  copy with its plants (`gate-red-proofs.md` §34). The hot copy of 1214 is gone and the hot
+  copy with its plants (`gate-red-proofs.md` §35). The hot copy of 1214 is gone and the hot
   NVMe has 358 GB free against its 425 GB, so the witnessed decode number waits on space.
   Review before the first commit found the gate blind to which view a placer calls: the head
   offload typed the snapshot's BF16 `norm.weight` as F32, which would have refused every V4.1
