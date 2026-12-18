@@ -9,7 +9,7 @@
 use crate::quant::{mxfp8_expert_bytes, mxfp8_groups, mxfp8_slot_offsets};
 use crate::rans::{
     FreqTable, RansSpec, build_lut_for, cdf_of_for, check_record_magic, encode_sym_for, le_u32,
-    normalize_freqs_for, parallel_map, partition_range,
+    normalize_freqs_for, parallel_map, partition_range, push_aligned_stream,
 };
 
 const FMX8_SPEC: RansSpec = RansSpec { bits: FMX8_BITS };
@@ -41,6 +41,8 @@ pub const FMX8_PASS_META_BYTES: usize = 512 + FMX8_WAVES_PER_PASS * FMX8_WAVE_ME
 const LANES: usize = 32;
 const CHUNK16_STEP: usize = LANES * 16;
 const DWORD_STEP: usize = LANES * 4;
+/// Tail padding in `u16` words so a wave's last 512-byte prefetch stays in bounds.
+const STREAM_TAIL_PAD_U16S: usize = 256;
 
 type QuadStep = [[u8; 4]; LANES];
 type WaveStates = [[u32; LANES]; FMX8_STATES_PER_LANE];
@@ -207,20 +209,23 @@ fn serialize_fmx8(
     let scales_pad = (4 - (scales_len % 4)) % 4;
     let gu_meta_off = scales_off + scales_len + scales_pad;
     let dn_meta_off = gu_meta_off + FMX8_PASS_META_BYTES;
-    let stream_off = dn_meta_off + FMX8_PASS_META_BYTES;
+    let stream_raw = dn_meta_off + FMX8_PASS_META_BYTES;
+    let stream_pre_pad = (16 - (stream_raw % 16)) % 16;
+    let stream_off = stream_raw + stream_pre_pad;
 
-    let mut gu_offs = Vec::with_capacity(FMX8_WAVES_PER_PASS);
-    let mut dn_offs = Vec::with_capacity(FMX8_WAVES_PER_PASS);
     let mut stream: Vec<u16> = Vec::new();
-    for w in &gu.waves {
-        gu_offs.push(u32::try_from(stream.len()).context("FMX8 stream exceeds u32 words")?);
-        stream.extend_from_slice(&w.stream);
-    }
-    for w in &dn.waves {
-        dn_offs.push(u32::try_from(stream.len()).context("FMX8 stream exceeds u32 words")?);
-        stream.extend_from_slice(&w.stream);
-    }
-    let stream_pad = usize::from(!stream.len().is_multiple_of(2)) * 2;
+    let gu_offs = gu
+        .waves
+        .iter()
+        .map(|w| push_aligned_stream(&mut stream, &w.stream))
+        .collect::<Result<Vec<_>>>()?;
+    let dn_offs = dn
+        .waves
+        .iter()
+        .map(|w| push_aligned_stream(&mut stream, &w.stream))
+        .collect::<Result<Vec<_>>>()?;
+    stream.resize(stream.len() + STREAM_TAIL_PAD_U16S, 0);
+    let stream_pad = (16 - ((stream.len() * 2) % 16)) % 16;
     let mut out = Vec::with_capacity(stream_off + stream.len() * 2 + stream_pad);
     let hdr = [
         FMX8_MAGIC,
@@ -241,6 +246,7 @@ fn serialize_fmx8(
     out.resize(out.len() + scales_pad, 0);
     write_pass_meta(&mut out, &gu, &gu_offs);
     write_pass_meta(&mut out, &dn, &dn_offs);
+    out.resize(out.len() + stream_pre_pad, 0);
     for w in &stream {
         out.extend_from_slice(&w.to_le_bytes());
     }

@@ -18,7 +18,8 @@ use crate::prelude::rowview::{F32x4, RowsView, quad};
 use crate::prelude::{moe_fixed, situ_glu};
 use rivoli_abi::geom::{
     FMX8_BITS, FMX8_BLOCK, FMX8_CDF_OFFSET_BYTES, FMX8_FREQ_OFFSET_BYTES, FMX8_GROUPS, FMX8_M,
-    FMX8_WAVE_META_BYTES, FMX8_WAVES_PER_GROUP, FMX8_WAVES_PER_PASS, RANS_BITS, RANS_BLOCK,
+    FMX8_STAGE_OFFSET_BYTES, FMX8_WAVE_META_BYTES, FMX8_WAVES_PER_GROUP, FMX8_WAVES_PER_PASS,
+    RANS_BITS, RANS_BLOCK,
     RANS_CDF_OFFSET_BYTES, RANS_FREQ_OFFSET_BYTES, RANS_L, RANS_M, RANS_QUAD_BYTES,
     RANS_RECORD_HEADER_BYTES, RANS_STAGE_OFFSET_BYTES, RANS_STATES_PER_LANE, RANS_SYMS,
     RANS_TILE_BYTES, RANS_TILE_META_BYTES, RANS_WAVE_META_BYTES, RANS_WAVE_STAGE_U16S,
@@ -312,70 +313,65 @@ const CHUNK16_STEP: usize = WAVE_USIZE * 16;
 const DWORD_STEP: usize = WAVE_USIZE * 4;
 const FMX8_MASK: u32 = FMX8_M - 1;
 
-/// 4-state-ILP Wave32 rANS decoder cursor held entirely in VGPRs.
+/// 4-state-ILP Wave32 rANS decoder cursor backed by a per-wave LDS double-buffered ring.
 struct WaveDecoder {
-    s0: u32,
-    s1: u32,
-    s2: u32,
-    s3: u32,
-    wp: usize,
+    s: [u32; 4],
+    ring: WaveRing,
     lut: *const u32,
-    streams: *const u16,
+    lane: usize,
 }
 
 #[inline(always)]
-unsafe fn advance_state(state: u32, entry: u32, wp: &mut usize, streams: *const u16) -> u32 {
+fn step_fmx8(state: u32, entry: u32) -> u32 {
     let rf = (entry >> 8) & FMX8_MASK;
     let f = if rf == 0 { FMX8_M } else { rf };
-    let mut st = f * (state >> FMX8_BITS) + (entry >> 19);
-    let need = st < RANS_L;
-    let mask = ballot(need) as u32;
-    if need {
-        let rank = mbcnt_lo(mask, 0) as usize;
-        st = (st << 16) | u32::from(*streams.add(*wp + rank));
-    }
-    *wp += mask.count_ones() as usize;
-    st
+    f * (state >> FMX8_BITS) + (entry >> 19)
 }
 
 impl WaveDecoder {
     #[inline(always)]
     unsafe fn load(
         pass_meta: *const u8,
-        (wave_idx, lane): (usize, usize),
+        (wave_idx, wave_in_grp, lane): (usize, usize, usize),
         (lut, streams): (*const u32, *const u16),
     ) -> Self {
         let wm = pass_meta
             .add(RANS_SYMS as usize * 2 + wave_idx * FMX8_WAVE_META_BYTES as usize)
             .cast::<u32>();
-        Self {
-            s0: *wm.add(lane),
-            s1: *wm.add(WAVE_USIZE + lane),
-            s2: *wm.add(2 * WAVE_USIZE + lane),
-            s3: *wm.add(3 * WAVE_USIZE + lane),
-            wp: *wm.add(4 * WAVE_USIZE) as usize,
-            lut,
-            streams,
-        }
+        let s = [
+            *wm.add(lane),
+            *wm.add(WAVE_USIZE + lane),
+            *wm.add(2 * WAVE_USIZE + lane),
+            *wm.add(3 * WAVE_USIZE + lane),
+        ];
+        let stream_off = readfirstlane(*wm.add(4 * WAVE_USIZE)) as usize;
+        let sp = streams.add(stream_off).cast::<[u32; 4]>();
+        let stage = lds::<u8>()
+            .add(FMX8_STAGE_OFFSET_BYTES as usize)
+            .cast::<u16>()
+            .add(wave_in_grp * RANS_WAVE_STAGE_U16S as usize);
+        let ring = WaveRing::init(sp, stage, lane);
+        Self { s, ring, lut, lane }
     }
 
-    /// Decode 4 e4m3 weight bytes directly into 4 f32 values using 4-state ILP.
+    /// Decode 4 e4m3 weight bytes directly into 4 f32 values using 4-state ILP + LDS ring.
     #[inline(always)]
     unsafe fn next_quad_f32(&mut self) -> [f32; 4] {
-        let e0 = *self.lut.add((self.s0 & FMX8_MASK) as usize);
-        let e1 = *self.lut.add((self.s1 & FMX8_MASK) as usize);
-        let e2 = *self.lut.add((self.s2 & FMX8_MASK) as usize);
-        let e3 = *self.lut.add((self.s3 & FMX8_MASK) as usize);
+        let e0 = *self.lut.add((self.s[0] & FMX8_MASK) as usize);
+        let e1 = *self.lut.add((self.s[1] & FMX8_MASK) as usize);
+        let e2 = *self.lut.add((self.s[2] & FMX8_MASK) as usize);
+        let e3 = *self.lut.add((self.s[3] & FMX8_MASK) as usize);
         let w = [
             e4m3_byte(e0 & 0xFF),
             e4m3_byte(e1 & 0xFF),
             e4m3_byte(e2 & 0xFF),
             e4m3_byte(e3 & 0xFF),
         ];
-        self.s0 = advance_state(self.s0, e0, &mut self.wp, self.streams);
-        self.s1 = advance_state(self.s1, e1, &mut self.wp, self.streams);
-        self.s2 = advance_state(self.s2, e2, &mut self.wp, self.streams);
-        self.s3 = advance_state(self.s3, e3, &mut self.wp, self.streams);
+        self.s[0] = step_fmx8(self.s[0], e0);
+        self.s[1] = step_fmx8(self.s[1], e1);
+        self.s[2] = step_fmx8(self.s[2], e2);
+        self.s[3] = step_fmx8(self.s[3], e3);
+        self.ring.renorm_four(&mut self.s, self.lane);
         w
     }
 
@@ -427,7 +423,7 @@ unsafe fn setup_wave(a: &MoeF4Situ, total_rows: usize, is_down: bool) -> WaveCtx
         ),
         (FMX8_BITS, FMX8_BLOCK as usize),
     );
-    let dec = WaveDecoder::load(pass_meta, (wave_idx, lane), (lut, streams));
+    let dec = WaveDecoder::load(pass_meta, (wave_idx, wave_in_grp, lane), (lut, streams));
     let total_w = FMX8_WAVES_PER_PASS as usize;
     let base = total_rows / total_w;
     let rem = total_rows % total_w;

@@ -107,13 +107,27 @@ pub const FMX8_LUT_BYTES: u32 = FMX8_M * 4;
 pub const FMX8_FREQ_OFFSET_BYTES: u32 = FMX8_LUT_BYTES;
 /// Byte offset of `s_cdf[257]` (`u16`) in LDS after `s_freq`.
 pub const FMX8_CDF_OFFSET_BYTES: u32 = FMX8_FREQ_OFFSET_BYTES + RANS_SYMS * 2;
-/// Unrounded LDS bytes for fused MXFP8 rANS.
+/// Unrounded LDS bytes for LUT + freq/cdf during `build_lut_lds`.
 const FMX8_LDS_USED_BYTES: u32 = FMX8_CDF_OFFSET_BYTES + (RANS_SYMS + 1) * 2;
-/// Dynamic LDS allocation for fused MXFP8 rANS, 16-byte aligned (`9232` bytes).
-pub const FMX8_LDS_BYTES: u32 = FMX8_LDS_USED_BYTES.div_ceil(16) * 16;
+/// Byte offset of the per-wave LDS stream ring buffers (overlapping `s_freq`/`s_cdf` after
+/// `build_lut_lds`).
+pub const FMX8_STAGE_OFFSET_BYTES: u32 = FMX8_LUT_BYTES;
+/// Total LDS bytes for LUT + per-wave double-buffered stream rings (`8192 + 4 * 1024 = 12288` B,
+/// fitting 5 WGs/CU = 20 waves/CU in 64 KiB LDS on `gfx1151`).
+const FMX8_STAGE_TOTAL_BYTES: u32 =
+    FMX8_STAGE_OFFSET_BYTES + FMX8_WAVES_PER_GROUP * RANS_WAVE_STAGE_U16S * 2;
+/// Dynamic LDS allocation for fused MXFP8 rANS, 16-byte aligned (`12288` bytes).
+pub const FMX8_LDS_BYTES: u32 = {
+    let raw = if FMX8_LDS_USED_BYTES > FMX8_STAGE_TOTAL_BYTES {
+        FMX8_LDS_USED_BYTES
+    } else {
+        FMX8_STAGE_TOTAL_BYTES
+    };
+    raw.div_ceil(16) * 16
+};
 
 const _: () = assert!(FMX8_M == 2048);
 const _: () = assert!(FMX8_WAVES_PER_PASS == 128);
 const _: () = assert!(FMX8_WAVE_META_BYTES == 516);
 const _: () = assert!(FMX8_PASS_META_BYTES == 512 + 128 * 516);
-const _: () = assert!(FMX8_LDS_BYTES == 9232);
+const _: () = assert!(FMX8_LDS_BYTES == 12288);

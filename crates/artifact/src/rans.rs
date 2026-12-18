@@ -36,7 +36,19 @@ const WAVE_META_BYTES: usize = WAVE_STATES_BYTES + 8;
 const FREQS_BYTES: usize = 512;
 const MASK_BITS: u32 = RANS_M - 1;
 /// Align every wave's stream start to 8 `u16` words (16 bytes) for `global_load_b128`.
-const STREAM_ALIGN_U16S: usize = 8;
+pub(crate) const STREAM_ALIGN_U16S: usize = 8;
+
+/// Pad `stream` to `STREAM_ALIGN_U16S` (`16` bytes), record the aligned word offset, and
+/// append `wave_stream`. Shared by `RAN4` and `FMX8` so both satisfy `global_load_b128`.
+pub(crate) fn push_aligned_stream(stream: &mut Vec<u16>, wave_stream: &[u16]) -> Result<u32> {
+    let rem = stream.len() % STREAM_ALIGN_U16S;
+    if rem != 0 {
+        stream.resize(stream.len() + (STREAM_ALIGN_U16S - rem), 0);
+    }
+    let off = u32::try_from(stream.len()).context("rANS stream exceeds u32 words")?;
+    stream.extend_from_slice(wave_stream);
+    Ok(off)
+}
 
 struct WaveEncoded {
     init_states: [[u32; LANES]; STATES],
@@ -80,18 +92,12 @@ pub fn encode_block(raw: &[u8]) -> Result<Vec<u8>> {
     for tile in tiles {
         let mut wave_metas = Vec::with_capacity(WAVES);
         for wave in tile.waves {
-            let rem = stream.len() % STREAM_ALIGN_U16S;
-            if rem != 0 {
-                stream.resize(stream.len() + (STREAM_ALIGN_U16S - rem), 0);
-            }
-            let stream_off =
-                u32::try_from(stream.len()).context("rANS stream exceeds u32 words")?;
+            let stream_off = push_aligned_stream(&mut stream, &wave.stream)?;
             wave_metas.push(WaveMeta {
                 init_states: wave.init_states,
                 stream_off,
                 n_quads: wave.n_quads,
             });
-            stream.extend_from_slice(&wave.stream);
         }
         let waves: [WaveMeta; WAVES] = wave_metas
             .try_into()
