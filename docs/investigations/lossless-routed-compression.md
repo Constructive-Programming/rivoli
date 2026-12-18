@@ -1,7 +1,7 @@
 ---
 status: closed-mixed
 scope: engine
-verdict: Three lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT: ExpertHeader v2 (CPU chunked zstd), ExpertHeader v3 (RAN4: 11-bit 4x-ILP GPU Wave32 rANS with LDS double-buffered stream ring, 96-105.5 GB/s raw / 174 GB/s R+W DRAM, 16.90 GB/s arena_repro +24% vs v1 raw, 8.20 tok/s Mini --max-mem 8), and ExpertHeader v4 (FMX8: fused 11-bit 4x-ILP rANS directly inside MXFP8 MoE GEMV with zero scratch VMM). On Inkling-2-Mini MXFP8 --max-mem 8, v4 FMX8 BEATS v1 raw (9.23-9.43 vs 9.05 tok/s, 540 vs 457 slots, 64/64 bit-identical). On Inkling-2-Small MXFP8 (483 vs 577 GiB on disk, -16.3%, 3,345 vs 2,806 slots), v4 reaches 2.35-2.63 tok/s at --max-mem 100 (2.39 tok/s at --max-mem 64, 32/32 bit-identical across A/B/64G/v3, ffn 197-205 ms vs 344 ms v3 and 2.05x faster than v2 CPU zstd).
+verdict: Three lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT: ExpertHeader v2 (CPU chunked zstd), ExpertHeader v3 (RAN4: 11-bit 4x-ILP GPU Wave32 rANS with LDS double-buffered stream ring, 96-105.5 GB/s raw / 174 GB/s R+W DRAM, 16.90 GB/s arena_repro +24% vs v1 raw, 8.20 tok/s Mini --max-mem 8), and ExpertHeader v4 (FMX8 + LDS ring: fused 11-bit 4x-ILP rANS + global_load_b128 LDS stream ring directly inside MXFP8 MoE GEMV, zero scratch VMM, 188.5 GB/s Mini-8exp / 215.1 GB/s Small-8exp = 98% of raw v1). On Inkling-2-Mini MXFP8 --max-mem 8, v4 FMX8+ring BEATS v1 raw by +20-25% (11.31 vs 9.05-9.49 tok/s, 540 vs 457 slots, 64/64 bit-identical; 20.94 tok/s all-resident = 95% of v1 raw). On Inkling-2-Small MXFP8 (483 vs 577 GiB on disk, -16.3%, 3,345 vs 2,806 slots), v4 FMX8+ring reaches 3.12-3.17 tok/s at --max-mem 100 (2.74 tok/s at --max-mem 64, ffn 110.0-110.8 ms vs 344 ms v3, 2.48x faster than v2 CPU zstd, 32/32 bit-identical across A/B/64G/v3).
 ---
 
 # Lossless CPU-Decompressed Routed-Expert Streaming (`ExpertHeader v2`)
@@ -128,3 +128,10 @@ Two complementary GPU rANS accelerations were built in parallel worktrees and me
 | Small `v4` `--bench 32 --max-mem 100` (run A) | 483 GiB / 3,345 slots (0 scratch) | **2.35 tok/s** | 202.7 / 210.7 ms (2,973 misses) | 32/32 BIT-IDENTICAL to v3 | CLEAN (load 4.50→6.04) |
 | Small `v4` `--bench 32 --max-mem 100` (run B) | 483 GiB / 3,345 slots (0 scratch) | **2.63 tok/s** | 204.6 / 163.3 ms (2,973 misses) | 32/32 BIT-IDENTICAL to run A | CLEAN (load 6.04→8.64) |
 | Small `v4` `--bench 32 --max-mem 64` | 483 GiB / 1,946 slots (0 scratch) | **2.39 tok/s** | 196.9 / 210.9 ms (3,888 misses) | 32/32 BIT-IDENTICAL to 100G | CLEAN (load 8.64→6.78) |
+| Small `v4 + LDS ring` `--bench 32 --max-mem 100` (A/B) | 483 GiB / 3,345 slots (0 scratch) | **3.12–3.17 tok/s** | **110.0–110.8 / 193.5–199.3 ms** (2,973–2,975 misses) | **32/32 BIT-IDENTICAL** (A=B=old v4) | CLEAN (load 3.10→5.09) |
+| Small `v4 + LDS ring` `--bench 32 --max-mem 64` | 483 GiB / 1,945 slots (0 scratch) | **2.74 tok/s** | **109.7 / 244.0 ms** (3,896 misses) | **32/32 BIT-IDENTICAL** to 100G | CLEAN (load 5.09→5.40) |
+
+3. **Combined `FMX8 + RAN4 LDS ring` (`4d920ca`):**
+   - Wiring `RAN4`'s 512-`u16` per-wave LDS double-buffered stream ring (`global_load_b128` + `v_readfirstlane_b32` + branchless `v_cndmask_b32` renorm) into `FMX8` boosted fused kernel throughput **3.1–3.4×**: Mini-8exp **60.7 → 188.5 GB/s** (87% of raw v1), Small-8exp **63.0 → 215.1 GB/s** (**98% of raw v1** 219.1 GB/s).
+   - Mini MXFP8 E2E: `--max-mem 8` **11.31 tok/s** (**+20–25%** vs 9.05–9.49 tok/s v1 raw; `ffn` 39.9 vs 38.3 ms), `--max-mem 64` all-resident **20.94 tok/s** (95% of v1 raw), **64/64 BIT-IDENTICAL**.
+   - Small MXFP8 E2E: `--max-mem 100` **3.12–3.17 tok/s** (`ffn` **110.0–110.8 ms** vs 202.7–204.6 ms before ring and 343.9 ms `RAN3`; **2.48×** vs 1.28 tok/s v2 CPU zstd), `--max-mem 64` **2.74 tok/s**, **32/32 BIT-IDENTICAL**.
