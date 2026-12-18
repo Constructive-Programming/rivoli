@@ -14,8 +14,8 @@ use rivoli_artifact::format::{SafeWriter, Safetensors};
 
 use super::census::ResidentTensor;
 
-/// Write `<out_dir>/resident.safetensors` from the census's work list.
-pub fn write(src: &Safetensors, tensors: &[ResidentTensor], out_dir: &str) -> Result<()> {
+/// The census's work list as the writer that would emit it — every entry shape-checked.
+pub fn build<'a>(src: &'a Safetensors, tensors: &[ResidentTensor]) -> Result<SafeWriter<'a>> {
     let mut writer = SafeWriter::new();
     for tensor in tensors {
         // Every variant's shape is confronted: `copy_fp8_e8m0_block` checks an fp8 SCALE grid
@@ -24,8 +24,13 @@ pub fn write(src: &Safetensors, tensors: &[ResidentTensor], out_dir: &str) -> Re
             .and_then(|()| writer.emit(src, &tensor.name, tensor.emit))
             .with_context(|| format!("resident {}", tensor.name))?;
     }
+    Ok(writer)
+}
+
+/// Write `<out_dir>/resident.safetensors` from the census's work list.
+pub fn write(src: &Safetensors, tensors: &[ResidentTensor], out_dir: &str) -> Result<()> {
     let path = format!("{out_dir}/resident.safetensors");
-    writer.write(&path)?;
+    build(src, tensors)?.write(&path)?;
     eprintln!(
         "convert_v41: wrote {path} ({} source tensors)",
         tensors.len()

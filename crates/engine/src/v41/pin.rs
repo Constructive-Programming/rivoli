@@ -38,7 +38,7 @@
 
 use crate::device::DeviceTier;
 use crate::resident::{Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, place_f32, place_fp8};
-use crate::v4::f4_pin::{F4Dims, F4Pin, place_hc, place_shared, read_bias};
+use crate::v4::f4_pin::{F4Dims, F4Layout, F4Pin, place_hc, place_shared, read_bias};
 use anyhow::{Context, Result};
 use rivoli_artifact::format::Safetensors;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
@@ -259,9 +259,10 @@ fn place_layers(
 pub type V41Pin = F4Pin<V41LayerPin, ()>;
 
 impl V41Pin {
-    /// Build the V4.1 resident set and its `.f4` streaming pool from artifact directory `dir`.
+    /// Build the V4.1 resident set and its routed streaming pool from the snapshot at `dir`.
     pub fn build(dir: &str, cfg: &V41TextConfig, pin: PinCfg<'_>) -> Result<Self> {
         let dims = F4Dims {
+            layout: F4Layout::Snapshot,
             label: "V4.1",
             n_layers: cfg.num_hidden_layers,
             n_experts: cfg.n_routed_experts,

@@ -257,15 +257,16 @@ impl RoutedPool {
         // in; they were genuinely different numbers under the Vulkan backend, retired
         // 2026-08-06.
         let host_base = buf.host_mut();
-        // Ring sized for one layer's worst case: one demand read per expert in a batch.
-        // The ring IS the bounce arena's slot count, and that is pinned host RAM taken from
-        // the same LPDDR as the pool: V4.1 at max_batch 36 (ring 64, a 1148 MiB arena instead
-        // of 574) decoded the default prompt at 4.86-8.74 tok/s against 10.0 at max_batch 24,
-        // with every phase slower, the gate's sync included (2026-12-08, --max-mem 108).
-        let ring = (cfg.max_batch + 4).next_power_of_two();
+        // Ring sized for one layer's worst case: one demand read per REGION of every expert
+        // in a batch. The ring IS the bounce arena's slot count, pinned host RAM from the
+        // pool's LPDDR: V4.1 .f4 at max_batch 36 (ring 64, 1148 MiB arena, not 574) decoded
+        // at 4.86-8.74 tok/s against 10.0 at max_batch 24 (2026-12-08, --max-mem 108). The
+        // snapshot's two regions per expert make max_batch 24 ring 64 again; that cost is
+        // owed its own number (`standard-formats.md` §3.2).
+        let ring = (cfg.max_batch * geom.per_expert() + 4).next_power_of_two();
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,
-            slot_span(stride),
+            slot_span(geom.max_read()),
             crate::fetch::stream::FetchKnobs {
                 arena_refresh: cfg.arena_refresh,
                 cpu_copy: cfg.copy_via_cpu,
@@ -706,7 +707,7 @@ impl RoutedPool {
 
     /// Relocations have settled — resolve each key's final slot into `out` and hand the
     /// misses' cold reads to the reaper, which queues+submits (all reads start at once)
-    /// and signals each miss's ticket when its copy lands.
+    /// and signals a miss's tickets once all its regions' copies are queued.
     fn resolve(
         &mut self,
         sel: Selection<'_>,
@@ -714,34 +715,42 @@ impl RoutedPool {
         out: &mut ResolvedBatch,
     ) -> Result<()> {
         let mut reads: Vec<ReadSpec> = Vec::new();
-        let mut miss_sel: Vec<usize> = Vec::new();
+        let mut misses: Vec<Miss> = Vec::new();
         for (i, &e) in sel.experts.iter().enumerate() {
             let (hot, idx) = self.slot(expert_key(sel.layer, e)).context(
                 "expert not resident after alloc (batch exceeds pool — raise --max-mem)",
             )?;
             let b = self.ptr(hot, idx);
-            // SAFETY: address arithmetic into the resolved slot. The offsets are inside
-            // it by construction, not by check: `ExpertSet::open_routed` derives both
-            // the slot stride and the six offsets from ONE `RoutedFmt`, so they cannot
-            // describe different formats. The bytes land when `tickets[i]` is
+            // SAFETY: address arithmetic into the resolved slot. The offsets are inside it by
+            // construction: `ExpertSet::open_routed` derives stride and offsets from ONE
+            // `RoutedFmt`, `open_snapshot` both from one expert's runs, and `check_slot_fit`
+            // holds every region inside the stride. The bytes land when `tickets[i]` is
             // satisfied.
             out.slots.push(unsafe { slot_at(b, &self.geom.off) });
             if !is_hit[i] {
-                let (fd, begin, len) = self.geom.spec(sel.layer, e)?;
-                reads.push(ReadSpec {
-                    fd,
-                    begin,
-                    len,
-                    dst: self.host_ptr(hot, idx),
-                    fold: sel.fold,
+                let dst = self.host_ptr(hot, idx);
+                misses.push(Miss {
+                    sel: i,
+                    first_read: reads.len(),
                 });
-                miss_sel.push(i);
+                for r in self.geom.spec(sel.layer, e)? {
+                    reads.push(ReadSpec {
+                        fd: r.fd,
+                        begin: r.begin,
+                        len: r.len,
+                        // SAFETY: `check_slot_fit` (at `RoutedGeom::new`) holds every region inside
+                        // one slot, so this stays in the slot `dst` heads.
+                        dst: unsafe { dst.add(r.slot_off) },
+                        group: misses.len() - 1,
+                        fold: sel.fold,
+                    });
+                }
             }
         }
         // Queue this batch's misses to be marked loaded at the next layer.
-        for &i in &miss_sel {
+        for m in &misses {
             self.pending_loaded
-                .push(expert_key(sel.layer, sel.experts[i]));
+                .push(expert_key(sel.layer, sel.experts[m.sel]));
         }
         let miss_tickets = self.fetch.submit(reads)?;
         // A resident expert's data is already there, so it carries the RESIDENT ticket
@@ -749,49 +758,19 @@ impl RoutedPool {
         // caller has one code path — there is no residency bool for anyone to branch
         // on.
         out.tickets.resize(sel.experts.len(), Ticket::RESIDENT);
-        for (k, &i) in miss_sel.iter().enumerate() {
-            out.tickets[i] = miss_tickets[k];
+        for m in &misses {
+            out.tickets[m.sel] = miss_tickets[m.first_read];
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
-mod ticket_tests {
-    use super::Ticket;
-
-    /// **INV-5: an expert cannot be launched without enqueueing its data dependency.**
-    ///
-    /// The structural half of this is enforced by types and cannot be tested at
-    /// runtime: [`RoutedPool::submit`] fills [`ResolvedBatch`] and returns no residency
-    /// mask, so the loop has nothing to branch on and no way to spell "launch without
-    /// waiting". What IS testable, and what actually broke before, is the encoding — a
-    /// resident ticket must be a real satisfied dependency rather than a sentinel the
-    /// consumer has to recognise and skip.
-    ///
-    /// Timelines start at 0, so `RESIDENT.value == 0` means "wait on 0", which every
-    /// timeline satisfies on arrival. If it were, say, `u64::MAX` as an "N/A" marker,
-    /// the consumer would need a branch to avoid deadlocking on it — and that branch is
-    /// exactly the `hit` mask growing back.
-    #[test]
-    fn inv_5_every_descriptor_carries_a_ticket() {
-        assert!(
-            Ticket::RESIDENT.is_resident(),
-            "the resident ticket must read as resident"
-        );
-        assert_eq!(
-            Ticket::RESIDENT.value,
-            0,
-            "RESIDENT must be value 0 — a timeline starts there, so waiting on it is \
-             satisfied immediately. A sentinel that had to be SKIPPED would put a \
-             residency branch back in the consumer, which is the bug class this removed."
-        );
-        // A real fetch ticket is never confusable with a resident one: values are
-        // assigned from 1 upward per slot.
-        let fetched = Ticket { slot: 3, value: 1 };
-        assert!(
-            !fetched.is_resident(),
-            "the first value a slot hands out must NOT read as already-satisfied"
-        );
-    }
+/// One cold expert in a batch: its index in the selection, and its first read, whose ticket
+/// gates the whole expert because its tickets publish together (`asyncfetch::GroupGate`).
+struct Miss {
+    sel: usize,
+    first_read: usize,
 }
+
+#[cfg(test)]
+mod ticket_tests;

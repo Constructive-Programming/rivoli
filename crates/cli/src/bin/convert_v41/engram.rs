@@ -94,14 +94,14 @@ fn byte_len(rows: u64) -> Result<u64> {
 }
 
 /// The two source arrays of one layer, as row-addressed slices.
-struct Table<'a> {
+pub struct Table<'a> {
     weights: &'a [u8],
     scales: &'a [u8],
     rows: usize,
 }
 
 impl<'a> Table<'a> {
-    fn open(src: &'a Safetensors, table: &EngramTable) -> Result<Self> {
+    pub fn open(src: &'a Safetensors, table: &EngramTable) -> Result<Self> {
         let base = format!("layers.{}.engram.embed", table.layer);
         let (weights, wshape) = src.typed(&format!("{base}.weight"), Dtype::F8E4M3)?;
         let (scales, sshape) = src.typed(&format!("{base}.scale"), Dtype::F8E8M0)?;
@@ -122,7 +122,7 @@ impl<'a> Table<'a> {
     }
 
     /// Pack `n` rows starting at `first` into interleaved `ROW_BYTES` rows.
-    fn pack(&self, first: usize, n: usize, buf: &mut [u8]) {
+    pub fn pack(&self, first: usize, n: usize, buf: &mut [u8]) {
         for (i, dst) in buf.chunks_exact_mut(ROW_BYTES).take(n).enumerate() {
             let row = first + i;
             dst[..HEAD_DIM].copy_from_slice(&self.weights[row * HEAD_DIM..(row + 1) * HEAD_DIM]);

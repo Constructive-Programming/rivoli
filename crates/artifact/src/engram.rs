@@ -253,11 +253,16 @@ pub fn build_compressed_token_map(tokenizer_json: &std::path::Path) -> anyhow::R
     Ok(lookup)
 }
 
+mod rows;
+pub use rows::EngramRows;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
     use super::*;
+    use crate::format::fixtures::{tmpdir, write_open};
+    use crate::format::{Dtype, SafeWriter, TensorData};
 
     /// §3.2's table, transcribed independently of [`HashLayout::reference`] — the check that
     /// the generator reproduces the vendor's draws rather than merely summing to the right
@@ -397,6 +402,49 @@ mod tests {
         assert_eq!(
             layout.hash_position(0, &[0; MAX_NGRAM_SIZE]),
             layout.offsets[0]
+        );
+    }
+
+    /// Three rows, the scales written BEFORE the weights (as the snapshot's shards place them)
+    /// and every byte distinct per row: a row read must be that row's values then that row's
+    /// scales, and an id past the table is refused rather than read.
+    #[test]
+    fn a_row_is_its_values_then_its_scales() {
+        let dir = tmpdir("engram_rows");
+        let rows = 3usize;
+        let weight: Vec<u8> = (0..rows * HEAD_DIM).map(|k| (k % 251) as u8).collect();
+        let scale: Vec<u8> = (0..rows * SCALE_BYTES).map(|k| 200 + k as u8).collect();
+        let mut w = SafeWriter::new();
+        w.add(
+            "layers.1.engram.embed.scale",
+            Dtype::F8E8M0,
+            TensorData::new(vec![rows, SCALE_BYTES], scale.clone()),
+        );
+        w.add(
+            "layers.1.engram.embed.weight",
+            Dtype::F8E4M3,
+            TensorData::new(vec![rows, HEAD_DIM], weight.clone()),
+        );
+        let st = write_open(&w, &format!("{dir}/m.safetensors"));
+        let table = rows::EngramRows::open(&st, 1, rows as u64).unwrap();
+        let mut row = [0u8; ROW_BYTES];
+        for id in 0..rows {
+            table.read_row(id as u64, &mut row).unwrap();
+            assert_eq!(
+                row[..HEAD_DIM],
+                weight[id * HEAD_DIM..][..HEAD_DIM],
+                "row {id}"
+            );
+            assert_eq!(
+                row[HEAD_DIM..],
+                scale[id * SCALE_BYTES..][..SCALE_BYTES],
+                "row {id}"
+            );
+        }
+        assert!(table.read_row(rows as u64, &mut row).is_err());
+        assert!(
+            rows::EngramRows::open(&st, 1, rows as u64 + 1).is_err(),
+            "row count is checked"
         );
     }
 }

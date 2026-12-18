@@ -30,13 +30,8 @@
 //!    stay 0.
 
 use super::{RoutedGeom, RoutedPool, expert_key};
-use crate::fetch::stream::ALIGN;
 use anyhow::{Context, Result, bail, ensure};
-use std::fs::File;
-use std::io;
-use std::mem::ManuallyDrop;
-use std::os::fd::{FromRawFd, RawFd};
-use std::os::unix::fs::FileExt;
+use rivoli_artifact::format::{ReadRegion, read_regions_into};
 use std::time::Instant;
 
 /// How many `pread`s run at once.
@@ -46,21 +41,14 @@ use std::time::Instant;
 /// module docs, measured on this box), so four is where the NVMe stops being the limit.
 const PRELOAD_THREADS: usize = 4;
 
-/// One expert's preload read: everything the O_DIRECT `pread` needs, resolved on the main
-/// thread so the workers share nothing mutable.
+/// One expert's preload read: its regions and its slot, resolved on the main thread so the
+/// workers share nothing mutable.
 ///
 /// `dst` is a `usize` rather than a `*mut u8` for one reason: a raw pointer is not `Send`,
 /// and the whole point is to hand disjoint slots to several threads. The cast back happens
 /// at the single place that dereferences it ([`read_slot`]), under its SAFETY argument.
-struct SlotRead {
-    fd: RawFd,
-    begin: usize,
-    /// Useful bytes (`geom.spec`'s `len`) — the short-read floor.
-    len: usize,
-    /// The aligned superset, `len.next_multiple_of(ALIGN)`. `<= stride`, guaranteed by
-    /// `RoutedGeom::check_reads_fit_their_slots` at `open()`, which is why no worker
-    /// re-checks that the copy fits its slot.
-    want: usize,
+struct SlotRead<'a> {
+    regions: &'a [ReadRegion],
     /// This expert's slot base in the pool's HOST mapping.
     dst: usize,
 }
@@ -117,7 +105,7 @@ impl RoutedPool {
         #[cfg(feature = "trace")]
         rivoli_backend::device_sync()?;
         let reads = self.read_list(&population)?;
-        fill_slots(&reads)?;
+        fill_slots(&reads, self.geom.stride)?;
         self.mark_all_loaded();
         let secs = started.elapsed().as_secs_f64().max(1e-6);
         let gib = (total as f64 * self.geom.stride as f64) / (1u64 << 30) as f64;
@@ -148,20 +136,16 @@ impl RoutedPool {
         Ok(())
     }
 
-    /// The per-expert read list, in population order: one aligned O_DIRECT `pread` per
-    /// expert, straight into its slot's HOST mapping.
-    fn read_list(&self, population: &[(usize, usize)]) -> Result<Vec<SlotRead>> {
+    /// The per-expert read list, in population order: each expert's regions and its slot's
+    /// HOST mapping.
+    fn read_list(&self, population: &[(usize, usize)]) -> Result<Vec<SlotRead<'_>>> {
         let mut reads = Vec::with_capacity(population.len());
         for &(layer, expert) in population {
-            let (fd, begin, len) = self.geom.spec(layer, expert)?;
             let (hot, idx) = self.slot(expert_key(layer, expert)).with_context(|| {
                 format!("preload: (layer {layer}, expert {expert}) has no slot")
             })?;
             reads.push(SlotRead {
-                fd,
-                begin,
-                len,
-                want: len.next_multiple_of(ALIGN),
+                regions: self.geom.spec(layer, expert)?,
                 dst: self.host_ptr(hot, idx) as usize,
             });
         }
@@ -195,27 +179,35 @@ fn all_experts(geom: &RoutedGeom) -> impl Iterator<Item = (usize, usize)> + '_ {
 
 /// Fill every slot from its file, on [`PRELOAD_THREADS`] threads.
 ///
-/// **Straight into the pool slot, with no bounce arena and no device stream traffic.**
-/// The streamer's bounce hop exists for the DEMAND path, where it buys 12.4 GB/s against
-/// 5.66 GB/s of DMA into VMM pages (measured 2026-07-30, `fetch::stream`'s module docs)
-/// on every miss of a run. A preload pays it once: 23.5 GiB at the direct rate is ~4 s of
-/// startup against ~2 s of reads plus a second copy, and it buys the fill its whole
-/// design — one thread per disjoint slot, no shared staging, nothing to synchronise. The
+/// **Straight into the pool slot where a region allows it, with no bounce arena and no
+/// device stream traffic.** The streamer's bounce hop exists for the DEMAND path, where it
+/// buys 12.4 GB/s against 5.66 GB/s of DMA into VMM pages (measured 2026-07-30,
+/// `fetch::stream`'s module docs) on every miss of a run. A preload pays it once: 23.5 GiB
+/// at the direct rate is ~4 s of startup against ~2 s of reads plus a second copy, and it
+/// buys the fill its whole design — one thread per disjoint slot, nothing to synchronise.
+/// A rivoli layer file's one aligned region is read that way ([`read_regions_into`]'s
+/// direct case). An upstream snapshot's regions start off a block boundary, so their aligned
+/// supersets would overlap each other's slot bytes: each goes through the worker's own
+/// staging buffer and only its useful window is copied. That copy's cost is UNMEASURED; the
 /// rate the log prints is measured, not this comment's arithmetic.
 ///
-/// Coherence needs no fence of its own. The bytes are written by the kernel's DMA engine,
-/// not by CPU stores, so the argument is the one `VmmBuf::ptr_mut` records for the
-/// io_uring DMA fill: the reading kernel's dispatch packet carries a system-scope acquire
-/// that invalidates the GPU caches, and here the preload additionally precedes every
-/// launch that could have cached anything in this VMM.
-fn fill_slots(reads: &[SlotRead]) -> Result<()> {
+/// Coherence needs no fence of its own. The direct case's bytes are written by the kernel's
+/// DMA engine, the staged case's by CPU stores; for both the argument is the one
+/// `VmmBuf::ptr_mut` records for the io_uring DMA fill: the reading kernel's dispatch packet
+/// carries a system-scope acquire that invalidates the GPU caches, and here the preload
+/// additionally precedes every launch that could have cached anything in this VMM.
+fn fill_slots(reads: &[SlotRead<'_>], stride: usize) -> Result<()> {
     let per_thread = reads.len().div_ceil(PRELOAD_THREADS).max(1);
     std::thread::scope(|scope| {
         // Every worker is spawned BEFORE the first join: joining as we go would serialize
         // the fill back to one outstanding read, which is the 2.53 GB/s arm.
         let mut workers = Vec::with_capacity(PRELOAD_THREADS);
         for part in reads.chunks(per_thread) {
-            workers.push(scope.spawn(move || part.iter().try_for_each(read_slot)));
+            workers.push(scope.spawn(move || {
+                let mut staging = Vec::new();
+                part.iter()
+                    .try_for_each(|r| read_slot(r, stride, &mut staging))
+            }));
         }
         for w in workers {
             match w.join() {
@@ -227,46 +219,12 @@ fn fill_slots(reads: &[SlotRead]) -> Result<()> {
     })
 }
 
-/// Read one expert's aligned superset into its slot.
-///
-/// Judged exactly as the streamer judges a completion: the useful window is `len` bytes,
-/// so a short read that still covers it is the trailing-EOF truncation `min_completion`
-/// accepts (the bytes past `len` are never read by any kernel), while one that does not is
-/// a real mid-file short read.
-fn read_slot(r: &SlotRead) -> Result<()> {
-    // SAFETY: `r.fd` is one of the routed set's live O_DIRECT descriptors — owned by the
-    // `ExpertSet` the geometry was tabulated from, which outlives the pool — and
-    // `ManuallyDrop` makes this a BORROW: the wrapper must never close an fd it does not
-    // own. `read_at` is `pread(2)`, which touches no shared file offset, so several
-    // workers over the same fd are safe.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(r.fd) });
-    // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `stride >= want`
-    // writable bytes; the read list gives every slot exactly one owner, so no other
-    // thread (and no device work — the preload runs before the first launch) touches it.
-    let buf = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, r.want) };
-    let got = loop {
-        match file.read_at(buf, r.begin as u64) {
-            // A caught signal before the transfer started; the request is still the same
-            // aligned one, so retry rather than poison a 23 GiB startup load.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "routed pool preload: read of {} bytes at offset {} failed",
-                        r.want, r.begin
-                    )
-                });
-            }
-            Ok(n) => break n,
-        }
-    };
-    ensure!(
-        got >= r.len,
-        "routed pool preload: short read at offset {} — {got} of {} useful bytes (the aligned \
-         superset was {})",
-        r.begin,
-        r.len,
-        r.want,
-    );
-    Ok(())
+/// Read one expert's regions into its `stride`-byte slot.
+fn read_slot(r: &SlotRead<'_>, stride: usize, staging: &mut Vec<u8>) -> Result<()> {
+    // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `stride` writable
+    // bytes; the read list gives every slot exactly one owner, so no other thread (and no
+    // device work — the preload runs before the first launch) touches it. The regions' fds
+    // belong to the `ExpertSet` the geometry was tabulated from, which outlives the pool.
+    let slot = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, stride) };
+    read_regions_into(r.regions, slot, staging).context("routed pool preload")
 }

@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
+verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); the GPU arms and the converter teardown are next. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -75,6 +75,35 @@ against the upstream fp8's 735 GB (9.2 vs 22.65 GB of cold expert bytes per toke
      regions' `slot_off`s. `AsyncFetch::submit` already hands out one ticket per read, so a
      cold expert is K reads and K tickets, and the consumer's existing `wait` runs K times.
      The ring's entry count must cover K × top-k per layer (6 × 6 = 36 for V4.1).
+   **CORRECTED 2026-12-18** (step 1 as built, `kryptt/stdfmt-loader`), four ways:
+   - *K is 2 on 1214, and the ring is 64, not 36.* Over the snapshot's whole index
+     (15,744 routed experts, `/var/cache/rivoli/scratch/stdfmt-loader/regions.py`) every
+     expert is exactly two contiguous runs — its three e8m0 scale grids (1,105,920 B), then
+     its three e2m1 matrices (17,694,720 B), w1/w2/w3 in that order in both — no expert spans
+     two shards, 0 of 31,488 runs start on a 4 KiB boundary, and 43 end inside their shard's
+     last 4 KiB. The ring is sized for a whole BATCH, not top-k: `(max_batch × K + 4)` rounded
+     to a power of two, with `max_batch` = top-6 × `MOE_BATCH_ROWS` 4 = 24, so 64 entries and a
+     64 × 17.7 MB = 1.13 GB bounce arena, against 32 × 18.8 MB = 0.60 GB for one-region `.f4`.
+     Whether that half-GB is worth a separate small-slot ring for the scale reads is to be
+     decided from a witnessed decode number, not here.
+   - *Tickets.* A miss's expert ticket is its FIRST read's; `AsyncFetch` signals all of an
+     expert's tickets only after its LAST read's copy is enqueued (`GroupGate`), and the fetch
+     stream is in order, so waiting on the first ticket waits on the whole expert.
+   - *Three more consumers read regions*, not just the ring: the routed preload, the second
+     device's expert tier and the DSpark drafter's resident slab. All three go through one
+     host path, `format::read_regions_into`: a region whose aligned window starts at its own
+     bytes (a layer file's) is read straight into the slot as before, any other through a
+     caller-owned staging buffer and a copy of its useful window. The staged copy's startup
+     cost is unmeasured.
+   - *The slot-fit rule* (`RoutedGeom::check_reads_fit_their_slots`, now
+     `format::check_slot_fit`) no longer asks for aligned file offsets; it asks that every
+     region sit inside the slot at a block-aligned slot offset, disjoint from the others, and
+     it is unit-tested against all three violations.
+   - *One slot layout per pool.* The six projection offsets are the pool's, not the expert's,
+     so `ExpertSet::open_snapshot` refuses a set whose experts' region layouts differ, by name.
+   The e8m0 NaN code (`0xff`) gets no load-path check: the routed scales DMA straight into the
+   pool and the host never sees them. Instead the equivalence gate scans every e8m0 byte of
+   1214 once (§4).
 3. **Move the converter's exact transforms to load time.** Widening e8m0 and bf16 to f32
    for resident tensors, de-interleaving Inkling's w13 rows (or teaching the kernel the
    interleaved stride), gathering Inkling's NVFP4 amax/denominator into resident memory,
@@ -104,6 +133,15 @@ deviceless test reads N sampled experts and resident tensors through the new pat
 compares them byte for byte against what the converter would have written from the same
 source. The gate is red-proofed by one planted wrong region offset and one swapped
 projection. Only then does the converter go.
+
+1214's gate is `crates/cli/tests/v41_snapshot_equiv.rs`, on demand and deviceless:
+
+```text
+RIVOLI_V41_ART=/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214 \
+  CARGO_TARGET_DIR=/var/cache/rivoli/target/<checkout> \
+  cargo test -p rivoli --no-default-features --test v41_snapshot_equiv \
+  -- --ignored --test-threads=1 --nocapture
+```
 
 1. **Shared loader** (§3.1–3.3): snapshot open, multi-region expert reads, load-time
    transforms. Deviceless unit tests on the region math, including a straddling read and a
@@ -161,6 +199,18 @@ ids must not change.
   measured ms per GB against the expert pool's.
 
 ## Worklog
+
+- **2026-12-18** — step 1 and 1214's loading, deviceless (`kryptt/stdfmt-loader`): routed
+  experts as regions through the ring, the preload, the second-device tier and the DSpark slab;
+  the resident views widen bf16 and e8m0 at load; Engram reads its split arrays in place
+  (`engram::EngramRows`, two preads per row, still one row at a time — batching is not done);
+  V4.1 and the DSpark drafter open the snapshot. The equivalence gate (§4) is green on the cold
+  copy with its plants (`gate-red-proofs.md` §34). The hot copy of 1214 is gone and the hot
+  NVMe has 358 GB free against its 425 GB, so the witnessed decode number waits on space.
+  Review before the first commit found the gate blind to which view a placer calls: the head
+  offload typed the snapshot's BF16 `norm.weight` as F32, which would have refused every V4.1
+  build on the device. Fixed; the gate's header now says what it does not score, and the GPU
+  smoke is what scores the placers.
 
 - **2026-12-14** — D1–D3 decided by the owner; deletion of GLM, rivoli-quantized and 1017
   artifacts started (`/var/cache/rivoli/scratch/delete.log`).

@@ -33,6 +33,61 @@ use rivoli_artifact::format::{
     Dtype, ExpertSet, FormatMeta, RoutedFmt, Safetensors, SetDims, f4_layer_range,
 };
 use rivoli_artifact::quant::{V4_PROJ, v4_expert_base};
+use rivoli_artifact::v41_home::V41Home;
+
+/// What [`F4Pin::assemble`] reads off the directory before it decides anything.
+struct Opened {
+    range: std::ops::Range<usize>,
+    st: Safetensors,
+    f4: ExpertSet,
+    /// The resident set's bytes as placed, before the head offload.
+    resident: usize,
+}
+
+fn open(dir: &str, d: &F4Dims) -> Result<Opened> {
+    let st = Safetensors::open_dir(dir)?;
+    let dims = |range| SetDims::new(range, d.n_experts, d.hidden, d.moe_inter);
+    match d.layout {
+        F4Layout::Artifact => {
+            // Which layers the artifact HOLDS. Not required to start at 0 — that is a property
+            // of a DECODE, refused by the engine; refusing it here made every partial artifact
+            // but the first unloadable in the old tree.
+            let range = f4_layer_range(dir, d.n_layers)?;
+            // Every quantized projection quantizes its ACTIVATION at the same block its WEIGHT
+            // was quantized on, so the layer loop reads the compiled-in constant while the
+            // weights carry the file's number. If the two disagreed, every fp8 GEMV would tile
+            // its activation against the wrong scale grid: right addresses, wrong arithmetic.
+            let block = FormatMeta::load(dir)?.fp8_block;
+            ensure!(
+                block == d.fp8_block,
+                "this artifact declares an fp8 block of {block}; the {} layer loop quantizes \
+                 activations at {} and the two must be the same number",
+                d.label,
+                d.fp8_block
+            );
+            let f4 = ExpertSet::open_routed(dir, RoutedFmt::F4, dims(range.clone()))?;
+            let resident = safetensors_bytes(dir, None)?;
+            Ok(Opened {
+                range,
+                st,
+                f4,
+                resident,
+            })
+        }
+        F4Layout::Snapshot => {
+            let n = d.n_experts;
+            let name = |l, e| v4_expert_base(l, e, n);
+            let f4 = ExpertSet::open_snapshot(&st, &name, dims(0..d.n_layers))?;
+            let resident = V41Home::Trunk.placed_bytes(&st)?;
+            Ok(Opened {
+                range: 0..d.n_layers,
+                st,
+                f4,
+                resident,
+            })
+        }
+    }
+}
 
 /// Alignment slack added to the tier cap before the partition.
 ///
@@ -40,11 +95,24 @@ use rivoli_artifact::quant::{V4_PROJ, v4_expert_base};
 /// padding is under 256 B per placement; V4 places ~30 tensors a layer over <= 43 layers and
 /// V4.1 ~40 over 40, plus a handful of model-level ones — under 0.5 MB either way. 16 MiB is
 /// ~30x that bound, and it is a TRADE, because every over-counted byte comes out of the pool.
-const SLACK: usize = 16 << 20;
+pub(crate) const SLACK: usize = 16 << 20;
+
+/// Where an arm's weights live on disk.
+#[derive(Clone, Copy)]
+pub(crate) enum F4Layout {
+    /// A rivoli artifact: `resident.safetensors`, `L{ll}.f4` layer files and a manifest that
+    /// names the layer range and the fp8 block (V4-0731).
+    Artifact,
+    /// An upstream HuggingFace snapshot read in place (V4.1): every layer, the routed experts
+    /// as regions of the shards ([`ExpertSet::open_snapshot`]), the fp8 block the config's
+    /// `weight_block_size`, already checked against the arm's by its config loader.
+    Snapshot,
+}
 
 /// The numbers the skeleton reads from an arm's config, which the two configs spell under
 /// different names.
 pub(crate) struct F4Dims {
+    pub layout: F4Layout,
     /// Names the arm in the partition refusal and the residency line.
     pub label: &'static str,
     /// The MODEL's layer count; the artifact's own range comes from its `.f4` files.
@@ -112,25 +180,12 @@ impl<L, H> F4Pin<L, H> {
         pin: PinCfg<'_>,
         place: impl FnOnce(Fp8Source<'_>, &std::ops::Range<usize>) -> Result<(H, Vec<L>)>,
     ) -> Result<Self> {
-        // Which layers the artifact HOLDS. Not required to start at 0 — that is a property of
-        // a DECODE, refused by the engine; refusing it here made every partial artifact but
-        // the first unloadable in the old tree.
-        let range = f4_layer_range(dir, d.n_layers)?;
-        // Every quantized projection quantizes its ACTIVATION at the same block its WEIGHT was
-        // quantized on, so the layer loop reads the compiled-in constant while the weights
-        // carry the file's number. If the two disagreed, every fp8 GEMV would tile its
-        // activation against the wrong scale grid: right addresses, wrong arithmetic.
-        let block = FormatMeta::load(dir)?.fp8_block;
-        ensure!(
-            block == d.fp8_block,
-            "this artifact declares an fp8 block of {block}; the {} layer loop quantizes \
-             activations at {} and the two must be the same number",
-            d.label,
-            d.fp8_block
-        );
-        let st = Safetensors::open_dir(dir)?;
-        let dims = SetDims::new(range.clone(), d.n_experts, d.hidden, d.moe_inter);
-        let f4 = ExpertSet::open_routed(dir, RoutedFmt::F4, dims)?;
+        let Opened {
+            range,
+            st,
+            f4,
+            resident,
+        } = open(dir, &d)?;
         let geom = RoutedGeom::new(&f4).with_context(|| format!("{} routed geometry", d.label))?;
         // Option 2: the freed PRIMARY bytes leave the resident set BEFORE the partition,
         // because that is the GTT the pinned `.f4` experts are sized from (P6).
@@ -138,7 +193,6 @@ impl<L, H> F4Pin<L, H> {
         let names = ("norm.weight", "head.weight");
         let offload = try_offload_bf16_head(pin.secondary_gpu, &st, names, spec)?;
         let (secondary_head, freed) = split_offload(offload);
-        let resident = safetensors_bytes(dir, None)?;
         let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         // ZERO shared blocks: both arms' shared expert is fp8 e4m3 and RESIDENT, so the `.f4`
         // set holds `n_experts` blocks with none folded in.
@@ -152,7 +206,7 @@ impl<L, H> F4Pin<L, H> {
             None => place_bf16(&mut tier, &st, "head.weight")?,
         };
         let final_norm = place_f32(&mut tier, &st, "norm.weight")?;
-        let (hc_head, layers) = place(Fp8Source::new(&mut tier, &st, block), &range)?;
+        let (hc_head, layers) = place(Fp8Source::new(&mut tier, &st, d.fp8_block), &range)?;
         // `layer()` indexes by `l - range.start`, which is right only if the closure placed
         // exactly one pin per layer of the range.
         ensure!(

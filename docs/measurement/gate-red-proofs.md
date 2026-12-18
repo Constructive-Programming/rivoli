@@ -2878,3 +2878,74 @@ observed red with its exit code read unpiped, and restored (`cmp`/sha-verified).
 
 One incident: a config plant's restore was not unique and three plants ran on a contaminated
 tree; the line was restored by hand against the diff and those three re-run.
+
+## 34. DeepSeek-V4.1-1214 read in place: the layout-equivalence gate (added 2026-12-18, deviceless)
+
+`crates/cli/tests/v41_snapshot_equiv.rs` scores the snapshot loader's views against the
+converters they replace (`convert_v41`'s census, resident list and Engram packer,
+`convert_v41_dspark`'s resident list, and `F4Expert::agree` over the routed repack's spans), on
+the 1214 snapshot, before either converter is deleted. The command is in its header and in
+`docs/investigations/standard-formats.md` §4. Green 2026-12-18 on the cold copy
+(`/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214`; 553 s on the first run, 201 s on
+the reviewed tree):
+
+| part | examined (every count pinned in the gate) |
+|---|---|
+| routed | 15,744 experts, 31,488 regions, all unaligned, 43 ending in their shard's last 4 KiB, owned by 43 experts; 192 sampled experts identical per projection, every tail owner among them by construction |
+| resident | trunk 1,254 tensors (232 widened bf16, 330 widened e8m0, 692 neither), drafter 97 (18, 25, 54); the names `V41Home::of` sends to each tier equal the converter's (the drafter's less its markov head), and `placed_bytes` sizes each tier to exactly the bytes the converter emits: 10,065,052,096 trunk, 586,736,008 drafter |
+| Engram | 136 rows identical across both tables (first two, last two and 64 seeded per table); 134 successor reads refused to match, 126 of them in the scale bytes |
+| e8m0 NaN | 17,411,604,480 routed + 6,144,182,800 Engram + 7,227,904 resident bytes, 0 `0xff` |
+
+**What it does not score.** It compares the loader's VIEWS; which view each engine placer
+calls is `loader_view`, the gate's own model, because the engine is rocm-only. Review found a
+placer outside that model the same day: `try_offload_bf16_head` read `norm.weight` typed F32,
+and 1214 stores it BF16, so every V4.1 build would have refused on the device while this gate
+stood green. Fixed (it reads through `f32_bytes`); a dtype census of every name the V4.1 pins
+read typed (`gate.bias`, `gate.bias_vl` F32; `embed`, `head`, the markov head BF16) found no
+other. The tensors neither widened are the same mmap bytes on both sides, so that part is a
+census of names, shapes and dtypes; the widened parts are the check.
+
+Standing plants inside the gate, judged on every run. On every eighth sampled expert (72
+judged): a LOADER plant, the scale region read 1 B and 4 KiB early through
+`read_regions_into`, must disagree on exactly the three scale grids and agree on the three
+weights (early rather than late, so a region ending at end-of-file still reads whole — the
+first version shifted late and would have failed by a short read, not by its verdict, on a
+tail-owning scale run); and a CHECKER plant, gate's and down's offsets exchanged (equal byte
+sizes, so no length check sees it), must disagree on exactly gate and down and agree on up —
+that proves `F4Expert::agree` distinguishes them, not anything about the loader. Engram: each
+sampled row's successor must NOT match it (134 judged). NaN scan: a copy of a real scale run
+with one byte set to `0xff` must count 1 and be refused by `widen_e8m0`.
+
+Plants on the placement classifier (`crates/artifact/src/v41_home.rs`), each run on the
+resident part alone (about 20 s), exit 101, the file restored from a copy and `cmp`-checked
+(`/var/cache/rivoli/scratch/stdfmt-loader/plants4/`):
+
+| plant | observed |
+|---|---|
+| `.engram.embed.` no longer read in place | `Trunk: the pin's names are not the converter's` |
+| a drafter tensor sent to the primary (`_head.` for `.markov_head.`, so `confidence_head` moves) | `Drafter: the pin's names are not the converter's` — the gate drops the markov head from the converter's side by the converter's spelling, not by the classifier, so this direction can redden |
+| `placed_bytes` counting e8m0 at stored width | `Trunk: the tier is not sized to what it places` (10,045,022,656 against 10,065,052,096) |
+
+Plants on the loader, each `cmp`-checked to have changed the tree and restored byte-identical
+(`/var/cache/rivoli/scratch/stdfmt-loader/plants/`):
+
+| plant | observed |
+|---|---|
+| `read_regions_into` copies from the start of the aligned window instead of `sub` | red, exit 101, at the ALL assertion on the first expert: `trunk layers.0.ffn.experts.0`, every projection false |
+| `widen_bf16` flips the low mantissa bit | red, exit 101: `norm.weight: widening is not the exact bit formula` — the loader-vs-converter comparison stayed green, because the converter calls the same leaf; the independent bit-formula check is what sees a defect in the shared seam |
+
+Unit-level plants (`cargo test`, deviceless): `snapshot_regions_place_the_converters_projection_bytes`
+red on a window copied from `buf[..len]` and on a permuted projection index;
+`a_row_is_its_values_then_its_scales` red on an off-by-one scale row (`row 0` left
+`[208, …]`). After review (`/var/cache/rivoli/scratch/stdfmt-loader/plants2/`):
+`slot_fit_refuses_overlap_overrun_and_an_unaligned_offset` red on the alignment clause removed
+(`unaligned passed`) and on the overlap clause removed (`overlap passed`);
+`direct_and_staged_reads_land_the_same_bytes` red with the direct path disabled (the aligned
+slot went through staging) and with the short-read floor lowered by one block (the past-EOF
+region read without error); `weights_are_named_by_manifest_else_revision_else_refused` red when
+every error kind but `Other` falls through (`an unreadable manifest fell through`) — run on
+`--bin rivoli`, where the test lives: the same plant first run on `--lib` ran 0 tests and
+proved nothing. A first Engram plant (reading the scales from the weight column) did not
+compile (`field scales is never read` under `warnings = deny`), and a first prompt-store plant
+(`Err(_) => {}`) did not compile (`unreachable pattern`); both are kept here as plants that
+reddened the build, not the test.

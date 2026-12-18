@@ -7,7 +7,7 @@
 //! transposed `(expert_in, moe_inter)`, which keeps the byte count and so passes every
 //! length check ever written.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::meta::FormatMeta;
 use crate::quant::{
@@ -299,6 +299,82 @@ pub struct LayerDims {
     pub expert_in: usize,
     pub moe_inter: usize,
     pub stride: usize,
+}
+
+/// Open one layer file O_DIRECT and confront it with `want`: its LENGTH first, then — where
+/// the format carries one ([`RoutedFmt::magic`]) — its 40-byte header.
+pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<std::fs::File> {
+    let (layer, ext) = (want.layer, fmt.ext());
+    let path = format!("{dir}/L{layer:02}.{ext}");
+    let f = super::set::open_direct(&path).with_context(|| format!("open {path}"))?;
+    let len = f.metadata()?.len() as usize;
+    // Routed blocks, plus the shared one only where the format has one. Both terms come
+    // from `fmt`, so the block count and `shared_block`'s refusal cannot disagree.
+    let bytes = fmt.hbytes() + (want.n_experts + usize::from(fmt.has_shared())) * want.stride;
+    ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
+    if fmt.magic().is_some() {
+        check_layer_header(&path, fmt, want)?;
+    }
+    Ok(f)
+}
+
+/// Parse a layer file's 40-byte header and confront it with the dims the set is being opened
+/// against. Headerless `.i4` never reaches here — see [`open_layer`].
+fn check_layer_header(path: &str, fmt: RoutedFmt, want: LayerDims) -> Result<()> {
+    // Header via a separate BUFFERED fd — the O_DIRECT one belongs to the streamer, and 40
+    // bytes at offset 0 is neither length- nor buffer-aligned.
+    //
+    // Read EXACTLY the header. This was `std::fs::read(path)`, which pulls the WHOLE layer
+    // file through the page cache to look at 40 bytes of it — and the cost was not small.
+    // **Measured on the GLM arm 2026-08-05**, both binaries built before either ran and the
+    // two alternated three times with no `cargo build` between them
+    // (`tests/artifact.rs::artifact_reads_back` over `/var/db/rivoli/glm52-vq3-full`, 76
+    // `.vq3` layers, medians):
+    //
+    //     std::fs::read   180.1 s   298.49 GB read from the block device
+    //     40-byte pread     0.038 s   0.48 MB
+    //
+    // ~4700x, and it is startup on EVERY run — a one-time cost amortizes against nothing. V4
+    // pays the same shape at 43 x 3,422,556,160 = 147 GB. A pre-existing defect in shipped
+    // GLM code that the `.f4` reader walked into, not one `.f4` introduced.
+    let mut raw = [0u8; EXPERT_HEADER_BYTES];
+    let mut hf =
+        std::fs::File::open(path).with_context(|| format!("open {path} for its header"))?;
+    std::io::Read::read_exact(&mut hf, &mut raw).with_context(|| format!("read {path} header"))?;
+    let h = ExpertHeader::from_bytes(&raw, fmt)?;
+    let LayerDims {
+        layer,
+        n_experts,
+        expert_in,
+        moe_inter,
+        stride,
+    } = want;
+    // `stride` is checked too, and it was not before. The converter writes the value it
+    // INDEXED BLOCKS WITH (`ExpertHeader::new`'s doc says why it is passed rather than
+    // re-derived) while `RoutedFmt::geometry` re-derives it here — so without this conjunct
+    // the header's one non-redundant field had no reader, and a writer whose stride disagreed
+    // with this build's would pass every check on a file of the right total length.
+    ensure!(
+        h.layer as usize == layer
+            && h.n_experts as usize == n_experts
+            && h.expert_in as usize == expert_in
+            && h.moe_inter as usize == moe_inter
+            && h.stride as usize == stride,
+        // `expert_in (hidden_size)` rather than bare `expert_in`: whoever reads this
+        // is holding a config.json and an artifact, and `expert_in` is a name that
+        // appears in neither. For GLM and V4 the value IS `hidden_size`; on K3 it
+        // is `routed_expert_hidden_size`, which is why both are named.
+        "{path}: header (layer {} experts {} expert_in {} moe_inter {} stride {}) \
+         disagrees with config (layer {layer} experts {n_experts} \
+         expert_in [hidden_size / routed_expert_hidden_size] {expert_in} \
+         moe_inter [moe_intermediate_size] {moe_inter} stride {stride})",
+        h.layer,
+        h.n_experts,
+        h.expert_in,
+        h.moe_inter,
+        h.stride
+    );
+    Ok(())
 }
 
 #[cfg(test)]

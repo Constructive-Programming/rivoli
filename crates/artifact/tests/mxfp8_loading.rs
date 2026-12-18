@@ -200,10 +200,12 @@ fn a_repacked_layer_opens_and_its_gate_and_up_slots_are_the_deinterleaved_source
     assert_eq!(set.fmt(), RoutedFmt::MxFp8);
     assert_eq!(set.slot_offsets(), mxfp8_slot_offsets(h, i));
     assert_eq!(set.n_experts(), DIMS.experts);
-    let (_fd, begin, useful) = set.read_spec(0, 1).unwrap();
-    assert_eq!(begin, VQ_ALIGN + stride);
-    assert_eq!(useful, mxfp8_expert_bytes(h, i));
-    assert_eq!(begin % VQ_ALIGN, 0);
+    let regions = set.read_regions(0, 1).unwrap();
+    assert_eq!(regions.len(), 1, "a layered block is one region");
+    assert_eq!(regions[0].begin, VQ_ALIGN + stride);
+    assert_eq!(regions[0].len, mxfp8_expert_bytes(h, i));
+    assert_eq!(regions[0].slot_off, 0);
+    assert_eq!(regions[0].begin % VQ_ALIGN, 0);
 
     // The de-interleave, row by row: gate slot = even source rows, up slot = odd ones, and the
     // scale grids follow their weights.

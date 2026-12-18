@@ -52,12 +52,14 @@ pub mod layer;
 pub mod meta;
 /// The `.mxfp8` per-layer repack — Inkling-2-Small's interleaved `w13` pair into one file.
 pub mod mxfp8_repack;
+/// Routed experts as byte regions: an upstream snapshot streamed in place.
+pub mod regions;
 pub mod repack;
 pub mod set;
 pub mod tensors;
 
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 
 /// Every name the submodules own, re-exported at the path it has always had.
 ///
@@ -74,6 +76,7 @@ pub use header::{
 pub use layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
 pub use meta::{ArtifactDirs, FormatMeta, I4Source, finish_artifact, require_aux};
 pub use mxfp8_repack::{LayerInputs, LayerShape, Mxfp8Expert, Mxfp8Layer, mxfp8_expert_prefix};
+pub use regions::{ALIGN, AlignedBuf, ReadRegion, ReadWindow, check_slot_fit, read_regions_into};
 pub use repack::{ExpertShape, RoutedRepack};
 pub use set::{
     ExpertSet, SetDims, f4_layer_range, f4_source, has_f4_source, has_mxfp8_source,
@@ -82,6 +85,7 @@ pub use set::{
 };
 pub use tensors::{
     Emit, EmitTally, SafeWriter, Safetensors, ShardIndex, TensorData, ensure_same_names,
+    widen_bf16, widen_e8m0,
 };
 
 /// A tensor's dtype in a safetensors header (only the ones this engine uses).

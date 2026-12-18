@@ -59,6 +59,7 @@ pub mod tokenizer;
 /// `quantization_config`, `vision_config`) because V4.1 is a new architecture, not a V4
 /// revision. The port plan is `docs/investigations/v41-port.md`.
 pub mod v41_config;
+pub mod v41_home;
 pub mod v4_config;
 /// DeepSeek-V4's prompt encoding. A sibling of [`tokenizer`]'s GLM surface for the same reason
 /// [`glimmer_encoding`] is: V4's encoder builds a **string** that is tokenized afterwards where

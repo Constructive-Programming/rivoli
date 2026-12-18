@@ -9,8 +9,7 @@
 //! measurements that justified each choice travel with their code.
 
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{ExpertSet, RoutedFmt};
-use std::os::fd::RawFd;
+use rivoli_artifact::format::{ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
 
 /// One projection's two addresses inside an expert's pool slot.
 ///
@@ -79,16 +78,17 @@ pub fn expert_key(layer: usize, expert: usize) -> u32 {
 }
 
 /// The routed set's geometry: the projection offsets, which format decodes it, the slot
-/// stride, and the per-`(layer,expert)` O_DIRECT read-spec table. ONE per pool — the
-/// arena still has two ends (that is 2Q's shape), but both ends hold this same layout,
-/// so compaction is always a same-size move and no check has to keep two copies agreeing.
+/// stride, and the per-`(layer,expert)` read table. ONE per pool — the arena still has two
+/// ends (that is 2Q's shape), but both ends hold this same layout, so compaction is always a
+/// same-size move and no check has to keep two copies agreeing.
 #[derive(Clone)]
 pub struct RoutedGeom {
     pub(super) off: [usize; 6],
     pub(super) fmt: RoutedFmt,
     pub(super) stride: usize,
-    /// `(fd, begin, len)` per `(layer - first_layer) * n_experts + expert`.
-    table: Vec<(RawFd, usize, usize)>,
+    /// `per_expert` regions per `(layer - first_layer) * n_experts + expert`, flattened.
+    table: Vec<ReadRegion>,
+    per_expert: usize,
     /// The row basis of `table`, kept WITH the table rather than beside it in
     /// [`RoutedPool`](super::RoutedPool): `(layer - first_layer) * n_experts + expert`
     /// indexed with a `first_layer` from somewhere else reads a different layer's expert
@@ -100,7 +100,7 @@ pub struct RoutedGeom {
 }
 
 impl RoutedGeom {
-    /// Tabulate one set's read specs, taking EVERYTHING from the set: the format, the six
+    /// Tabulate one set's read regions, taking EVERYTHING from the set: the format, the six
     /// projection offsets, the slot stride, the layer range and the expert count.
     ///
     /// **One argument, and that is the design.** This took `fmt` and `off` and a `layers`
@@ -117,99 +117,39 @@ impl RoutedGeom {
         let layers = src.layers();
         let n_experts = src.n_experts();
         let first_layer = layers.start;
-        let mut table = Vec::with_capacity(layers.len() * n_experts);
+        let per_expert = src.regions_per_expert();
+        let mut table = Vec::with_capacity(layers.len() * n_experts * per_expert);
         for l in layers {
             for e in 0..n_experts {
-                table.push(src.read_spec(l, e)?);
+                table.extend(src.read_regions(l, e)?);
             }
         }
-        let me = Self {
+        ensure!(!table.is_empty(), "an empty routed set");
+        let stride = src.expert_slot();
+        // Expert 0 alone: a set's layout is uniform — a layer file's one region has a constant
+        // length at offset 0, and `ExpertSet::open_snapshot` refuses any expert whose lengths
+        // or offsets differ from the first.
+        check_slot_fit(&table[..per_expert], stride)
+            .with_context(|| format!("routed .{} slot", src.fmt().ext()))?;
+        Ok(Self {
             off: src.slot_offsets(),
             fmt: src.fmt(),
-            stride: src.expert_slot(),
+            stride,
             table,
+            per_expert,
             first_layer,
             n_experts,
-        };
-        me.check_reads_fit_their_slots()?;
-        Ok(me)
+        })
     }
 
-    /// **Every read must start block-aligned and its aligned superset must fit ONE slot.**
-    ///
-    /// Three `ensure!`s and no loop, because the read specs are AFFINE:
-    /// `ExpertSet::read_spec` returns `begin = hbytes + expert · stride` with `len` constant,
-    /// and `stride`/`len` do not vary by layer either (a set has one layout; only the `fd`
-    /// changes). So `hbytes ≡ 0` and `stride ≡ 0 (mod ALIGN)` give an aligned start for every
-    /// one of the 19,200 entries, and `align_up(len) ≤ stride` bounds every copy — checked
-    /// once instead of 19,200 times. The first draft did loop, which review named
-    /// (2026-08-17) as evaluating two predicates with at most two distinct outcomes.
-    ///
-    /// This replaces a `debug_assert_eq!(sub, 0, "VQ expert read must be block-aligned")` on
-    /// the per-read path in `asyncfetch.rs`, and the replacement is the point rather than a
-    /// tidy-up. That assert claimed to enforce two properties the fetch path genuinely depends
-    /// on, and under `--release` — what every benchmark and every long divergence run is built
-    /// with — it enforced neither. It is DELETED there, not left alongside this: two checks for
-    /// one property, one of them inert, is the finding rather than the fix.
-    ///
-    /// The two properties, and what breaks without each:
-    ///
-    /// 1. **`begin` is `ALIGN`-aligned**, so the useful bytes start at sub-offset 0 in the
-    ///    bounce slot. `Streamer::reap` copies the aligned superset to the pool slot's BASE, so
-    ///    a non-zero sub-offset shifts every one of the six projection pointers by that many
-    ///    bytes — a silent, deterministic wrong-weights read with no downstream check that
-    ///    could see it.
-    /// 2. **The superset fits `stride`.** A spill overwrites the NEIGHBOURING slot, i.e. another
-    ///    resident expert's weights, at a moment that depends on when the reaper reaps — a
-    ///    timing-dependent cross-expert corruption, which is the shape of the defect in
-    ///    `docs/investigations/glm-nondeterminism.md`.
-    ///
-    /// **Why this is not the guard [`RoutedGeom::new`] deleted**, thirty lines above — the two
-    /// are easy to confuse and the reconciliation matters. That one compared the six projection
-    /// OFFSETS against the stride, and could not fire: every routed block is padded up to
-    /// `VQ_ALIGN`, so every format's offsets sit inside every format's stride. This one compares
-    /// numbers that arrive from the artifact MANIFEST (`hbytes`, `stride`, `expert_bytes`), not
-    /// from padding arithmetic in this crate, so a repack or a new format can break it and it
-    /// would say so at `open()`.
-    ///
-    /// **Verified against the real artifact before shipping**, because a startup check that
-    /// refuses a valid model is worse than the inert assert it replaces:
-    /// `glm52-vq3-full/L03.vq3` is 3,941,208,064 B = `4096 + 257 · 15,335,424`, and
-    /// 15,335,424 = 3744 · 4096. The **257** matters — 256 routed experts plus the shared one in
-    /// the same file (`ExpertSet`'s own size formula is
-    /// `hbytes + (n_experts + has_shared) · stride`). At 256 the implied stride would be
-    /// 15,395,328 B, which is NOT a multiple of 4096, and this check would reject the artifact
-    /// on its first run.
-    fn check_reads_fit_their_slots(&self) -> Result<()> {
-        const A: usize = crate::fetch::stream::ALIGN;
-        // Expert 0 of the first layer gives `hbytes` and `len`; `stride` is the set's own.
-        let (_, hbytes, len) = self.spec(self.first_layer, 0)?;
-        ensure!(
-            hbytes.is_multiple_of(A),
-            "routed .{} expert blocks start at {hbytes}, not a multiple of the {A}-byte \
-             O_DIRECT block. The bounce->slot copy lands the aligned superset at the slot BASE, \
-             so every projection pointer would be off by {} bytes.",
-            self.fmt.ext(),
-            hbytes % A,
-        );
-        ensure!(
-            self.stride.is_multiple_of(A),
-            "routed .{} slot stride {} is not a multiple of the {A}-byte O_DIRECT block, so \
-             expert e starts {} bytes off it",
-            self.fmt.ext(),
-            self.stride,
-            self.stride % A,
-        );
-        let superset = len.next_multiple_of(A);
-        ensure!(
-            superset <= self.stride,
-            "a routed .{} read needs {superset} bytes ({len} rounded up to the {A}-byte block) \
-             but a pool slot is {}. The copy would spill into the neighbouring slot and corrupt \
-             another resident expert.",
-            self.fmt.ext(),
-            self.stride,
-        );
-        Ok(())
+    /// Regions per expert — how many reads (and staging slots) one miss costs.
+    pub(super) fn per_expert(&self) -> usize {
+        self.per_expert
+    }
+
+    /// The longest single read, which sizes a bounce slot.
+    pub(super) fn max_read(&self) -> usize {
+        self.table.iter().map(|r| r.len).max().unwrap_or(0)
     }
 
     /// The cold-read spec for `(layer, expert)`, by ABSOLUTE layer id.
@@ -217,11 +157,10 @@ impl RoutedGeom {
     /// The `layer - first_layer` subtraction lives here, with the table it indexes:
     /// indexing the table with its own basis removes the disagreement instead of
     /// checking for it.
-    pub(super) fn spec(&self, layer: usize, expert: usize) -> Result<(RawFd, usize, usize)> {
-        self.row(layer)?;
+    pub(super) fn spec(&self, layer: usize, expert: usize) -> Result<&[ReadRegion]> {
+        let i = (self.row(layer)? * self.n_experts + expert) * self.per_expert;
         self.table
-            .get(self.row(layer)? * self.n_experts + expert)
-            .copied()
+            .get(i..i + self.per_expert)
             .context("unreachable: `row` bounds both indices")
     }
 
@@ -232,7 +171,7 @@ impl RoutedGeom {
     /// `expert >= n_experts` lands inside the table on a later layer's row and comes back
     /// `Ok` with that layer's fd and offset — a silently wrong cold read, not an error.
     /// Concretely on a 3-layer fixture, `(0, 256)` would return layer 1 expert 0.
-    /// `ExpertSet::read_spec` bounds `expert`, but that ran at table-BUILD time; nothing
+    /// `ExpertSet::read_regions` bounds `expert`, but that ran at table-BUILD time; nothing
     /// re-checked it at lookup.
     ///
     /// Split out from [`Self::spec`] so [`RoutedPool::submit`](super::RoutedPool::submit)
@@ -264,7 +203,7 @@ impl RoutedGeom {
 
     /// How many layer rows the table holds — the row basis [`Self::row`] bounds against.
     fn rows(&self) -> usize {
-        self.table.len() / self.n_experts
+        self.table.len() / (self.n_experts * self.per_expert)
     }
 
     /// The stored layer ids this set covers, in table order.
@@ -284,6 +223,6 @@ impl RoutedGeom {
     /// Every `(layer, expert)` this set can hold, `rows · n_experts` — the population a
     /// preload must place to call itself complete.
     pub(super) fn total_experts(&self) -> usize {
-        self.table.len()
+        self.table.len() / self.per_expert
     }
 }

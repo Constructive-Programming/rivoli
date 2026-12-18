@@ -218,7 +218,8 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) mtp: bool,
 
-    /// Path to a converted DSpark drafter artifact (e.g. `/var/db/rivoli/v41-dspark-f4`).
+    /// Path to the snapshot holding the DSpark drafter's `mtp.*` layers — V4.1's own snapshot
+    /// (e.g. `/var/db/rivoli/deepseek-v4.1-flash-1214`).
     ///
     /// When set on a V4.1 run, decode is lossless speculative: the 3-layer drafter drafts a
     /// block on the secondary GPU and the target verifies it, so the emitted ids are the

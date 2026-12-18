@@ -70,6 +70,14 @@ impl<'a> SafeWriter<'a> {
         Self::default()
     }
 
+    /// Every tensor added so far, in order: `(name, dtype, shape, bytes)` — what [`Self::write`]
+    /// would put on disk, for a gate that compares a converter's output without writing it.
+    pub fn tensors(&self) -> impl Iterator<Item = (&str, Dtype, &[usize], &[u8])> {
+        self.tensors
+            .iter()
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.as_slice(), &**b))
+    }
+
     pub fn add(&mut self, name: impl Into<String>, dtype: Dtype, data: TensorData<'a>) {
         self.tensors
             .push((name.into(), dtype, data.shape, data.bytes));
@@ -178,12 +186,7 @@ impl<'a> SafeWriter<'a> {
             ssh == want,
             "{name}.scale: shape {ssh:?} != {want:?} for a {shape:?} weight at block {block}"
         );
-        let f32b: Vec<u8> = sc
-            .iter()
-            .map(|&b| crate::quant::e8m0(b).map(f32::to_le_bytes))
-            .collect::<Result<Vec<_>>>()
-            .with_context(|| format!("{name}.scale"))?
-            .concat();
+        let f32b = view::widen_e8m0(sc).with_context(|| format!("{name}.scale"))?;
         // The weight borrows; only the widened scale grid materializes.
         self.add_fp8_pair(
             name,
@@ -248,12 +251,7 @@ impl<'a> SafeWriter<'a> {
     /// weights_proj, k_norm — everything the loader reads as f32).
     pub fn add_widened(&mut self, src: &'a Safetensors, name: &str) -> Result<()> {
         let (bytes, shape) = src.typed(name, Dtype::Bf16)?;
-        let f32b: Vec<u8> = bytes
-            .chunks_exact(2)
-            .flat_map(|c| {
-                rivoli_core::num::bf16_to_f32(u16::from_le_bytes([c[0], c[1]])).to_le_bytes()
-            })
-            .collect();
+        let f32b = view::widen_bf16(bytes);
         self.add(name, Dtype::F32, TensorData::new(shape.to_vec(), f32b));
         Ok(())
     }
@@ -504,7 +502,19 @@ struct TensorDesc {
 /// the multi-shard fp8 source (converter) and the single resident file (loader).
 pub struct Safetensors {
     mmaps: Vec<Mmap>,
+    /// The file each mmap came from, so a reader that bypasses the mmap (the O_DIRECT expert
+    /// stream, the Engram row reads) opens exactly the shard the index resolved.
+    paths: Vec<std::path::PathBuf>,
     index: HashMap<String, TensorDesc>,
+}
+
+/// Where one tensor's bytes sit on disk: which of [`Safetensors::shard_path`]'s files, at what
+/// absolute byte offset, and how many.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorLoc {
+    pub shard: usize,
+    pub begin: usize,
+    pub len: usize,
 }
 
 impl Safetensors {
@@ -617,7 +627,11 @@ impl Safetensors {
             }
             mmaps.push(mmap);
         }
-        Ok(Self { mmaps, index })
+        Ok(Self {
+            mmaps,
+            paths: paths.to_vec(),
+            index,
+        })
     }
 
     fn loc(&self, name: &str) -> Result<&TensorDesc> {
@@ -628,13 +642,43 @@ impl Safetensors {
 
     /// Bytes + dtype-check + shape of a tensor (fails loud on a dtype mismatch).
     pub fn typed(&self, name: &str, want: Dtype) -> Result<(&[u8], &[usize])> {
+        let l = self.checked(name, want)?;
+        Ok((&self.mmaps[l.shard][l.begin..l.begin + l.len], &l.shape))
+    }
+
+    /// [`Self::loc`], refusing a dtype other than `want`.
+    fn checked(&self, name: &str, want: Dtype) -> Result<&TensorDesc> {
         let l = self.loc(name)?;
         ensure!(
             l.dtype == want,
             "{name}: dtype {:?}, expected {want:?}",
             l.dtype
         );
-        Ok((&self.mmaps[l.shard][l.begin..l.begin + l.len], &l.shape))
+        Ok(l)
+    }
+
+    /// `name`'s file and absolute byte extent, dtype-checked like [`Self::typed`].
+    pub fn locate(&self, name: &str, want: Dtype) -> Result<(TensorLoc, &[usize])> {
+        let l = self.checked(name, want)?;
+        let at = TensorLoc {
+            shard: l.shard,
+            begin: l.begin,
+            len: l.len,
+        };
+        Ok((at, &l.shape))
+    }
+
+    /// The path of shard `i` as [`Self::locate`] numbers it.
+    pub fn shard_path(&self, i: usize) -> Result<&std::path::Path> {
+        self.paths
+            .get(i)
+            .map(std::path::PathBuf::as_path)
+            .with_context(|| format!("shard {i} of {}", self.paths.len()))
+    }
+
+    /// Every shard's path, indexed as [`Self::locate`] numbers them.
+    pub fn shard_paths(&self) -> &[std::path::PathBuf] {
+        &self.paths
     }
 
     pub fn shape(&self, name: &str) -> Result<&[usize]> {
@@ -737,3 +781,5 @@ impl Safetensors {
 
 #[cfg(test)]
 mod tests;
+mod view;
+pub use view::{widen_bf16, widen_e8m0};

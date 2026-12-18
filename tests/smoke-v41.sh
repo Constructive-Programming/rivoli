@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# S7 exit gate: DeepSeek-V4.1-Flash-1017 end to end, thin on purpose — smoke-glm.sh owns the
-# server path and the clap-exclusivity cells (arch-independent), so this suite pins only what
-# is V4.1's own: the legality row (V4's, cell by cell, `legality/tests.rs`'s
-# `v41_shares_the_v4_row_cell_by_cell`) refuses `--mtp` with the kernel-shaped reason, and one
-# witnessed `--bench 16` arm loads the artifact, prefills inside `--ctx 2048`, and decodes.
+# S7 exit gate: DeepSeek-V4.1-Flash-1214 end to end, read in place from its snapshot, thin on
+# purpose — smoke-glm.sh owns the server path and the clap-exclusivity cells
+# (arch-independent), so this suite pins only what is V4.1's own: the legality row (V4's, cell
+# by cell, `legality/tests.rs`'s `v41_shares_the_v4_row_cell_by_cell`) refuses `--mtp` with
+# the kernel-shaped reason, and one witnessed `--bench 16` arm loads the snapshot, prefills
+# inside `--ctx 2048`, and decodes.
 #
 #   tests/smoke-v41.sh [--expect-red[=FRAGMENT]] [artifact-dir] [max-mem-GiB]
 #
-# The artifact defaults to the hot copy; `RIVOLI_V41_ART` overrides without editing the file.
+# The snapshot defaults to the cold copy (hot NVMe has no room for its 425 GB, 2026-12-18);
+# `RIVOLI_V41_ART` overrides without editing the file.
 # GPU cells run through tests/gpu-witness.sh (flock + KFD contention witness, never builds).
 # Exit 0 all cells green; first red exits 1 with the cell named.
 #
@@ -15,10 +17,10 @@
 set -euo pipefail
 
 source "$(dirname "$0")/smoke-lib.sh"
-ARTIFACT_DEFAULT=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/v41-f4-full}
+ARTIFACT_DEFAULT=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214}
 # 18176, not 18175: smoke-inkling-small.sh owns 18175 (they defaulted alike until 2026-12-10).
 smoke_setup smoke-v41 18176 "$@"
-[ -f "$ARTIFACT/manifest.json" ] || { echo "FAIL: no artifact manifest at $ARTIFACT/manifest.json — set RIVOLI_V41_ART" >&2; exit 66; }
+[ -f "$ARTIFACT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $ARTIFACT/model.safetensors.index.json — set RIVOLI_V41_ART" >&2; exit 66; }
 
 # --- refusal cells: the `mtp` fragment quotes crates/core/legality.rs's V4_MTP_NEEDS_A_KERNEL —
 # V4.1's row IS V4's, so the wording is shared until S7 gives it a row of its own. The two clap

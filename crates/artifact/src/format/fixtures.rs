@@ -14,7 +14,7 @@ use super::tensors::{SafeWriter, Safetensors, TensorData};
 /// A fresh, empty scratch directory for one test. Every test here needs one and each
 /// had spelled out the same four lines; a shared helper also guarantees the
 /// remove-then-create, which a test that only created would inherit stale files from.
-pub(super) fn tmpdir(tag: &str) -> String {
+pub(crate) fn tmpdir(tag: &str) -> String {
     let dir = std::env::temp_dir()
         .join(format!("rivoli_{tag}"))
         .to_string_lossy()
@@ -22,6 +22,12 @@ pub(super) fn tmpdir(tag: &str) -> String {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Write `w` to `path` and open it back — the round trip every reader test starts from.
+pub(crate) fn write_open(w: &SafeWriter, path: &str) -> Safetensors {
+    w.write(path).unwrap();
+    Safetensors::open_file(path).unwrap()
 }
 
 /// A tiny V4-shaped FP4 expert on disk. Dims are the smallest multiples of `F4_GROUP`
@@ -57,43 +63,33 @@ impl F4Fixture {
         poison: Option<(usize, usize, u8)>,
         nm: &'static F4Naming,
     ) -> Self {
-        use crate::quant::{F4_GROUP, f4_groups, f4_row_bytes, vq_expert_layout};
         let dir = tmpdir(&format!("f4_{tag}"));
         let (expert_in, moe_inter) = (64, 32);
         let mut w = SafeWriter::new();
-        for (slot, (proj, (o_dim, i_dim))) in nm
-            .projs
-            .into_iter()
-            .zip(vq_expert_layout(expert_in, moe_inter))
-            .enumerate()
-        {
-            // `tag` is '1' | '3' | '2', which keeps the three projections distinct —
+        for (j, (name, dtype, shape)) in nm.tensors(expert_in, moe_inter).into_iter().enumerate() {
+            // `name[1]` is '1' | '3' | '2', which keeps the three projections distinct —
             // in particular w1 != w3, which have identical shapes.
-            let t = usize::from(proj.as_bytes()[1]);
-            let weight: Vec<u8> = (0..o_dim * f4_row_bytes(i_dim))
-                .map(|k| ((k * 7 + t) % 251) as u8)
-                .collect();
-            // 100..=149 — inside the band the SHIPPED artifact actually uses
-            // (measured 2026-08-05 over all 9,261,023,232 of its scale bytes: 9 distinct
-            // codes, 0x76..=0x7e), and in particular never 0xff. So the clean fixture
-            // exercises the accept path rather than the reject one.
-            let mut scale: Vec<u8> = (0..o_dim * f4_groups(i_dim))
-                .map(|k| (100 + (k + t) % 50) as u8)
-                .collect();
-            if let Some((s, k, b)) = poison
-                && s == slot
-            {
-                scale[k] = b;
-            }
+            let (slot, t) = (j / 2, usize::from(name.as_bytes()[1]));
+            let n = shape[0] * shape[1];
+            let bytes: Vec<u8> = if j % 2 == 0 {
+                (0..n).map(|k| ((k * 7 + t) % 251) as u8).collect()
+            } else {
+                // 100..=149 — inside the band the SHIPPED artifact actually uses
+                // (measured 2026-08-05 over all 9,261,023,232 of its scale bytes: 9 distinct
+                // codes, 0x76..=0x7e), and in particular never 0xff. So the clean fixture
+                // exercises the accept path rather than the reject one.
+                let mut scale: Vec<u8> = (0..n).map(|k| (100 + (k + t) % 50) as u8).collect();
+                if let Some((s, k, b)) = poison
+                    && s == slot
+                {
+                    scale[k] = b;
+                }
+                scale
+            };
             w.add(
-                format!("e.{proj}.{}", nm.packed),
-                nm.packed_dtype,
-                TensorData::new(vec![o_dim, i_dim / 2], weight),
-            );
-            w.add(
-                format!("e.{proj}.{}", nm.scale),
-                nm.scale_dtype,
-                TensorData::new(vec![o_dim, i_dim / F4_GROUP], scale),
+                format!("e.{name}"),
+                dtype,
+                TensorData::new(shape.to_vec(), bytes),
             );
         }
         w.write(&format!("{dir}/e.safetensors")).unwrap();

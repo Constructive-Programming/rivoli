@@ -32,8 +32,10 @@ CONFS=("$@")
 [ ${#CONFS[@]} -gt 0 ] || CONFS=(0.85 0.7)
 
 BIN=${DSPARK_BIN:-${CARGO_TARGET_DIR:-}/release/rivoli}
-ART=${RIVOLI_V41_ART:-/var/db/rivoli/v41-f4-full}
-DRAFT=${RIVOLI_DSPARK_ART:-/var/db/rivoli/v41-dspark-f4}
+# The cold copy: hot NVMe has no room for the snapshot's 425 GB (2026-12-18).
+ART=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214}
+# The drafter is the snapshot's own `mtp.*` layers.
+DRAFT=${RIVOLI_DSPARK_ART:-$ART}
 TOKENS=${DSPARK_TOKENS:-256}
 MAXMEM=${DSPARK_MAXMEM:-108}
 LOCK=/var/run/sys-gpu.lock
@@ -43,8 +45,9 @@ source "$(dirname "$0")/gpu-witness.sh"  # LOCK + SCRATCH are its contract
 
 [ -x "$BIN" ] || { echo "FAIL: no release binary at $BIN (build first, outside the lock)" >&2; exit 2; }
 [ -e "$LOCK" ] || { echo "FAIL: GPU lock file missing: $LOCK" >&2; exit 2; }
-[ -f "$ART/manifest.json" ] || { echo "FAIL: no target artifact at $ART" >&2; exit 2; }
-[ -f "$DRAFT/manifest.json" ] || { echo "FAIL: no DSpark artifact at $DRAFT" >&2; exit 2; }
+for d in "$ART" "$DRAFT"; do
+    [ -f "$d/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $d" >&2; exit 2; }
+done
 
 # Prose replaced the binary's default prompt 2026-12-09: once V4.1 bench honoured EOS (6db369b,
 # tokenizer_config's `eos_token`), "The sky is blue because" ended after 5 ids and the arm

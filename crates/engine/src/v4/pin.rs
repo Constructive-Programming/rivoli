@@ -39,7 +39,7 @@
 //! know `max_ctx` (it is the ENGINE's argument), and a conditional placement would make the
 //! resident layout a function of a decode parameter — the exact coupling P6 forbids.
 
-use super::f4_pin::{F4Dims, F4Pin, place_hc, place_shared, read_bias};
+use super::f4_pin::{F4Dims, F4Layout, F4Pin, place_hc, place_shared, read_bias};
 use super::geometry::FP8_BLOCK;
 use crate::device::DeviceTier;
 use crate::resident::{
@@ -320,6 +320,7 @@ impl V4Pin {
         // `moe_f4.rs` instantiates the FP4 expert range at `R = 1` only, so a V4 decode is
         // structurally single-row and there is no union to take.
         let dims = F4Dims {
+            layout: F4Layout::Artifact,
             label: "V4",
             n_layers: cfg.n_layers,
             n_experts: cfg.n_experts,

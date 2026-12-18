@@ -27,7 +27,9 @@ cp "$bin" "$SCRATCH/rivoli" && head -c 16 /dev/urandom >>"$SCRATCH/rivoli" || ex
 bin=$SCRATCH/rivoli
 # shellcheck source=tests/gpu-witness.sh
 source "$(dirname "$0")/gpu-witness.sh"
-model=/var/db/rivoli/v41-f4-full drafter=/var/db/rivoli/v41-dspark-f4 port=18931
+# The cold copy: hot NVMe has no room for the snapshot's 425 GB (2026-12-18).
+model=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214} port=18931
+drafter=$model
 
 python3 - "$SCRATCH" "$(dirname "$0")/../docs/00-orientation/TOUR.md" <<'PY'
 import json, sys
