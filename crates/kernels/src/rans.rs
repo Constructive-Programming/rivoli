@@ -130,6 +130,10 @@ pub(crate) unsafe fn build_lut_lds(
 /// zero-wrapping!), `rem` is in `0..2047` (11 bits, fits in bits 20..31).
 #[inline(always)]
 unsafe fn build_lut(a: &RansDecode, tile: usize) {
+    let base = lds::<u8>();
+    let lut = base.cast::<u32>();
+    let s_freq = base.add(RANS_FREQ_OFFSET_BYTES as usize).cast::<u16>();
+    let s_cdf = base.add(RANS_CDF_OFFSET_BYTES as usize).cast::<u16>();
     let meta = a
         .src
         .add(RANS_RECORD_HEADER_BYTES as usize + tile * RANS_TILE_META_BYTES as usize);

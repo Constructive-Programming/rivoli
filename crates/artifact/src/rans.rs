@@ -551,7 +551,7 @@ fn decode_byte_step(
         let freq = if raw_freq == 0 { RANS_M } else { raw_freq };
         let next = freq
             .wrapping_mul(state >> RANS_BITS)
-            .wrapping_add(entry >> 20);
+            .wrapping_add(entry >> (8 + RANS_BITS));
         *slot = next;
         mask |= u32::from(next < RANS_L) << lane;
     }

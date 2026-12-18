@@ -1,7 +1,7 @@
 ---
 status: closed-mixed
 scope: engine
-verdict: Both lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT across all headered formats (.mxfp8/.f4/.vq3/.nvfp4): ExpertHeader v2 (CPU chunked zstd) and ExpertHeader v3 (GPU Wave32 12-bit rANS + compressed-in-RAM RoutedPool). On Inkling-2-Small MXFP8 (18,432 experts, 577 -> 466 GiB on disk, 19.6% smaller) at --max-mem 100, v3 compressed-in-RAM fits +23% more resident experts (3,451 vs 2,806 slots), cuts misses by 9.1% (2,939 vs 3,235), and reaches 2.22 tok/s (vs 1.28 tok/s v2 CPU zstd, +73% faster) with 32/32 BIT-IDENTICAL IDs across A/B and --max-mem 100 vs 64 — AND beats v1 raw on NVMe streaming when miss-bound (arena_repro L00.mxfp8: 15.17 GB/s v3 vs 13.14-13.60 GB/s v1 raw, +12-15%). On hit-heavy runs, however, on-demand per-hit rANS decode (~0.75 ms/hit on 32.85 MB at ~31 GB/s kernel throughput; ~344 ms/tok ffn on Small, ~170 ms/tok on Mini --max-mem 8: 5.20 tok/s v3 vs 9.49 tok/s v1 raw) outweighs the extra resident slots. Both v2 and v3 stay in tree for storage savings, GPU-decoded streaming, and future misses-only GPU decode or multi-state ILP rANS; v1 remains the speed default on hit-heavy PCIe 5.0 NVMe runs.
+verdict: Three lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT: ExpertHeader v2 (CPU chunked zstd), ExpertHeader v3 (RAN4: 11-bit 4x-ILP GPU Wave32 rANS with LDS double-buffered stream ring, 96-105.5 GB/s raw / 174 GB/s R+W DRAM, 16.90 GB/s arena_repro +24% vs v1 raw, 8.20 tok/s Mini --max-mem 8), and ExpertHeader v4 (FMX8: fused 11-bit 4x-ILP rANS directly inside MXFP8 MoE GEMV with zero scratch VMM). On Inkling-2-Mini MXFP8 --max-mem 8, v4 FMX8 BEATS v1 raw (9.23-9.43 vs 9.05 tok/s, 540 vs 457 slots, 64/64 bit-identical). On Inkling-2-Small MXFP8 (483 vs 577 GiB on disk, -16.3%, 3,345 vs 2,806 slots), v4 reaches 2.35-2.63 tok/s at --max-mem 100 (2.39 tok/s at --max-mem 64, 32/32 bit-identical across A/B/64G/v3, ffn 197-205 ms vs 344 ms v3 and 2.05x faster than v2 CPU zstd).
 ---
 
 # Lossless CPU-Decompressed Routed-Expert Streaming (`ExpertHeader v2`)
@@ -107,4 +107,24 @@ Following the v2 CPU-zstd diagnosis, we implemented a GPU-native lossless codec 
 
 1. **GPU rANS beats raw PCIe 5.0 NVMe on pure streaming:** `arena_repro` reached **15.17 GB/s** effective raw throughput (+12–15% over 13.14–13.60 GB/s raw NVMe) with 0 CPU load, and on Inkling-2-Small MXFP8 (`--max-mem 100`) `fetch-wait` dropped **6.6×** vs v2 CPU zstd (635.8 ms → **95.9 ms/tok**) while fitting **+23% more resident experts** (3,451 vs 2,806 slots) and cutting misses by 9.1%.
 2. **Why compressed-in-RAM still loses to v1 raw on hit-heavy workloads:** Our Wave32 rANS kernel runs at ~31 GB/s (vs ~215 GB/s LPDDR5 peak) because each lane decodes 1 byte/iteration with serialized `u16` state renormalization and LUT lookup. Re-decoding every cache *hit* on demand costs ~0.75 ms/hit on Small (280 hits/tok × ~0.75 ms ≈ +210 ms/tok added to `ffn`, 343.9 ms vs ~132 ms) and ~0.45 ms/hit on Mini (289 hits/tok → +132 ms/tok in `ffn`, 170.1 ms vs 38.3 ms), outweighing the 44.8 ms/tok saved in `fetch-wait` on Mini.
-3. **Clear winning path forward:** Keep `v3` compressed on disk + GPU-decoded on **misses only** (storing *uncompressed* bytes in the RAM pool slots, giving the full +12–15% NVMe streaming speedup with zero hit-decode penalty), OR optimize `rivoli_rans_decode` with 4×/8× multi-state ILP + fused tile-to-LDS/GEMV consumption so hit decode approaches LPDDR5 bandwidth (~150+ GB/s).
+3. **Clear winning path forward:** Both follow-up paths were implemented and merged below (§6).
+
+## 6. Approach 1 (`RAN4` 4×-ILP) & Approach 2 (`FMX8` Fused MXFP8 MoE GEMV, `ExpertHeader v4`) (2026-12-18)
+
+Two complementary GPU rANS accelerations were built in parallel worktrees and merged:
+
+1. **Approach 1 — `RAN4` 4×-ILP standalone `rivoli_rans_decode` (`4bec52d`):**
+   - Upgraded `ExpertHeader v3` to 11-bit `M=2048`, 4 independent rANS states/lane, 12 KiB LDS with 512-`u16` per-wave double-buffered stream ring refilled via coalesced `global_load_b128`, parallel CDF prefix sum, `v_readfirstlane_b32` scalar wave pointers, and branchless `v_cndmask_b32` renorm (37 VGPRs, 0 spills).
+   - Standalone kernel throughput jumped **3.1×** (~31 → **96.0–96.7 GB/s** on Small L00 / **105.5 GB/s** warm on Mini L00; **174.1 GB/s R+W DRAM**).
+   - `arena_repro` Small `L00.mxfp8`: **16.90 GB/s** (**+24% vs v1 raw**, 0/512 mismatches).
+   - Mini MXFP8 `--max-mem 8` E2E: **8.20 tok/s** (up from 5.20 tok/s `RAN3`; `ffn` 73.4 vs 170.1 ms).
+2. **Approach 2 — `FMX8` fused rANS → MXFP8 MoE GEMV (`e5e77b7`, `ExpertHeader v4`):**
+   - Fuses 11-bit 4-state-ILP rANS directly into `moe_gateup_mxfp8_situ` and `moe_down_mxfp8_weighted` (`crates/artifact/src/rans_mxfp8.rs`, `crates/kernels/src/rans.rs`), eliminating the scratch VMM and 3× LPDDR5 round-trip (9,232 B LDS, 7 WGs/CU, raw `ue8m0` scales, exact `dot_mxfp8` accumulation order).
+   - **Mini MXFP8 `--max-mem 8` E2E:** **9.23–9.43 tok/s** (**beats v1 raw** 9.05 tok/s; 540 vs 457 slots, `ffn` 62.7 ms, `fetch-wait` 39.3 ms vs 64.1 ms v1, **64/64 BIT-IDENTICAL**); all-resident `--max-mem 64`: **12.15–12.20 tok/s** (64/64 bit-identical).
+   - **Small MXFP8 (`--codec rans-mxfp8`, all 48 layers: 577 → 483 GiB, -16.3%, 18,432/18,432 compressed, 0 raw fallbacks):**
+
+| Arm (`rh-anine`, flocked, GTT 17 MiB) | Disk / Resident Slots | Throughput | `ffn` / `fetch-wait` per tok | Correctness | Witness |
+|---|---|---|---:|---|---|
+| Small `v4` `--bench 32 --max-mem 100` (run A) | 483 GiB / 3,345 slots (0 scratch) | **2.35 tok/s** | 202.7 / 210.7 ms (2,973 misses) | 32/32 BIT-IDENTICAL to v3 | CLEAN (load 4.50→6.04) |
+| Small `v4` `--bench 32 --max-mem 100` (run B) | 483 GiB / 3,345 slots (0 scratch) | **2.63 tok/s** | 204.6 / 163.3 ms (2,973 misses) | 32/32 BIT-IDENTICAL to run A | CLEAN (load 6.04→8.64) |
+| Small `v4` `--bench 32 --max-mem 64` | 483 GiB / 1,946 slots (0 scratch) | **2.39 tok/s** | 196.9 / 210.9 ms (3,888 misses) | 32/32 BIT-IDENTICAL to 100G | CLEAN (load 8.64→6.78) |
