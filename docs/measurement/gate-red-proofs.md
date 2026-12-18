@@ -2878,3 +2878,91 @@ observed red with its exit code read unpiped, and restored (`cmp`/sha-verified).
 
 One incident: a config plant's restore was not unique and three plants ran on a contaminated
 tree; the line was restored by hand against the diff and those three re-run.
+
+## 34. V4.1-1214 prompt token ids against the checkpoint's own `tokenize_prompt` (added 2026-12-14, deviceless)
+
+The gate lands as `crates/artifact/tests/v41_encoding_gold.rs::whole_string_ids_miss_the_reference_tokenize_prompt`
+(its red-proof form, below) and is renamed when it flips to the gold ids.
+Its fixture, `v41-tokenize-cases.json`, comes from `v41_tokenize_driver.py`, which imports the
+1214 snapshot's own `encoding/encoding.py` (revision `1589ebaa…`) and records, per case, the
+rendered text, `tokenize_prompt`'s ids, and the whole-string `encode(text,
+add_special_tokens=False)` ids (`plain_ids`). The gate checks the live `tokenizer.json`,
+`encoding.py` and the five vendored `test_input_*.json` against the fixture's FNV-1a hashes
+(and requires exactly those seven to be hashed), and pins the population at 9 cases where `ids != plain_ids` and 6 where they agree (the driver
+declares which is which and refuses to write a fixture that disagrees).
+
+**Red, as an executed assertion (the commit that landed the gate).** Before span-carrying
+rendering existed, the gate asserted what today's path produces: Rust's render equals the
+reference text and `Tokenizer::encode` of it equals `plain_ids`, on every case. Run 2026-12-18:
+`CARGO_TARGET_DIR=/var/cache/rivoli/target/stdfmt-v41tok cargo test -p rivoli-artifact
+--no-default-features --test v41_encoding_gold -- --nocapture`, exit 0, `tokenize_prompt cases:
+9 differ from the whole-string encode`, 7 passed. So today's ids miss the reference on exactly
+the nine marker cases and match it on the six agreeing ones.
+
+Four plants on the fixture, each `cmp`-checked to have changed it and restored byte-identical,
+each reddening a different assertion:
+
+| plant | observed (exit 101) |
+|---|---|
+| `tokenizer.json`'s recorded fnv1a64 + 1 | hash assert: `…/tokenizer.json is not the file the ids came from`, left `11874143368125806746` right `11874143368125806747` |
+| id `1` prepended to `plain_agrees`'s `plain_ids` | `plain_agrees: today's path`, left `[0, 128799, …]` right `[1, 0, 128799, …]` |
+| `user_markers_chat`'s `ids` set to its `plain_ids` | population pin: `cases whose ids differ from the whole-string encode`, left `8` right `9` |
+| the `tokenizer.json` key deleted from `fnv1a64` | `hashed files` (the drift check would otherwise have skipped it) |
+
+The K3 driver's FNV-1a moved into the shared `crates/artifact/tests/driver_lib.py` in the same
+commit; a scratch copy of `k3_tokenizer_driver.py` re-run against `/swarm/storage/ai/rivoli/kimi-k3-src`
+(tiktoken 0.13.0) reproduced `k3-tokenizer-cases.json`'s cases and hashes exactly (only the
+recorded Python patch version differed).
+
+**Green (the following commit).** The renderer now pushes into a `Prompt` that records which
+bytes are template control tokens, and `Tokenizer::encode_prompt` gives each span its id and
+encodes the text between spans with the vocabulary's `added_tokens` emptied. The gate was renamed
+`prompt_ids_match_the_reference_tokenize_prompt` and now asserts the gold `ids` on all fifteen
+cases. Run 2026-12-18, same command: exit 0, 7 passed, `9 differ from the whole-string encode`.
+Five plants in the implementation, each `cmp`-restored, all exit 101 at the ids assertion:
+
+| plant | first case red |
+|---|---|
+| `Prompt::tokenize` encoding the text between spans with the FULL vocabulary | `user_markers_chat: ids` |
+| a tool-call argument KEY pushed as plain text, not grounding-marked | `tool_round_thinking: ids` (the only case with a marker in a key) |
+| user text blocks pushed without the image-placeholder scan | `shipped_5: ids` |
+| `Markers::TEMPLATE` holding only `｜DSML｜`, not `<think>`/`</think>` | `shipped_1: ids` |
+| assistant content marked with the content set (placeholder only), not the grounding markers | `user_markers_thinking: ids` |
+
+A first attempt at the first plant (`full.encode` in place of `literal.encode`) is kept as a
+FAILED plant: it left `literal` unused, `warnings = deny` failed the build, and no test ran. The
+working form keeps the parameter read (`let literal = { let _ = literal; full };`).
+
+The boundary refusal added with it (a content block whose `type` contains `<｜deepseek_image｜>`
+is refused, since `[Unsupported …]` would carry a span the reference does not have) is a row in
+`v4_encoding::tests::v41::refusals`. Weakening the guard so it no longer fires reddened that test
+(exit 101, `unwrap_err()` on an `Ok` holding `[Unsupported x<｜deepseek_image｜>]`). A first
+attempt (`|| ty.is_empty()`) never weakened it and ran green; kept as a failed plant.
+
+**Review round on the green commit (same commit).** Review found two classifications no case
+could redden — a tool-call NAME is plain text, and the image placeholder in an argument value is
+text where the grounding markers stay special — and one boundary hole: a `tool_result` block
+whose `content` is a STRING was never scanned, so a typed placeholder there became the image
+token (the reference leaves it text; observed with its `special_spans`). The driver gained the
+case `tool_call_name_and_image_argument` (population 16: 10 differ, 6 agree; the fifteen earlier
+cases regenerated byte-identical), the boundary now refuses that string, and
+`v4_encoding::tests::v41::control_token_spans` asserts the span texts of one conversation
+against the reference's `[str(p)[a:b] for a, b in p.special_spans]` — a deviceless,
+checkpointless check, so the classification is held on CI where the gold gate skips. Green run
+2026-12-18: gold exit 0, 7 passed, `10 differ`; lib `v41` exit 0, 13 passed. Four plants, each
+`cmp`-restored, gold and lib arms run separately:
+
+| plant | gold | lib |
+|---|---|---|
+| argument values marked with the ASSISTANT set (placeholder special) | 101, `tool_call_name_and_image_argument: ids` | 101, `control_token_spans`: an extra `<｜deepseek_image｜>` span |
+| tool-call name grounding-marked | 101, `tool_call_name_and_image_argument: ids` | 101, `control_token_spans`: an extra `<｜box｜>` span inside the invoke tag |
+| user text blocks marked with the ASSISTANT set | 101, `user_markers_chat: ids` | 101, `control_token_spans`: an extra `<｜ref｜>` span |
+| the `tool_result` string guard made `true \|\| …` | 0 (no case reaches it) | 101, `refusals`: `unwrap_err()` on an `Ok` |
+| `Prompt::marked` taking the RIGHTMOST next marker (`max_by_key`) | not run | 101, `control_token_spans`: `<｜ref｜>`, `<｜/ref｜>`, `<｜box｜>` lost before `<｜/box｜>` |
+
+`marked` was rewritten in the same round to cache each marker's next position instead of
+re-searching the rest of the text per match. The delta reviewer ran the old and new walks side by
+side on 200,000 random cases, prefix and overlapping markers included, with no difference; the
+last plant above shows `control_token_spans` (whose assistant content holds adjacent and repeated
+markers) reddens on a wrong choice in that walk without the checkpoint. That plant needs several
+markers in one `marked` call to distinguish, which the test's first form (one marker) lacked.

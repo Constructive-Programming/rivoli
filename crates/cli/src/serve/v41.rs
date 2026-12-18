@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::v4_encoding::{
-    Dialect, EOS, EffortBudget, EncodeOpts, IMAGE, ThinkingMode, encode_messages,
+    Dialect, EOS, EffortBudget, EncodeOpts, IMAGE, Prompt, ThinkingMode, encode_messages,
     messages_from_openai_v41, parse_v41_completion_text,
 };
 use serde_json::{Value, json};
@@ -41,7 +41,7 @@ const CALLS_OPEN: Opener = Opener("\n\n<｜DSML｜ calls");
 /// request asks; `ChatOpts::thinking` argues why) holds here as on every arch. A prompt holding
 /// `<｜deepseek_image｜>` is refused: the boundary already refuses the token in text, so it can
 /// only have come from an image block, and this engine has no vision path to give it pixels.
-pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<String> {
+pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Prompt> {
     let mut messages: Vec<Value> = messages(body)?.iter().map(promote_developer).collect();
     if let Some(tools) = args
         .tools
@@ -60,7 +60,7 @@ pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<String> {
     };
     let prompt = encode_messages(messages_from_openai_v41(messages)?, &opts)?;
     ensure!(
-        !prompt.contains(IMAGE),
+        !prompt.as_str().contains(IMAGE),
         "image content is not supported: this engine is text-only"
     );
     Ok(prompt)
@@ -196,7 +196,9 @@ mod tests {
             "messages": [{"role": "developer", "content": "S"}, {"role": "user", "content": "q"}],
             "tools": [{"type": "function", "function": {"name": "wx", "parameters": {}}}],
         });
-        let prompt = v41_prompt(&body, args(body.get("tools"), false, None)).unwrap();
+        let prompt = v41_prompt(&body, args(body.get("tools"), false, None))
+            .unwrap()
+            .into_string();
         assert!(
             prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools")
                 && prompt.contains("<｜DSML｜ calls>")
@@ -222,7 +224,9 @@ mod tests {
     fn tools_without_a_system_and_effort_words() {
         let body = json!({"messages": [{"role": "user", "content": "q"}]});
         let tools = json!([{"type": "function", "function": {"name": "wx"}}]);
-        let p = v41_prompt(&body, args(Some(&tools), true, Some("minimal"))).unwrap();
+        let p = v41_prompt(&body, args(Some(&tools), true, Some("minimal")))
+            .unwrap()
+            .into_string();
         assert!(
             p.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (")
                 && p.contains("\n\n\n\n## Tools")

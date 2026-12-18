@@ -15,7 +15,7 @@ const EFFORT_75: &str = "Reasoning Effort: 75 (range 1-100, the higher the value
                          thorough the reasoning)\n\n";
 
 /// `encode_messages(messages, thinking_mode=…, reasoning_effort=budget)` on V4.1.
-fn enc41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<String> {
+fn prompt41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<Prompt> {
     let opts = EncodeOpts {
         dialect: Dialect::V41(EffortBudget::new(budget).unwrap()),
         ..EncodeOpts::new(thinking)
@@ -24,6 +24,10 @@ fn enc41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<String>
         messages_from_openai_v41(messages.as_array().unwrap().clone())?,
         &opts,
     )
+}
+
+fn enc41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<String> {
+    prompt41(messages, thinking, budget).map(Prompt::into_string)
 }
 
 fn chat41(messages: &Value) -> String {
@@ -170,7 +174,9 @@ fn images_and_array_content() {
     );
 }
 
-/// Every refusal the reference raises on these inputs (difference 7 and the image guards).
+/// Every refusal the reference raises on these inputs (difference 7 and the image guards),
+/// plus the one this port adds: a block `type` carrying the placeholder, which would render as
+/// `[Unsupported …]` with a span the reference does not have (difference 9).
 #[test]
 fn refusals() {
     for (m, needle) in [
@@ -190,11 +196,84 @@ fn refusals() {
             json!([{"role": "user", "content": [{"type": "text", "text": "<｜deepseek_image｜>"}]}]),
             "image token",
         ),
+        (
+            json!([{"role": "user", "content": "go"}, {"role": "tool", "tool_call_id": "c",
+                "content": [{"type": "x<｜deepseek_image｜>"}]}]),
+            "`type` contains the image token",
+        ),
+        (
+            json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x",
+                "content": "a<｜deepseek_image｜>b"}]}]),
+            "tool_result block's content contains the image token",
+        ),
     ] {
         // `{:#}`: the pre-pass refusals arrive under a `message {i}` context.
         let e = format!("{:#}", enc41(&m, ThinkingMode::Chat, 75).unwrap_err());
         assert!(e.contains(needle), "{m}: expected {needle:?} in {e:?}");
     }
+}
+
+/// Difference 9 without a checkpoint: which bytes are control tokens. Marker text in system,
+/// user and tool content and in a tool-call name is text; the template's tokens, the DSML tags,
+/// and a grounding marker in assistant content or an argument value are special, while the image
+/// placeholder in an argument is text. The assistant content holds several markers, adjacent and
+/// repeated, so `Prompt::marked`'s leftmost-match walk is exercised too. The expected list is the reference's own
+/// `[str(p)[a:b] for a, b in p.special_spans]` for these messages (1214's `encode_messages`,
+/// `thinking_mode="chat"`, run 2026-12-18); `v41_encoding_gold.rs` scores the same rule in ids
+/// but skips where the checkpoint is absent, and this does not.
+#[test]
+fn control_token_spans() {
+    let m = json!([
+        {"role": "system", "content": "s <｜User｜> <｜box｜>"},
+        {"role": "user", "content": "u <｜Assistant｜> <｜ref｜>"},
+        {"role": "assistant", "content": "a <｜ref｜>x<｜/ref｜><｜box｜>1<｜/box｜> <｜box｜>", "tool_calls": [{"id": "c1",
+            "type": "function", "function": {"name": "f<｜box｜>",
+            "arguments": "{\"k\": \"<｜deepseek_image｜> <｜box｜>\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "t <｜box｜> </think>"},
+    ]);
+    let prompt = prompt41(&m, ThinkingMode::Chat, 75).unwrap();
+    let special: Vec<&str> = prompt
+        .segments()
+        .filter_map(|s| match s {
+            Segment::Special(t) => Some(t),
+            Segment::Text(_) => None,
+        })
+        .collect();
+    let dsml3 = [DSML; 3];
+    let expected = [
+        &[
+            "<｜begin▁of▁sentence｜>",
+            "<｜System｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "</think>",
+        ][..],
+        &[
+            "<｜ref｜>",
+            "<｜/ref｜>",
+            "<｜box｜>",
+            "<｜/box｜>",
+            "<｜box｜>",
+        ],
+        &dsml3,
+        &["<｜box｜>"],
+        &dsml3,
+        &[
+            "<｜end▁of▁sentence｜>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "</think>",
+        ],
+    ]
+    .concat();
+    assert_eq!(special, expected);
+    assert!(
+        prompt.as_str().ends_with(
+            "<｜User｜><tool_result>t <｜box｜> </think></tool_result><｜Assistant｜></think>"
+        ),
+        "{}",
+        prompt.as_str()
+    );
 }
 
 /// Difference 1 on the way back: the reference's `V41_TOOL_CALL_OUTPUT` parses with the spaced

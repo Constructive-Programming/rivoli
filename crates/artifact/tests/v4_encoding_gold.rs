@@ -65,7 +65,9 @@ fn check(v: &Vectors, n: u8, thinking: ThinkingMode) -> String {
             messages[0]["tools"] = tools.clone();
         }
         let msgs = messages_from_openai(&messages).unwrap();
-        encode_messages(msgs, &EncodeOpts::new(thinking)).unwrap()
+        encode_messages(msgs, &EncodeOpts::new(thinking))
+            .unwrap()
+            .into_string()
     })
 }
 
