@@ -226,6 +226,7 @@ column is a query, and a query can be wrong.
 | `moe_expert_range_f4_situ` | `moe_expert_range_f4_situ` | moe_f4.rs | · | · | **✓** | · | · | k3/forward :: expert_range |
 | `moe_expert_range_f4_situ_f32` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |
+| `moe_expert_range_mxfp8_rans_situ` | *(no C twin)* | rans.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_nvfp4_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `gated_delta_recurrent_f32` | `gated_delta_recurrent_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
 | `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/gdn :: step_token |

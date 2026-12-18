@@ -14,6 +14,7 @@ use super::header::{EXPERT_HEADER_BYTES, ExpertHeader};
 use super::set::ExpertReadSpec;
 use crate::quant::{ExpertBlocks, VQ_ALIGN};
 use crate::rans::{self, RANS_RECORD_HEADER_BYTES};
+use crate::rans_mxfp8::{self, FMX8_HEADER_BYTES};
 use crate::zstd;
 
 /// Bytes per index entry: `offset: u64`, `disk_len: u32`, `flags: u32`, little-endian.
@@ -24,6 +25,8 @@ pub const FLAG_RAW: u32 = 0;
 pub const FLAG_ZSTD: u32 = 1;
 /// Block is a Wave32 rANS record (`disk_len >= 16 && disk_len < expert_bytes`, 4-byte padded).
 pub const FLAG_RANS: u32 = 2;
+/// Block is a fused MXFP8 Wave32 rANS record (`FMX8`, `disk_len >= 32 && disk_len < expert_bytes`).
+pub const FLAG_RANS_MXFP8: u32 = 3;
 
 /// Compression codec a layer file's compressed blocks use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub enum LayerCodec {
     Zstd(u8),
     /// Wave32 12-bit tiled rANS (v3).
     Rans,
+    /// Fused MXFP8 Wave32 11-bit 4-state rANS (v4, zero-scratch GPU GEMV).
+    RansMxfp8,
 }
 
 /// How one block's on-disk bytes decode.
@@ -40,6 +45,7 @@ pub enum BlockCodec {
     Raw,
     Zstd(u8),
     Rans,
+    RansMxfp8,
 }
 
 impl BlockCodec {
@@ -55,11 +61,15 @@ impl BlockCodec {
         matches!(self, Self::Rans)
     }
 
+    pub fn is_rans_mxfp8(self) -> bool {
+        matches!(self, Self::RansMxfp8)
+    }
+
     /// Chunks per block for [`Self::Zstd`], `0` for every other codec.
     pub fn zstd_chunks(self) -> u8 {
         match self {
             Self::Zstd(k) => k,
-            Self::Raw | Self::Rans => 0,
+            Self::Raw | Self::Rans | Self::RansMxfp8 => 0,
         }
     }
 }
@@ -146,7 +156,16 @@ fn check_entry_flags(i: usize, flags: u32, disk_len: usize, dims: IndexDims) -> 
                 dims.expert_bytes
             );
         }
-        (FLAG_ZSTD | FLAG_RANS, other) => {
+        (FLAG_RANS_MXFP8, LayerCodec::RansMxfp8) => {
+            ensure!(
+                disk_len >= FMX8_HEADER_BYTES
+                    && disk_len < dims.expert_bytes
+                    && disk_len.is_multiple_of(4),
+                "block {i}: invalid FMX8 disk_len {disk_len} (expert bytes {})",
+                dims.expert_bytes
+            );
+        }
+        (FLAG_ZSTD | FLAG_RANS | FLAG_RANS_MXFP8, other) => {
             anyhow::bail!("block {i}: flag {flags} is illegal under {other:?} codec")
         }
         (other, _) => anyhow::bail!("block {i}: unknown flags {other}"),
@@ -320,10 +339,11 @@ pub fn write_compressed_expert_layer(
             );
             LayerCodec::Zstd(chunks)
         }
-        ExpertHeader::VERSION_V3 => {
+        ExpertHeader::VERSION_V3 | ExpertHeader::VERSION_V4 => {
             ensure!(
                 header.reserved == 0,
-                "v3 header reserved {:#x} must be zero",
+                "v{} header reserved {:#x} must be zero",
+                header.version,
                 header.reserved
             );
             ensure!(
@@ -332,10 +352,16 @@ pub fn write_compressed_expert_layer(
                 geometry.bytes,
                 geometry.stride
             );
-            LayerCodec::Rans
+            if header.version == ExpertHeader::VERSION_V3 {
+                LayerCodec::Rans
+            } else {
+                LayerCodec::RansMxfp8
+            }
         }
         other => {
-            bail!("write_compressed_expert_layer requires a v2 or v3 header, got version {other}")
+            bail!(
+                "write_compressed_expert_layer requires a v2, v3, or v4 header, got version {other}"
+            )
         }
     };
     ensure!(geometry.stride > 0, "expert stride is 0");
@@ -372,7 +398,12 @@ pub fn write_rans_expert_layer(
     write_compressed_expert_layer(spec, fill)
 }
 
-fn compress_block(raw: &[u8], codec: LayerCodec, level: i32) -> Result<Option<Vec<u8>>> {
+fn compress_block(
+    raw: &[u8],
+    header: &ExpertHeader,
+    codec: LayerCodec,
+    level: i32,
+) -> Result<Option<Vec<u8>>> {
     match codec {
         LayerCodec::Zstd(chunks) => Ok(Some(zstd::compress_chunks(raw, chunks, level)?)),
         LayerCodec::Rans => {
@@ -381,6 +412,11 @@ fn compress_block(raw: &[u8], codec: LayerCodec, level: i32) -> Result<Option<Ve
             }
             Ok(Some(rans::encode_block(raw)?))
         }
+        LayerCodec::RansMxfp8 => Ok(Some(rans_mxfp8::encode_mxfp8_expert(
+            raw,
+            header.expert_in as usize,
+            header.moe_inter as usize,
+        )?)),
     }
 }
 
@@ -388,6 +424,7 @@ fn codec_flag(codec: LayerCodec) -> u32 {
     match codec {
         LayerCodec::Zstd(_) => FLAG_ZSTD,
         LayerCodec::Rans => FLAG_RANS,
+        LayerCodec::RansMxfp8 => FLAG_RANS_MXFP8,
     }
 }
 
@@ -416,7 +453,8 @@ impl BlockWriter<'_> {
         };
         for i in 0..geometry.count {
             fill(i, &mut raw_buf)?;
-            let compressed = compress_block(&raw_buf, self.codec, self.spec.level)?;
+            let compressed =
+                compress_block(&raw_buf, &self.spec.header, self.codec, self.spec.level)?;
             let (flags, payload): (u32, &[u8]) = match &compressed {
                 Some(c) if c.len() < geometry.bytes && c.len() <= geometry.stride => {
                     stats.compressed_blocks += 1;
@@ -487,6 +525,7 @@ pub(crate) fn read_block_into(
             zstd::decompress_chunks_into(&buf[..spec.disk_len], chunks, dst)
         }
         BlockCodec::Rans => rans::decode_block_into(&buf[..spec.disk_len], dst),
+        BlockCodec::RansMxfp8 => rans_mxfp8::decode_mxfp8_expert_into(&buf[..spec.disk_len], dst),
     }
 }
 

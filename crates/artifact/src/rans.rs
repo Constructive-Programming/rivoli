@@ -163,60 +163,70 @@ fn serialize_record(dims: RecordDims, metas: &[TileMeta], stream: &[u16]) -> Res
     Ok(out)
 }
 
-fn worker_encode(
-    raw: &[u8],
-    n_tiles: usize,
+fn run_worker<T>(
+    count: usize,
     next: &std::sync::atomic::AtomicUsize,
-) -> Result<Vec<(usize, TileEncoded)>> {
+    work: &(impl Fn(usize) -> Result<T> + Sync),
+) -> Result<Vec<(usize, T)>> {
     let mut local = Vec::new();
     loop {
-        let t = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if t >= n_tiles {
+        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if idx >= count {
             return Ok(local);
         }
-        local.push((t, encode_tile(raw, t)?));
+        local.push((idx, work(idx)?));
     }
 }
 
-fn encode_tiles(raw: &[u8], n_tiles: usize) -> Result<Vec<TileEncoded>> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(n_tiles)
-        .max(1);
-    if threads == 1 {
-        return (0..n_tiles).map(|t| encode_tile(raw, t)).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let batches = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for _ in 0..threads {
-            handles.push(scope.spawn(|| worker_encode(raw, n_tiles, &next)));
-        }
-        let mut out = Vec::with_capacity(threads);
-        for h in handles {
-            out.push(
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("rANS encode worker panicked"))??,
-            );
-        }
-        Ok::<_, anyhow::Error>(out)
-    })?;
-    let mut slots: Vec<Option<TileEncoded>> = (0..n_tiles).map(|_| None).collect();
-    for (t, tile) in batches.into_iter().flatten() {
-        if let Some(slot) = slots.get_mut(t) {
-            *slot = Some(tile);
+fn collect_indexed<T>(count: usize, batches: Vec<Vec<(usize, T)>>) -> Result<Vec<T>> {
+    let mut slots: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    for (idx, item) in batches.into_iter().flatten() {
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(item);
         }
     }
     slots
         .into_iter()
         .enumerate()
-        .map(|(t, slot)| slot.with_context(|| format!("rANS tile {t} missing after encode")))
+        .map(|(idx, slot)| slot.with_context(|| format!("rANS item {idx} missing after encode")))
         .collect()
 }
 
-struct TileTable {
-    freqs: [u16; 256],
-    cdf: [u32; 256],
+/// Run `work(idx)` over `0..count` across available CPU cores in deterministic index order.
+pub(crate) fn parallel_map<T: Send>(
+    count: usize,
+    work: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .clamp(1, count.max(1));
+    if threads == 1 {
+        return (0..count).map(work).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut batches = Vec::with_capacity(threads);
+    std::thread::scope(|scope| -> Result<()> {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| scope.spawn(|| run_worker(count, &next, &work)))
+            .collect();
+        for h in handles {
+            let part = h
+                .join()
+                .map_err(|_| anyhow::anyhow!("rANS parallel worker panicked"))??;
+            batches.push(part);
+        }
+        Ok(())
+    })?;
+    collect_indexed(count, batches)
+}
+
+fn encode_tiles(raw: &[u8], n_tiles: usize) -> Result<Vec<TileEncoded>> {
+    parallel_map(n_tiles, |t| encode_tile(raw, t))
+}
+
+pub(crate) struct FreqTable {
+    pub(crate) freqs: [u16; 256],
+    pub(crate) cdf: [u32; 256],
 }
 
 fn encode_tile(raw: &[u8], tile: usize) -> Result<TileEncoded> {
@@ -224,7 +234,7 @@ fn encode_tile(raw: &[u8], tile: usize) -> Result<TileEncoded> {
     let end = (start + RANS_TILE_BYTES).min(raw.len());
     let bytes = &raw[start..end];
     let freqs = normalize_freqs(bytes);
-    let table = TileTable {
+    let table = FreqTable {
         freqs,
         cdf: cdf_of(&freqs)?,
     };
@@ -240,29 +250,48 @@ fn encode_tile(raw: &[u8], tile: usize) -> Result<TileEncoded> {
     Ok(TileEncoded { freqs, waves })
 }
 
-fn wave_partition(tile_quads: usize, wave: usize) -> (usize, usize) {
-    let base = tile_quads / WAVES;
-    let rem = tile_quads % WAVES;
-    let start = wave * base + wave.min(rem);
-    let count = base + usize::from(wave < rem);
+pub(crate) fn partition_range(total: usize, parts: usize, idx: usize) -> (usize, usize) {
+    let base = total / parts;
+    let rem = total % parts;
+    let start = idx * base + idx.min(rem);
+    let count = base + usize::from(idx < rem);
     (start, count)
 }
 
-/// Scale byte counts to exact `RANS_M` with every present symbol at least 1.
-fn normalize_freqs(bytes: &[u8]) -> [u16; 256] {
+fn wave_partition(tile_quads: usize, wave: usize) -> (usize, usize) {
+    partition_range(tile_quads, WAVES, wave)
+}
+
+/// Bit-width / frequency-total configuration for a rANS codec (`12`-bit `RAN3` or `11`-bit `FMX8`).
+#[derive(Clone, Copy)]
+pub(crate) struct RansSpec {
+    pub(crate) bits: u32,
+}
+
+impl RansSpec {
+    pub(crate) const fn m(self) -> u32 {
+        1 << self.bits
+    }
+}
+
+/// Scale byte counts across `slices` to exact `spec.m()` with every present symbol >= 1.
+pub(crate) fn normalize_freqs_for(slices: &[&[u8]], spec: RansSpec) -> [u16; 256] {
+    let m = spec.m();
     let mut counts = [0u64; 256];
-    for &b in bytes {
-        counts[usize::from(b)] += 1;
+    let mut total = 0u64;
+    for s in slices {
+        total += s.len() as u64;
+        for &b in *s {
+            counts[usize::from(b)] += 1;
+        }
     }
     let present: Vec<usize> = (0..256).filter(|&s| counts[s] > 0).collect();
     let mut freqs = [0u16; 256];
     if let [only] = present[..] {
-        freqs[only] = RANS_M as u16;
+        freqs[only] = m as u16;
         return freqs;
     }
-    let total = bytes.len() as u64;
-    let k = present.len() as u64;
-    let budget = u64::from(RANS_M) - k;
+    let budget = u64::from(m) - present.len() as u64;
     let mut extra_total = 0u64;
     let mut remainders = Vec::with_capacity(present.len());
     for &s in &present {
@@ -280,7 +309,16 @@ fn normalize_freqs(bytes: &[u8]) -> [u16; 256] {
     freqs
 }
 
-fn cdf_of(freqs: &[u16; 256]) -> Result<[u32; 256]> {
+/// Scale byte counts to exact `RANS_M` with every present symbol at least 1.
+const RAN3_SPEC: RansSpec = RansSpec { bits: RANS_BITS };
+
+fn normalize_freqs(bytes: &[u8]) -> [u16; 256] {
+    normalize_freqs_for(&[bytes], RAN3_SPEC)
+}
+
+/// Cumulative frequency table summing to `spec.m()`.
+pub(crate) fn cdf_of_for(freqs: &[u16; 256], spec: RansSpec) -> Result<[u32; 256]> {
+    let m = spec.m();
     let mut cdf = [0u32; 256];
     let mut acc = 0u32;
     for (s, &f) in freqs.iter().enumerate() {
@@ -289,27 +327,41 @@ fn cdf_of(freqs: &[u16; 256]) -> Result<[u32; 256]> {
             .checked_add(u32::from(f))
             .context("frequency sum overflow")?;
     }
-    ensure!(acc == RANS_M, "frequencies sum to {acc}, expected {RANS_M}");
+    ensure!(acc == m, "frequencies sum to {acc}, expected {m}");
     Ok(cdf)
 }
 
-fn encode_lane(state: &mut u32, sym: u8, table: &TileTable, stack: &mut Vec<u16>) {
+fn cdf_of(freqs: &[u16; 256]) -> Result<[u32; 256]> {
+    cdf_of_for(freqs, RAN3_SPEC)
+}
+
+/// Single-symbol rANS encode step at `spec` precision.
+pub(crate) fn encode_sym_for(
+    state: &mut u32,
+    sym: u8,
+    (table, spec): (&FreqTable, RansSpec),
+    stack: &mut Vec<u16>,
+) {
     let s = usize::from(sym);
     let f = u32::from(table.freqs[s]);
     debug_assert_ne!(f, 0, "normalized frequency for a present symbol");
     let mut x = *state;
-    let x_max = (u64::from(RANS_L >> RANS_BITS) << 16) * u64::from(f);
+    let x_max = (u64::from(RANS_L >> spec.bits) << 16) * u64::from(f);
     if u64::from(x) >= x_max {
         stack.push((x & 0xFFFF) as u16);
         x >>= 16;
     }
-    *state = (x / f) * RANS_M + table.cdf[s] + (x % f);
+    *state = (x / f) * spec.m() + table.cdf[s] + (x % f);
+}
+
+fn encode_lane(state: &mut u32, sym: u8, table: &FreqTable, stack: &mut Vec<u16>) {
+    encode_sym_for(state, sym, (table, RAN3_SPEC), stack);
 }
 
 fn encode_wave(
     tile: &[u8],
     (wave_start_q, n_quads): (usize, usize),
-    table: &TileTable,
+    table: &FreqTable,
 ) -> Result<WaveEncoded> {
     let mut states = [[RANS_L; LANES]; STATES];
     let mut stack: Vec<u16> = Vec::with_capacity(n_quads * RANS_QUAD_BYTES);
@@ -342,17 +394,22 @@ struct RecordLayout<'a> {
     stream: Stream<'a>,
 }
 
-fn parse_record_header<'a>(record: &'a [u8], dst_len: usize) -> Result<RecordLayout<'a>> {
+pub(crate) fn check_record_magic(record: &[u8], min_len: usize, want_magic: u32) -> Result<()> {
     ensure!(
-        record.len() >= RANS_RECORD_HEADER_BYTES && record.len().is_multiple_of(4),
+        record.len() >= min_len && record.len().is_multiple_of(4),
         "rANS record length {} is invalid",
         record.len()
     );
     let magic = le_u32(record, 0)?;
     ensure!(
-        magic == RANS_RECORD_MAGIC,
-        "bad rANS record magic {magic:#010x}, expected {RANS_RECORD_MAGIC:#010x}"
+        magic == want_magic,
+        "bad rANS record magic {magic:#010x}, expected {want_magic:#010x}"
     );
+    Ok(())
+}
+
+fn parse_record_header<'a>(record: &'a [u8], dst_len: usize) -> Result<RecordLayout<'a>> {
+    check_record_magic(record, RANS_RECORD_HEADER_BYTES, RANS_RECORD_MAGIC)?;
     let raw_len = usize::try_from(le_u32(record, 4)?).context("rANS raw_len exceeds usize")?;
     ensure!(
         raw_len == dst_len && raw_len > 0 && raw_len.is_multiple_of(RANS_QUAD_BYTES),
@@ -452,30 +509,35 @@ pub fn decode_block_into(record: &[u8], dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn build_lut(meta: &[u8]) -> Result<[u32; RANS_M as usize]> {
-    let mut lut = [0u32; RANS_M as usize];
+/// Build a packed rANS decode LUT of length `spec.m()`.
+pub(crate) fn build_lut_for(meta: &[u8], spec: RansSpec) -> Result<Vec<u32>> {
+    let m = spec.m() as usize;
+    let mask = (m - 1) as u32;
+    let rem_shift = 8 + spec.bits;
+    let mut lut = vec![0u32; m];
     let mut slot = 0usize;
     for sym in 0..256 {
         let freq = usize::from(u16::from_le_bytes([meta[sym * 2], meta[sym * 2 + 1]]));
         ensure!(
-            slot + freq <= RANS_M as usize,
-            "rANS frequencies exceed {RANS_M} at symbol {sym}"
+            slot + freq <= m,
+            "rANS frequencies exceed {m} at symbol {sym}"
         );
         for offset in 0..freq {
             lut[slot + offset] =
-                (sym as u32) | (((freq as u32) & MASK_BITS) << 8) | ((offset as u32) << 20);
+                (sym as u32) | (((freq as u32) & mask) << 8) | ((offset as u32) << rem_shift);
         }
         slot += freq;
     }
-    ensure!(
-        slot == RANS_M as usize,
-        "rANS frequencies sum to {slot}, expected {RANS_M}"
-    );
+    ensure!(slot == m, "rANS frequencies sum to {slot}, expected {m}");
     Ok(lut)
 }
 
+fn build_lut(meta: &[u8]) -> Result<Vec<u32>> {
+    build_lut_for(meta, RAN3_SPEC)
+}
+
 fn decode_byte_step(
-    lut: &[u32; RANS_M as usize],
+    lut: &[u32],
     states: &mut [u32; LANES],
     words: &mut [u32; LANES],
     b: usize,
@@ -523,7 +585,7 @@ fn renorm_wave(
 }
 
 fn decode_wave(
-    lut: &[u32; RANS_M as usize],
+    lut: &[u32],
     mut cur: WaveCursor,
     stream: &Stream<'_>,
     tile: &mut [u8],
@@ -553,7 +615,7 @@ fn decode_wave(
     Ok(())
 }
 
-fn le_u32(bytes: &[u8], at: usize) -> Result<u32> {
+pub(crate) fn le_u32(bytes: &[u8], at: usize) -> Result<u32> {
     let slice = bytes
         .get(at..at + 4)
         .with_context(|| format!("rANS record truncated at byte {at}"))?;

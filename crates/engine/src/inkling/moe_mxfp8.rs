@@ -38,8 +38,8 @@ use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_backend::hip::SituRangeLaunch;
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, block_on, launch_moe_acc_drain_to,
-    launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_situ,
-    launch_moe_expert_range_nvfp4_situ, stream_signal,
+    launch_moe_expert_range_f4_situ_f32, launch_moe_expert_range_mxfp8_rans_situ,
+    launch_moe_expert_range_mxfp8_situ, launch_moe_expert_range_nvfp4_situ, stream_signal,
 };
 use rivoli_core::routing::Combine;
 use std::ffi::c_void;
@@ -54,6 +54,8 @@ struct MoeX<'a> {
     /// `.mxfp8`, `.f4` or `.nvfp4`, read once per dispatch from the set of the pool that serves
     /// this layer ([`InklingPin::pool_for`]).
     fmt: RoutedFmt,
+    /// True when the serving `.mxfp8` pool holds fused `FMX8` compressed records in RAM.
+    fused_rans: bool,
     /// Token rows sharing the dispatch: `x` holds `rows · hidden` f32.
     rows: usize,
 }
@@ -151,14 +153,16 @@ impl InklingEngine<'_> {
     ) -> Result<()> {
         // Read once per dispatch off the pool's own set: the launcher choice is the ARTIFACT's
         // fact, and a second source of it here could name a container the pool does not hold.
-        let (_, fmt) = self
+        let (routed, fmt) = self
             .pin
             .pool_for(layer)
             .with_context(|| format!("no routed pool serves layer {layer}"))?;
+        let fused_rans = routed.is_fused_mxfp8_rans();
         let x_in = MoeX {
             x: rows.x,
             cfg: self.cfg,
             fmt,
+            fused_rans,
             rows: rows.rows,
         };
         let m = self
@@ -447,6 +451,9 @@ impl MxFp8MoeScratch {
         let args = (x_in, (e_start, e_count), lane);
         // SAFETY (every arm): forwarded from this function's contract.
         match x_in.fmt {
+            RoutedFmt::MxFp8 if x_in.fused_rans => unsafe {
+                self.invoke_range(launch_moe_expert_range_mxfp8_rans_situ, args)
+            },
             RoutedFmt::MxFp8 => unsafe {
                 self.invoke_range(launch_moe_expert_range_mxfp8_situ, args)
             },

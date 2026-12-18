@@ -75,3 +75,45 @@ const _: () = assert!(RANS_TILE_BYTES.is_multiple_of(RANS_QUAD_BYTES));
 const _: () = assert!(RANS_TILE_BYTES.is_multiple_of(RANS_BLOCK));
 const _: () = assert!(RANS_LDS_BYTES.is_multiple_of(16));
 const _: () = assert!(RANS_LDS_BYTES == 12288);
+
+// ── Fused MXFP8 MoE rANS (`FMX8` / `ExpertHeader v4`) ────────────────────────────────────
+
+/// Fused MXFP8 rANS probability precision: `M = 2^11 = 2048` (halves LUT LDS vs 12-bit so
+/// 7 WGs/CU = 28 waves/CU fit in 64 KiB LDS on `gfx1151`, at ~0.1–0.5% ratio cost).
+pub const FMX8_BITS: u32 = 11;
+/// Fused MXFP8 rANS frequency total (`1 << FMX8_BITS`).
+pub const FMX8_M: u32 = 1 << FMX8_BITS;
+/// Fused MXFP8 rANS record magic (`b"FMX8"` little-endian).
+pub const FMX8_MAGIC: u32 = 0x3858_4D46;
+/// Number of workgroups (blocks) per expert per pass in a fused MXFP8 record.
+pub const FMX8_GROUPS: u32 = 32;
+/// Waves per workgroup in fused MXFP8 MoE (128 threads = 4 waves, matching `RANS_WAVES_PER_TILE`).
+pub const FMX8_WAVES_PER_GROUP: u32 = 4;
+/// Total independent waves per pass per expert (`FMX8_GROUPS * FMX8_WAVES_PER_GROUP = 128`).
+pub const FMX8_WAVES_PER_PASS: u32 = FMX8_GROUPS * FMX8_WAVES_PER_GROUP;
+/// Threads per workgroup for fused MXFP8 MoE kernels.
+pub const FMX8_BLOCK: u32 = WAVE * FMX8_WAVES_PER_GROUP;
+/// Independent rANS states per lane (4-state ILP: one step produces one 4-byte `u32` quad).
+pub const FMX8_STATES_PER_LANE: u32 = 4;
+/// Fixed header bytes at offset 0 of an `FMX8` record (8 `u32` fields).
+pub const FMX8_HEADER_BYTES: u32 = 32;
+/// Per-wave metadata bytes: `4 * 32` `u32` init states (512 B) + `stream_off: u32` (4 B).
+pub const FMX8_WAVE_META_BYTES: u32 = FMX8_STATES_PER_LANE * WAVE * 4 + 4;
+/// Per-pass metadata bytes: `freqs[256]` (512 B) + `FMX8_WAVES_PER_PASS * FMX8_WAVE_META_BYTES`.
+pub const FMX8_PASS_META_BYTES: u32 = RANS_SYMS * 2 + FMX8_WAVES_PER_PASS * FMX8_WAVE_META_BYTES;
+/// Dynamic LDS decode table for 11-bit fused rANS: `2048 * 4 = 8192` bytes.
+pub const FMX8_LUT_BYTES: u32 = FMX8_M * 4;
+/// Byte offset of `s_freq[256]` (`u16`) in LDS after the 11-bit LUT.
+pub const FMX8_FREQ_OFFSET_BYTES: u32 = FMX8_LUT_BYTES;
+/// Byte offset of `s_cdf[257]` (`u16`) in LDS after `s_freq`.
+pub const FMX8_CDF_OFFSET_BYTES: u32 = FMX8_FREQ_OFFSET_BYTES + RANS_SYMS * 2;
+/// Unrounded LDS bytes for fused MXFP8 rANS.
+const FMX8_LDS_USED_BYTES: u32 = FMX8_CDF_OFFSET_BYTES + (RANS_SYMS + 1) * 2;
+/// Dynamic LDS allocation for fused MXFP8 rANS, 16-byte aligned (`9232` bytes).
+pub const FMX8_LDS_BYTES: u32 = FMX8_LDS_USED_BYTES.div_ceil(16) * 16;
+
+const _: () = assert!(FMX8_M == 2048);
+const _: () = assert!(FMX8_WAVES_PER_PASS == 128);
+const _: () = assert!(FMX8_WAVE_META_BYTES == 516);
+const _: () = assert!(FMX8_PASS_META_BYTES == 512 + 128 * 516);
+const _: () = assert!(FMX8_LDS_BYTES == 9232);

@@ -6,16 +6,25 @@
 //! coalesced 512-byte (`[u32; 4]`/lane) global loads.
 
 use core::arch::amdgpu::{ballot, mbcnt_lo};
+use core::intrinsics::fmuladd;
 
 use crate::gpu::{bid, lds, tid};
-use crate::prelude::reduce::sync_threads;
+use crate::moe::{acc_add, routed};
+use crate::prelude::dot_mxfp8::{MXFP8_GROUP_SHIFT, load_x4, load_x16};
+use crate::prelude::dot_nib::e8m0f;
+use crate::prelude::formats::e4m3_byte;
+use crate::prelude::reduce::{WAVE as WAVE_USIZE, sync_threads, wave_sum};
+use crate::prelude::rowview::{F32x4, RowsView, quad};
+use crate::prelude::{moe_fixed, situ_glu};
 use rivoli_abi::geom::{
-    RANS_BITS, RANS_BLOCK, RANS_CDF_OFFSET_BYTES, RANS_FREQ_OFFSET_BYTES, RANS_L, RANS_M,
-    RANS_QUAD_BYTES, RANS_RECORD_HEADER_BYTES, RANS_STAGE_OFFSET_BYTES, RANS_STATES_PER_LANE,
-    RANS_SYMS, RANS_TILE_BYTES, RANS_TILE_META_BYTES, RANS_WAVE_META_BYTES, RANS_WAVE_STAGE_U16S,
+    FMX8_BITS, FMX8_BLOCK, FMX8_CDF_OFFSET_BYTES, FMX8_FREQ_OFFSET_BYTES, FMX8_GROUPS, FMX8_M,
+    FMX8_WAVE_META_BYTES, FMX8_WAVES_PER_GROUP, FMX8_WAVES_PER_PASS, RANS_BITS, RANS_BLOCK,
+    RANS_CDF_OFFSET_BYTES, RANS_FREQ_OFFSET_BYTES, RANS_L, RANS_M, RANS_QUAD_BYTES,
+    RANS_RECORD_HEADER_BYTES, RANS_STAGE_OFFSET_BYTES, RANS_STATES_PER_LANE, RANS_SYMS,
+    RANS_TILE_BYTES, RANS_TILE_META_BYTES, RANS_WAVE_META_BYTES, RANS_WAVE_STAGE_U16S,
     RANS_WAVES_PER_TILE, WAVE,
 };
-use rivoli_abi::kernarg::RansDecode;
+use rivoli_abi::kernarg::{MoeF4Situ, RansDecode};
 
 #[inline(always)]
 unsafe fn scan_chunk32(s_freq: *const u16, s_cdf: *mut u16, start: usize) -> u32 {
@@ -43,12 +52,17 @@ unsafe fn scan_partials(scratch: *mut u32) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn load_cdf(s_freq: *mut u16, s_cdf: *mut u16, freqs: *const u16) {
+pub(crate) unsafe fn load_cdf_with(
+    s_freq: *mut u16,
+    s_cdf: *mut u16,
+    freqs: *const u16,
+    block: usize,
+) {
     let t = tid() as usize;
     let mut i = t;
     while i < RANS_SYMS as usize {
         *s_freq.add(i) = *freqs.add(i);
-        i += RANS_BLOCK as usize;
+        i += block;
     }
     sync_threads();
     let scratch = lds::<u32>();
@@ -70,7 +84,7 @@ unsafe fn load_cdf(s_freq: *mut u16, s_cdf: *mut u16, freqs: *const u16) {
 }
 
 #[inline(always)]
-unsafe fn find_sym(s_cdf: *const u16, slot: usize) -> usize {
+pub(crate) unsafe fn find_sym(s_cdf: *const u16, slot: usize) -> usize {
     let mut lo = 0usize;
     let mut hi = RANS_SYMS as usize;
     while lo + 1 < hi {
@@ -84,19 +98,42 @@ unsafe fn find_sym(s_cdf: *const u16, slot: usize) -> usize {
     lo
 }
 
+/// Cooperatively build an `m`-entry (`1 << bits`) rANS decode table in LDS from `freqs[256]`.
+#[inline(always)]
+pub(crate) unsafe fn build_lut_lds(
+    freqs: *const u16,
+    (freq_off, cdf_off): (usize, usize),
+    (bits, block): (u32, usize),
+) -> *const u32 {
+    let m = 1usize << bits;
+    let mask = (m - 1) as u32;
+    let rem_shift = 8 + bits;
+    let base = lds::<u8>();
+    let lut = base.cast::<u32>();
+    let s_freq = base.add(freq_off).cast::<u16>();
+    let s_cdf = base.add(cdf_off).cast::<u16>();
+    load_cdf_with(s_freq, s_cdf, freqs, block);
+    let mut slot = tid() as usize;
+    while slot < m {
+        let sym = find_sym(s_cdf, slot);
+        let f = u32::from(*s_freq.add(sym));
+        let rem = (slot - *s_cdf.add(sym) as usize) as u32;
+        *lut.add(slot) = (sym as u32) | ((f & mask) << 8) | (rem << rem_shift);
+        slot += block;
+    }
+    sync_threads();
+    lut
+}
+
 /// Build the 2048-entry decode table (`sym | freq << 8 | rem << 20`) in LDS from the
 /// tile's frequency table. `freq` is in `1..=2048` (12 bits, fits in bits 8..20 without
 /// zero-wrapping!), `rem` is in `0..2047` (11 bits, fits in bits 20..31).
 #[inline(always)]
 unsafe fn build_lut(a: &RansDecode, tile: usize) {
-    let base = lds::<u8>();
-    let lut = base.cast::<u32>();
-    let s_freq = base.add(RANS_FREQ_OFFSET_BYTES as usize).cast::<u16>();
-    let s_cdf = base.add(RANS_CDF_OFFSET_BYTES as usize).cast::<u16>();
     let meta = a
         .src
         .add(RANS_RECORD_HEADER_BYTES as usize + tile * RANS_TILE_META_BYTES as usize);
-    load_cdf(s_freq, s_cdf, meta.cast::<u16>());
+    load_cdf_with(s_freq, s_cdf, meta.cast::<u16>(), RANS_BLOCK as usize);
     let mut slot = tid() as usize;
     while slot < RANS_M as usize {
         let sym = find_sym(s_cdf, slot);
@@ -263,5 +300,242 @@ pub unsafe extern "gpu-kernel" fn rans_decode(a: RansDecode) {
         s[3] = step_state(s[3], e3);
         ring.renorm_four(&mut s, lane);
         q += 1;
+    }
+}
+// ── Fused on-the-fly Wave32 11-bit 4-state-ILP rANS + MXFP8 MoE GEMV ─────────────────────
+
+const CHUNK16_STEP: usize = WAVE_USIZE * 16;
+const DWORD_STEP: usize = WAVE_USIZE * 4;
+const FMX8_MASK: u32 = FMX8_M - 1;
+
+/// 4-state-ILP Wave32 rANS decoder cursor held entirely in VGPRs.
+struct WaveDecoder {
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32,
+    wp: usize,
+    lut: *const u32,
+    streams: *const u16,
+}
+
+#[inline(always)]
+unsafe fn advance_state(state: u32, entry: u32, wp: &mut usize, streams: *const u16) -> u32 {
+    let rf = (entry >> 8) & FMX8_MASK;
+    let f = if rf == 0 { FMX8_M } else { rf };
+    let mut st = f * (state >> FMX8_BITS) + (entry >> 19);
+    let need = st < RANS_L;
+    let mask = ballot(need) as u32;
+    if need {
+        let rank = mbcnt_lo(mask, 0) as usize;
+        st = (st << 16) | u32::from(*streams.add(*wp + rank));
+    }
+    *wp += mask.count_ones() as usize;
+    st
+}
+
+impl WaveDecoder {
+    #[inline(always)]
+    unsafe fn load(
+        pass_meta: *const u8,
+        (wave_idx, lane): (usize, usize),
+        (lut, streams): (*const u32, *const u16),
+    ) -> Self {
+        let wm = pass_meta
+            .add(RANS_SYMS as usize * 2 + wave_idx * FMX8_WAVE_META_BYTES as usize)
+            .cast::<u32>();
+        Self {
+            s0: *wm.add(lane),
+            s1: *wm.add(WAVE_USIZE + lane),
+            s2: *wm.add(2 * WAVE_USIZE + lane),
+            s3: *wm.add(3 * WAVE_USIZE + lane),
+            wp: *wm.add(4 * WAVE_USIZE) as usize,
+            lut,
+            streams,
+        }
+    }
+
+    /// Decode 4 e4m3 weight bytes directly into 4 f32 values using 4-state ILP.
+    #[inline(always)]
+    unsafe fn next_quad_f32(&mut self) -> [f32; 4] {
+        let e0 = *self.lut.add((self.s0 & FMX8_MASK) as usize);
+        let e1 = *self.lut.add((self.s1 & FMX8_MASK) as usize);
+        let e2 = *self.lut.add((self.s2 & FMX8_MASK) as usize);
+        let e3 = *self.lut.add((self.s3 & FMX8_MASK) as usize);
+        let w = [
+            e4m3_byte(e0 & 0xFF),
+            e4m3_byte(e1 & 0xFF),
+            e4m3_byte(e2 & 0xFF),
+            e4m3_byte(e3 & 0xFF),
+        ];
+        self.s0 = advance_state(self.s0, e0, &mut self.wp, self.streams);
+        self.s1 = advance_state(self.s1, e1, &mut self.wp, self.streams);
+        self.s2 = advance_state(self.s2, e2, &mut self.wp, self.streams);
+        self.s3 = advance_state(self.s3, e3, &mut self.wp, self.streams);
+        w
+    }
+
+    /// Decode 16 e4m3 weights (4 quads) and dot with 16 activation floats in `dot_mxfp8::sum16`
+    /// balanced-tree order.
+    #[inline(always)]
+    unsafe fn sum16(&mut self, x: [F32x4; 4]) -> f32 {
+        let q0 = quad(x[0].0, self.next_quad_f32());
+        let q1 = quad(x[1].0, self.next_quad_f32());
+        let q2 = quad(x[2].0, self.next_quad_f32());
+        let q3 = quad(x[3].0, self.next_quad_f32());
+        (q0 + q1) + (q2 + q3)
+    }
+}
+
+/// Shared wave setup for both fused MXFP8 rANS passes: resolves expert index, lane, row
+/// range, raw scales base, and builds the shared 11-bit decode LUT in LDS.
+struct WaveCtx {
+    e: usize,
+    lane: usize,
+    scales: *const u8,
+    row_start: usize,
+    row_count: usize,
+    dec: WaveDecoder,
+}
+
+#[inline(always)]
+unsafe fn setup_wave(a: &MoeF4Situ, total_rows: usize, is_down: bool) -> WaveCtx {
+    let groups = FMX8_GROUPS as usize;
+    let blk = bid() as usize;
+    let e = a.range.span.e_start as usize + blk / groups;
+    let grp = blk % groups;
+    let wave_in_grp = tid() as usize / WAVE_USIZE;
+    let lane = tid() as usize & (WAVE_USIZE - 1);
+    let wave_idx = grp * FMX8_WAVES_PER_GROUP as usize + wave_in_grp;
+
+    let d = *a.range.descs.add(e);
+    let record = d.gate_packed;
+    let hdr = record.cast::<u32>();
+    let scales = record.add(*hdr.add(3) as usize);
+    let pass_meta = record.add(*hdr.add(if is_down { 5 } else { 4 }) as usize);
+    let streams = record.add(*hdr.add(6) as usize).cast::<u16>();
+
+    let lut = build_lut_lds(
+        pass_meta.cast::<u16>(),
+        (
+            FMX8_FREQ_OFFSET_BYTES as usize,
+            FMX8_CDF_OFFSET_BYTES as usize,
+        ),
+        (FMX8_BITS, FMX8_BLOCK as usize),
+    );
+    let dec = WaveDecoder::load(pass_meta, (wave_idx, lane), (lut, streams));
+    let total_w = FMX8_WAVES_PER_PASS as usize;
+    let base = total_rows / total_w;
+    let rem = total_rows % total_w;
+    let row_start = wave_idx * base + wave_idx.min(rem);
+    let row_count = base + usize::from(wave_idx < rem);
+    WaveCtx {
+        e,
+        lane,
+        scales,
+        row_start,
+        row_count,
+        dec,
+    }
+}
+
+/// Fused pass 1: decode interleaved `(gate, up)` weights on the fly from `FMX8` and compute
+/// `situ_glu(g, u, b1, b2)` into `h[e * inter + j]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_gateup_mxfp8_rans_situ(a: MoeF4Situ) {
+    let hidden = a.range.span.hidden as usize;
+    let inter = a.range.span.inter as usize;
+    let mut ctx = setup_wave(&a, inter, false);
+    let n_groups = hidden >> MXFP8_GROUP_SHIFT;
+    let gate_scales = ctx.scales;
+    let up_scales = ctx.scales.add(inter * n_groups);
+    let x = RowsView {
+        x: a.range.x,
+        stride: hidden,
+    };
+    let b16 = (hidden / CHUNK16_STEP) * CHUNK16_STEP;
+    let h_out = a.range.h.add(ctx.e * inter);
+
+    let mut r = 0usize;
+    while r < ctx.row_count {
+        let j = ctx.row_start + r;
+        let gs = gate_scales.add(j * n_groups);
+        let us = up_scales.add(j * n_groups);
+        let (mut acc_g, mut acc_u) = (0.0f32, 0.0f32);
+        let mut step = 0usize;
+        while step < b16 {
+            let col = step + ctx.lane * 16;
+            let xc = load_x16(x, col);
+            let sg = e8m0f(*gs.add(col >> MXFP8_GROUP_SHIFT));
+            let su = e8m0f(*us.add(col >> MXFP8_GROUP_SHIFT));
+            acc_g = fmuladd(sg, ctx.dec.sum16(xc), acc_g);
+            acc_u = fmuladd(su, ctx.dec.sum16(xc), acc_u);
+            step += CHUNK16_STEP;
+        }
+        let mut step = b16;
+        while step < hidden {
+            let col = step + ctx.lane * 4;
+            let xq = load_x4(x, col);
+            let sg = e8m0f(*gs.add(col >> MXFP8_GROUP_SHIFT));
+            let su = e8m0f(*us.add(col >> MXFP8_GROUP_SHIFT));
+            acc_g = fmuladd(sg, quad(xq, ctx.dec.next_quad_f32()), acc_g);
+            acc_u = fmuladd(su, quad(xq, ctx.dec.next_quad_f32()), acc_u);
+            step += DWORD_STEP;
+        }
+        let g = wave_sum(acc_g);
+        let u = wave_sum(acc_u);
+        if ctx.lane == 0 {
+            *h_out.add(j) = situ_glu(g, u, a.b1, a.b2);
+        }
+        r += 1;
+    }
+}
+
+/// Fused pass 2: decode `down` weights on the fly from `FMX8`, dot with `h[e * inter..]`,
+/// apply routing weight `wexpert[e]` (skipping `w == 0`), and atomically add fixed-point
+/// result into `acc[o]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn moe_down_mxfp8_rans_weighted(a: MoeF4Situ) {
+    let hidden = a.range.span.hidden as usize;
+    let inter = a.range.span.inter as usize;
+    let mut ctx = setup_wave(&a, hidden, true);
+    let gu_scale_bytes = 2 * inter * (hidden >> MXFP8_GROUP_SHIFT);
+    let down_scales = ctx.scales.add(gu_scale_bytes);
+    let n_groups = inter >> MXFP8_GROUP_SHIFT;
+    let he = RowsView {
+        x: a.range.h.add(ctx.e * inter),
+        stride: inter,
+    };
+    let contrib = routed(a.range.wexpert);
+    let b16 = (inter / CHUNK16_STEP) * CHUNK16_STEP;
+
+    let mut r = 0usize;
+    while r < ctx.row_count {
+        let o = ctx.row_start + r;
+        let ds = down_scales.add(o * n_groups);
+        let mut acc = 0.0f32;
+        let mut step = 0usize;
+        while step < b16 {
+            let col = step + ctx.lane * 16;
+            let hc = load_x16(he, col);
+            let sd = e8m0f(*ds.add(col >> MXFP8_GROUP_SHIFT));
+            acc = fmuladd(sd, ctx.dec.sum16(hc), acc);
+            step += CHUNK16_STEP;
+        }
+        let mut step = b16;
+        while step < inter {
+            let col = step + ctx.lane * 4;
+            let hq = load_x4(he, col);
+            let sd = e8m0f(*ds.add(col >> MXFP8_GROUP_SHIFT));
+            acc = fmuladd(sd, quad(hq, ctx.dec.next_quad_f32()), acc);
+            step += DWORD_STEP;
+        }
+        let dv = wave_sum(acc);
+        if ctx.lane == 0
+            && let Some(c) = contrib(ctx.e, dv)
+        {
+            acc_add(a.range.acc.add(o), moe_fixed(c));
+        }
+        r += 1;
     }
 }

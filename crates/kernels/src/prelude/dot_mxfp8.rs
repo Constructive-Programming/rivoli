@@ -111,7 +111,7 @@ fn decode_quad(p: u32) -> [f32; 4] {
 /// # Safety
 /// `col` must be a multiple of 4 with `x.at(0, col)` 16-byte aligned and 16 floats readable.
 #[inline(always)]
-unsafe fn load_x16(x: RowsView, col: usize) -> [F32x4; 4] {
+pub(crate) unsafe fn load_x16(x: RowsView, col: usize) -> [F32x4; 4] {
     // SAFETY: the caller's obligation.
     unsafe {
         let p = x.at(0, col);
@@ -129,7 +129,7 @@ unsafe fn load_x16(x: RowsView, col: usize) -> [F32x4; 4] {
 /// # Safety
 /// 4 floats must be readable at `x.at(0, col)`.
 #[inline(always)]
-unsafe fn load_x4(x: RowsView, col: usize) -> [f32; 4] {
+pub(crate) unsafe fn load_x4(x: RowsView, col: usize) -> [f32; 4] {
     // SAFETY: the caller's obligation.
     unsafe {
         let p = x.at(0, col);

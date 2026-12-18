@@ -134,26 +134,27 @@ impl PoolLayout {
 
     pub(super) fn log(&self, cfg: &PoolCfg<'_>, geom: &RoutedGeom) {
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
-        if self.scratch.is_some() {
-            let scratch_bytes = gib(cfg.max_batch * geom.stride);
+        let slots = self.arena_budget / self.pool_stride;
+        let arena_gib = gib(self.arena_budget);
+        if self.scratch.is_some() || geom.fused_mxfp8_pool() {
+            let (tag, sc_gib) = if self.scratch.is_some() {
+                ("compressed-in-ram", gib(cfg.max_batch * geom.stride))
+            } else {
+                ("fused-rans-in-ram", 0.0)
+            };
             tracing::info!(
-                "routed pool [{} {} compressed-in-ram]: {:.1} GiB arena + {:.2} GiB scratch \
-                 (~{} slots, {}B/slot vs {}B raw)",
+                "routed pool [{} {} {tag}]: {arena_gib:.1} GiB arena + {sc_gib:.2} GiB scratch \
+                 (~{slots} slots, {}B/slot vs {}B raw)",
                 cfg.policy,
                 geom.fmt.ext(),
-                gib(self.arena_budget),
-                scratch_bytes,
-                self.arena_budget / self.pool_stride,
                 self.pool_stride,
                 geom.stride,
             );
         } else {
             tracing::info!(
-                "routed pool [{} {}]: {:.1} GiB budget (~{} slots, {}B/slot)",
+                "routed pool [{} {}]: {arena_gib:.1} GiB budget (~{slots} slots, {}B/slot)",
                 cfg.policy,
                 geom.fmt.ext(),
-                gib(self.arena_budget),
-                self.arena_budget / self.pool_stride,
                 self.pool_stride,
             );
         }

@@ -64,6 +64,9 @@ impl ExpertHeader {
     pub const VERSION_V2: u32 = 2;
     /// Version 3: indexed blocks, each raw or Wave32 rANS (`FLAG_RANS`), `reserved == 0`.
     pub const VERSION_V3: u32 = 3;
+    /// Version 4: indexed MXFP8 blocks, each raw or fused Wave32 rANS (`FLAG_RANS_MXFP8`),
+    /// `reserved == 0`.
+    pub const VERSION_V4: u32 = 4;
 
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
@@ -101,11 +104,19 @@ impl ExpertHeader {
         h
     }
 
-    /// Chunks per expert block: `0` for versions 1 and 3; for version 2 validates the reserved
+    /// A version-4 header for a fused MXFP8 Wave32 rANS layer file; `reserved` is zero.
+    pub fn new_v4(magic: [u8; 4], d: LayerDims) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V4;
+        h.reserved = 0;
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1, 3, and 4; for version 2 validates the reserved
     /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
     pub fn chunks_per_block(&self) -> Result<u8> {
         match self.version {
-            Self::VERSION_V1 | Self::VERSION_V3 => Ok(0),
+            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 => Ok(0),
             Self::VERSION_V2 => {
                 ensure!(
                     self.reserved >> 8 == 0,
@@ -187,12 +198,25 @@ impl ExpertHeader {
                     h.reserved
                 );
             }
+            Self::VERSION_V4 => {
+                ensure!(
+                    fmt == RoutedFmt::MxFp8,
+                    ".{} cannot carry a v4 fused-MXFP8 header",
+                    fmt.ext()
+                );
+                ensure!(
+                    h.reserved == 0,
+                    "v4 header reserved {:#x} must be zero",
+                    h.reserved
+                );
+            }
             other => bail!(
-                ".{} version {other} is not one of {}, {}, {}",
+                ".{} version {other} is not one of {}, {}, {}, {}",
                 fmt.ext(),
                 Self::VERSION_V1,
                 Self::VERSION_V2,
-                Self::VERSION_V3
+                Self::VERSION_V3,
+                Self::VERSION_V4
             ),
         }
         Ok(h)

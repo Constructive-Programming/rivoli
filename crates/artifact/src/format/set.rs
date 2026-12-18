@@ -19,7 +19,8 @@ use std::os::fd::{AsRawFd, RawFd};
 
 pub use super::compressed::BlockCodec;
 use super::compressed::{
-    self, FLAG_RANS, FLAG_RAW, FLAG_ZSTD, IndexDims, LayerCodec, LayerIndex, read_block_into,
+    self, FLAG_RANS, FLAG_RANS_MXFP8, FLAG_RAW, FLAG_ZSTD, IndexDims, LayerCodec, LayerIndex,
+    read_block_into,
 };
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, LayerDims, RoutedFmt};
 use crate::quant::{VQ_DIM, VQ_K};
@@ -97,6 +98,9 @@ impl ExpertReadSpec {
     }
     pub fn is_rans(self) -> bool {
         self.codec.is_rans()
+    }
+    pub fn is_rans_mxfp8(self) -> bool {
+        self.codec.is_rans_mxfp8()
     }
 }
 
@@ -250,6 +254,7 @@ impl ExpertSet {
                     (FLAG_RAW, _) => BlockCodec::Raw,
                     (FLAG_ZSTD, LayerCodec::Zstd(k)) => BlockCodec::Zstd(k),
                     (FLAG_RANS, LayerCodec::Rans) => BlockCodec::Rans,
+                    (FLAG_RANS_MXFP8, LayerCodec::RansMxfp8) => BlockCodec::RansMxfp8,
                     (flags, codec) => anyhow::bail!("block {block}: {flags} under {codec:?}"),
                 };
                 Ok(ExpertReadSpec {
@@ -332,11 +337,15 @@ fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<(std::fs::Fi
     std::io::Read::read_exact(&mut hf, &mut raw).with_context(|| format!("read {path} header"))?;
     let h = ExpertHeader::from_bytes(&raw, fmt)?;
     check_header_dims(&path, &h, want)?;
-    if h.version == ExpertHeader::VERSION_V2 || h.version == ExpertHeader::VERSION_V3 {
-        let codec = if h.version == ExpertHeader::VERSION_V2 {
-            LayerCodec::Zstd(h.chunks_per_block()?)
-        } else {
-            LayerCodec::Rans
+    if matches!(
+        h.version,
+        ExpertHeader::VERSION_V2 | ExpertHeader::VERSION_V3 | ExpertHeader::VERSION_V4
+    ) {
+        let codec = match h.version {
+            ExpertHeader::VERSION_V2 => LayerCodec::Zstd(h.chunks_per_block()?),
+            ExpertHeader::VERSION_V3 => LayerCodec::Rans,
+            ExpertHeader::VERSION_V4 => LayerCodec::RansMxfp8,
+            _ => unreachable!(),
         };
         let expert_bytes = fmt.geometry(want.expert_in, want.moe_inter).1;
         let index = compressed::read_and_validate_index(

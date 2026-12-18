@@ -157,7 +157,7 @@ impl RoutedPool {
             reads.push(SlotRead {
                 spec,
                 dst: self.host_ptr(hot, idx) as usize,
-                keep_compressed: self.scratch.is_some(),
+                keep_compressed: self.scratch.is_some() || self.geom.fused_mxfp8_pool(),
             });
         }
         Ok(reads)
@@ -255,6 +255,9 @@ fn read_slot(r: &SlotRead) -> Result<()> {
             }
             rivoli_artifact::format::BlockCodec::Rans => {
                 rivoli_artifact::rans::decode_block_into(rec, dst)
+            }
+            rivoli_artifact::format::BlockCodec::RansMxfp8 => {
+                rivoli_artifact::rans_mxfp8::decode_mxfp8_expert_into(rec, dst)
             }
             rivoli_artifact::format::BlockCodec::Raw => unreachable!(),
         };

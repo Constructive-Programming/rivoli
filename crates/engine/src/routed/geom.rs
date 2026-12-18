@@ -92,6 +92,10 @@ pub struct RoutedGeom {
     /// Every block is rANS and `pool_stride < stride`, so the pool stores compressed records
     /// and decodes into a per-layer scratch slot on demand.
     pub(super) compressed_pool: bool,
+    /// Every block is fused MXFP8 rANS (`FMX8`) and `pool_stride < stride`, so the pool stores
+    /// compressed records directly in RAM with ZERO decode scratch VMM and the fused MoE kernel
+    /// consumes them straight from the slot.
+    pub(super) fused_mxfp8_pool: bool,
     /// Read spec per `(layer - first_layer) * n_experts + expert`.
     table: Vec<ExpertReadSpec>,
     /// The row basis of `table`, kept WITH the table rather than beside it in
@@ -136,10 +140,13 @@ impl RoutedGeom {
             .max()
             .unwrap_or(stride);
         let all_rans = !table.is_empty() && table.iter().all(|e| e.codec.is_rans());
-        let (compressed_pool, pool_stride) = if all_rans && max_disk < stride {
-            (true, max_disk)
+        let all_fused = !table.is_empty() && table.iter().all(|e| e.codec.is_rans_mxfp8());
+        let (compressed_pool, fused_mxfp8_pool, pool_stride) = if all_rans && max_disk < stride {
+            (true, false, max_disk)
+        } else if all_fused && max_disk < stride {
+            (false, true, max_disk)
         } else {
-            (false, stride)
+            (false, false, stride)
         };
         let me = Self {
             off: src.slot_offsets(),
@@ -147,6 +154,7 @@ impl RoutedGeom {
             stride,
             pool_stride,
             compressed_pool,
+            fused_mxfp8_pool,
             table,
             first_layer,
             n_experts,
@@ -212,6 +220,11 @@ impl RoutedGeom {
     /// Does this geometry store compressed records in the pool and decode on demand?
     pub(super) fn compressed_pool(&self) -> bool {
         self.compressed_pool
+    }
+
+    /// Does this geometry store fused `FMX8` records in the pool for zero-scratch GPU GEMV?
+    pub(super) fn fused_mxfp8_pool(&self) -> bool {
+        self.fused_mxfp8_pool
     }
 
     /// The cold-read spec for `(layer, expert)`, by ABSOLUTE layer id.

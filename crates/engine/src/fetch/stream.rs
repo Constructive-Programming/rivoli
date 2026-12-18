@@ -603,6 +603,15 @@ impl Streamer {
                     "COPY VIA CPU applied: host memcpy of {nbytes} B, arena slot {ud} -> pool slot"
                 ));
             }
+            BlockCodec::RansMxfp8 => {
+                // Fused MXFP8 rANS: copy the compressed `FMX8` record straight into the pool
+                // slot with zero intermediate decompression; the fused MoE kernel decodes on
+                // the fly directly from the slot.
+                unsafe { stage::copy_to_slot(self.dst[ud], src, nbytes, stream) }.map_err(|e| {
+                    anyhow::anyhow!("fused-rans staging copy failed on slot {ud} ({e})")
+                })?;
+                self.issued[0] += 1;
+            }
             BlockCodec::Raw => {
                 unsafe { stage::copy_to_slot(self.dst[ud], src, nbytes, stream) }.map_err(|e| {
                     anyhow::anyhow!("bounce staging copy failed on slot {ud} ({e})")

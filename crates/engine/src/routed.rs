@@ -268,6 +268,12 @@ impl RoutedPool {
     pub fn fmt(&self) -> RoutedFmt {
         self.geom.fmt
     }
+
+    /// True when this pool holds fused `FMX8` compressed MXFP8 records directly in RAM for
+    /// zero-scratch GPU GEMV (`launch_moe_expert_range_mxfp8_rans_situ`).
+    pub fn is_fused_mxfp8_rans(&self) -> bool {
+        self.geom.fused_mxfp8_pool()
+    }
     /// Maximum experts one `submit` call may carry (set by `PoolCfg::max_batch`).
     pub fn max_batch(&self) -> usize {
         self.max_batch

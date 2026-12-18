@@ -22,12 +22,13 @@ use std::path::{Path, PathBuf};
 enum CodecArg {
     Zstd,
     Rans,
+    RansMxfp8,
 }
 
 #[derive(Parser)]
 #[command(
     name = "compress_routed",
-    about = "Compress a rivoli routed-expert artifact's v1 layer files to lossless v2 (zstd) or v3 (GPU rANS)"
+    about = "Compress a rivoli routed-expert artifact's v1 layer files to lossless v2 (zstd), v3 (GPU rANS), or v4 (fused MXFP8 rANS)"
 )]
 struct Args {
     /// Source artifact directory containing manifest.json and v1 L{ll}.{mxfp8|f4|vq3|nvfp4} files.
@@ -36,7 +37,7 @@ struct Args {
     /// Output artifact directory to create/populate (must differ from src_dir).
     out_dir: String,
 
-    /// Container codec: `zstd` (v2 CPU-decoded) or `rans` (v3 GPU Wave32 rANS).
+    /// Container codec: `zstd` (v2 CPU-decoded), `rans` (v3 GPU Wave32 rANS), or `rans-mxfp8` (v4 fused MXFP8 rANS).
     #[arg(long, value_enum, default_value_t = CodecArg::Zstd)]
     codec: CodecArg,
 
@@ -101,6 +102,14 @@ impl LayerPlan {
         match codec {
             CodecArg::Zstd => ExpertHeader::new_v2(magic, self.dims, DEFAULT_CHUNKS),
             CodecArg::Rans => Ok(ExpertHeader::new_v3(magic, self.dims)),
+            CodecArg::RansMxfp8 => {
+                ensure!(
+                    fmt == RoutedFmt::MxFp8,
+                    "rans-mxfp8 codec requires .mxfp8 layers (got .{})",
+                    fmt.ext()
+                );
+                Ok(ExpertHeader::new_v4(magic, self.dims))
+            }
         }
     }
 
