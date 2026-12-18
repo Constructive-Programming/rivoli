@@ -1,38 +1,45 @@
-//! Wave32 12-bit tiled rANS for lossless routed-expert blocks.
+//! Wave32 11-bit 4×-ILP tiled rANS (`RAN4`) for lossless routed-expert blocks.
 //!
-//! The record is self-describing: a 16-byte header, one 1056-byte metadata block per
-//! 256 KiB tile, then the shared little-endian `u16` stream. Each tile is split across four
-//! waves of 32 lanes; every lane decodes four bytes per quad through one 128-byte coalesced
-//! store. The CPU decoder below is the byte-exact reference for the GPU kernel.
+//! The record is self-describing: a 16-byte header, one 1552-byte metadata block per
+//! 128 KiB tile, then the shared little-endian `u16` stream. Each tile is split across two
+//! waves of 32 lanes; each lane maintains four independent 32-bit rANS states (`K = 4`)
+//! decoding four bytes in parallel per quad through one 128-byte coalesced store. The CPU
+//! decoder below is the byte-exact reference for the GPU kernel.
 
 use anyhow::{Context, Result, ensure};
-/// Bits of the probability scale (`M = 4096`).
-pub const RANS_BITS: u32 = 12;
+/// Bits of the probability scale (`M = 2048`).
+pub const RANS_BITS: u32 = 11;
 /// Total frequency scale.
 pub const RANS_M: u32 = 1 << RANS_BITS;
 /// Lower bound of an rANS state.
 pub const RANS_L: u32 = 1 << 16;
+/// Independent rANS states per lane.
+pub const RANS_STATES_PER_LANE: usize = 4;
 /// Uncompressed bytes per tile.
 pub const RANS_TILE_BYTES: usize = 256 * 1024;
 /// Waves (groups of 32 lanes) per tile.
 pub const RANS_WAVES_PER_TILE: u32 = 4;
 /// Bytes per quad: 4 bytes × 32 lanes.
 pub const RANS_QUAD_BYTES: usize = 128;
-/// Little-endian `b"RAN3"`.
-pub const RANS_RECORD_MAGIC: u32 = 0x5241_4E33;
+/// Little-endian `b"RAN4"`.
+pub const RANS_RECORD_MAGIC: u32 = 0x5241_4E34;
 /// Fixed record header bytes.
 pub const RANS_RECORD_HEADER_BYTES: usize = 16;
-/// `freqs: [u16; 256]` plus four 136-byte wave headers.
-pub const RANS_TILE_META_BYTES: usize = 512 + 4 * 136;
+/// `freqs: [u16; 256]` plus `WAVES` wave headers (`4*32*u32` init states + `stream_off` + `n_quads`).
+pub const RANS_TILE_META_BYTES: usize = 512 + WAVES * WAVE_META_BYTES;
 
 const WAVES: usize = RANS_WAVES_PER_TILE as usize;
-const WAVE_META_BYTES: usize = 136;
-const FREQS_BYTES: usize = 512;
 const LANES: usize = 32;
-const BYTES_PER_QUAD: usize = 4;
+const STATES: usize = RANS_STATES_PER_LANE;
+const WAVE_STATES_BYTES: usize = STATES * LANES * 4;
+const WAVE_META_BYTES: usize = WAVE_STATES_BYTES + 8;
+const FREQS_BYTES: usize = 512;
+const MASK_BITS: u32 = RANS_M - 1;
+/// Align every wave's stream start to 8 `u16` words (16 bytes) for `global_load_b128`.
+const STREAM_ALIGN_U16S: usize = 8;
 
 struct WaveEncoded {
-    init_states: [u32; LANES],
+    init_states: [[u32; LANES]; STATES],
     n_quads: u32,
     stream: Vec<u16>,
 }
@@ -43,7 +50,7 @@ struct TileEncoded {
 }
 
 struct WaveMeta {
-    init_states: [u32; LANES],
+    init_states: [[u32; LANES]; STATES],
     stream_off: u32,
     n_quads: u32,
 }
@@ -73,6 +80,10 @@ pub fn encode_block(raw: &[u8]) -> Result<Vec<u8>> {
     for tile in tiles {
         let mut wave_metas = Vec::with_capacity(WAVES);
         for wave in tile.waves {
+            let rem = stream.len() % STREAM_ALIGN_U16S;
+            if rem != 0 {
+                stream.resize(stream.len() + (STREAM_ALIGN_U16S - rem), 0);
+            }
             let stream_off =
                 u32::try_from(stream.len()).context("rANS stream exceeds u32 words")?;
             wave_metas.push(WaveMeta {
@@ -105,8 +116,10 @@ fn write_tile_meta(out: &mut Vec<u8>, meta: &TileMeta) {
         out.extend_from_slice(&f.to_le_bytes());
     }
     for wave in &meta.waves {
-        for s in wave.init_states {
-            out.extend_from_slice(&s.to_le_bytes());
+        for lane_states in &wave.init_states {
+            for s in *lane_states {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
         }
         out.extend_from_slice(&wave.stream_off.to_le_bytes());
         out.extend_from_slice(&wave.n_quads.to_le_bytes());
@@ -128,7 +141,9 @@ fn serialize_record(dims: RecordDims, metas: &[TileMeta], stream: &[u16]) -> Res
         .len()
         .checked_mul(2)
         .context("rANS stream size overflow")?;
-    let pad = usize::from(!stream.len().is_multiple_of(2)) * 2;
+    // 1024-byte tail slack (512 u16s = 2 prefetch chunks) lets the GPU kernel double-buffer
+    // coalesced 512 B (`[u32; 4]`/lane) prefetches without bounds checks on the final wave.
+    let pad = usize::from(!stream.len().is_multiple_of(2)) * 2 + 1024;
     let total = RANS_RECORD_HEADER_BYTES
         .checked_add(meta_bytes)
         .and_then(|v| v.checked_add(stream_bytes))
@@ -144,9 +159,7 @@ fn serialize_record(dims: RecordDims, metas: &[TileMeta], stream: &[u16]) -> Res
     for word in stream {
         out.extend_from_slice(&word.to_le_bytes());
     }
-    if pad != 0 {
-        out.extend_from_slice(&[0u8, 0u8]);
-    }
+    out.resize(total, 0u8);
     Ok(out)
 }
 
@@ -298,14 +311,14 @@ fn encode_wave(
     (wave_start_q, n_quads): (usize, usize),
     table: &TileTable,
 ) -> Result<WaveEncoded> {
-    let mut states = [RANS_L; LANES];
+    let mut states = [[RANS_L; LANES]; STATES];
     let mut stack: Vec<u16> = Vec::with_capacity(n_quads * RANS_QUAD_BYTES);
     for q in (0..n_quads).rev() {
         let quad = (wave_start_q + q) * RANS_QUAD_BYTES;
-        for b in (0..BYTES_PER_QUAD).rev() {
+        for k in (0..STATES).rev() {
             for lane in (0..LANES).rev() {
-                let sym = tile[quad + lane * BYTES_PER_QUAD + b];
-                encode_lane(&mut states[lane], sym, table, &mut stack);
+                let sym = tile[quad + lane * STATES + k];
+                encode_lane(&mut states[k][lane], sym, table, &mut stack);
             }
         }
     }
@@ -373,7 +386,7 @@ fn parse_record_header<'a>(record: &'a [u8], dst_len: usize) -> Result<RecordLay
 }
 
 struct WaveCursor {
-    states: [u32; LANES],
+    states: [[u32; LANES]; STATES],
     wp: usize,
     wave_start_q: usize,
     n_quads: usize,
@@ -385,20 +398,24 @@ fn parse_wave_cursor(
     w: usize,
     stream_words: usize,
 ) -> Result<WaveCursor> {
-    let mut states = [0u32; LANES];
-    for (lane, state) in states.iter_mut().enumerate() {
-        *state = le_u32(wm, lane * 4)?;
-        ensure!(
-            *state >= RANS_L,
-            "lane {lane}: init state {state} < {RANS_L}"
-        );
+    let mut states = [[0u32; LANES]; STATES];
+    for (k, lane_states) in states.iter_mut().enumerate() {
+        for (lane, state) in lane_states.iter_mut().enumerate() {
+            *state = le_u32(wm, (k * LANES + lane) * 4)?;
+            ensure!(
+                *state >= RANS_L,
+                "state {k} lane {lane}: init state {state} < {RANS_L}"
+            );
+        }
     }
-    let wp = usize::try_from(le_u32(wm, 128)?).context("rANS stream_off exceeds usize")?;
+    let wp =
+        usize::try_from(le_u32(wm, WAVE_STATES_BYTES)?).context("rANS stream_off exceeds usize")?;
     ensure!(
         wp <= stream_words,
         "stream_off {wp} past {stream_words} words"
     );
-    let n_quads = usize::try_from(le_u32(wm, 132)?).context("rANS n_quads exceeds usize")?;
+    let n_quads = usize::try_from(le_u32(wm, WAVE_STATES_BYTES + 4)?)
+        .context("rANS n_quads exceeds usize")?;
     let (wave_start_q, expected_q) = wave_partition(tile_quads, w);
     ensure!(
         n_quads == expected_q,
@@ -446,7 +463,7 @@ fn build_lut(meta: &[u8]) -> Result<[u32; RANS_M as usize]> {
         );
         for offset in 0..freq {
             lut[slot + offset] =
-                (sym as u32) | (((freq as u32) & 0xFFF) << 8) | ((offset as u32) << 20);
+                (sym as u32) | (((freq as u32) & MASK_BITS) << 8) | ((offset as u32) << 20);
         }
         slot += freq;
     }
@@ -466,9 +483,9 @@ fn decode_byte_step(
     let mut mask = 0u32;
     for (lane, slot) in states.iter_mut().enumerate() {
         let state = *slot;
-        let entry = lut[(state & 0xFFF) as usize];
+        let entry = lut[(state & MASK_BITS) as usize];
         words[lane] |= (entry & 0xFF) << (b * 8);
-        let raw_freq = (entry >> 8) & 0xFFF;
+        let raw_freq = (entry >> 8) & MASK_BITS;
         let freq = if raw_freq == 0 { RANS_M } else { raw_freq };
         let next = freq
             .wrapping_mul(state >> RANS_BITS)
@@ -513,19 +530,19 @@ fn decode_wave(
 ) -> Result<()> {
     for q in 0..cur.n_quads {
         let mut words = [0u32; LANES];
-        for b in 0..BYTES_PER_QUAD {
-            let mask = decode_byte_step(lut, &mut cur.states, &mut words, b);
-            renorm_wave(&mut cur.states, mask, stream, &mut cur.wp)?;
+        for k in 0..STATES {
+            let mask = decode_byte_step(lut, &mut cur.states[k], &mut words, k);
+            renorm_wave(&mut cur.states[k], mask, stream, &mut cur.wp)?;
         }
         let base = (cur.wave_start_q + q) * RANS_QUAD_BYTES;
         for (lane, word) in words.iter().enumerate() {
-            let at = base + lane * BYTES_PER_QUAD;
-            tile[at..at + BYTES_PER_QUAD].copy_from_slice(&word.to_le_bytes());
+            let at = base + lane * STATES;
+            tile[at..at + STATES].copy_from_slice(&word.to_le_bytes());
         }
     }
     ensure!(
-        cur.states == [RANS_L; LANES],
-        "rANS final states differ from [RANS_L; {LANES}]"
+        cur.states == [[RANS_L; LANES]; STATES],
+        "rANS final states differ from [[RANS_L; {LANES}]; {STATES}]"
     );
     ensure!(
         cur.wp <= stream.words,
@@ -661,7 +678,7 @@ mod tests {
         let stream_start = RANS_RECORD_HEADER_BYTES + RANS_TILE_META_BYTES;
         assert!(record.len() > stream_start + 2);
         let mut out = vec![0u8; raw.len()];
-        for at in [stream_start, record.len() - 4] {
+        for at in [stream_start, record.len() - 1028] {
             let mut flipped = record.clone();
             flipped[at] ^= 0x01;
             assert!(decode_block_into(&flipped, &mut out).is_err(), "flip@{at}");
@@ -670,7 +687,7 @@ mod tests {
             RANS_RECORD_HEADER_BYTES / 2,
             RANS_RECORD_HEADER_BYTES + 8,
             record.len() / 2,
-            record.len() - 4,
+            record.len() - 1028,
         ] {
             assert!(
                 decode_block_into(&record[..cut], &mut out).is_err(),

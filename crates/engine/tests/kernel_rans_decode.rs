@@ -149,3 +149,70 @@ fn flipping_a_stream_bit_changes_the_decode() {
         "a one-bit stream flip must change the output"
     );
 }
+
+/// Standalone GPU rANS throughput micro-benchmark on real Mini (8.21 MB) and Small (32.85 MB)
+/// MXFP8 experts (HIP events, warmed up, byte-exact verified). Run explicitly with `--ignored`.
+fn time_rans_iters(
+    srcs: &[rivoli_engine::device::DeviceBuf],
+    dst: &mut rivoli_engine::device::DeviceBuf,
+    (raw_len, n_tiles, iters): (usize, usize, usize),
+    s: &rivoli_backend::Stream,
+) -> f64 {
+    use rivoli_backend::{Event, device_sync};
+    let ev0 = Event::new().expect("ev0");
+    let ev1 = Event::new().expect("ev1");
+    ev0.record(s.raw()).expect("record ev0");
+    for i in 0..iters {
+        run_rans(&srcs[i % srcs.len()], dst, (raw_len, n_tiles), s).expect("bench");
+    }
+    ev1.record(s.raw()).expect("record ev1");
+    device_sync().expect("sync bench");
+    Event::elapsed_ms(&ev0, &ev1).expect("elapsed") as f64 / iters as f64
+}
+
+fn bench_one_expert(label: &str, path: &str, n_experts: usize) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).expect("open expert layer");
+    let raw_len = ((f.metadata().expect("stat").len() as usize) - 4096) / n_experts;
+    let mut raw = vec![0u8; raw_len];
+    f.seek(SeekFrom::Start(4096)).expect("seek");
+    f.read_exact(&mut raw).expect("read expert");
+
+    let record = encode_block(&raw).expect("encode");
+    let n_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
+    let srcs: Vec<_> = (0..8).map(|_| dev(&record)).collect();
+    let mut dst = zeros(raw_len);
+    let s = stream();
+
+    let _ = time_rans_iters(&srcs[..1], &mut dst, (raw_len, n_tiles, 3), &s);
+    assert_eq!(back(&dst).as_slice(), raw.as_slice(), "{label}: mismatch");
+
+    let warm_ms = time_rans_iters(&srcs[..1], &mut dst, (raw_len, n_tiles, 32), &s);
+    let cold_ms = time_rans_iters(&srcs, &mut dst, (raw_len, n_tiles, 32), &s);
+    let ratio = record.len() as f64 / raw_len as f64 * 100.0;
+    let warm_gbps = (raw_len as f64 / 1e9) / (warm_ms / 1e3);
+    let cold_gbps = (raw_len as f64 / 1e9) / (cold_ms / 1e3);
+    let eff_bw = ((raw_len + record.len()) as f64 / 1e9) / (cold_ms / 1e3);
+    eprintln!(
+        "BENCH {label}: raw={:.2} MB comp={:.2} MB ({ratio:.2}%) n_tiles={n_tiles} | \
+         warm {warm_ms:.3} ms ({warm_gbps:.2} GB/s raw) | \
+         cold {cold_ms:.3} ms ({cold_gbps:.2} GB/s raw, {eff_bw:.2} GB/s R+W DRAM) | BIT-EXACT",
+        raw_len as f64 / 1e6,
+        record.len() as f64 / 1e6,
+    );
+}
+
+#[test]
+#[ignore = "GPU throughput micro-benchmark; run explicitly with --ignored --nocapture"]
+fn bench_real_mxfp8_experts() {
+    bench_one_expert(
+        "mini-L00-e0",
+        "/var/cache/rivoli/scratch/mini-v1/L00.mxfp8",
+        128,
+    );
+    bench_one_expert(
+        "small-L00-e0",
+        "/swarm/storage/ai/rivoli/inkling-2-small-mxfp8-art/L00.mxfp8",
+        384,
+    );
+}
