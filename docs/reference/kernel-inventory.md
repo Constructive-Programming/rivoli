@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 107 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 107/107/0 (107 launchers, 107 with oracles, 0 deferred; its liveness census reads 96 with production callers and 11 classified uncalled, while the kernel census reads 149 Rust kernels, 66 C-twin rows, 41 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 11 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — 108 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 108/108/0 (108 launchers, 108 with oracles, 0 deferred; its liveness census reads 97 with production callers and 11 classified uncalled, while the kernel census reads 150 Rust kernels, 66 C-twin rows, 42 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 11 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling, ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
 ---
 
 # The kernel inventory
@@ -240,6 +240,7 @@ column is a query, and a query can be wrong.
 | `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: select_for_query |
 | `engram_gate_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/forward :: apply_engram |
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
+| `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
 ## The 11 that no production code calls
 

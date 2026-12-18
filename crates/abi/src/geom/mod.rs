@@ -48,6 +48,8 @@ mod mla;
 pub use mla::*;
 mod moe;
 pub use moe::*;
+mod rans;
+pub use rans::*;
 mod recurrent;
 pub use recurrent::*;
 mod residual;

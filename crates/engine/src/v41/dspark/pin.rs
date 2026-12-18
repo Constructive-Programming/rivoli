@@ -13,8 +13,6 @@ use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors, SetDims}
 use rivoli_artifact::quant::read_f32;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
 use rivoli_backend::DeviceId;
-use std::fs::File;
-use std::io::Read;
 
 const V4_PROJ: [&str; 3] = ["w1", "w3", "w2"];
 
@@ -65,24 +63,21 @@ fn place_hc(tier: &mut SecondaryTier, st: &Safetensors, base: &str) -> Result<Hy
     hc_triple(base, |name| tier.place_f32(st, name))
 }
 
-fn load_expert_slab(
-    dev: DeviceId,
-    dir: &str,
-    layer: usize,
-    f4: &ExpertSet,
-) -> Result<SecondaryBuf> {
+fn load_expert_slab(dev: DeviceId, layer: usize, f4: &ExpertSet) -> Result<SecondaryBuf> {
     let slot = f4.expert_slot();
-    let total = f4.n_experts() * slot;
-    let (_, off0, _) = f4.read_spec(layer, 0)?;
-    let path = format!("{dir}/L{layer:02}.f4");
-    let mut file = File::open(&path).with_context(|| format!("open {path}"))?;
-    let mut skip = vec![0u8; off0];
-    file.read_exact(&mut skip)
-        .with_context(|| format!("read header {path}"))?;
-    let mut host = vec![0u8; total];
-    file.read_exact(&mut host)
-        .with_context(|| format!("read {total} expert bytes from {path}"))?;
-    let mut buf = SecondaryBuf::new(dev, total)?;
+    let n = f4.n_experts();
+    let expert_bytes = f4.read_spec(layer, 0)?.raw_len;
+    ensure!(
+        expert_bytes <= slot,
+        "DSpark L{layer:02}: expert bytes {expert_bytes} exceed slot {slot}"
+    );
+    let mut host = vec![0u8; n * slot];
+    for e in 0..n {
+        let dst = &mut host[e * slot..e * slot + expert_bytes];
+        f4.read_expert_into(layer, e, dst)
+            .with_context(|| format!("read DSpark L{layer:02} expert {e}"))?;
+    }
+    let mut buf = SecondaryBuf::new(dev, n * slot)?;
     buf.copy_in_at(0, &host)?;
     Ok(buf)
 }
@@ -90,14 +85,14 @@ fn load_expert_slab(
 fn place_layer(
     tier: &mut SecondaryTier,
     st: &Safetensors,
-    (dir, f4, l): (&str, &ExpertSet, usize),
+    (f4, l): (&ExpertSet, usize),
 ) -> Result<DsparkLayerPin> {
     let base = format!("mtp.{l}");
     let a = format!("{base}.attn");
     let [gate, up, down] =
         V4_PROJ.map(|p| tier.place_fp8(st, &format!("{base}.ffn.shared_experts.{p}"), QUANT_BLOCK));
     let (bias_raw, _) = st.typed(&format!("{base}.ffn.gate.bias"), Dtype::F32)?;
-    let experts = load_expert_slab(tier.dev(), dir, l, f4)?;
+    let experts = load_expert_slab(tier.dev(), l, f4)?;
     Ok(DsparkLayerPin {
         attn_norm: tier.place_f32(st, &format!("{base}.attn_norm.weight"))?,
         ffn_norm: tier.place_f32(st, &format!("{base}.ffn_norm.weight"))?,
@@ -160,7 +155,7 @@ impl DsparkPin {
         let main_norm = tier.place_f32(&st, "mtp.0.main_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
         for l in 0..cfg.num_nextn_predict_layers {
-            layers.push(place_layer(&mut tier, &st, (dir, &f4, l))?);
+            layers.push(place_layer(&mut tier, &st, (&f4, l))?);
         }
         let last = cfg.num_nextn_predict_layers - 1;
         let (markov_embed, embed_buf) =

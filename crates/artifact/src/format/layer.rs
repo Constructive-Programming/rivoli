@@ -22,6 +22,12 @@ pub struct ExpertFile<'a> {
     pub header: &'a [u8; EXPERT_HEADER_BYTES],
 }
 
+impl<'a> ExpertFile<'a> {
+    pub fn new(path: &'a str, header: &'a [u8; EXPERT_HEADER_BYTES]) -> Self {
+        Self { path, header }
+    }
+}
+
 /// Host memory one call to [`write_expert_layer`] may hold, regardless of the layer's size.
 ///
 /// 1 GiB, chosen against the two things it trades off. It must stay large RELATIVE TO one

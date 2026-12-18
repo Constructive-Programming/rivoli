@@ -26,12 +26,61 @@ use rivoli_backend::hiprt as ffi;
 /// `RLIMIT_MEMLOCK`, the lock buys nothing or fails; a failure is logged, never fatal — the
 /// arena still works, it is only exposed to the stall again.
 pub fn alloc(bytes: usize) -> *mut u8 {
-    unsafe extern "C" {
-        fn mlock(addr: *const c_void, len: usize) -> i32;
-    }
     let p = ffi::rivoli_pinned_alloc(bytes as u64);
-    // SAFETY: `p` owns `bytes` bytes; `hipHostFree` (via `free`) unmaps and so unlocks them.
-    if !p.is_null() && unsafe { mlock(p, bytes) } != 0 {
+    if !p.is_null() {
+        mlock_arena(p, bytes);
+    }
+    p as *mut u8
+}
+
+/// A CACHEABLE aligned host arena for CPU-read bounce modes — ordinary `std::alloc` RAM,
+/// NOT HIP-pinned — `mlock`ed like [`alloc`] and null on an invalid layout or OOM.
+///
+/// `O_DIRECT` still DMAs into it normally and CPU zstd workers read it at full cacheable
+/// LPDDR5 bandwidth, but it must never be handed to `hipMemcpyAsync` or a GPU kernel: the
+/// raw fallback copies it on the CPU, and `corruption-probe`'s bounce fold is skipped.
+pub fn alloc_host_cacheable(bytes: usize, align: usize) -> *mut u8 {
+    let Ok(layout) = std::alloc::Layout::from_size_align(bytes, align) else {
+        return std::ptr::null_mut();
+    };
+    // `std::alloc::alloc` requires a non-zero-size layout; an empty arena is a failed one.
+    if bytes == 0 {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `layout` came from `Layout` with a non-zero size and valid alignment.
+    let p = unsafe { std::alloc::alloc(layout) };
+    if !p.is_null() {
+        mlock_arena(p.cast(), bytes);
+    }
+    p
+}
+
+/// Reverse [`alloc_host_cacheable`]: unlock, then free with the same `bytes` and `align`.
+///
+/// # Safety
+/// `p` came from [`alloc_host_cacheable`] with this exact `bytes` and `align`, and is
+/// freed exactly once.
+pub unsafe fn free_host_cacheable(p: *mut u8, bytes: usize, align: usize) {
+    // SAFETY: caller's contract — `p` is the live locked allocation from
+    // `alloc_host_cacheable`; unmapping/deallocating below releases it.
+    unsafe { munlock(p.cast(), bytes) };
+    // SAFETY: `bytes`/`align` were accepted by `Layout::from_size_align` in the allocator.
+    let layout = unsafe { std::alloc::Layout::from_size_align_unchecked(bytes, align) };
+    // SAFETY: `p` came from the global allocator with exactly this layout.
+    unsafe { std::alloc::dealloc(p, layout) };
+}
+
+unsafe extern "C" {
+    fn mlock(addr: *const c_void, len: usize) -> i32;
+    fn munlock(addr: *const c_void, len: usize) -> i32;
+}
+
+/// `mlock` `p`'s `bytes` and warn when compaction can still migrate them — the same
+/// protection [`alloc`] documents. A failed lock or a sysctl that is not `0` is logged,
+/// never fatal: the arena still works, it is only exposed to the stall again.
+fn mlock_arena(p: *const c_void, bytes: usize) {
+    // SAFETY: `p` owns `bytes` mapped bytes, kept live by the caller until unlock/free.
+    if unsafe { mlock(p, bytes) } != 0 {
         tracing::warn!(
             "bounce arena mlock({bytes} B) failed: {} — compaction can migrate its pages, \
              and each migration suspends every GPU queue of this process",
@@ -46,7 +95,6 @@ pub fn alloc(bytes: usize) -> *mut u8 {
              (0.15-2.9 s measured); set vm.compact_unevictable_allowed = 0"
         );
     }
-    p as *mut u8
 }
 
 /// The sysctl that decides whether compaction may migrate mlocked pages.
@@ -144,6 +192,22 @@ mod tests {
         let status = std::fs::read_to_string("/proc/self/status").unwrap();
         let line = status.lines().find(|l| l.starts_with("VmLck:")).unwrap();
         line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    /// The cacheable host arena needs no HIP runtime: aligned, writable, and freed cleanly.
+    #[test]
+    fn cacheable_host_arena_is_aligned_writable_and_freeable() {
+        const BYTES: usize = 4096;
+        let p = super::alloc_host_cacheable(BYTES, 4096);
+        assert!(!p.is_null(), "cacheable host alloc failed");
+        assert_eq!(p as usize % 4096, 0);
+        // SAFETY: `p` owns `BYTES` writable bytes from `alloc_host_cacheable`.
+        unsafe {
+            std::ptr::write_bytes(p, 0xA5, BYTES);
+            assert_eq!(*p, 0xA5);
+            assert_eq!(*p.add(BYTES - 1), 0xA5);
+            super::free_host_cacheable(p, BYTES, 4096);
+        }
     }
 
     /// The arena is locked while it lives (a device test: `hipHostMalloc` needs the runtime).

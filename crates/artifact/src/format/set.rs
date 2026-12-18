@@ -17,6 +17,10 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::os::fd::{AsRawFd, RawFd};
 
+pub use super::compressed::BlockCodec;
+use super::compressed::{
+    self, FLAG_RANS, FLAG_RAW, FLAG_ZSTD, IndexDims, LayerCodec, LayerIndex, read_block_into,
+};
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, LayerDims, RoutedFmt};
 use crate::quant::{VQ_DIM, VQ_K};
 
@@ -66,23 +70,48 @@ impl SetDims {
     }
 }
 
+/// Where one layer file's blocks live: fixed v1 stride, or a validated v2/v3 index table.
+enum LayerLayout {
+    Fixed { hbytes: usize },
+    Indexed(LayerIndex),
+}
+
+/// One block read: an aligned O_DIRECT range in `fd`, plus how its bytes decode.
+/// [`BlockCodec::Raw`] has `raw_len` useful bytes at `begin`; a compressed codec has
+/// `disk_len` bytes at `begin` decoding to `raw_len`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertReadSpec {
+    pub fd: RawFd,
+    pub begin: usize,
+    pub disk_len: usize,
+    pub raw_len: usize,
+    pub codec: BlockCodec,
+}
+
+impl ExpertReadSpec {
+    pub fn is_compressed(self) -> bool {
+        self.codec.is_compressed()
+    }
+    pub fn is_zstd(self) -> bool {
+        self.codec.is_zstd()
+    }
+    pub fn is_rans(self) -> bool {
+        self.codec.is_rans()
+    }
+}
+
 /// The per-layer expert files, opened O_DIRECT — one type for every routed format
 /// ([`RoutedFmt`]). Routed experts (`0..n_experts`) stream via [`ExpertSet::read_spec`];
 /// where the format carries a shared block (`.vq3`/`.i4`, block `n_experts`) it is read
-/// once for resident placement via [`ExpertSet::shared_block`]. An `.i4` block is
-/// gate‖gate_scale‖up‖up_scale‖down‖down_scale; an `.f4` or `.mxfp8` block is w1‖w1_scale‖
-/// w3‖w3_scale‖w2‖w2_scale, the same gate/up/down slot order (see
-/// [`super::expert::F4Expert::spans`]). The two one-byte-scale formats differ only in the
-/// packed span (`o·i/2` nibbles against `o·i` e4m3 bytes), which is why one descriptor type
-/// (`MoeF4Situ`, six `*const u8`) serves both and the MAGIC says which.
+/// once for resident placement via [`ExpertSet::shared_block`].
 pub struct ExpertSet {
     files: Vec<std::fs::File>, // O_DIRECT, index = layer - first_layer
+    layouts: Vec<LayerLayout>,
     first_layer: usize,
     n_layers: usize,
     n_experts: usize,
     stride: usize,
     expert_bytes: usize,
-    hbytes: usize, // block 0 starts at hbytes (aligned): VQ_ALIGN for .vq3/.f4, 0 for .i4
     /// Carried from [`RoutedFmt::has_shared`] so [`Self::shared_block`] and the length
     /// check in [`Self::open_routed`] can never disagree about whether block `n_experts`
     /// exists.
@@ -122,8 +151,9 @@ impl ExpertSet {
         );
         let (stride, expert_bytes) = fmt.geometry(expert_in, moe_inter);
         let mut files = Vec::with_capacity(n_layers - first_layer);
+        let mut layouts = Vec::with_capacity(n_layers - first_layer);
         for layer in first_layer..n_layers {
-            files.push(open_layer(
+            let (f, layout) = open_layer(
                 dir,
                 fmt,
                 LayerDims {
@@ -133,16 +163,18 @@ impl ExpertSet {
                     moe_inter,
                     stride,
                 },
-            )?);
+            )?;
+            files.push(f);
+            layouts.push(layout);
         }
         Ok(Self {
             files,
+            layouts,
             first_layer,
             n_layers,
             n_experts,
             stride,
             expert_bytes,
-            hbytes: fmt.hbytes(),
             has_shared: fmt.has_shared(),
             fmt,
             slot_offsets: fmt.slot_offsets(expert_in, moe_inter),
@@ -182,19 +214,9 @@ impl ExpertSet {
         Self::open_routed(dir, RoutedFmt::Vq3, d)
     }
 
-    /// Cold-read spec for a routed expert: `(fd, begin, useful_len)`, `begin` aligned.
-    ///
-    /// **Known-thin coverage on the GLM side, recorded 2026-08-05 and deliberately not
-    /// fixed here.** `begin` is a function of the EXPERT only, so the layer→file mapping
-    /// `files[layer - first_layer]` is observable solely through which fd comes back — and
-    /// `tests/artifact.rs` calls `read_spec(dense_layers, 0)` and nothing else, so a wrong
-    /// mapping survives it. `tests/f4_loading.rs`'s non-zero-start case is the one test that
-    /// pins this, by resolving each fd through `/proc/self/fd` and asserting the FILENAME.
-    /// That instrument was arrived at the hard way: two injected wrong mappings passed a
-    /// distinct-fds check and an offset check first, because `layer % files.len()` is
-    /// *identical* to `layer - first_layer` for a 3-layer artifact. Widening it to the GLM
-    /// set is a GLM-side change and belongs to whoever owns `tests/artifact.rs`.
-    pub fn read_spec(&self, layer: usize, expert: usize) -> Result<(RawFd, usize, usize)> {
+    /// Cold-read spec for a routed expert: aligned `begin`, on-disk `disk_len`, useful
+    /// `raw_len`, and the block's codec.
+    pub fn read_spec(&self, layer: usize, expert: usize) -> Result<ExpertReadSpec> {
         ensure!(
             (self.first_layer..self.n_layers).contains(&layer),
             "layer {layer} out of MoE range"
@@ -204,20 +226,66 @@ impl ExpertSet {
             "expert {expert} >= {}",
             self.n_experts
         );
-        let fd = self.files[layer - self.first_layer].as_raw_fd();
-        Ok((fd, self.hbytes + expert * self.stride, self.expert_bytes))
+        self.spec_for_block(layer, expert)
     }
 
-    /// Read the shared expert's block (index `n_experts`) for resident placement, via a
-    /// one-time buffered aligned pread.
-    ///
-    /// Refuses on a format that has no such block. That refusal is **not** redundant with
-    /// the EOF the read would otherwise hit: an `.f4` ends at exactly
-    /// `hbytes + n_experts·stride`, so `read_exact_at` there fails only by the accident of
-    /// the file stopping where it does — an `.f4` with any trailing bytes would return
-    /// garbage and call it a shared expert. The check is on the FORMAT, which is the fact.
+    /// Spec for block `block` in `layer` (`0..n_experts` routed, `n_experts` shared).
+    fn spec_for_block(&self, layer: usize, block: usize) -> Result<ExpertReadSpec> {
+        let idx = layer - self.first_layer;
+        let fd = self.files[idx].as_raw_fd();
+        match &self.layouts[idx] {
+            LayerLayout::Fixed { hbytes } => Ok(ExpertReadSpec {
+                fd,
+                begin: hbytes + block * self.stride,
+                disk_len: self.expert_bytes,
+                raw_len: self.expert_bytes,
+                codec: BlockCodec::Raw,
+            }),
+            LayerLayout::Indexed(index) => {
+                let e = *index
+                    .entries
+                    .get(block)
+                    .with_context(|| format!("block {block} not in index"))?;
+                let codec = match (e.flags, index.codec) {
+                    (FLAG_RAW, _) => BlockCodec::Raw,
+                    (FLAG_ZSTD, LayerCodec::Zstd(k)) => BlockCodec::Zstd(k),
+                    (FLAG_RANS, LayerCodec::Rans) => BlockCodec::Rans,
+                    (flags, codec) => anyhow::bail!("block {block}: {flags} under {codec:?}"),
+                };
+                Ok(ExpertReadSpec {
+                    fd,
+                    begin: usize::try_from(e.offset).context("block offset exceeds usize")?,
+                    disk_len: e.disk_len as usize,
+                    raw_len: self.expert_bytes,
+                    codec,
+                })
+            }
+        }
+    }
+
+    /// Whether any layer holds at least one compressed (zstd or rANS) block.
+    pub fn any_compressed(&self) -> bool {
+        self.layouts.iter().any(|l| match l {
+            LayerLayout::Fixed { .. } => false,
+            LayerLayout::Indexed(i) => i.entries.iter().any(|e| e.flags != FLAG_RAW),
+        })
+    }
+
+    /// Buffered read of one routed expert into `dst` (raw, zstd or rANS decode).
+    pub fn read_expert_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()> {
+        ensure!(
+            dst.len() == self.expert_bytes,
+            "destination {} bytes != expert bytes {}",
+            dst.len(),
+            self.expert_bytes
+        );
+        let spec = self.read_spec(layer, expert)?;
+        read_block_into(&self.files[layer - self.first_layer], spec, dst)
+    }
+
+    /// Read the shared expert's block (index `n_experts`) for resident placement. Refuses on
+    /// a format that has no such block rather than relying on the accidental EOF.
     pub fn shared_block(&self, layer: usize) -> Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
         ensure!(
             self.has_shared,
             "this expert set has no shared block: it holds {} routed experts and stops \
@@ -230,14 +298,10 @@ impl ExpertSet {
             (self.first_layer..self.n_layers).contains(&layer),
             "layer {layer} out of MoE range"
         );
-        let off = self.hbytes + self.n_experts * self.stride;
-        // O_DIRECT needs aligned buffer+offset+len; read the full aligned stride.
-        let f = &self.files[layer - self.first_layer];
-        let mut aligned = vec![0u8; self.stride];
-        f.read_exact_at(&mut aligned, off as u64)
-            .with_context(|| format!("read shared block layer {layer}"))?;
-        aligned.truncate(self.expert_bytes);
-        Ok(aligned)
+        let spec = self.spec_for_block(layer, self.n_experts)?;
+        let mut out = vec![0u8; self.expert_bytes];
+        read_block_into(&self.files[layer - self.first_layer], spec, &mut out)?;
+        Ok(out)
     }
 
     pub fn expert_slot(&self) -> usize {
@@ -245,47 +309,60 @@ impl ExpertSet {
     }
 }
 
-/// Open one layer file O_DIRECT and confront it with `want`: its LENGTH first, then — where
-/// the format carries one ([`RoutedFmt::magic`]) — its 40-byte header.
-fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<std::fs::File> {
+/// Open one layer file O_DIRECT and confront it with `want`: its 40-byte header where the
+/// format carries one, its exact length for v1, or its validated index table for v2/v3.
+fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<(std::fs::File, LayerLayout)> {
     let (layer, ext) = (want.layer, fmt.ext());
     let path = format!("{dir}/L{layer:02}.{ext}");
     let f = open_direct(&path).with_context(|| format!("open {path}"))?;
-    let len = f.metadata()?.len() as usize;
-    // Routed blocks, plus the shared one only where the format has one. Both terms come
-    // from `fmt`, so the block count and `shared_block`'s refusal cannot disagree.
-    let bytes = fmt.hbytes() + (want.n_experts + usize::from(fmt.has_shared())) * want.stride;
-    ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
-    if fmt.magic().is_some() {
-        check_layer_header(&path, fmt, want)?;
+    let len = f.metadata()?.len();
+    // Routed blocks, plus the shared one only where the format has one.
+    let total_blocks = want.n_experts + usize::from(fmt.has_shared());
+    if fmt.magic().is_none() {
+        let bytes = total_blocks as u64 * want.stride as u64;
+        ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
+        return Ok((f, LayerLayout::Fixed { hbytes: 0 }));
     }
-    Ok(f)
-}
-
-/// Parse a layer file's 40-byte header and confront it with the dims the set is being opened
-/// against. Headerless `.i4` never reaches here — see [`open_layer`].
-fn check_layer_header(path: &str, fmt: RoutedFmt, want: LayerDims) -> Result<()> {
     // Header via a separate BUFFERED fd — the O_DIRECT one belongs to the streamer, and 40
-    // bytes at offset 0 is neither length- nor buffer-aligned.
-    //
-    // Read EXACTLY the header. This was `std::fs::read(path)`, which pulls the WHOLE layer
-    // file through the page cache to look at 40 bytes of it — and the cost was not small.
-    // **Measured on the GLM arm 2026-08-05**, both binaries built before either ran and the
-    // two alternated three times with no `cargo build` between them
-    // (`tests/artifact.rs::artifact_reads_back` over `/var/db/rivoli/glm52-vq3-full`, 76
-    // `.vq3` layers, medians):
-    //
-    //     std::fs::read   180.1 s   298.49 GB read from the block device
-    //     40-byte pread     0.038 s   0.48 MB
-    //
-    // ~4700x, and it is startup on EVERY run — a one-time cost amortizes against nothing. V4
-    // pays the same shape at 43 x 3,422,556,160 = 147 GB. A pre-existing defect in shipped
-    // GLM code that the `.f4` reader walked into, not one `.f4` introduced.
-    let mut raw = [0u8; EXPERT_HEADER_BYTES];
+    // bytes at offset 0 is neither length- nor buffer-aligned. Measured 2026-08-05: a
+    // 40-byte pread took 0.038 s where `std::fs::read` of 76 GLM layers took 180.1 s.
     let mut hf =
-        std::fs::File::open(path).with_context(|| format!("open {path} for its header"))?;
+        std::fs::File::open(&path).with_context(|| format!("open {path} for its header"))?;
+    let mut raw = [0u8; EXPERT_HEADER_BYTES];
     std::io::Read::read_exact(&mut hf, &mut raw).with_context(|| format!("read {path} header"))?;
     let h = ExpertHeader::from_bytes(&raw, fmt)?;
+    check_header_dims(&path, &h, want)?;
+    if h.version == ExpertHeader::VERSION_V2 || h.version == ExpertHeader::VERSION_V3 {
+        let codec = if h.version == ExpertHeader::VERSION_V2 {
+            LayerCodec::Zstd(h.chunks_per_block()?)
+        } else {
+            LayerCodec::Rans
+        };
+        let expert_bytes = fmt.geometry(want.expert_in, want.moe_inter).1;
+        let index = compressed::read_and_validate_index(
+            &mut hf,
+            IndexDims {
+                total_blocks,
+                expert_bytes,
+                stride: want.stride,
+                codec,
+                file_len: len,
+            },
+        )?;
+        return Ok((f, LayerLayout::Indexed(index)));
+    }
+    let bytes = fmt.hbytes() as u64 + total_blocks as u64 * want.stride as u64;
+    ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
+    Ok((
+        f,
+        LayerLayout::Fixed {
+            hbytes: fmt.hbytes(),
+        },
+    ))
+}
+
+/// Confront a parsed header with the dims the set is being opened against.
+fn check_header_dims(path: &str, h: &ExpertHeader, want: LayerDims) -> Result<()> {
     let LayerDims {
         layer,
         n_experts,
@@ -348,55 +425,23 @@ pub fn load_codebooks(dir: &str) -> Result<[Vec<f32>; 3]> {
     ])
 }
 
-/// The `f4_source` provenance block, written by every `.f4` converter (`convert_v4`,
-/// `convert_k3` and — since 2026-11-25 — `convert_inkling`/`convert_inkling_small`) and read
-/// by [`f4_layer_range`].
+/// The `f4_source` provenance block, written by every `.f4` converter and read by
+/// [`f4_layer_range`]. `layers` is the loader's sole source for which layers an artifact holds
+/// (a partial artifact is normal), so producer and consumer sit adjacent.
 ///
-/// **Deliberately adjacent to its only reader.** `layers` is not decoration — `f4_layer_range` is
-/// the loader's sole source for which layers an artifact holds, and treats the block's absence as
-/// a hard error — so the producer and the consumer of this shape must agree, and the cheapest way
-/// to guarantee that is one function between them. Factored 2026-08-11, when `convert_k3` became
-/// the second producer; before that `convert_k3` omitted the block entirely and every artifact it
-/// wrote was unopenable.
-///
-/// `tool` and `chain` are for a human reading a manifest six months later — two `.f4` sets built
-/// from different checkpoints are byte-indistinguishable on disk. `src` is the checkpoint path.
-///
-/// `chain` is a literal at each producer rather than something a converter passes, because the
-/// `.f4` REPACKERS' sources are the SAME encoding — OCP MX e2m1 nibbles with e8m0 group scales —
-/// so both really are `fp4 -> fp4`, and `tool` already says which converter ran. (It became a
-/// parameter of [`source_block`] only when `.mxfp8` joined, whose chain is `fp8->fp8`; the
-/// per-format literal stayed.)
-///
-/// **CORRECTED 2026-11-25: two producers QUANTIZE, and both overwrite `chain`.** `--f4` on
-/// `convert_inkling` (Mini's NVFP4/MXFP8 experts) and on `convert_inkling_small` (Small's
-/// MXFP8 experts) route bf16/decoded weights through `quant::quantize_f4_row`, so their chain
-/// is a measured lossy one rather than `fp4 -> fp4` — an artifact whose provenance claims a
-/// bit-exact repack it did not perform is worse than one that says nothing. Same mechanism the
-/// `.mxfp8` block's doc records for `convert_inkling --mxfp8`: the converter stamps its own
-/// chain beside this block instead of widening this function for one caller's distinction.
+/// **CORRECTED 2026-11-25:** `--f4` on the Inkling converters QUANTIZES via
+/// `quant::quantize_f4_row`; they overwrite `chain` beside this block rather than letting it
+/// claim a bit-exact repack.
 pub fn f4_source(tool: &str, src_dir: &str, layers: std::ops::Range<usize>) -> serde_json::Value {
     source_block((tool, "fp4->fp4 (repack)"), src_dir.as_ref(), layers)
 }
 
 /// The `mxfp8_source` block — Inkling-2-Small's counterpart of [`f4_source`], written by
-/// `convert_inkling_small` and read by [`mxfp8_layer_range`].
-///
-/// Same shape, same reasoning, same adjacency to its reader: `layers` is the loader's sole
-/// source for which layers the artifact holds, and a Small convert is routinely PARTIAL —
-/// the 619 GB checkpoint arrives 48 shards at a time and `--from`/`--to` exists precisely so
-/// layer files can be built while the rest is still downloading.
-///
-/// `chain` is `fp8->fp8 (repack)` and a literal for [`f4_source`]'s reason: the source bytes
-/// ARE MXFP8 (one e4m3 value per weight, one ue8m0 byte per 32 along the input dim — the
-/// header shapes agree with the root config's `[1, 32]`, not with the `hf_quant_config`
-/// group's declared `[32, 32]`), so nothing is fit or re-rounded on the way in.
-///
-/// **`convert_inkling --mxfp8` is the second producer and it OVERWRITES `chain`.** Inkling 2
-/// Mini is mixed: layers 20..24 are already MXFP8 (the literal above is true for them) while
-/// layers 0..20 are NVFP4 and are re-encoded — a per-artifact fact the one-string-per-format
-/// literal cannot carry, so the converter stamps its own chain beside this block rather than
-/// widening this function's signature for a distinction only one caller needs.
+/// `convert_inkling_small` and read by [`mxfp8_layer_range`]. A Small convert is routinely
+/// PARTIAL (the 619 GB checkpoint arrives 48 shards at a time). `chain` is
+/// `fp8->fp8 (repack)`: the source bytes ARE MXFP8, so nothing is fit or re-rounded.
+/// `convert_inkling --mxfp8` is a second producer that overwrites `chain` for Mini's NVFP4
+/// layers; they stamp their own chain beside this block.
 pub fn mxfp8_source(
     tool: &str,
     src_dir: &str,
@@ -416,11 +461,8 @@ pub fn nvfp4_source(tool: &str, src: &str, layers: std::ops::Range<usize>) -> se
 /// The `nvfp4_source` chain: a row permutation and a tail, nothing fit or re-rounded.
 const NVFP4_CHAIN: &str = "nvfp4->nvfp4 (repack: w13 rows de-interleaved, amax/denominator tail)";
 
-/// The `qwen_source` block `convert_qwen` stamps. No engine loader reads it — that converter's
-/// layer files are its own format — so it is provenance, kept in [`source_block`]'s shape so a
-/// reader of any rivoli manifest finds the same four keys; `convert_qwen` adds a fifth, the source
-/// `fingerprint` its own resume reads back before reusing a file. The experts are copied verbatim and
-/// only the BF16 scale grids are widened, which is what the chain says.
+/// The `qwen_source` block `convert_qwen` stamps: provenance only (no engine loader reads it),
+/// in [`source_block`]'s shape; experts are copied verbatim, BF16 scales widened to f32.
 pub fn qwen_source(src: &str, layers: std::ops::Range<usize>) -> serde_json::Value {
     source_block(
         (
@@ -432,13 +474,8 @@ pub fn qwen_source(src: &str, layers: std::ops::Range<usize>) -> serde_json::Val
     )
 }
 
-/// The layer range a converter's `--from`/`--to` asked for, inside `allowed` — the layers this
-/// model has that the converter can write, which starts above 0 when a dense prefix carries no
-/// experts. `to` defaults to the end of `allowed`.
-///
-/// **Refused, not clamped:** `--to 999` silently converting every layer would look like it did
-/// what was asked. One message for every converter, because the range is the same question in
-/// each and `qwen_convert.rs` pins this wording whole.
+/// The layer range a converter's `--from`/`--to` asked for, inside `allowed`; `to` defaults to
+/// `allowed.end`. **Refused, not clamped** — `--to 999` must not silently convert everything.
 pub fn requested_layers(
     from: usize,
     to: Option<usize>,
@@ -454,10 +491,7 @@ pub fn requested_layers(
     Ok(from..to)
 }
 
-/// One `<fmt>_source` provenance block. The PRODUCER half of the shape [`source_layer_range`]
-/// consumes, one function between them so the two cannot disagree — the property that made
-/// [`f4_source`] worth factoring when `convert_k3` became the second `.f4` producer
-/// (2026-08-11), and that paid for itself again when `.mxfp8` became the third format.
+/// One `<fmt>_source` provenance block — the producer half of [`source_layer_range`]'s shape.
 fn source_block(
     (tool, chain): (&str, &str),
     src_dir: &std::path::Path,
@@ -474,24 +508,10 @@ fn source_block(
 /// The layer range an `.f4` artifact actually HOLDS, from `manifest.json`'s `f4_source`,
 /// confronted with the model's own layer count.
 ///
-/// **Read, never inferred from `num_hidden_layers`.** `convert_v4` deliberately does not
-/// rewrite that field — its comment says why: every per-layer table in a V4 config
-/// (`compress_ratios`, `num_hash_layers`) is indexed by the REAL layer id, so a 3-layer
-/// artifact that renumbered itself as a 3-layer MODEL would mis-key all of them. A partial
-/// artifact of a 43-layer model is therefore normal, and `/var/db/rivoli/v4-f4-l0-2` is
-/// exactly that. Without this the loader walks to layer 3 and dies with
-/// "tensor layers.3.attn_norm.weight not found", which reads like a corrupt checkpoint
-/// rather than a partial artifact — the failure `convert_v4`'s own resident-set comment
-/// predicts.
-///
-/// Absent or malformed is an ERROR, unlike [`I4Source::load`]'s `Ok(None)`: `.i4`
-/// provenance diagnoses an artifact that loads either way, while this is the loader's only
-/// source for **which layers exist**, and `0..n_layers` is precisely the wrong guess for
-/// the partial artifact the field exists to describe. `to > n_layers` is a manifest whose
-/// two halves were written by different runs; `from >= to` is an artifact holding nothing.
-///
-/// One function rather than a type with a `load` and a `range`: the two were only ever
-/// called together, in that order, and the pair's only other caller was a test.
+/// **Read, never inferred from `num_hidden_layers`:** a V4 config's per-layer tables are
+/// indexed by the REAL layer id, so a partial artifact is normal. Absent or malformed is an
+/// ERROR (this is the loader's only source for which layers exist); `to > n_layers` mixes
+/// runs and `from >= to` holds nothing.
 pub fn f4_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usize>> {
     // EVERY converter that produces `.f4` is named, because the message is the first thing a
     // reader sees and "not a convert_v4 artifact" in front of a Kimi-K3 directory sends them
@@ -616,18 +636,9 @@ fn has_source_key(dir: &str, key: &str) -> bool {
     serde_json::from_slice::<serde_json::Value>(&raw).is_ok_and(|v| v.get(key).is_some())
 }
 
-/// The layer range an `.mxfp8` artifact holds, from `manifest.json`'s `mxfp8_source`.
-///
-/// [`f4_layer_range`]'s doc is the whole argument and it applies verbatim: read, never
-/// inferred from `num_hidden_layers`, because a partial artifact of a 48-layer model is
-/// normal — the Small checkpoint arrives 48 shards at a time and the converter exists to turn
-/// them into layers as they land. Absent or malformed is an ERROR: this is the loader's only
-/// source for which layers exist, and `0..48` is precisely the wrong guess for the artifact
-/// the field describes.
-///
-/// Two producers are named, because [`mxfp8_source`] has two callers since 2026-11-25:
-/// `convert_inkling_small` (every layer repacked) and `convert_inkling --mxfp8` (Mini's 20
-/// NVFP4 layers quantized, its four native layers repacked).
+/// The layer range an `.mxfp8` artifact holds, from `manifest.json`'s `mxfp8_source` —
+/// [`f4_layer_range`]'s argument applies verbatim. Producers: `convert_inkling_small` and
+/// `convert_inkling --mxfp8`.
 pub fn mxfp8_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usize>> {
     source_layer_range(
         std::path::Path::new(dir),

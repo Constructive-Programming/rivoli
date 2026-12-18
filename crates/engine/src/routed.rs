@@ -12,16 +12,7 @@
 //! `open()` from startup inputs — format bound to identity, never to residency — and the
 //! plan, not the pool, answers "which kernel".
 //!
-//! What made the port cheap is that the substrate below was already byte-parameterised:
-//! [`Arena`] takes strides and never names a format, the policies account in bytes,
-//! [`AsyncFetch`]/[`ReadSpec`]/[`Streamer`] move `(fd, begin, len) -> dst` spans, and
-//! `ExpertSet` reads its geometry off `RoutedFmt`.
-//!
-//! What this does NOT own: which experts to fetch. Routing never consults residency
-//! (INV-1), so the pool is told a selection and reports where the bytes are.
-//!
-//! Three siblings carry the parts that have no interaction with residency, moved out when
-//! this file crossed the 800-line soft cap (`crates/cli/build.rs`) — a split by cohesion:
+//! Three siblings carry the parts that have no interaction with residency:
 //! [`mod geom`](geom) is the static layout read once from the artifact (key packing, slot
 //! pointers, read-spec table), re-exported below so every `crate::routed::X` path is
 //! unchanged; [`mod trace`](trace) is the whole `--trace` v2 capture; [`mod preload`](preload)
@@ -30,6 +21,7 @@
 //! fetch ring.
 
 mod ahead;
+mod compressed;
 mod geom;
 mod preload;
 mod trace;
@@ -37,7 +29,7 @@ mod trace;
 pub use geom::{ExpertSlot, ProjSlot, RoutedGeom, expert_key, slot_at};
 
 use crate::device::VmmBuf;
-use crate::fetch::asyncfetch::{AsyncFetch, ReadSpec, Ticket};
+use crate::fetch::asyncfetch::{AsyncFetch, Ticket};
 use crate::fetch::stream::{Streamer, slot_span};
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::RoutedFmt;
@@ -158,6 +150,8 @@ pub struct RoutedPool {
     pending_loaded: Vec<u32>,
     /// Largest selection one `submit` may carry (from `PoolCfg::max_batch`).
     max_batch: usize,
+    /// Uncompressed decode destination for compressed-in-RAM pools (none otherwise).
+    scratch: Option<compressed::CompressedScratch>,
     geom: RoutedGeom,
     /// Per-expert async cold-fetch: owns the io_uring demand ring on a reaper thread
     /// and signals each miss's [`Ticket`] when its bytes land. The expert stream awaits
@@ -204,51 +198,23 @@ pub fn pool_budget(capacity: usize, tier_cap: usize) -> usize {
 impl RoutedPool {
     /// Build the pool over [`pool_budget`] device bytes, holding `geom`'s one format.
     pub fn new(cfg: PoolCfg<'_>, geom: RoutedGeom) -> Result<Self> {
-        let stride = geom.stride;
-        // A pool that cannot hold ONE BATCH cannot make progress: every key in a batch
-        // is pinned, so `evict_until_fits` finds nothing to reclaim, `alloc_step`
-        // returns `NeedFree` and `alloc` bails with "arena NeedFree after policy
-        // eviction — byte-accounting bug". That message accuses the arena of a defect
-        // the user's `--max-mem` caused. Refused here instead, at startup, with both
-        // numbers.
-        //
-        // **`max_batch`, not `top_k`, and the two genuinely differ.** GLM submits the
-        // UNION of `MAXROW` rows' picks, so its batch is `top_k · MAXROW + n_shared`.
-        // Sizing this from `top_k` alone left GLM budgets between 8 and 16 slots
-        // passing startup and failing mid-run with the arena message — the exact case
-        // this check was added to replace. `top_k` still sizes the io_uring ring, which
-        // is a per-layer demand count.
-        let one_batch = cfg.max_batch * stride;
-        ensure!(
-            cfg.budget >= one_batch,
-            "routed pool budget {:.2} GiB cannot hold one batch of {} experts \
-             ({:.2} GiB) — raise --max-mem",
-            cfg.budget as f64 / (1u64 << 30) as f64,
-            cfg.max_batch,
-            one_batch as f64 / (1u64 << 30) as f64,
-        );
+        let layout = compressed::PoolLayout::new(&geom, cfg.budget, cfg.max_batch)?;
+        // Every benchmark log is keyed on this line, so a mode that reads as another
+        // mode is a measurement hazard, not a cosmetic one.
+        layout.log(&cfg, &geom);
         let policy = rivoli_core::hybrid::policy_for(
             cfg.policy,
-            cfg.budget,
+            layout.arena_budget,
             // One format, so both arena ends carry the same stride; the two-ended
             // arena is 2Q's shape, not a second format's.
             rivoli_core::hybrid::TierStrides {
-                cold: stride,
-                hot: stride,
+                cold: layout.pool_stride,
+                hot: layout.pool_stride,
             },
             cfg.two_q,
         )
         .with_context(|| format!("unknown --cache-policy {} (lru|2q|arc)", cfg.policy))?;
-        // Every benchmark log is keyed on this line, so a mode that reads as another
-        // mode is a measurement hazard, not a cosmetic one.
-        tracing::info!(
-            "routed pool [{} {}]: {:.1} GiB budget (~{} slots, {stride}B/slot)",
-            cfg.policy,
-            geom.fmt.ext(),
-            cfg.budget as f64 / (1u64 << 30) as f64,
-            cfg.budget / stride,
-        );
-        let mut buf = VmmBuf::new(cfg.budget)?;
+        let mut buf = VmmBuf::new(layout.arena_budget)?;
         let base = buf.ptr_mut();
         // Both bases resolved ONCE, here. Under HIP `host_mut` and `ptr_mut` return the
         // same number, so this is a no-op — pinned by
@@ -265,17 +231,21 @@ impl RoutedPool {
         let ring = (cfg.max_batch + 4).next_power_of_two();
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,
-            slot_span(stride),
+            slot_span(layout.pool_stride),
             crate::fetch::stream::FetchKnobs {
                 arena_refresh: cfg.arena_refresh,
                 cpu_copy: cfg.copy_via_cpu,
+                cpu_bounce: geom.layer_range().any(|l| {
+                    (0..geom.n_experts())
+                        .any(|e| geom.spec(l, e).is_ok_and(|s| s.codec.zstd_chunks() > 0))
+                }),
             },
         )?)?;
         Ok(Self {
             buf,
             base,
             host_base,
-            arena: Arena::new(cfg.budget, stride, stride),
+            arena: Arena::new(layout.arena_budget, layout.pool_stride, layout.pool_stride),
             policy,
             slot_of: HashMap::new(),
             key_at: HashMap::new(),
@@ -283,6 +253,7 @@ impl RoutedPool {
             pending_loaded: Vec::new(),
             window: Vec::new(),
             max_batch: cfg.max_batch,
+            scratch: layout.scratch,
             geom,
             fetch,
             hits: 0,
@@ -396,10 +367,10 @@ impl RoutedPool {
         #[cfg(feature = "trace")]
         {
             let dst = self.ptr(hot, idx);
-            // SAFETY: `dst` owns `stride` bytes in the pool VMM; the slot is not yet
+            // SAFETY: `dst` owns `pool_stride` bytes in the pool VMM; the slot is not yet
             // handed to any kernel (that happens in the resolve phase, after this
             // returns).
-            unsafe { rivoli_backend::fill_u32(dst, 0x7FC0_7FC0, self.geom.stride)? };
+            unsafe { rivoli_backend::fill_u32(dst, 0x7FC0_7FC0, self.geom.pool_stride())? };
         }
         Ok(())
     }
@@ -412,10 +383,15 @@ impl RoutedPool {
             .key_at
             .remove(&(r.hot, r.from))
             .context("relocated slot had no key")?;
+        // If any prior layer's miss is still persisting compressed bytes on the fetch stream,
+        // wait before moving a slot on the null stream.
+        if self.scratch.is_some() {
+            rivoli_backend::device_sync()?;
+        }
         let src = self.ptr(r.hot, r.from) as *const u8;
         let dst = self.ptr(r.hot, r.to);
-        // SAFETY: distinct slots (non-overlapping), each `stride` bytes within the VMM.
-        unsafe { memcpy_dtod(dst, src, self.geom.stride)? };
+        // SAFETY: distinct slots (non-overlapping), each `pool_stride` bytes within the VMM.
+        unsafe { memcpy_dtod(dst, src, self.geom.pool_stride())? };
         self.slot_of.insert(moved, (r.hot, r.to));
         self.key_at.insert((r.hot, r.to), moved);
         // The relocation copies the bytes with the key, so `moved` stays loaded.
@@ -435,7 +411,7 @@ impl RoutedPool {
     /// no-touch arm moves exactly as many bytes as the arm that reads a slot.
     #[cfg(feature = "corruption-probe")]
     pub fn slot_bytes(&self) -> usize {
-        self.geom.stride
+        self.geom.pool_stride()
     }
 
     /// Device bytes this pool may hold. Read by the startup log and by pool tests,
@@ -488,7 +464,7 @@ impl RoutedPool {
     /// `out` is one live device u64; every writer of the named slots has retired.
     #[cfg(feature = "corruption-probe")]
     pub unsafe fn fold_slots(&self, layer: usize, experts: &[usize], out: *mut u64) -> Result<()> {
-        let n = self.geom.stride / 4;
+        let n = self.geom.pool_stride() / 4;
         for (j, &e) in experts.iter().enumerate() {
             // NOT a silent `continue`. An expert with no slot would leave its bytes out of the
             // fold, and two runs would then "agree" about a payload neither hashed — the one
@@ -547,6 +523,11 @@ impl RoutedPool {
     /// io-wait, taken at the ring rather than inferred from phase subtraction.
     pub fn io_wait_ns(&self) -> u64 {
         self.fetch.io_wait_ns()
+    }
+
+    /// CPU chunked-zstd decompression time accumulated by this pool's reaper.
+    pub fn decode_ns(&self) -> u64 {
+        self.fetch.decode_ns()
     }
 
     /// Times a layer had to WAIT for a staging slot whose bounce copy had not retired.
@@ -630,6 +611,9 @@ impl RoutedPool {
         // admit() pin every touched key so a later miss's eviction can't reclaim it.
         {
             let done = std::mem::take(&mut self.pending_loaded);
+            if !done.is_empty() && self.scratch.is_some() {
+                rivoli_backend::device_sync()?;
+            }
             for k in done {
                 self.mark_loaded(k);
             }
@@ -701,57 +685,6 @@ impl RoutedPool {
         }
         #[cfg(not(feature = "trace"))]
         let _ = any_miss; // the join is the diagnostic's ordering; without it, unused
-        Ok(())
-    }
-
-    /// Relocations have settled — resolve each key's final slot into `out` and hand the
-    /// misses' cold reads to the reaper, which queues+submits (all reads start at once)
-    /// and signals each miss's ticket when its copy lands.
-    fn resolve(
-        &mut self,
-        sel: Selection<'_>,
-        is_hit: &[bool; MAX_BATCH],
-        out: &mut ResolvedBatch,
-    ) -> Result<()> {
-        let mut reads: Vec<ReadSpec> = Vec::new();
-        let mut miss_sel: Vec<usize> = Vec::new();
-        for (i, &e) in sel.experts.iter().enumerate() {
-            let (hot, idx) = self.slot(expert_key(sel.layer, e)).context(
-                "expert not resident after alloc (batch exceeds pool — raise --max-mem)",
-            )?;
-            let b = self.ptr(hot, idx);
-            // SAFETY: address arithmetic into the resolved slot. The offsets are inside
-            // it by construction, not by check: `ExpertSet::open_routed` derives both
-            // the slot stride and the six offsets from ONE `RoutedFmt`, so they cannot
-            // describe different formats. The bytes land when `tickets[i]` is
-            // satisfied.
-            out.slots.push(unsafe { slot_at(b, &self.geom.off) });
-            if !is_hit[i] {
-                let (fd, begin, len) = self.geom.spec(sel.layer, e)?;
-                reads.push(ReadSpec {
-                    fd,
-                    begin,
-                    len,
-                    dst: self.host_ptr(hot, idx),
-                    fold: sel.fold,
-                });
-                miss_sel.push(i);
-            }
-        }
-        // Queue this batch's misses to be marked loaded at the next layer.
-        for &i in &miss_sel {
-            self.pending_loaded
-                .push(expert_key(sel.layer, sel.experts[i]));
-        }
-        let miss_tickets = self.fetch.submit(reads)?;
-        // A resident expert's data is already there, so it carries the RESIDENT ticket
-        // (value 0, satisfied on arrival). Every expert therefore has a ticket and the
-        // caller has one code path — there is no residency bool for anyone to branch
-        // on.
-        out.tickets.resize(sel.experts.len(), Ticket::RESIDENT);
-        for (k, &i) in miss_sel.iter().enumerate() {
-            out.tickets[i] = miss_tickets[k];
-        }
         Ok(())
     }
 }

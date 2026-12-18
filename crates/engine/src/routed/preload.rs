@@ -32,10 +32,11 @@
 use super::{RoutedGeom, RoutedPool, expert_key};
 use crate::fetch::stream::ALIGN;
 use anyhow::{Context, Result, bail, ensure};
+use rivoli_artifact::format::ExpertReadSpec;
 use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
@@ -53,16 +54,12 @@ const PRELOAD_THREADS: usize = 4;
 /// and the whole point is to hand disjoint slots to several threads. The cast back happens
 /// at the single place that dereferences it ([`read_slot`]), under its SAFETY argument.
 struct SlotRead {
-    fd: RawFd,
-    begin: usize,
-    /// Useful bytes (`geom.spec`'s `len`) — the short-read floor.
-    len: usize,
-    /// The aligned superset, `len.next_multiple_of(ALIGN)`. `<= stride`, guaranteed by
-    /// `RoutedGeom::check_reads_fit_their_slots` at `open()`, which is why no worker
-    /// re-checks that the copy fits its slot.
-    want: usize,
+    /// The artifact's read spec: fd, offset, on-disk length, raw length, chunk count.
+    spec: ExpertReadSpec,
     /// This expert's slot base in the pool's HOST mapping.
     dst: usize,
+    /// Store the compressed record itself (compressed-in-RAM pool) instead of decoding.
+    keep_compressed: bool,
 }
 
 impl RoutedPool {
@@ -85,7 +82,7 @@ impl RoutedPool {
         // arena's gap cannot close, so the whole set is placed with zero evictions and
         // zero relocations. Under it, `place_all`'s population check is unreachable — and
         // it is still there, because that is the claim this function is trusted on.
-        if total.saturating_mul(self.geom.stride) > self.arena.budget() {
+        if total.saturating_mul(self.geom.pool_stride()) > self.arena.budget() {
             return Ok(0);
         }
         let started = Instant::now();
@@ -120,7 +117,7 @@ impl RoutedPool {
         fill_slots(&reads)?;
         self.mark_all_loaded();
         let secs = started.elapsed().as_secs_f64().max(1e-6);
-        let gib = (total as f64 * self.geom.stride as f64) / (1u64 << 30) as f64;
+        let gib = (total as f64 * self.geom.pool_stride() as f64) / (1u64 << 30) as f64;
         tracing::info!(
             "routed pool preload: all {total} routed experts loaded in {secs:.2} s ({:.1} GiB/s)",
             gib / secs,
@@ -153,16 +150,14 @@ impl RoutedPool {
     fn read_list(&self, population: &[(usize, usize)]) -> Result<Vec<SlotRead>> {
         let mut reads = Vec::with_capacity(population.len());
         for &(layer, expert) in population {
-            let (fd, begin, len) = self.geom.spec(layer, expert)?;
+            let spec = self.geom.spec(layer, expert)?;
             let (hot, idx) = self.slot(expert_key(layer, expert)).with_context(|| {
                 format!("preload: (layer {layer}, expert {expert}) has no slot")
             })?;
             reads.push(SlotRead {
-                fd,
-                begin,
-                len,
-                want: len.next_multiple_of(ALIGN),
+                spec,
                 dst: self.host_ptr(hot, idx) as usize,
+                keep_compressed: self.scratch.is_some(),
             });
         }
         Ok(reads)
@@ -227,33 +222,65 @@ fn fill_slots(reads: &[SlotRead]) -> Result<()> {
     })
 }
 
-/// Read one expert's aligned superset into its slot.
-///
-/// Judged exactly as the streamer judges a completion: the useful window is `len` bytes,
-/// so a short read that still covers it is the trailing-EOF truncation `min_completion`
-/// accepts (the bytes past `len` are never read by any kernel), while one that does not is
-/// a real mid-file short read.
+/// Read one expert's block into its slot: raw blocks and compressed-in-RAM records go
+/// straight into the slot, while decode-at-fetch compressed blocks are read into an aligned
+/// scratch buffer and decoded into the slot.
 fn read_slot(r: &SlotRead) -> Result<()> {
-    // SAFETY: `r.fd` is one of the routed set's live O_DIRECT descriptors — owned by the
-    // `ExpertSet` the geometry was tabulated from, which outlives the pool — and
-    // `ManuallyDrop` makes this a BORROW: the wrapper must never close an fd it does not
-    // own. `read_at` is `pread(2)`, which touches no shared file offset, so several
-    // workers over the same fd are safe.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(r.fd) });
-    // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `stride >= want`
-    // writable bytes; the read list gives every slot exactly one owner, so no other
-    // thread (and no device work — the preload runs before the first launch) touches it.
-    let buf = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, r.want) };
+    // SAFETY: `r.spec.fd` is one of the routed set's live O_DIRECT descriptors — owned by
+    // the `ExpertSet` the geometry was tabulated from, which outlives the pool — and
+    // `ManuallyDrop` makes this a BORROW. `read_at` is `pread(2)`, so workers over the
+    // same fd are safe.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(r.spec.fd) });
+    let want = r.spec.disk_len.next_multiple_of(ALIGN);
+    if r.spec.is_compressed() && !r.keep_compressed {
+        let mut scratch = vec![0u8; want + ALIGN];
+        let pad = scratch.as_ptr().align_offset(ALIGN);
+        ensure!(
+            pad != usize::MAX && pad + want <= scratch.len(),
+            "routed pool preload: cannot align a {want}-byte scratch buffer to {ALIGN}"
+        );
+        pread_superset(
+            &file,
+            &mut scratch[pad..pad + want],
+            r.spec.begin,
+            r.spec.disk_len,
+        )?;
+        // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `stride >= raw_len`
+        // writable bytes; the read list gives every slot exactly one owner.
+        let dst = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, r.spec.raw_len) };
+        let rec = &scratch[pad..pad + r.spec.disk_len];
+        let res = match r.spec.codec {
+            rivoli_artifact::format::BlockCodec::Zstd(k) => {
+                rivoli_artifact::zstd::decompress_chunks_into(rec, k, dst)
+            }
+            rivoli_artifact::format::BlockCodec::Rans => {
+                rivoli_artifact::rans::decode_block_into(rec, dst)
+            }
+            rivoli_artifact::format::BlockCodec::Raw => unreachable!(),
+        };
+        return res.with_context(|| {
+            format!(
+                "routed pool preload: decompress at offset {} failed",
+                r.spec.begin
+            )
+        });
+    }
+    // SAFETY: same slot ownership contract as above.
+    let buf = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, want) };
+    pread_superset(&file, buf, r.spec.begin, r.spec.disk_len)
+}
+
+/// Read the aligned disk superset, accepting trailing-EOF truncation past the useful bytes.
+fn pread_superset(file: &File, buf: &mut [u8], begin: usize, useful: usize) -> Result<()> {
     let got = loop {
-        match file.read_at(buf, r.begin as u64) {
-            // A caught signal before the transfer started; the request is still the same
-            // aligned one, so retry rather than poison a 23 GiB startup load.
+        match file.read_at(buf, begin as u64) {
+            // A caught signal before the transfer started; the request is unchanged.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!(
-                        "routed pool preload: read of {} bytes at offset {} failed",
-                        r.want, r.begin
+                        "routed pool preload: read of {} bytes at offset {begin} failed",
+                        buf.len()
                     )
                 });
             }
@@ -261,12 +288,10 @@ fn read_slot(r: &SlotRead) -> Result<()> {
         }
     };
     ensure!(
-        got >= r.len,
-        "routed pool preload: short read at offset {} — {got} of {} useful bytes (the aligned \
-         superset was {})",
-        r.begin,
-        r.len,
-        r.want,
+        got >= useful,
+        "routed pool preload: short read at offset {begin} — {got} of {useful} useful bytes \
+         (the aligned superset was {})",
+        buf.len(),
     );
     Ok(())
 }

@@ -65,16 +65,7 @@ use rivoli_backend::{
 use rivoli_core::residency::Bytes;
 use rivoli_core::routing::Combine;
 use rivoli_core::secondary::plan_expert_tier;
-use std::{
-    collections::HashMap,
-    fs::File,
-    io,
-    mem::ManuallyDrop,
-    num::NonZeroU64,
-    os::fd::{FromRawFd, RawFd},
-    os::unix::fs::FileExt,
-    time::Instant,
-};
+use std::{collections::HashMap, num::NonZeroU64, time::Instant};
 
 /// The accumulator row the second device's experts land in. Row 0 is the primary's compute
 /// stream and row 1 its miss stream (`crate::v4::engine::MOE_ACC_ROWS`), so this is the third
@@ -84,10 +75,6 @@ pub const SECONDARY_ACC_ROW: usize = 2;
 
 /// One accumulator row per producer: compute stream, miss stream, second device.
 pub const MOE_ACC_ROWS: usize = SECONDARY_ACC_ROW + 1;
-
-/// The O_DIRECT block the routed set's reads are aligned to, repeated from `fetch::stream` so
-/// the staging buffer's alignment and the read's are the same number.
-const ALIGN: usize = crate::fetch::stream::ALIGN;
 
 /// Slack [`scratch_bytes`] adds over the exact buffer sum: launcher kernarg staging and driver
 /// bookkeeping on a card whose free memory the planner also read. Same role, same reason, as
@@ -268,10 +255,9 @@ pub struct SecondaryMoETier {
 impl SecondaryMoETier {
     /// Place `picks` into one slab on `dev` and preload them from the artifact.
     ///
-    /// **The read is the pool's own**: `read_spec` gives `(fd, begin, len)` with `begin`
-    /// block-aligned, so the aligned superset goes straight into the slot's base — the same
-    /// bytes at the same offset the demand path would have produced, which is what makes a
-    /// preloaded tier bit-identical to a lazily-filled one.
+    /// **The read is the pool's own**: `read_expert_into` produces the same raw bytes at the
+    /// same slot offsets the demand path delivers, which is what makes a preloaded tier
+    /// bit-identical to a lazily-filled one.
     pub fn build(
         dev: DeviceId,
         set: &ExpertSet,
@@ -469,10 +455,7 @@ fn check_extents(picks: &[(usize, usize)], cfg: TierCfg) -> Result<()> {
     Ok(())
 }
 
-/// Place every pick: one aligned superset per expert, read once into its slot's own base.
-///
-/// One staging buffer for the whole load: `want <= stride` is the destination bound, so
-/// `stride + ALIGN` always holds the aligned superset at any `align_offset`.
+/// Place every pick: read each expert into a zero-padded staging slot, then upload it whole.
 fn preload_into(
     slab: &mut SecondaryBuf,
     set: &ExpertSet,
@@ -481,23 +464,17 @@ fn preload_into(
 ) -> Result<()> {
     let stride = set.expert_slot();
     let offs = set.slot_offsets();
-    let mut staging = vec![0u8; stride + ALIGN];
-    let pad = staging.as_ptr().align_offset(ALIGN);
-    ensure!(
-        pad != usize::MAX,
-        "a {ALIGN}-byte aligned staging offset is unreachable"
-    );
+    let mut staging = vec![0u8; stride];
     let started = Instant::now();
     for (j, &(layer, expert)) in picks.iter().enumerate() {
-        let (fd, begin, len) = set.read_spec(layer, expert)?;
-        let want = len.next_multiple_of(ALIGN);
+        let expert_bytes = set.read_spec(layer, expert)?.raw_len;
         ensure!(
-            want <= stride,
-            "expert ({layer}, {expert}) needs {want} bytes but its slot is {stride}: the \
-             pread's aligned superset would spill into the neighbouring expert"
+            expert_bytes <= stride,
+            "expert ({layer}, {expert}) is {expert_bytes} bytes but its slot is {stride}"
         );
-        pread_expert(fd, (begin, len), &mut staging[pad..pad + want])?;
-        slab.copy_in_at(j * stride, &staging[pad..pad + want])?;
+        set.read_expert_into(layer, expert, &mut staging[..expert_bytes])
+            .with_context(|| format!("secondary tier: read expert ({layer}, {expert})"))?;
+        slab.copy_in_at(j * stride, &staging)?;
         // SAFETY: slot `j` lies inside the slab and every offset the set states lies inside
         // one expert block — the artifact's own layout, validated when the set opened.
         let slot = unsafe { slot_at(slab.ptr().add(j * stride), &offs) };
@@ -553,39 +530,6 @@ pub fn desc_of(s: &ExpertSlot) -> ExpertDescF4 {
         down_packed: s.down.packed,
         down_scale: s.down.scale,
     }
-}
-
-/// Read one expert's aligned superset, judged exactly as the pool's preload judges a read: the
-/// useful window is `len`, so a short read that still covers it is the trailing-EOF truncation
-/// the demand path accepts (the bytes past `len` are never read by a kernel), while one that
-/// does not is a real mid-file short read.
-fn pread_expert(fd: RawFd, (begin, len): (usize, usize), dst: &mut [u8]) -> Result<()> {
-    // SAFETY: `fd` is one of the routed set's live O_DIRECT descriptors — owned by the
-    // `ExpertSet` the tier was planned from, which outlives this call — and `ManuallyDrop`
-    // makes this a BORROW: the wrapper must never close an fd it does not own. `read_at` is
-    // `pread(2)`, which touches no shared file offset.
-    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
-    let got = loop {
-        match file.read_at(dst, begin as u64) {
-            // A caught signal before the transfer started; the request is still the same
-            // aligned one, so retry rather than fail a multi-gigabyte startup load.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => break other,
-        }
-    }
-    .with_context(|| {
-        format!(
-            "secondary tier: read of {} bytes at offset {begin} failed",
-            dst.len()
-        )
-    })?;
-    ensure!(
-        got >= len,
-        "secondary tier: short read at offset {begin} — {got} of {len} useful bytes (the \
-         aligned superset was {})",
-        dst.len(),
-    );
-    Ok(())
 }
 
 /// What one pin brings to [`plan_tier`].

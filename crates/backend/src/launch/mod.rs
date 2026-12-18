@@ -44,6 +44,8 @@ mod mla;
 pub(crate) use mla::*;
 mod moe;
 pub(crate) use moe::*;
+mod rans;
+pub(crate) use rans::*;
 mod recurrent;
 pub(crate) use recurrent::*;
 mod residual;

@@ -9,8 +9,7 @@
 //! measurements that justified each choice travel with their code.
 
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{ExpertSet, RoutedFmt};
-use std::os::fd::RawFd;
+use rivoli_artifact::format::{ExpertReadSpec, ExpertSet, RoutedFmt};
 
 /// One projection's two addresses inside an expert's pool slot.
 ///
@@ -87,8 +86,14 @@ pub struct RoutedGeom {
     pub(super) off: [usize; 6],
     pub(super) fmt: RoutedFmt,
     pub(super) stride: usize,
-    /// `(fd, begin, len)` per `(layer - first_layer) * n_experts + expert`.
-    table: Vec<(RawFd, usize, usize)>,
+    /// Bytes one resident pool slot occupies: `stride` for raw/zstd pools, or the largest
+    /// compressed disk superset when every block is rANS and it is smaller than `stride`.
+    pub(super) pool_stride: usize,
+    /// Every block is rANS and `pool_stride < stride`, so the pool stores compressed records
+    /// and decodes into a per-layer scratch slot on demand.
+    pub(super) compressed_pool: bool,
+    /// Read spec per `(layer - first_layer) * n_experts + expert`.
+    table: Vec<ExpertReadSpec>,
     /// The row basis of `table`, kept WITH the table rather than beside it in
     /// [`RoutedPool`](super::RoutedPool): `(layer - first_layer) * n_experts + expert`
     /// indexed with a `first_layer` from somewhere else reads a different layer's expert
@@ -123,10 +128,25 @@ impl RoutedGeom {
                 table.push(src.read_spec(l, e)?);
             }
         }
+        let stride = src.expert_slot();
+        const A: usize = crate::fetch::stream::ALIGN;
+        let max_disk = table
+            .iter()
+            .map(|e| e.disk_len.next_multiple_of(A))
+            .max()
+            .unwrap_or(stride);
+        let all_rans = !table.is_empty() && table.iter().all(|e| e.codec.is_rans());
+        let (compressed_pool, pool_stride) = if all_rans && max_disk < stride {
+            (true, max_disk)
+        } else {
+            (false, stride)
+        };
         let me = Self {
             off: src.slot_offsets(),
             fmt: src.fmt(),
-            stride: src.expert_slot(),
+            stride,
+            pool_stride,
+            compressed_pool,
             table,
             first_layer,
             n_experts,
@@ -135,81 +155,63 @@ impl RoutedGeom {
         Ok(me)
     }
 
-    /// **Every read must start block-aligned and its aligned superset must fit ONE slot.**
+    /// **Every read must start block-aligned, its aligned disk superset must fit one slot,
+    /// its uncompressed output must fit the slot, and compressed records must shrink.**
     ///
-    /// Three `ensure!`s and no loop, because the read specs are AFFINE:
-    /// `ExpertSet::read_spec` returns `begin = hbytes + expert · stride` with `len` constant,
-    /// and `stride`/`len` do not vary by layer either (a set has one layout; only the `fd`
-    /// changes). So `hbytes ≡ 0` and `stride ≡ 0 (mod ALIGN)` give an aligned start for every
-    /// one of the 19,200 entries, and `align_up(len) ≤ stride` bounds every copy — checked
-    /// once instead of 19,200 times. The first draft did loop, which review named
-    /// (2026-08-17) as evaluating two predicates with at most two distinct outcomes.
-    ///
-    /// This replaces a `debug_assert_eq!(sub, 0, "VQ expert read must be block-aligned")` on
-    /// the per-read path in `asyncfetch.rs`, and the replacement is the point rather than a
-    /// tidy-up. That assert claimed to enforce two properties the fetch path genuinely depends
-    /// on, and under `--release` — what every benchmark and every long divergence run is built
-    /// with — it enforced neither. It is DELETED there, not left alongside this: two checks for
-    /// one property, one of them inert, is the finding rather than the fix.
-    ///
-    /// The two properties, and what breaks without each:
-    ///
-    /// 1. **`begin` is `ALIGN`-aligned**, so the useful bytes start at sub-offset 0 in the
-    ///    bounce slot. `Streamer::reap` copies the aligned superset to the pool slot's BASE, so
-    ///    a non-zero sub-offset shifts every one of the six projection pointers by that many
-    ///    bytes — a silent, deterministic wrong-weights read with no downstream check that
-    ///    could see it.
-    /// 2. **The superset fits `stride`.** A spill overwrites the NEIGHBOURING slot, i.e. another
-    ///    resident expert's weights, at a moment that depends on when the reaper reaps — a
-    ///    timing-dependent cross-expert corruption, which is the shape of the defect in
-    ///    `docs/investigations/glm-nondeterminism.md`.
-    ///
-    /// **Why this is not the guard [`RoutedGeom::new`] deleted**, thirty lines above — the two
-    /// are easy to confuse and the reconciliation matters. That one compared the six projection
-    /// OFFSETS against the stride, and could not fire: every routed block is padded up to
-    /// `VQ_ALIGN`, so every format's offsets sit inside every format's stride. This one compares
-    /// numbers that arrive from the artifact MANIFEST (`hbytes`, `stride`, `expert_bytes`), not
-    /// from padding arithmetic in this crate, so a repack or a new format can break it and it
-    /// would say so at `open()`.
-    ///
-    /// **Verified against the real artifact before shipping**, because a startup check that
-    /// refuses a valid model is worse than the inert assert it replaces:
-    /// `glm52-vq3-full/L03.vq3` is 3,941,208,064 B = `4096 + 257 · 15,335,424`, and
-    /// 15,335,424 = 3744 · 4096. The **257** matters — 256 routed experts plus the shared one in
-    /// the same file (`ExpertSet`'s own size formula is
-    /// `hbytes + (n_experts + has_shared) · stride`). At 256 the implied stride would be
-    /// 15,395,328 B, which is NOT a multiple of 4096, and this check would reject the artifact
-    /// on its first run.
+    /// Scans every table entry (≤ 38,000, well under a millisecond at open): v2 indexed
+    /// layers carry per-block offsets and lengths, so the affine v1 argument no longer covers
+    /// them.
     fn check_reads_fit_their_slots(&self) -> Result<()> {
         const A: usize = crate::fetch::stream::ALIGN;
-        // Expert 0 of the first layer gives `hbytes` and `len`; `stride` is the set's own.
-        let (_, hbytes, len) = self.spec(self.first_layer, 0)?;
-        ensure!(
-            hbytes.is_multiple_of(A),
-            "routed .{} expert blocks start at {hbytes}, not a multiple of the {A}-byte \
-             O_DIRECT block. The bounce->slot copy lands the aligned superset at the slot BASE, \
-             so every projection pointer would be off by {} bytes.",
-            self.fmt.ext(),
-            hbytes % A,
-        );
         ensure!(
             self.stride.is_multiple_of(A),
-            "routed .{} slot stride {} is not a multiple of the {A}-byte O_DIRECT block, so \
-             expert e starts {} bytes off it",
-            self.fmt.ext(),
-            self.stride,
-            self.stride % A,
-        );
-        let superset = len.next_multiple_of(A);
-        ensure!(
-            superset <= self.stride,
-            "a routed .{} read needs {superset} bytes ({len} rounded up to the {A}-byte block) \
-             but a pool slot is {}. The copy would spill into the neighbouring slot and corrupt \
-             another resident expert.",
+            "routed .{} slot stride {} is not a multiple of the {A}-byte O_DIRECT block",
             self.fmt.ext(),
             self.stride,
         );
+        for (i, entry) in self.table.iter().enumerate() {
+            let (layer, expert) = (self.first_layer + i / self.n_experts, i % self.n_experts);
+            ensure!(
+                entry.begin.is_multiple_of(A),
+                "routed .{fmt} block ({layer},{expert}) starts at {} (not a multiple of {A})",
+                entry.begin,
+                fmt = self.fmt.ext(),
+            );
+            let superset = entry.disk_len.next_multiple_of(A);
+            ensure!(
+                superset <= self.pool_stride,
+                "routed .{fmt} block ({layer},{expert}) needs {superset} disk bytes but a slot is {}",
+                self.pool_stride,
+                fmt = self.fmt.ext(),
+            );
+            ensure!(
+                entry.raw_len <= self.stride,
+                "routed .{fmt} block ({layer},{expert}) outputs {} bytes but a slot is {}",
+                entry.raw_len,
+                self.stride,
+                fmt = self.fmt.ext(),
+            );
+            if entry.is_compressed() {
+                ensure!(
+                    entry.disk_len < entry.raw_len,
+                    "routed .{fmt} compressed block ({layer},{expert}) disk_len {} >= raw_len {}",
+                    entry.disk_len,
+                    entry.raw_len,
+                    fmt = self.fmt.ext(),
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// Bytes one resident pool slot occupies — see [`Self::pool_stride`].
+    pub(super) fn pool_stride(&self) -> usize {
+        self.pool_stride
+    }
+
+    /// Does this geometry store compressed records in the pool and decode on demand?
+    pub(super) fn compressed_pool(&self) -> bool {
+        self.compressed_pool
     }
 
     /// The cold-read spec for `(layer, expert)`, by ABSOLUTE layer id.
@@ -217,7 +219,7 @@ impl RoutedGeom {
     /// The `layer - first_layer` subtraction lives here, with the table it indexes:
     /// indexing the table with its own basis removes the disagreement instead of
     /// checking for it.
-    pub(super) fn spec(&self, layer: usize, expert: usize) -> Result<(RawFd, usize, usize)> {
+    pub(super) fn spec(&self, layer: usize, expert: usize) -> Result<ExpertReadSpec> {
         self.row(layer)?;
         self.table
             .get(self.row(layer)? * self.n_experts + expert)

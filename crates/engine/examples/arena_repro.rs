@@ -46,8 +46,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // a repro harness dies loudly
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use rivoli_artifact::format::{
+    BlockCodec, EXPERT_HEADER_BYTES, ExpertHeader, FLAG_RANS, FLAG_ZSTD, IndexDims, LayerCodec,
+    RoutedFmt, read_and_validate_index,
+};
+use rivoli_engine::device::{DeviceBuf, VmmBuf};
 use rivoli_engine::fetch::stream::{ALIGN, FetchKnobs, ReadDst, ReadSpan, Streamer, slot_span};
+use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 
 /// Distinct block offsets cycled through, so a staging slot's payload changes every time it is
@@ -78,16 +84,125 @@ fn main() -> Result<()> {
     let args = common::start();
     // jscpd:ignore-end
     let cfg = Config::parse(&args)?;
-    let (direct, buffered) = open_both_paths(&cfg.file)?;
-    let want = reference_folds(&buffered, cfg.stride)?;
-    let mut h = Harness::new(&cfg, direct.as_raw_fd(), want)?;
+    match &cfg.v2 {
+        Some(v2) => run_v2(&cfg, v2),
+        None => run_v1(&cfg),
+    }
+}
 
+fn run_v1(cfg: &Config) -> Result<()> {
+    let stride = cfg.stride.unwrap_or(15_335_424);
+    ensure!(
+        stride.is_multiple_of(ALIGN),
+        "stride {stride} must be a multiple of the {ALIGN}-byte O_DIRECT block"
+    );
+    let (direct, buffered) = open_both_paths(&cfg.file)?;
+    let want = reference_folds(&buffered, stride, stride)?;
+    let spans = (0..EXPERTS)
+        .map(|e| ReadSpan {
+            begin: ALIGN + e * stride,
+            len: stride,
+            raw_len: stride,
+            codec: BlockCodec::Raw,
+        })
+        .collect();
+    let plan = RunPlan::v1(direct.as_raw_fd(), spans, want, stride);
+    let mut h = Harness::new(cfg, plan)?;
+    let (reads, bad, secs) = drive(&mut h, cfg.iters)?;
+    report(reads, bad, secs, &h.streamer);
+    Ok(())
+}
+
+fn load_v2_spans(
+    buffered: &mut std::fs::File,
+    cfg: &Config,
+    v2: &V2Args,
+) -> Result<(Vec<ReadSpan>, usize, usize)> {
+    let mut raw = [0u8; EXPERT_HEADER_BYTES];
+    buffered
+        .read_exact(&mut raw)
+        .with_context(|| format!("read {} header", v2.file))?;
+    let header = parse_v2_header(&raw, v2.fmt)?;
+    let stride = usize::try_from(header.stride).context("v2 stride exceeds usize")?;
+    ensure!(
+        stride.is_multiple_of(ALIGN),
+        "v2 stride {stride} must be a multiple of the {ALIGN}-byte O_DIRECT block"
+    );
+    if let Some(s) = cfg.stride {
+        ensure!(s == stride, "--v2 stride {stride} != argument stride {s}");
+    }
+    let n_experts = usize::try_from(header.n_experts).context("n_experts exceeds usize")?;
+    ensure!(
+        n_experts >= EXPERTS,
+        "v2 layer has {n_experts} experts, need {EXPERTS}"
+    );
+    let (_, raw_len) = v2
+        .fmt
+        .geometry(header.expert_in as usize, header.moe_inter as usize);
+    ensure!(
+        raw_len <= stride && raw_len.is_multiple_of(4),
+        "v2 expert bytes {raw_len} must be a multiple of 4 and <= stride {stride}"
+    );
+    let total_blocks = n_experts + usize::from(matches!(v2.fmt, RoutedFmt::Vq3));
+    let index = read_and_validate_index(
+        buffered,
+        IndexDims {
+            total_blocks,
+            expert_bytes: raw_len,
+            stride,
+            codec: header.codec,
+            file_len: buffered.metadata()?.len(),
+        },
+    )?;
+    let spans = index.entries[..EXPERTS]
+        .iter()
+        .map(|entry| {
+            let disk_len = entry.disk_len as usize;
+            let codec = match (entry.flags, index.codec) {
+                (FLAG_ZSTD, LayerCodec::Zstd(k)) => BlockCodec::Zstd(k),
+                (FLAG_RANS, LayerCodec::Rans) => BlockCodec::Rans,
+                _ => BlockCodec::Raw,
+            };
+            Ok(ReadSpan {
+                begin: usize::try_from(entry.offset).context("v2 block offset exceeds usize")?,
+                len: disk_len,
+                raw_len,
+                codec,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((spans, stride, raw_len))
+}
+
+fn run_v2(cfg: &Config, v2: &V2Args) -> Result<()> {
+    let (direct, mut buffered) = open_both_paths(&v2.file)?;
+    let (spans, stride, raw_len) = load_v2_spans(&mut buffered, cfg, v2)?;
+    let reference =
+        std::fs::File::open(&cfg.file).with_context(|| format!("open reference {}", cfg.file))?;
+    let want = reference_folds(&reference, stride, raw_len)?;
+    let plan = RunPlan::v2(direct.as_raw_fd(), spans, want, (stride, raw_len));
+    let mut h = Harness::new(cfg, plan)?;
+    let (reads, bad, secs) = drive(&mut h, cfg.iters)?;
+    ensure!(
+        h.streamer.decoded_blocks() > 0,
+        "v2 arm saw zero decoded blocks — no span was marked compressed"
+    );
+    ensure!(
+        h.streamer.disk_bytes() < h.streamer.raw_bytes(),
+        "v2 arm moved {} disk bytes for {} raw bytes — compression did not apply",
+        h.streamer.disk_bytes(),
+        h.streamer.raw_bytes(),
+    );
+    report_v2((reads, bad, secs), &h.streamer, raw_len);
+    Ok(())
+}
+
+/// One BATCH per outer step: `SLOTS` reads queued together, then reaped, each reap enqueueing its
+/// copy/decode and then its verifying fold on the same stream, then ONE join.
+fn drive(h: &mut Harness, iters: usize) -> Result<(usize, usize, f64)> {
     let t0 = std::time::Instant::now();
     let (mut reads, mut bad) = (0usize, 0usize);
-    // One BATCH per outer step: `SLOTS` reads queued together, then reaped, each reap enqueueing its
-    // copy and then its verifying fold on the same stream, then ONE join. That shape is the engine's
-    // — no host sync between a copy and the read that consumes it.
-    while reads < cfg.iters {
+    while reads < iters {
         let batch = SLOTS as usize;
         let expect = h.queue_batch()?;
         h.reap_batch()?;
@@ -100,52 +215,129 @@ fn main() -> Result<()> {
             );
         }
     }
-    report(reads, bad, t0.elapsed().as_secs_f64(), &h.streamer);
-    Ok(())
+    Ok((reads, bad, t0.elapsed().as_secs_f64()))
 }
 
-/// The command line, parsed: the two positional arguments, the optional stride, and the two
-/// intervention flags.
+struct V2Args {
+    file: String,
+    fmt: RoutedFmt,
+}
+
+/// The command line, parsed: positional arguments, optional stride, and intervention flags.
 struct Config {
     file: String,
     iters: usize,
-    stride: usize,
+    stride: Option<usize>,
     /// ARENA REFRESH: the engine-side mitigation, testable here too so a firing repro can be
     /// re-run against it without the engine.
     refresh: bool,
     /// COPY VIA CPU: the candidate fix. The verifying fold then reads a destination the CPU
     /// wrote, on the same stream with no sync — exactly the coherence property the fix spends.
     by_cpu: bool,
+    v2: Option<V2Args>,
 }
 
 impl Config {
     fn parse(args: &[String]) -> Result<Self> {
-        let refresh = args.iter().any(|a| a == "--arena-refresh");
-        let by_cpu = args.iter().any(|a| a == "--copy-via-cpu");
-        let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+        let (mut refresh, mut by_cpu, mut v2) = (false, false, None);
+        let mut pos: Vec<&String> = Vec::new();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--arena-refresh" => refresh = true,
+                "--copy-via-cpu" => by_cpu = true,
+                "--v2" => {
+                    let file = args.get(i + 1).context("--v2 needs <file> <fmt>")?.clone();
+                    let fmt = args.get(i + 2).context("--v2 needs <file> <fmt>")?;
+                    v2 = Some(V2Args {
+                        file,
+                        fmt: parse_fmt(fmt)?,
+                    });
+                    i += 2;
+                }
+                a if a.starts_with("--") => bail!("unknown flag {a}"),
+                _ => pos.push(&args[i]),
+            }
+            i += 1;
+        }
         let [file, iters, rest @ ..] = pos.as_slice() else {
             bail!(
-                "usage: arena_repro <layer-file> <iters> [stride-bytes] [--arena-refresh] [--copy-via-cpu]"
+                "usage: arena_repro <layer-file> <iters> [stride-bytes] [--arena-refresh] \
+                 [--copy-via-cpu] [--v2 <v2-file> <mxfp8|f4|vq3|nvfp4>]"
             );
         };
+        ensure!(rest.len() <= 1, "unexpected extra argument {}", rest[1]);
         let iters: usize = iters.parse().context("iters")?;
-        // Default 15,335,424 B = the GLM `.vq3` expert stride (`4096 + 257 * stride` reproduces
-        // `L03.vq3`'s size exactly). Overridable so the same harness can carry another format's width.
-        let stride: usize = match rest.first() {
-            Some(s) => s.parse().context("stride-bytes")?,
-            None => 15_335_424,
+        let stride: Option<usize> = match rest.first() {
+            Some(s) => Some(s.parse().context("stride-bytes")?),
+            None => None,
         };
-        if !stride.is_multiple_of(ALIGN) {
-            bail!("stride {stride} must be a multiple of the {ALIGN}-byte O_DIRECT block");
-        }
         Ok(Self {
             file: (*file).clone(),
             iters,
             stride,
             refresh,
             by_cpu,
+            v2,
         })
     }
+}
+
+fn parse_fmt(s: &str) -> Result<RoutedFmt> {
+    match s {
+        "mxfp8" => Ok(RoutedFmt::MxFp8),
+        "f4" => Ok(RoutedFmt::F4),
+        "vq3" => Ok(RoutedFmt::Vq3),
+        "nvfp4" => Ok(RoutedFmt::Nvfp4),
+        other => bail!("unknown --v2 format {other} (mxfp8|f4|vq3|nvfp4)"),
+    }
+}
+
+struct V2Header {
+    n_experts: u32,
+    expert_in: u32,
+    moe_inter: u32,
+    stride: u64,
+    codec: LayerCodec,
+}
+
+fn parse_v2_header(raw: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<V2Header> {
+    let magic: [u8; 4] = raw[0..4].try_into()?;
+    ensure!(
+        Some(magic) == fmt.magic(),
+        "expected .{} header magic {:?}, file has {magic:?}",
+        fmt.ext(),
+        fmt.magic()
+    );
+    let word = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+    let ver = word(4);
+    let stride = u64::from_le_bytes([
+        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+    ]);
+    let reserved = u64::from_le_bytes([
+        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
+    ]);
+    let codec = match ver {
+        ExpertHeader::VERSION_V2 => {
+            ensure!(
+                reserved >> 8 == 0 && (reserved & 0xFF) >= 1,
+                "bad v2 reserved {reserved:#x}"
+            );
+            LayerCodec::Zstd((reserved & 0xFF) as u8)
+        }
+        ExpertHeader::VERSION_V3 => {
+            ensure!(reserved == 0, "v3 reserved {reserved:#x} must be 0");
+            LayerCodec::Rans
+        }
+        _ => bail!("expected v2 or v3 header, got version {ver}"),
+    };
+    Ok(V2Header {
+        n_experts: word(12),
+        expert_in: word(16),
+        moe_inter: word(20),
+        stride,
+        codec,
+    })
 }
 
 /// Two handles on purpose: O_DIRECT for the path under test, buffered for the reference. The
@@ -162,10 +354,10 @@ fn open_both_paths(file: &str) -> Result<(std::fs::File, std::fs::File)> {
     Ok((direct, buffered))
 }
 
-/// Reference folds, one per cycled offset, from the buffered path.
-fn reference_folds(buffered: &std::fs::File, stride: usize) -> Result<Vec<u64>> {
+/// Reference folds, one per cycled offset, from the buffered path over `raw_len` bytes.
+fn reference_folds(buffered: &std::fs::File, stride: usize, raw_len: usize) -> Result<Vec<u64>> {
     let mut want = Vec::with_capacity(EXPERTS);
-    let mut host = vec![0u8; stride];
+    let mut host = vec![0u8; raw_len];
     for e in 0..EXPERTS {
         let off = (ALIGN + e * stride) as u64;
         read_exact_at(buffered, &mut host, off)?;
@@ -173,7 +365,7 @@ fn reference_folds(buffered: &std::fs::File, stride: usize) -> Result<Vec<u64>> 
     }
     tracing::info!(
         "reference: {EXPERTS} blocks of {:.2} MiB from the buffered path",
-        stride as f64 / (1u64 << 20) as f64
+        raw_len as f64 / (1u64 << 20) as f64
     );
     Ok(want)
 }
@@ -186,8 +378,8 @@ fn reference_folds(buffered: &std::fs::File, stride: usize) -> Result<Vec<u64>> 
 /// pool is). The other arms keep `DeviceBuf`, so the repro's clean record stays on the memory
 /// type it was measured on. The two differ only in allocation; both hand out one pointer.
 enum Dst {
-    Dev(rivoli_engine::device::DeviceBuf),
-    Vmm(rivoli_engine::device::VmmBuf),
+    Dev(DeviceBuf),
+    Vmm(VmmBuf),
 }
 
 impl Dst {
@@ -199,42 +391,85 @@ impl Dst {
     }
 }
 
-/// The repro's moving parts, grouped so the per-batch stages read as the three sentences the
-/// module header promises (queue, reap-and-fold, verify) and none of them needs an argument
-/// list two same-typed buffers could be transposed in.
+/// Everything needed to build a [`Harness`], grouped so the constructor takes one parameter.
+struct RunPlan {
+    fd: RawFd,
+    spans: Vec<ReadSpan>,
+    want: Vec<u64>,
+    stride: usize,
+    raw_len: usize,
+    /// Force `VmmBuf` destinations even without `--copy-via-cpu`.
+    vmm: bool,
+}
+
+impl RunPlan {
+    fn v1(fd: RawFd, spans: Vec<ReadSpan>, want: Vec<u64>, stride: usize) -> Self {
+        Self::new(fd, spans, want, (stride, stride, false))
+    }
+
+    fn v2(
+        fd: RawFd,
+        spans: Vec<ReadSpan>,
+        want: Vec<u64>,
+        (stride, raw_len): (usize, usize),
+    ) -> Self {
+        Self::new(fd, spans, want, (stride, raw_len, true))
+    }
+
+    fn new(
+        fd: RawFd,
+        spans: Vec<ReadSpan>,
+        want: Vec<u64>,
+        (stride, raw_len, vmm): (usize, usize, bool),
+    ) -> Self {
+        Self {
+            fd,
+            spans,
+            want,
+            stride,
+            raw_len,
+            vmm,
+        }
+    }
+}
+
 struct Harness {
     streamer: Streamer,
     fetch: rivoli_backend::Stream,
     dst: Vec<Dst>,
     /// One device u64 per staging slot — the verifying folds, drained per batch.
-    folds: rivoli_engine::device::DeviceBuf,
+    folds: DeviceBuf,
     got: Vec<u8>,
     /// The O_DIRECT fd the reads come from. The `File` stays open in `main` for the run.
     fd: RawFd,
+    spans: Vec<ReadSpan>,
     /// The buffered-path reference folds, indexed by cycled offset.
     want: Vec<u64>,
-    stride: usize,
+    raw_len: usize,
     /// The cycled block offset, advanced per queued read and coprime to the slot count.
     e: usize,
 }
 
 impl Harness {
-    fn new(cfg: &Config, fd: RawFd, want: Vec<u64>) -> Result<Self> {
+    fn new(cfg: &Config, plan: RunPlan) -> Result<Self> {
+        let any_zstd = plan.spans.iter().any(|s| s.codec.zstd_chunks() > 0);
         let streamer = Streamer::new(
             SLOTS,
-            slot_span(cfg.stride),
+            slot_span(plan.stride.max(plan.raw_len)),
             FetchKnobs {
                 arena_refresh: cfg.refresh,
                 cpu_copy: cfg.by_cpu,
+                cpu_bounce: any_zstd,
             },
         )?;
         let fetch = rivoli_backend::Stream::fetch()?;
+        let use_vmm = cfg.by_cpu || plan.vmm;
         let dst: Vec<Dst> = (0..SLOTS)
             .map(|_| {
-                if cfg.by_cpu {
-                    rivoli_engine::device::VmmBuf::new(cfg.stride).map(Dst::Vmm)
+                if use_vmm {
+                    VmmBuf::new(plan.stride).map(Dst::Vmm)
                 } else {
-                    rivoli_engine::device::DeviceBuf::new(cfg.stride).map(Dst::Dev)
+                    DeviceBuf::new(plan.stride).map(Dst::Dev)
                 }
             })
             .collect::<Result<_>>()?;
@@ -242,36 +477,34 @@ impl Harness {
             streamer,
             fetch,
             dst,
-            folds: rivoli_engine::device::DeviceBuf::new(SLOTS as usize * 8)?,
+            folds: DeviceBuf::new(SLOTS as usize * 8)?,
             got: vec![0u8; SLOTS as usize * 8],
-            fd,
-            want,
-            stride: cfg.stride,
+            fd: plan.fd,
+            spans: plan.spans,
+            want: plan.want,
+            raw_len: plan.raw_len,
             e: 0,
         })
     }
 
-    /// Zero the fold slab, queue one read per staging slot at the next cycled offsets, and
+    /// Zero the fold slab, queue one read per staging slot at the next cycled spans, and
     /// submit the batch. Returns the reference fold each slot's read must reproduce.
     fn queue_batch(&mut self) -> Result<Vec<u64>> {
         let batch = SLOTS as usize;
         self.folds.copy_in_at(0, &vec![0u8; SLOTS as usize * 8])?;
         let mut expect = Vec::with_capacity(batch);
         for (slot, d) in self.dst.iter_mut().enumerate().take(batch) {
-            let off = ALIGN + self.e * self.stride;
-            // SAFETY: `dst[slot]` owns `stride` >= the aligned superset of this read, is
+            // SAFETY: `dst[slot]` owns `stride` >= the aligned superset/raw extent, is
             // ALIGN-aligned (device allocation), and stays live for the whole batch.
             unsafe {
                 self.streamer.queue(
                     self.fd,
-                    ReadSpan {
-                        begin: off,
-                        len: self.stride,
-                    },
+                    self.spans[self.e],
                     ReadDst {
                         ptr: d.ptr(),
                         slot: slot as u32,
                         fold: rivoli_engine::fetch::asyncfetch::FetchFolds::OFF,
+                        decode_dst: std::ptr::null_mut(),
                     },
                 )?
             };
@@ -282,10 +515,10 @@ impl Harness {
         Ok(expect)
     }
 
-    /// Reap every read of the batch; each reap enqueues its copy and then its verifying fold
-    /// on the same stream, with no host sync in between.
+    /// Reap every read of the batch; each reap enqueues its copy/decode and then its verifying
+    /// fold on the same stream, with no host sync in between.
     fn reap_batch(&mut self) -> Result<()> {
-        let n_f32 = self.stride / 4;
+        let n_f32 = self.raw_len / 4;
         for _ in 0..SLOTS as usize {
             // SAFETY: `fetch` is a live stream; each destination outlives the batch.
             let slot = unsafe { self.streamer.reap(self.fetch.raw())? };
@@ -348,6 +581,30 @@ fn report(reads: usize, bad: usize, secs: f64, streamer: &Streamer) {
         println!(
             "  clean: 95% upper bound on the per-read rate is {:.2e} (rule of three, 3/N). The \
              engine implies ~1/40,000-80,000, so a clean run at N >= 1e6 is a real exclusion.",
+            3.0 / reads as f64
+        );
+    }
+}
+
+fn report_v2((reads, bad, secs): (usize, usize, f64), streamer: &Streamer, raw_len: usize) {
+    let secs = secs.max(1e-9);
+    let raw_gb = reads as f64 * raw_len as f64 / 1e9;
+    println!(
+        "arena_repro v2: {reads} reads, {bad} MISMATCHES, {:.0} reads/s, {:.1} s, \
+         uring_wait={:.1} ms, decode={:.1} ms, effective_uncompressed={:.2} GB/s, \
+         blocks={}, disk={} B raw={} B",
+        reads as f64 / secs,
+        secs,
+        streamer.uring_wait_ns() as f64 / 1e6,
+        streamer.decode_ns() as f64 / 1e6,
+        raw_gb / secs,
+        streamer.decoded_blocks(),
+        streamer.disk_bytes(),
+        streamer.raw_bytes(),
+    );
+    if bad == 0 {
+        println!(
+            "  clean: 95% upper bound on the per-read rate is {:.2e} (rule of three, 3/N).",
             3.0 / reads as f64
         );
     }

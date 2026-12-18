@@ -40,6 +40,7 @@
 
 use crate::fetch::stream::Streamer;
 use anyhow::{Result, anyhow, ensure};
+use rivoli_artifact::format::BlockCodec;
 use rivoli_backend::{Stream, Timeline};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -53,8 +54,14 @@ use std::thread::JoinHandle;
 pub struct ReadSpec {
     pub fd: RawFd,
     pub begin: usize,
+    /// On-disk byte count, uncompressed byte count, and on-disk encoding.
     pub len: usize,
+    pub raw_len: usize,
+    pub codec: BlockCodec,
     pub dst: *mut u8,
+    /// Compressed-in-RAM pools: null decodes straight into `dst`; non-null caches the
+    /// compressed record in `dst` and decodes the raw bytes into this scratch slot.
+    pub decode_dst: *mut u8,
     /// `--divergence-log` only; see [`FetchFolds`]. `FetchFolds::OFF` in every build without the
     /// feature and every run without the flag.
     pub fold: FetchFolds,
@@ -252,6 +259,8 @@ pub struct AsyncFetch {
     /// This runs on the reaper thread, so it OVERLAPS the decode thread's wall and is
     /// not a share of it. That is the point — see `ProfileSummary`'s class line.
     io_wait_ns: Arc<AtomicU64>,
+    /// Accumulated CPU chunked-zstd decode time on the reaper thread.
+    decode_ns: Arc<AtomicU64>,
     /// Set once by the reaper on any fetch error: the ring is left dirty by a
     /// mid-batch bail, so it's abandoned rather than reused (reusing it would index
     /// stale `user_data` → C-side OOB / signal-index panic). `submit` then fails
@@ -289,12 +298,14 @@ impl AsyncFetch {
         let (tx, rx) = channel::<ReapJob>();
         let fetch_ns = Arc::new(AtomicU64::new(0));
         let io_wait_ns = Arc::new(AtomicU64::new(0));
+        let decode_ns = Arc::new(AtomicU64::new(0));
         let poisoned = Arc::new(AtomicBool::new(false));
         let reaper_state = Reaper {
             streamer,
             fetch,
             fetch_ns: fetch_ns.clone(),
             io_wait_ns: io_wait_ns.clone(),
+            decode_ns: decode_ns.clone(),
             poisoned: poisoned.clone(),
             slot_tl: slot_tl.clone(),
         };
@@ -306,6 +317,7 @@ impl AsyncFetch {
             reaper: Some(reaper),
             fetch_ns,
             io_wait_ns,
+            decode_ns,
             poisoned,
             slot_tl,
             slot_next: vec![0; nslots],
@@ -365,6 +377,11 @@ impl AsyncFetch {
     /// io-wait, taken at the ring. Off-thread, so it overlaps the decode wall.
     pub fn io_wait_ns(&self) -> u64 {
         self.io_wait_ns.load(Ordering::Relaxed)
+    }
+
+    /// CPU chunked-zstd decompression time accumulated on the reaper thread.
+    pub fn decode_ns(&self) -> u64 {
+        self.decode_ns.load(Ordering::Relaxed)
     }
 
     /// Submit a layer's cold reads; returns one [`Ticket`] per read, in the same order.
@@ -464,6 +481,8 @@ struct Reaper {
     fetch_ns: Arc<AtomicU64>,
     /// Shares [`AsyncFetch::io_wait_ns`]; this thread is the only writer.
     io_wait_ns: Arc<AtomicU64>,
+    /// Shares [`AsyncFetch::decode_ns`]; this thread is the only writer.
+    decode_ns: Arc<AtomicU64>,
     /// Shares [`AsyncFetch::poisoned`]; this thread is the only writer.
     poisoned: Arc<AtomicBool>,
     /// Shares [`AsyncFetch::slot_tl`] — the timelines a ticket is redeemed against.
@@ -505,6 +524,7 @@ impl Reaper {
             streamer,
             fetch,
             io_wait_ns,
+            decode_ns,
             slot_tl,
             ..
         } = self;
@@ -527,19 +547,24 @@ impl Reaper {
                     crate::fetch::stream::ReadSpan {
                         begin: r.begin,
                         len: r.len,
+                        raw_len: r.raw_len,
+                        codec: r.codec,
                     },
                     crate::fetch::stream::ReadDst {
                         ptr: r.dst,
                         slot: u32::from(t.slot),
                         fold: r.fold,
+                        decode_dst: r.decode_dst,
                     },
                 )?
             };
         }
         streamer.submit()?;
-        // Everything above is CPU (building and submitting SQEs); everything in the loop
-        // below is the thread parked in the kernel waiting for NVMe. Only the latter is
-        // io-wait, which is why the clock starts here and not at the top of `run_job`.
+        // Everything above is CPU (building and submitting SQEs); the loop below blocks on
+        // NVMe completions and CPU-decodes compressed blocks. `io_wait_ns` takes the
+        // streamer's pure io_uring wait delta, so decode never pollutes it.
+        let io0 = streamer.uring_wait_ns();
+        let dec0 = streamer.decode_ns();
         let t_io = std::time::Instant::now();
         for _ in 0..job.reads.len() {
             // SAFETY: `fetch` is a live stream; `reap` kicks this read's copy on it and
@@ -555,7 +580,7 @@ impl Reaper {
                     anyhow!("completion for slot {slot}, which this batch never queued")
                 })?;
             // Publish the ticket: enqueued on the fetch stream AFTER `reap` queued this
-            // read's copy, so the timeline reaching this value means the copy has completed.
+            // read's copy or CPU decode, so reaching this value means the bytes have landed.
             // This is what a consumer's `wait` is gated on, and now the only thing published
             // here — a `Signal::arm_on` used to follow, which is a `hipLaunchHostFunc` (a
             // host round trip recorded INTO this stream) for a future nobody polled.
@@ -563,10 +588,8 @@ impl Reaper {
             slot_tl[t.slot as usize].signal(fetch.raw(), t.value)?;
         }
         let e_io = std::time::Instant::now();
-        io_wait_ns.fetch_add(
-            e_io.duration_since(t_io).as_nanos() as u64,
-            Ordering::Relaxed,
-        );
+        io_wait_ns.fetch_add(streamer.uring_wait_ns() - io0, Ordering::Relaxed);
+        decode_ns.fetch_add(streamer.decode_ns() - dec0, Ordering::Relaxed);
         // Emitted on the REAPER thread against the same shared anchor as the decode
         // thread's spans, so a trace viewer draws them on one timeline. This is the pair
         // whose overlap the whole streaming design is a bet on: io-wait bars should sit

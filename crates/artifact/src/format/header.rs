@@ -7,7 +7,7 @@
 //! transposed `(expert_in, moe_inter)`, which keeps the byte count and so passes every
 //! length check ever written.
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 
 use super::meta::FormatMeta;
 use crate::quant::{
@@ -58,6 +58,13 @@ pub const NVFP4_MAGIC: [u8; 4] = *b"NV4\0";
 pub const EXPERT_HEADER_BYTES: usize = 40;
 
 impl ExpertHeader {
+    /// Version 1: fixed-stride blocks, `reserved == 0`.
+    pub const VERSION_V1: u32 = FormatMeta::VERSION;
+    /// Version 2: indexed blocks, each raw or chunked-zstd, `reserved` carries chunk count.
+    pub const VERSION_V2: u32 = 2;
+    /// Version 3: indexed blocks, each raw or Wave32 rANS (`FLAG_RANS`), `reserved == 0`.
+    pub const VERSION_V3: u32 = 3;
+
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
     /// with the file it describes and still look self-consistent.
@@ -73,6 +80,43 @@ impl ExpertHeader {
             moe_inter: moe_inter as u32,
             stride: stride as u64,
             reserved: 0,
+        }
+    }
+
+    /// A version-2 header for `chunks` chunks per expert block (stored in `reserved`'s low
+    /// byte; upper 56 bits must stay zero). Refuses a zero chunk count.
+    pub fn new_v2(magic: [u8; 4], d: LayerDims, chunks: u8) -> Result<Self> {
+        ensure!(chunks >= 1, "chunked-zstd header requires chunks >= 1");
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V2;
+        h.reserved = u64::from(chunks);
+        Ok(h)
+    }
+
+    /// A version-3 header for a Wave32 rANS layer file; `reserved` is zero.
+    pub fn new_v3(magic: [u8; 4], d: LayerDims) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V3;
+        h.reserved = 0;
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1 and 3; for version 2 validates the reserved
+    /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
+    pub fn chunks_per_block(&self) -> Result<u8> {
+        match self.version {
+            Self::VERSION_V1 | Self::VERSION_V3 => Ok(0),
+            Self::VERSION_V2 => {
+                ensure!(
+                    self.reserved >> 8 == 0,
+                    "v2 header reserved {:#x} has nonzero upper bits",
+                    self.reserved
+                );
+                let chunks = (self.reserved & 0xFF) as u8;
+                ensure!(chunks >= 1, "v2 header chunks_per_block is 0");
+                Ok(chunks)
+            }
+            other => bail!("unsupported expert header version {other}"),
         }
     }
 
@@ -123,13 +167,34 @@ impl ExpertHeader {
                 h.magic
             );
         }
-        ensure!(
-            h.version == FormatMeta::VERSION,
-            ".{} version {} != {}",
-            fmt.ext(),
-            h.version,
-            FormatMeta::VERSION
-        );
+        match h.version {
+            Self::VERSION_V1 => {}
+            Self::VERSION_V2 => {
+                ensure!(
+                    fmt.magic().is_some(),
+                    ".i4 is headerless and cannot carry a v2 header"
+                );
+                h.chunks_per_block()?;
+            }
+            Self::VERSION_V3 => {
+                ensure!(
+                    fmt.magic().is_some(),
+                    ".i4 is headerless and cannot carry a v3 header"
+                );
+                ensure!(
+                    h.reserved == 0,
+                    "v3 header reserved {:#x} must be zero",
+                    h.reserved
+                );
+            }
+            other => bail!(
+                ".{} version {other} is not one of {}, {}, {}",
+                fmt.ext(),
+                Self::VERSION_V1,
+                Self::VERSION_V2,
+                Self::VERSION_V3
+            ),
+        }
         Ok(h)
     }
 }
@@ -412,5 +477,52 @@ mod tests {
                 .magic,
             F4_MAGIC
         );
+    }
+
+    /// Version 2 carries `chunks_per_block` in the low byte of `reserved`; every malformed
+    /// version/reserved combination is refused at parse as well as by `chunks_per_block`.
+    #[test]
+    fn v2_headers_roundtrip_and_refuse_bad_version_or_reserved() {
+        let dims = dims_6144x2048(f4_expert_stride(6144, 2048));
+        let v1 = ExpertHeader::new(F4_MAGIC, dims);
+        assert_eq!(v1.chunks_per_block().unwrap(), 0);
+        let v2 = ExpertHeader::new_v2(F4_MAGIC, dims, 16).unwrap();
+        assert_eq!(v2.version, ExpertHeader::VERSION_V2);
+        assert_eq!(v2.reserved, 16);
+        let back = ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::F4).unwrap();
+        assert_eq!(back.chunks_per_block().unwrap(), 16);
+
+        assert!(ExpertHeader::new_v2(F4_MAGIC, dims, 0).is_err());
+        let mut bytes = v2.to_bytes();
+        bytes[32..40].copy_from_slice(&(1u64 << 8 | 16).to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        bytes[32..40].copy_from_slice(&0u64.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        let mut bytes = v2.to_bytes();
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        // Headerless `.i4` can never be v2, and a magic mismatch still fails.
+        assert!(ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::I4).is_err());
+        assert!(ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::MxFp8).is_err());
+        let mut bad = v2;
+        bad.reserved = 1u64 << 8;
+        assert!(bad.chunks_per_block().is_err());
+        bad.version = 9;
+        assert!(bad.chunks_per_block().is_err());
+    }
+
+    #[test]
+    fn v3_headers_roundtrip_and_refuse_bad_reserved_or_headerless() {
+        let dims = dims_6144x2048(mxfp8_expert_stride(4608, 2304));
+        let v3 = ExpertHeader::new_v3(MXFP8_MAGIC, dims);
+        assert_eq!(v3.version, ExpertHeader::VERSION_V3);
+        assert_eq!(v3.reserved, 0);
+        let back = ExpertHeader::from_bytes(&v3.to_bytes(), RoutedFmt::MxFp8).unwrap();
+        assert_eq!(back.version, ExpertHeader::VERSION_V3);
+        assert_eq!(back.chunks_per_block().unwrap(), 0);
+        assert!(ExpertHeader::from_bytes(&v3.to_bytes(), RoutedFmt::I4).is_err());
+        let mut bytes = v3.to_bytes();
+        bytes[32..40].copy_from_slice(&1u64.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::MxFp8).is_err());
     }
 }
