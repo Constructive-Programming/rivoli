@@ -41,15 +41,13 @@ use rivoli_artifact::format::{ExpertShape, F4_NAMING_V4, RoutedRepack, Safetenso
 use rivoli_artifact::quant::v4_expert_base;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41Config};
 
-// `#[path]` because a bin root resolves its children against `src/bin/`, and cargo would
-// autobin-discover a bare `src/bin/census.rs` as its own executable (the `convert_inkling`
-// precedent). The three helpers are split by job: the index census, the resident writer,
-// and the Engram side-file streamer.
-#[path = "convert_v41/census.rs"]
+// The three helpers live with the snapshot gate, whose frozen oracles they are: the index
+// census, the resident writer, and the Engram side-file streamer.
+#[path = "../../tests/v41_oracles/census.rs"]
 mod census;
-#[path = "convert_v41/engram.rs"]
+#[path = "../../tests/v41_oracles/engram.rs"]
 mod engram;
-#[path = "convert_v41/resident.rs"]
+#[path = "../../tests/v41_oracles/resident.rs"]
 mod resident;
 
 // NOTE: doc comments on the FIELDS below are USER-FACING — clap renders them as `--help`.

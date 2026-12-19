@@ -11,7 +11,7 @@ use rivoli_artifact::quant::v41_mtp_expert_base;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41Config, V41TextConfig};
 use std::path::Path;
 
-#[path = "convert_v41_dspark/resident.rs"]
+#[path = "../../tests/v41_oracles/dspark_resident.rs"]
 mod resident;
 
 #[derive(Parser)]

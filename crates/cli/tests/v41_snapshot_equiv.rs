@@ -22,8 +22,9 @@
 //! shows the examined counts every part prints. The variable is required: an unset one panics
 //! rather than passing, because an `#[ignore]`d test is only ever run on purpose.
 //!
-//! **The oracles are the converters' own modules**, included by path: `convert_v41`'s census,
-//! resident list and Engram row packer, `convert_v41_dspark`'s resident list, and
+//! **The oracles are the converters' own modules, frozen** under `v41_oracles/`:
+//! `convert_v41`'s census, resident list and Engram row packer, `convert_v41_dspark`'s
+//! resident list, and
 //! [`F4Expert::agree`] over the routed repack's spans. The loader's side is
 //! [`ExpertSet::open_snapshot`], [`EngramRows`], the `Safetensors` views and [`V41Home`]. One
 //! seam is shared: the bf16 and e8m0 widening leaves were factored into
@@ -45,19 +46,20 @@
 //! exactly gate and down and agree on up, which shows [`F4Expert::agree`] tells them apart.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // a gate: a firing unwrap IS the report
 
-// The converters' writer halves ride along with the parts that are the oracles; nothing here
-// calls `run`/`write`, so their items are dead in this crate by design.
+// Frozen, by convention and review (no hash pins them): these modules are what the converters
+// computed, so an edit is only to keep them compiling, never to make them agree with a loader. Their writer halves ride along; nothing here calls `run`/`write`, so those items
+// are dead in this crate by design.
 #[allow(dead_code)]
-#[path = "../src/bin/convert_v41/census.rs"]
+#[path = "v41_oracles/census.rs"]
 mod census;
 #[allow(dead_code)]
-#[path = "../src/bin/convert_v41_dspark/resident.rs"]
+#[path = "v41_oracles/dspark_resident.rs"]
 mod dspark_resident;
 #[allow(dead_code)]
-#[path = "../src/bin/convert_v41/engram.rs"]
+#[path = "v41_oracles/engram.rs"]
 mod engram;
 #[allow(dead_code)]
-#[path = "../src/bin/convert_v41/resident.rs"]
+#[path = "v41_oracles/resident.rs"]
 mod resident;
 
 use std::borrow::Cow;

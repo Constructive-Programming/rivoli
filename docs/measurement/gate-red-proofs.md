@@ -2916,6 +2916,12 @@ that proves `F4Expert::agree` distinguishes them, not anything about the loader.
 sampled row's successor must NOT match it (134 judged). NaN scan: a copy of a real scale run
 with one byte set to `0xff` must count 1 and be refused by `widen_e8m0`.
 
+**The oracles frozen (2026-12-19).** Before the converters were deleted, the four modules the
+gate includes moved from `crates/cli/src/bin/convert_v41{,_dspark}/` to
+`crates/cli/tests/v41_oracles/`, unchanged. Re-run on the cold copy: green, every pinned count
+the same (222 s; `/var/cache/rivoli/scratch/stdfmt-loader/gate6.log`), and the `.engram.embed.`
+classifier plant below still reddens (`plants5/engram.log`).
+
 Plants on the placement classifier (`crates/artifact/src/v41_home.rs`), each run on the
 resident part alone (about 20 s), exit 101, the file restored from a copy and `cmp`-checked
 (`/var/cache/rivoli/scratch/stdfmt-loader/plants4/`):
