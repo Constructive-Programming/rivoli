@@ -214,6 +214,18 @@ ids must not change.
   census was taken (D6). The merged compression work (`41a4248`..`a1edfa1`) and the loader
   branch both rewrite `fetch/stream.rs`, `routed.rs`, `routed/geom.rs` and
   `routed/preload.rs`. Integrating `origin/main` precedes D6 step 2.
+- **2026-12-19** — D6 step 1 measured (deviceless). The probe calls the merged
+  `rans::encode_block` / `decode_block_into` (`origin/main` @ `a1edfa1`) on a scratch copy:
+  `/var/cache/rivoli/scratch/d6-probe/` (`main-src/crates/artifact/examples/d6.rs`, `run.log`).
+  Over all **15,744** experts of the 1214 hot copy, the expert scales (w1+w2+w3 concatenated,
+  1,105,920 B each) go from **17,411,604,480 B to 2,191,943,968 B (12.59%)**. Records average
+  139 KB, max 407,056 B. All 15,744 CPU round trips are bit-exact. Encode costs **21.2 s** on
+  one thread, which spread over 16 cores is a ~2 s load-time cost (not measured). The CPU
+  decode is 34.1 s in total. The full probe wall was 94.9 s, reading 17 GB from hot NVMe.
+  For the Engram embed scales, three 64 MiB windows per layer encode at **12.05%**, so the
+  6.1 GB would be held as ~0.74 GB. The caveat: Engram lookups are random rows of 8 B, while
+  a rANS record decodes 256 KiB tiles. Holding those compressed costs a tile decode per
+  lookup, and step 2 must price that separately from the per-expert decode.
 
 - **2026-12-14** — D1–D3 decided by the owner; deletion of GLM, rivoli-quantized and 1017
   artifacts started (`/var/cache/rivoli/scratch/delete.log`).
