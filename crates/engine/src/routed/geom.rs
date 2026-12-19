@@ -10,10 +10,11 @@
 
 use crate::device::VmmBuf;
 use crate::fetch::asyncfetch::RamDecode;
-use crate::fetch::stream::ALIGN;
+use crate::fetch::stream::{ALIGN, slot_span};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::scale_head::{PackedHeads, split_at_head};
 use rivoli_artifact::format::{BlockCodec, ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
+use rivoli_core::residency::{Bytes, FetchShape};
 
 /// One projection's two addresses inside an expert's pool slot.
 ///
@@ -318,9 +319,17 @@ impl RoutedGeom {
         }))
     }
 
-    /// Device bytes the RAM scale heads occupy, 0 without them — charged to the budget (P6).
-    pub fn ram_heads_mapped(&self) -> usize {
-        self.ram.as_ref().map_or(0, |h| h.buf.mapped())
+    /// What this pool's fetch path costs, for [`FetchShape::charge`]: its reads per expert, one
+    /// bounce slot per read (the widest aligned read), and the device bytes the RAM scale heads
+    /// occupy, 0 without them.
+    pub fn fetch_shape(&self, max_batch: usize) -> FetchShape {
+        let ram_heads = self.ram.as_ref().map_or(0, |h| h.buf.mapped());
+        FetchShape {
+            reads_per_expert: self.per_expert(),
+            max_batch,
+            slot_span: Bytes(slot_span(self.max_read()) as u64),
+            ram_resident: Bytes(ram_heads as u64),
+        }
     }
 
     /// Whether the table leaves every expert's scale head to [`Self::ram_decode`].

@@ -48,6 +48,7 @@ use rivoli_backend::memcpy_dtod;
 use rivoli_core::arena::{AllocOutcome, Arena, Reloc};
 use rivoli_core::cache;
 use rivoli_core::hybrid::HybridPolicy;
+use rivoli_core::residency::FetchCharge;
 use std::collections::HashMap;
 use trace::open_trace;
 
@@ -83,8 +84,9 @@ pub struct PoolCfg<'a> {
     /// candidate fix; no GPU agent then reads IO-written memory. See
     /// `crate::fetch::stream::FetchKnobs::cpu_copy`.
     pub copy_via_cpu: bool,
-    /// `--fetch-ring`: a power-of-two floor under the computed ring, or `None`.
-    pub fetch_ring: Option<usize>,
+    /// The fetch ring [`PoolPlan::decide`](crate::resident::PoolPlan::decide) charged to the
+    /// budget; the pool allocates exactly this ring.
+    pub fetch: FetchCharge,
 }
 
 /// One layer's routed selection — the router's picks, in RANK order (load-bearing for
@@ -215,6 +217,7 @@ pub fn pool_budget(capacity: usize, tier_cap: usize) -> usize {
 impl RoutedPool {
     /// Build the pool over [`pool_budget`] device bytes, holding `geom`'s one format.
     pub fn new(cfg: PoolCfg<'_>, geom: RoutedGeom) -> Result<Self> {
+        let ring = cfg.fetch.ring;
         let layout = compressed::PoolLayout::new(&geom, cfg.budget, cfg.max_batch)?;
         // Every benchmark log is keyed on this line, so a mode that reads as another
         // mode is a measurement hazard, not a cosmetic one.
@@ -240,20 +243,6 @@ impl RoutedPool {
         // in; they were genuinely different numbers under the Vulkan backend, retired
         // 2026-08-06.
         let host_base = buf.host_mut();
-        // Ring sized for one layer's worst case: one demand read per REGION of every expert
-        // in a batch. The ring IS the bounce arena's slot count, pinned host RAM from the
-        // pool's LPDDR: V4.1 .f4 at max_batch 36 (ring 64, 1148 MiB arena, not 574) decoded
-        // at 4.86-8.74 tok/s against 10.0 at max_batch 24 (2026-12-08, --max-mem 108). The
-        // snapshot's two regions per expert make max_batch 24 ring 64 again; that cost is
-        // owed its own number (`standard-formats.md` §3.2).
-        let ring = (cfg.max_batch * geom.per_expert() + 4).next_power_of_two();
-        if let Some(floor) = cfg.fetch_ring {
-            ensure!(
-                floor.is_power_of_two(),
-                "--fetch-ring {floor} is not a power of two"
-            );
-        }
-        let ring = ring.max(cfg.fetch_ring.unwrap_or(0));
         geom.log_reads(ring);
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,

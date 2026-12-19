@@ -184,56 +184,10 @@ pub enum AttnKind {
     Misa,
 }
 
-/// `--mode`'s accepted spellings, in variant order. ONE table per vocabulary: the parser,
-/// the `--dump-ids` header and any log line all read it, so the spelling a user types and
-/// the spelling a dump file records cannot drift apart.
-pub const MODES: [(&str, Mode); 3] = [
-    ("int3-vq", Mode::Int3Vq),
-    ("int4", Mode::Int4),
-    ("hybrid", Mode::Hybrid),
-];
-
-/// `--attn`'s accepted spellings, in variant order. There is deliberately no `auto`: the
-/// old tree's `auto` resolved to `dsa` when the artifact carried indexer weights, and
-/// with only the dense path built it could resolve to exactly one thing — a value whose
-/// whole purpose is to choose, that cannot choose, is a value that lies.
-pub const ATTNS: [(&str, AttnKind); 4] = [
-    ("dense", AttnKind::Dense),
-    ("streaming", AttnKind::Streaming),
-    ("dsa", AttnKind::Dsa),
-    ("misa", AttnKind::Misa),
-];
-
-/// Resolve one spelling against a vocabulary table, or say what was accepted.
-///
-/// Generic rather than written per enum: two copies of `match s { "..." => Ok(..) }` share a
-/// ~20-token prefix, the duplication `build.rs`'s jscpd gate forbids. The error is a `String`
-/// because that is what clap's `value_parser` takes — which costs core no clap dependency.
-pub fn parse_in<T: Copy>(table: &[(&'static str, T)], flag: &str, s: &str) -> Result<T, String> {
-    table
-        .iter()
-        .find(|(name, _)| *name == s)
-        .map(|(_, v)| *v)
-        .ok_or_else(|| {
-            let accepted: Vec<&str> = table.iter().map(|(name, _)| *name).collect();
-            format!(
-                "unknown {flag} value {s:?} (accepted: {})",
-                accepted.join(" | ")
-            )
-        })
-}
-
-/// The spelling of a value, from the same table its parser reads.
-///
-/// The `"?"` fallback is unreachable (`vocabularies_round_trip` asserts every variant reachable
-/// through [`Flag::ALL`] is in its table); it exists because a total function is cheaper than a
-/// `Result` no caller could act on.
-pub fn name_in<T: Copy + PartialEq>(table: &[(&'static str, T)], v: T) -> &'static str {
-    table
-        .iter()
-        .find(|(_, t)| *t == v)
-        .map_or("?", |(name, _)| *name)
-}
+mod expert_read;
+mod vocab;
+pub use expert_read::ExpertRead;
+pub use vocab::{ATTNS, MODES, name_in, parse_in};
 
 /// One thing a run can ask for, **whose answer can differ by architecture**. Closed on
 /// purpose: the domain is exactly the flags whose legality is an architectural question, so
@@ -255,7 +209,9 @@ pub fn name_in<T: Copy + PartialEq>(table: &[(&'static str, T)], v: T) -> &'stat
 /// Note the asymmetry among the rows that do exist: `Mode` and `Attn` carry their value
 /// because the answer differs per value (int4 decodes, hybrid does not), while
 /// `CachePolicy` does not because all three of its values stand or fall together on any
-/// given architecture.
+/// given architecture. `ExpertRead` carries WHICH knob, not a value: its three flags are
+/// presence-judged like `CachePolicy`, and grouped because one architecture supports them and
+/// the rest refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
     Mode(Mode),
@@ -265,6 +221,7 @@ pub enum Flag {
     Ctx,
     Trace,
     Mtp,
+    ExpertRead(ExpertRead),
 }
 
 /// Where the valueless flags' ordinals start.
@@ -272,12 +229,13 @@ const VALUELESS: usize = MODES.len() + ATTNS.len();
 
 /// How many (arch, flag) columns exist. Same contract as [`ARCH_COUNT`]: the `5` is the
 /// count of valueless [`Flag`] variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` —
-/// hand-written so adding one cannot quietly skip [`Flag::ALL`].
+/// and the `3` the [`ExpertRead`] knobs, hand-written so adding one cannot quietly skip
+/// [`Flag::ALL`].
 ///
 /// > **CORRECTED 2026-08-31 (S1 review).** This once said `the 7 is the count of valueless
 /// > variants` while the expression has always been `VALUELESS + 5`. The five are now named,
 /// > so the next drift is a visible disagreement rather than an arithmetic one.
-const FLAG_COUNT: usize = VALUELESS + 5;
+const FLAG_COUNT: usize = VALUELESS + 5 + 3;
 
 impl Flag {
     /// Every flag value the CLI can present, exactly once — the product test's second
@@ -296,6 +254,9 @@ impl Flag {
         Flag::Ctx,
         Flag::Trace,
         Flag::Mtp,
+        Flag::ExpertRead(ExpertRead::ScalesInRam),
+        Flag::ExpertRead(ExpertRead::ExpertCopy),
+        Flag::ExpertRead(ExpertRead::FetchRing),
     ];
 
     /// Dense index over the whole flag domain — see [`Arch::ordinal`] for why this is an
@@ -324,6 +285,9 @@ impl Flag {
             Flag::Ctx => VALUELESS + 2,
             Flag::Trace => VALUELESS + 3,
             Flag::Mtp => VALUELESS + 4,
+            Flag::ExpertRead(ExpertRead::ScalesInRam) => VALUELESS + 5,
+            Flag::ExpertRead(ExpertRead::ExpertCopy) => VALUELESS + 6,
+            Flag::ExpertRead(ExpertRead::FetchRing) => VALUELESS + 7,
         }
     }
 
@@ -338,6 +302,7 @@ impl Flag {
             Flag::Ctx => "--ctx".to_string(),
             Flag::Trace => "--trace".to_string(),
             Flag::Mtp => "--mtp".to_string(),
+            Flag::ExpertRead(k) => k.spelling().to_string(),
         }
     }
 }
@@ -610,6 +575,7 @@ fn kimi_k3(flag: Flag) -> Outcome {
         // capture is faithful and costs the run nothing to be honest about.
         Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(K3_MTP_NEEDS_TWO_KERNELS),
+        Flag::ExpertRead(k) => k.on(Arch::KimiK3),
     }
 }
 
@@ -628,6 +594,7 @@ fn glm(flag: Flag) -> Outcome {
         // TOLD rather than something buried in an info line.
         Flag::Trace => Outcome::FallbackLoudly(TRACE_IS_TOKEN_MAJOR),
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
+        Flag::ExpertRead(k) => k.on(Arch::GlmMoeDsa),
     }
 }
 
@@ -667,6 +634,7 @@ fn muse_glimmer(flag: Flag) -> Outcome {
         // budgets weights only) — so both are not merely accepted here, they are the two
         // numbers the partition is a function of.
         Flag::MaxMem | Flag::Ctx => Outcome::Support,
+        Flag::ExpertRead(k) => k.on(Arch::MuseGlimmer),
     }
 }
 
@@ -712,6 +680,8 @@ fn deepseek_v41(flag: Flag) -> Outcome {
         // designed in. Here the blocker is one instantiation lower down and no other arm
         // shares it, so quoting GLM's wording would tell a user to wait for the wrong thing.
         Flag::Mtp => Outcome::Refuse(MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL),
+        // The arm the three knobs exist for: the snapshot's slot layout is what they read.
+        Flag::ExpertRead(k) => k.on(Arch::V41),
     }
 }
 
@@ -730,6 +700,7 @@ fn qwen_flash_next(flag: Flag) -> Outcome {
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
         Flag::Trace => Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE),
         Flag::Mtp => Outcome::Refuse(QWEN_MTP_NOT_LOADED),
+        Flag::ExpertRead(k) => k.on(Arch::QwenFlashNext),
     }
 }
 
@@ -738,32 +709,34 @@ fn qwen_flash_next(flag: Flag) -> Outcome {
 /// no longer has, and `--cache-policy` names a choice a static prefix does not offer. Everything
 /// else is [`inkling_row`]'s. Pinned by `inkling2_loop_row_is_the_s5_truth`.
 fn inkling2_loop(flag: Flag) -> Outcome {
-    inkling_row(
-        flag,
-        Members {
-            format: INKLING_MINI_FORMAT_IS_BF16,
-            cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
-        },
-    )
+    inkling_row(flag, MINI)
 }
+
+const MINI: Members = Members {
+    arch: Arch::Inkling2Loop,
+    format: INKLING_MINI_FORMAT_IS_BF16,
+    cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
+};
 
 /// **Inkling 2 Small's row, as of S6 (2026-11-25)** — the bigger-than-memory member, and the
 /// first Inkling row with a routed pool: the ~600 GB `.mxfp8` set makes `--cache-policy`,
 /// `--max-mem` and `--ctx` REAL where Mini refuses or ignores them (and `--trace`, which both
 /// accept since 2026-12-01). Everything else is [`inkling_row`]'s; `inkling2_row_is_the_s6_truth`.
 fn inkling2(flag: Flag) -> Outcome {
-    inkling_row(
-        flag,
-        Members {
-            format: INKLING_SMALL_FORMAT_IS_MXFP8,
-            cache_policy: Outcome::Support,
-        },
-    )
+    inkling_row(flag, SMALL)
 }
 
-/// The two cells where the members differ, named so a transposed pair is visible.
+const SMALL: Members = Members {
+    arch: Arch::Inkling2,
+    format: INKLING_SMALL_FORMAT_IS_MXFP8,
+    cache_policy: Outcome::Support,
+};
+
+/// The two cells where the members differ, named so a transposed pair is visible, and the member
+/// itself, which the [`ExpertRead`] cells are decided for.
 #[derive(Clone, Copy)]
 struct Members {
+    arch: Arch,
     format: &'static str,
     cache_policy: Outcome,
 }
@@ -786,6 +759,7 @@ fn inkling_row(flag: Flag, own: Members) -> Outcome {
         // premise and are owed to their own change.
         Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(INKLING_MTP_NOT_LOADED),
+        Flag::ExpertRead(k) => k.on(own.arch),
     }
 }
 

@@ -205,9 +205,9 @@ pub struct OpenSpec {
     pub dspark_min_conf: f32,
     /// `--scales-in-ram` / `--expert-copy`: where a V4.1 miss's bytes come from. V4.1 only.
     pub expert_source: ExpertSource,
-    /// `--fetch-ring N`: a floor under the routed pool's computed fetch ring (a power of two),
-    /// so an arm with one read per miss can be run at the two-read arm's ring as a control.
-    /// V4.1 only.
+    /// `--fetch-ring N`: the routed pool's fetch ring exactly (a power of two, refused below the
+    /// one the batch needs), so an arm with one read per miss can be run at the two-read arm's
+    /// ring as a control. V4.1 only.
     pub fetch_ring: Option<usize>,
 }
 
@@ -463,11 +463,6 @@ impl<'a> Engine<'a> {
             let msg = rivoli_core::legality::INKLING_TRACE_NEEDS_POOL;
             anyhow::ensure!(pooled || k.trace_path.is_none(), "{msg}");
         }
-        anyhow::ensure!(
-            matches!(cfg, ArchCfg::V41(..))
-                || (spec.expert_source == ExpertSource::Snapshot && spec.fetch_ring.is_none()),
-            "--scales-in-ram, --expert-copy and --fetch-ring are DeepSeek V4.1 only"
-        );
         // One budget for every arm, computed before the match: a budget that differed by
         // architecture would look like a residency difference in every log line it produced.
         let capacity = device_budget(spec.max_mem_gib)?;

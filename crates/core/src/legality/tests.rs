@@ -362,6 +362,57 @@ fn qwen_flash_next_row_is_the_s6_truth() {
     ]);
 }
 
+/// **The three D6 knobs belong to V4.1 alone**, every architecture checked: V4.1 supports them,
+/// every other row refuses each with its own reason, and the reasons carry the fragments
+/// `tests/smoke-glm.sh` asserts the CLI's stderr against.
+#[test]
+fn expert_read_knobs_are_v41s_alone() {
+    use super::expert_read::{EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS, FETCH_RING_IS_WIRED_INTO_V41};
+    let refusal = |k| match k {
+        ExpertRead::ScalesInRam | ExpertRead::ExpertCopy => EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
+        ExpertRead::FetchRing => FETCH_RING_IS_WIRED_INTO_V41,
+    };
+    let knobs: Vec<ExpertRead> = Flag::ALL
+        .iter()
+        .filter_map(|f| match f {
+            Flag::ExpertRead(k) => Some(*k),
+            Flag::Mode(_)
+            | Flag::Attn(_)
+            | Flag::CachePolicy
+            | Flag::MaxMem
+            | Flag::Ctx
+            | Flag::Trace
+            | Flag::Mtp => None,
+        })
+        .collect();
+    assert_eq!(knobs.len(), 3, "the three knobs, from Flag::ALL");
+    for arch in Arch::ALL {
+        for &k in &knobs {
+            let want = if arch == Arch::V41 {
+                Outcome::Support
+            } else {
+                Outcome::Refuse(refusal(k))
+            };
+            assert_eq!(
+                decide(arch, Flag::ExpertRead(k)),
+                want,
+                "{k:?} on {}",
+                arch.name()
+            );
+        }
+    }
+    assert_fragments(&[
+        (
+            EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
+            "streams no V4.1 snapshot",
+        ),
+        (
+            FETCH_RING_IS_WIRED_INTO_V41,
+            "wired into the DeepSeek V4.1 pin only",
+        ),
+    ]);
+}
+
 /// Pin a row's consts against the fragments its smoke script greps. ONE author for both Inkling
 /// rows, so a reworded const reddens in every place it is quoted rather than in one of two.
 fn assert_fragments(pairs: &[(&str, &str)]) {

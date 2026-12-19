@@ -235,7 +235,7 @@ impl<'a> GlmPin<'a> {
         // `top_k * MAXROW + n_shared` and not one row's picks. `Batch::union` is where that
         // bound is checked, at startup, with the friendly message.
         let batch = Batch::union(cfg.top_k, super::MAXROW, cfg.n_shared, src.expert_slot())?;
-        let (_, pool) = PoolPlan::for_set("GLM", &src, tier_cap, batch).decide(pin)?;
+        let (_, pool) = PoolPlan::for_set("GLM", &src, tier_cap, batch).decide(pin, &geom)?;
         let mut tier = DeviceTier::new(tier_cap)?;
 
         // Codebooks resident (gate/up/down), narrowed f32 → fp16 at load.

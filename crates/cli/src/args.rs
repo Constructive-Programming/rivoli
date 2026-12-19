@@ -23,7 +23,7 @@
 //! imports" still holds.
 
 use anyhow::Result;
-use rivoli_core::legality::{ATTNS, AttnKind, Flag, MODES, Mode};
+use rivoli_core::legality::{ATTNS, AttnKind, ExpertRead, Flag, MODES, Mode};
 use std::collections::HashSet;
 
 /// `--version`: the crate version plus the GPU architectures whose kernels this binary
@@ -313,8 +313,8 @@ pub(crate) struct Args {
     #[arg(long, value_name = "DIR")]
     pub(crate) expert_copy: Option<String>,
 
-    /// V4.1 only: a floor under the routed pool's fetch ring, which is otherwise sized from one
-    /// layer's worst-case reads. A power of two.
+    /// V4.1 only: the routed pool's fetch ring, exactly — otherwise sized from one layer's
+    /// worst-case reads. A power of two, and refused below that size.
     #[arg(long, value_name = "N", value_parser = power_of_two)]
     pub(crate) fetch_ring: Option<usize>,
 
@@ -476,12 +476,15 @@ pub(crate) fn parse_args() -> (Args, Explicit) {
 /// The presence flags, paired with the clap id that reports them typed.
 /// `presence_flag_ids_name_real_arguments` pins each string to a real argument, so renaming
 /// a field cannot silently stop a flag from ever being checked.
-pub(crate) const PRESENCE: [(&str, Flag); 5] = [
+pub(crate) const PRESENCE: [(&str, Flag); 8] = [
     ("cache_policy", Flag::CachePolicy),
     ("max_mem", Flag::MaxMem),
     ("ctx", Flag::Ctx),
     ("trace", Flag::Trace),
     ("mtp", Flag::Mtp),
+    ("scales_in_ram", Flag::ExpertRead(ExpertRead::ScalesInRam)),
+    ("expert_copy", Flag::ExpertRead(ExpertRead::ExpertCopy)),
+    ("fetch_ring", Flag::ExpertRead(ExpertRead::FetchRing)),
 ];
 
 /// Everything this run asks for, in the legality table's vocabulary.

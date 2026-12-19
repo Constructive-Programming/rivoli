@@ -219,7 +219,7 @@ impl K3Pin {
         let resident = safetensors_bytes(dir, None)?;
         let tier_cap = tier_after_offload(resident, freed)? + PIN_SLACK;
         let batch = Batch::union(cfg.top_k, super::ROWS, 0, f4.expert_slot())?;
-        let (placement, pool) = PoolPlan::for_set("K3", &f4, tier_cap, batch).decide(pin)?;
+        let (placement, pool) = PoolPlan::for_set("K3", &f4, tier_cap, batch).decide(pin, &geom)?;
         log_residency("K3", tier_cap, &f4, placement.pinned.len());
 
         let mut tier = DeviceTier::new(tier_cap)?;

@@ -180,6 +180,7 @@ fn build_fixture() -> Fixture {
     let scratch_bytes = MAX_BATCH * stride;
     let budget = scratch_bytes + ARENA_SLOTS * pool_stride;
     assert!(budget / stride < ARENA_SLOTS);
+    let geom = RoutedGeom::new(&set).expect("geometry");
     let pool = RoutedPool::new(
         PoolCfg {
             budget,
@@ -190,9 +191,12 @@ fn build_fixture() -> Fixture {
             trace: None,
             arena_refresh: false,
             copy_via_cpu: false,
-            fetch_ring: None,
+            fetch: geom
+                .fetch_shape(MAX_BATCH)
+                .charge(None)
+                .expect("the batch's ring"),
         },
-        RoutedGeom::new(&set).expect("geometry"),
+        geom,
     )
     .expect("compressed-in-RAM pool");
     assert_eq!(pool.budget(), (budget - scratch_bytes) & !(ALIGN - 1));

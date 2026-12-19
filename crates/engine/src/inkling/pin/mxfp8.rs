@@ -139,7 +139,12 @@ impl InklingPin {
             .iter()
             .map(|(r, set)| stream_units(r.len() * text.n_routed_experts, set.expert_slot()))
             .collect();
-        let plans = plan_pools((label, &sets), (resident, scratch), (text, &units), pin)?;
+        let plans = plan_pools(
+            (label, &sets, &geoms),
+            (resident, scratch),
+            (text, &units),
+            pin,
+        )?;
         let parts = Parts {
             fp8_block,
             tier_bytes: resident,
@@ -216,6 +221,9 @@ fn open_routed_sets(
         .collect()
 }
 
+/// An artifact's routed sets, one per format block, in layer order.
+type Sets = [(Range<usize>, ExpertSet)];
+
 /// Each pool's placement, in layer order, by the unchanged [`PoolPlan::decide`] — the choice
 /// that answers the plan's O1 without threading a second unit size through shared code.
 ///
@@ -226,25 +234,44 @@ fn open_routed_sets(
 /// (the `.f4` tail's units are SMALLER than `.nvfp4`'s). P6 is unchanged in form — the pin is
 /// still a function of free memory.
 fn plan_pools<'a>(
-    (label, sets): (&'static str, &[(Range<usize>, ExpertSet)]),
+    (label, sets, geoms): (&'static str, &Sets, &[RoutedGeom]),
     (resident, scratch): (usize, usize),
     (text, units): (&InklingTextConfig, &'a [Vec<Unit>]),
     pin: PinCfg<'a>,
 ) -> Result<Vec<(usize, usize, crate::routed::PoolCfg<'a>)>> {
-    let reserve = |set: &ExpertSet| text.num_experts_per_tok * set.expert_slot();
+    // A later pool's batch slots plus its fetch charge (bounce ring), both of which its own
+    // floor pays in `PoolPlan::decide` and every earlier pool's floor must leave room for.
+    let reserve = |(_, set): &(Range<usize>, ExpertSet), geom: &RoutedGeom| -> Result<usize> {
+        let batch = Batch::union(
+            text.num_experts_per_tok,
+            pin.batch_rows,
+            0,
+            set.expert_slot(),
+        )?;
+        let fetch = geom.fetch_shape(batch.max_batch).charge(pin.fetch_ring)?;
+        Ok(batch.max_batch * batch.unit_bytes + fetch.bytes.0 as usize)
+    };
     let mut earlier = 0;
     let mut plans = Vec::with_capacity(sets.len());
-    for (k, (_, set)) in sets.iter().enumerate() {
-        let later: usize = sets[k + 1..].iter().map(|(_, s)| reserve(s)).sum();
+    for (k, ((_, set), geom)) in sets.iter().zip(geoms).enumerate() {
+        let later = sets[k + 1..]
+            .iter()
+            .zip(&geoms[k + 1..])
+            .map(|(s, g)| reserve(s, g))
+            .sum::<Result<usize>>()?;
         let chained = earlier + later;
         let (pinned, total, cfg) = plan_routed_pool(
-            (label, set.fmt()),
+            (label, set.fmt(), geom),
             (resident, chained, scratch),
             (text, &units[k]),
             pin,
         )?;
         let room = pin.capacity.saturating_sub(resident + chained + scratch);
-        earlier += chain_charge((pinned, total), cfg.budget, room);
+        earlier += chain_charge(
+            (pinned, total),
+            cfg.budget + cfg.fetch.bytes.0 as usize,
+            room,
+        );
         plans.push((pinned, total, cfg));
     }
     Ok(plans)
@@ -286,7 +313,7 @@ fn plan_secondary_moe(
 /// resident": the tier (2,473 MiB `resident.safetensors`) plus the `.nvfp4` pool's 10.7 GiB budget,
 /// `(8 + 2560) × 4,481,024` B. The first pool's "2.5 GiB" also carried the `.mxfp8` batch reserve.
 fn plan_routed_pool<'a>(
-    (label, fmt): (&'static str, RoutedFmt),
+    (label, fmt, geom): (&'static str, RoutedFmt, &RoutedGeom),
     (resident, chained, scratch): (usize, usize, usize),
     (text, units): (&InklingTextConfig, &'a [Unit]),
     pin: PinCfg<'a>,
@@ -298,7 +325,7 @@ fn plan_routed_pool<'a>(
     // The floor also charges the artifact's OTHER routed pools (`chained`), so a later pool pins
     // nothing until every earlier unit is pinned (P6, [`plan_pools`]).
     let floor = resident + chained + scratch;
-    let (placement, pool) = PoolPlan::new(label, units, floor, batch).decide(pin)?;
+    let (placement, pool) = PoolPlan::new(label, units, floor, batch).decide(pin, geom)?;
     for (i, id) in placement.pinned.iter().enumerate() {
         ensure!(
             id.0 as usize == i,

@@ -72,9 +72,13 @@ fn a_copy_of_another_revision_is_refused() {
             .unwrap()
     );
     assert!(
-        err.contains("revision def456") && err.contains("abc123"),
+        err.contains("revision def456")
+            && err.contains("abc123")
+            && err.contains(COPY_OF_ANOTHER_REVISION),
         "{err}"
     );
+    // The fragment `tests/smoke-v41.sh`'s copy-revision cell greps.
+    assert!(COPY_OF_ANOTHER_REVISION.contains("streams another model's experts"));
 }
 
 /// The copy's files are `.f4`-named; opened as a plain `.f4` set they would be read in `.f4`'s

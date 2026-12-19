@@ -40,6 +40,8 @@ pub struct Unit {
 pub struct Floor {
     pub always_resident: Bytes,
     pub kv_at_max_ctx: Bytes,
+    /// Bytes outside the weights and the slots: a dense arm's activation scratch, or a streamed
+    /// pool's [`FetchCharge`] (its bounce ring and RAM-resident expert bytes).
     pub scratch: Bytes,
     pub slot_bytes: Bytes,
 }
@@ -69,6 +71,97 @@ impl std::fmt::Display for Refusal {
                 need.0, have.0
             ),
         }
+    }
+}
+
+/// What a streamed pool holds OUTSIDE its arena for the whole run, sized at open: the fetch
+/// ring's bounce slots (one per in-flight read, each one read span wide) and any part of every
+/// expert kept in RAM (V4.1's packed scale heads under `--scales-in-ram`). Plain counts, so the
+/// charge is decided here and the engine only measures its inputs.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchShape {
+    /// Demand reads one expert costs: one per region of its slot.
+    pub reads_per_expert: usize,
+    /// The largest batch one submit sends.
+    pub max_batch: usize,
+    /// One bounce slot: the widest aligned read the ring can carry.
+    pub slot_span: Bytes,
+    /// Expert bytes held in RAM for the whole run.
+    pub ram_resident: Bytes,
+}
+
+/// The ring a pool runs and every byte it costs beyond the arena, charged by
+/// [`streamed_floor`] before a single unit is pinned (P6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchCharge {
+    pub ring: usize,
+    pub bytes: Bytes,
+}
+
+/// [`RingRefusal`]'s message, quoted by the refusal tests and the smoke cell. Its power-of-two
+/// clause is a backstop for callers that do not come through the CLI, whose parser refuses a
+/// non-power-of-two ring first.
+pub const FETCH_RING_BELOW_BATCH: &str = "--fetch-ring must be a power of two at or above the \
+     reads one layer's largest batch submits";
+
+/// An asked ring the batch cannot run in: one layer's demand reads would overflow it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RingRefusal {
+    pub asked: usize,
+    pub need: usize,
+}
+
+impl std::fmt::Display for RingRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{FETCH_RING_BELOW_BATCH}: asked {}, this pool needs {}",
+            self.asked, self.need
+        )
+    }
+}
+
+impl std::error::Error for RingRefusal {}
+
+/// Ring slots beyond one layer's demand reads. Carried over unchanged from the ring's first
+/// sizing, `(top_k + 4).next_power_of_two()`; no measurement of it is on record.
+const RING_SLACK: usize = 4;
+
+impl FetchShape {
+    /// The ring is one demand read per region of every expert in the largest batch, plus
+    /// [`RING_SLACK`], rounded up to a power of two: io_uring rounds its SQ that way and the
+    /// bounce arena mirrors the SQ slot for slot. An asked ring is honoured exactly when it holds
+    /// that, refused otherwise — a floor that silently became a larger ring would be a knob the
+    /// run did not spend.
+    ///
+    /// The ring IS the bounce arena's slot count, host RAM from the same LPDDR as the pool, and
+    /// its size costs speed as well as bytes: V4.1 .f4 at max_batch 36 (ring 64, 1148 MiB arena,
+    /// not 574) decoded at 4.86-8.74 tok/s against 10.0 at max_batch 24 (2026-12-08, --max-mem
+    /// 108). The snapshot's two regions per expert make max_batch 24 ring 64 again
+    /// (`standard-formats.md` §3.2).
+    pub fn charge(self, asked: Option<usize>) -> Result<FetchCharge, RingRefusal> {
+        let need = (self.max_batch * self.reads_per_expert + RING_SLACK).next_power_of_two();
+        let ring = match asked {
+            None => need,
+            Some(n) if n >= need && n.is_power_of_two() => n,
+            Some(asked) => return Err(RingRefusal { asked, need }),
+        };
+        let bounce = ring as u64 * self.slot_span.0;
+        Ok(FetchCharge {
+            ring,
+            bytes: Bytes(bounce + self.ram_resident.0),
+        })
+    }
+}
+
+/// The floor a streamed pool pays before pinning: the resident tier, the batch slots, and its
+/// [`FetchCharge`] — the bytes the pool uses that its arena does not hold.
+pub fn streamed_floor(tier: Bytes, slot_bytes: Bytes, fetch: FetchCharge) -> Floor {
+    Floor {
+        always_resident: tier,
+        kv_at_max_ctx: Bytes(0),
+        scratch: fetch.bytes,
+        slot_bytes,
     }
 }
 
@@ -224,6 +317,63 @@ mod tests {
         );
         let msg = err.to_string();
         assert!(msg.contains("50") && msg.contains("49"), "message: {msg}");
+    }
+
+    /// V4.1's raw snapshot: two reads per expert and a 24-expert batch. The slot is
+    /// `slot_span` of the larger read, the 17,694,720 B weight run (4,320 blocks of 4 KiB, plus
+    /// one block of straddle).
+    const SNAPSHOT: FetchShape = FetchShape {
+        reads_per_expert: 2,
+        max_batch: 24,
+        slot_span: Bytes(17_698_816),
+        ram_resident: Bytes(0),
+    };
+
+    /// The ring is the batch's reads rounded up, an asked ring is exact, and one below the
+    /// batch (or not a power of two) is refused with the message the smoke cell quotes.
+    #[test]
+    fn the_fetch_ring_holds_one_layers_reads_and_an_asked_ring_is_exact() {
+        assert_eq!(SNAPSHOT.charge(None).unwrap().ring, 64, "24 x 2 + 4 = 52");
+        assert_eq!(SNAPSHOT.charge(Some(128)).unwrap().ring, 128);
+        let one_read = FetchShape {
+            reads_per_expert: 1,
+            ..SNAPSHOT
+        };
+        assert_eq!(one_read.charge(None).unwrap().ring, 32, "24 + 4 = 28");
+        for asked in [32, 48, 96] {
+            let err = SNAPSHOT.charge(Some(asked)).unwrap_err();
+            assert_eq!(err, RingRefusal { asked, need: 64 });
+            assert!(err.to_string().contains(FETCH_RING_BELOW_BATCH));
+        }
+        // The fragment `tests/smoke-v41.sh`'s ring-below-batch cell greps.
+        assert!(FETCH_RING_BELOW_BATCH.contains("at or above the reads one layer"));
+    }
+
+    /// **The bounce arena and the RAM-resident bytes are charged before the pin.** A budget
+    /// that holds the tier and the batch slots but not the ring is refused, and one that holds
+    /// all three pins exactly what is left — so a larger `--fetch-ring` or `--scales-in-ram`
+    /// shrinks the pin instead of overrunning the budget.
+    #[test]
+    fn the_fetch_charge_comes_out_of_the_budget_before_any_unit_is_pinned() {
+        let shape = FetchShape {
+            reads_per_expert: 1,
+            max_batch: 2,
+            slot_span: Bytes(10),
+            ram_resident: Bytes(7),
+        };
+        let fetch = shape.charge(Some(8)).unwrap();
+        assert_eq!(fetch.bytes, Bytes(8 * 10 + 7));
+        let floor = streamed_floor(Bytes(100), Bytes(40), fetch);
+        assert_eq!(floor.total(), Bytes(100 + 40 + 87));
+        let us = units(&[30, 30, 30]);
+        assert!(
+            partition(&us, Bytes(140 + 86), floor).is_err(),
+            "a budget short of the fetch charge must refuse"
+        );
+        assert_eq!(
+            partition(&us, Bytes(227 + 60), floor).unwrap().pinned.len(),
+            2
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
 # purpose — smoke-glm.sh owns the server path and the clap-exclusivity cells
 # (arch-independent), so this suite pins only what is V4.1's own: the legality row
 # (`legality/tests.rs`'s `deepseek_v41_row_cell_by_cell`) refuses `--mtp` with the
-# kernel-shaped reason, and one witnessed `--bench 16` arm loads the snapshot, prefills
-# inside `--ctx 2048`, and decodes.
+# kernel-shaped reason, the expert-read knobs refuse what this arm cannot run, and one witnessed
+# `--bench 16` arm loads the snapshot, prefills inside `--ctx 2048`, and decodes.
 #
 #   tests/smoke-v41.sh [--expect-red[=FRAGMENT]] [artifact-dir] [max-mem-GiB]
 #
@@ -29,6 +29,18 @@ smoke_setup smoke-v41 18176 "$@"
 # and watch the conflicts_with replacement stay alive.
 refuse mtp "missing KERNEL" --mtp --bench 1
 refuse_clap_exclusivity
+# The expert-read knobs' refusals on their own arm. Two are clap's (exclusive sources, a ring that
+# is not a power of two); two are reached only once the engine has the pool's geometry or the
+# copy's REVISION, so they run under the lock: residency.rs's FETCH_RING_BELOW_BATCH and copy.rs's
+# COPY_OF_ANOTHER_REVISION.
+refuse scales-vs-copy "cannot be used with" --scales-in-ram --expert-copy "$SCRATCH" --bench 1
+refuse ring-not-pow2 "is not a power of two" --fetch-ring 48 --bench 1
+refuse_witnessed ring-below-batch "at or above the reads one layer" \
+    --max-mem "$MEM" --fetch-ring 32 --bench 1
+mkdir -p "$SCRATCH/other-copy"
+echo "not-this-snapshot" > "$SCRATCH/other-copy/REVISION"
+refuse_witnessed copy-revision "streams another model's experts" \
+    --max-mem "$MEM" --expert-copy "$SCRATCH/other-copy" --bench 1
 
 # --- bench cell: the one decode cell, witnessed, ids non-empty ----------------------
 # run_arm owns the flock and samples the KFD witness every 5 s for the arm's duration; it

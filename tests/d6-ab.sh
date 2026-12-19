@@ -15,7 +15,8 @@
 # every arm printing its `expert source applied:` line with its own mode and ring; b and c also
 # printing the line their path prints the first time it RUNS (an arm that never applied and one
 # that does not help produce the same speed). REPORTED: tok/s, decode hits/misses, and the
-# measured run totals (B/miss from disk and from RAM); KEEP/DROP per arm on "beats both A arms
+# measured run totals (B/miss from disk and from RAM), each arm's pool slots after its fetch ring
+# and RAM heads are charged to the same --max-mem; KEEP/DROP per arm on "beats both A arms
 # by more than |a1 - a2|" — the decision is the coordinator's, on a witnessed run.
 # `--expect-red` inverts the verdict so a planted defect is judged by this script's own
 # comparison; `=ARM` additionally requires that arm to be among the red.
@@ -55,6 +56,10 @@ for row in "${ARMS[@]}"; do
     TOKS[$name]=$(awk '{print $2}' <<<"$bench")
     echo "   $name: ${bench:-NO BENCH LINE}"
     echo "   $name: $(grep -o 'routed pool totals: .*' "$log" || echo 'NO TOTALS LINE')"
+    # The pool each arm actually got: the fetch ring and B's RAM heads come out of the same
+    # --max-mem, so an arm's slot count is part of what its tok/s compares.
+    echo "   $name: $(grep -o 'partition: .*' "$log" | head -1 || echo 'NO PARTITION LINE')"
+    echo "   $name: $(grep -o 'routed pool \[.*' "$log" | head -1 || echo 'NO POOL LINE')"
     applied=$(grep -o 'expert source applied: .*' "$log" | head -1)
     echo "   $name: ${applied:-NO APPLIED LINE}"
     if [[ "$applied" != "expert source applied: $mode:"*"; ring $ring" ]]; then

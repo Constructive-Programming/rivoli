@@ -28,11 +28,13 @@ pub use head::{
 };
 
 use crate::device::DeviceTier;
-use crate::routed::{PoolCfg, pool_budget};
+use crate::routed::{PoolCfg, RoutedGeom, pool_budget};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors};
 use rivoli_backend::{NULL_STREAM, launch_gemv_bf16, launch_gemv_fp8};
-use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, Unit, UnitId, partition};
+use rivoli_core::residency::{
+    Bytes, FetchCharge, Floor, Partition, Refusal, Unit, UnitId, partition, streamed_floor,
+};
 
 /// An fp8-e4m3 block-scaled weight resolved to device addresses, with the dims the launch
 /// site needs. Dims ride the weight (taken from the tensor's own shape at place time) rather
@@ -372,11 +374,12 @@ pub fn safetensors_bytes(dir: &str, skip: Option<&str>) -> Result<usize> {
     Ok(total)
 }
 
-/// The [`Floor`] a **weights-only** budget states: the always-resident tier, plus the pool's
-/// minimum batch slots, and nothing for KV or scratch.
+/// The [`Floor`] a **weights-only** budget states: the always-resident tier, the pool's minimum
+/// batch slots, and its [`FetchCharge`] — the bounce ring and any RAM-resident expert bytes,
+/// which the pool uses beside its arena — and nothing for KV or activation scratch.
 ///
-/// **The two zeros are a semantic claim about `--max-mem`, not an assertion that KV is
-/// free.** Both routed-expert arms' `--max-mem` has always budgeted weights only — every
+/// **The missing KV and activation scratch are a semantic claim about `--max-mem`, not an
+/// assertion that they are free.** Both routed-expert arms' `--max-mem` has always budgeted weights only — every
 /// recorded benchmark in `docs/measurement/benchmarks.md` reads it that way — so folding KV
 /// in is a change to what the flag MEANS, owed its own measured change rather than a quiet
 /// one inside a port. `crate::glimmer::pin` deliberately does NOT use this: its floor charges
@@ -400,15 +403,10 @@ pub fn safetensors_bytes(dir: &str, skip: Option<&str>) -> Result<usize> {
 /// and a transposed pair type-checks: `always_resident` and `slot_bytes` are both a
 /// [`Bytes`] and swapping them sizes the tier from the batch and the batch from the tier.
 ///
-/// Private: [`plan_pool`] is the only caller and the only way a routed arm should reach a
+/// Private: [`PoolPlan::decide`] is the only caller and the only way a routed arm should reach a
 /// [`Floor`], because stating the floor and executing the partition over it are one act.
-fn weights_only_floor(tier_cap: usize, slot_bytes: usize) -> Floor {
-    Floor {
-        always_resident: Bytes(tier_cap as u64),
-        kv_at_max_ctx: Bytes(0),
-        scratch: Bytes(0),
-        slot_bytes: Bytes(slot_bytes as u64),
-    }
+fn weights_only_floor(tier_cap: usize, slot_bytes: usize, fetch: FetchCharge) -> Floor {
+    streamed_floor(Bytes(tier_cap as u64), Bytes(slot_bytes as u64), fetch)
 }
 
 /// `count` equal-sized streamable units with dense ascending ids — the priority list
@@ -466,7 +464,8 @@ pub struct PinCfg<'a> {
     pub batch_rows: usize,
     /// Where a routed miss reads from; only V4.1's pin spends anything but `Snapshot`.
     pub expert_source: &'a crate::seam::ExpertSource,
-    /// `--fetch-ring`: [`PoolCfg::fetch_ring`].
+    /// `--fetch-ring`: the exact ring asked for, or `None` for the one the batch needs
+    /// ([`rivoli_core::residency::FetchShape::charge`]).
     pub fetch_ring: Option<usize>,
 }
 
@@ -617,23 +616,44 @@ impl<'a> PoolPlan<'a> {
     /// function is not duplication, but the residue is still a token run, and a four-field
     /// struct literal is five lines under rustfmt's `struct_lit_width` — long enough for the
     /// gate to match it. Written as a statement it is what it should have been anyway.
-    pub fn decide(self, pin: PinCfg<'a>) -> Result<(Partition, PoolCfg<'a>)> {
+    ///
+    /// `geom` is the pool's read geometry, which sizes its fetch ring: the ring's bounce arena
+    /// and any RAM-resident expert bytes come out of `pin.capacity` here, before the pin, so a
+    /// larger `--fetch-ring` or `--scales-in-ram` pins fewer experts instead of overrunning the
+    /// budget. The charge rides out in [`PoolCfg::fetch`], so
+    /// [`RoutedPool::new`](crate::routed::RoutedPool::new) allocates exactly the ring charged.
+    pub fn decide(self, pin: PinCfg<'a>, geom: &RoutedGeom) -> Result<(Partition, PoolCfg<'a>)> {
         let b = self.batch;
-        let floor = weights_only_floor(self.tier_cap, b.max_batch * b.unit_bytes);
-        let placement = partition(&self.units, Bytes(pin.capacity as u64), floor)
-            .map_err(|r: Refusal| anyhow::anyhow!("{r} ({} pin, --max-mem)", self.arm))?;
+        let fetch = geom
+            .fetch_shape(b.max_batch)
+            .charge(pin.fetch_ring)
+            .with_context(|| format!("{} pin", self.arm))?;
+        let floor = weights_only_floor(self.tier_cap, b.max_batch * b.unit_bytes, fetch);
+        let placement =
+            partition(&self.units, Bytes(pin.capacity as u64), floor).map_err(|r: Refusal| {
+                anyhow::anyhow!(
+                    "{r} ({} pin, --max-mem; {} B of it the fetch ring of {} and any \
+                     --scales-in-ram heads)",
+                    self.arm,
+                    fetch.bytes.0,
+                    fetch.ring
+                )
+            })?;
         let budget = pool_budget(
             self.tier_cap + (b.max_batch + placement.pinned.len()) * b.unit_bytes,
             self.tier_cap,
         );
         tracing::info!(
             "{} partition: {} of {} routed experts fit resident beyond the {} batch slots \
-             ({:.1} GiB pool)",
+             ({} pool slots, {:.1} GiB pool); fetch ring {} charged {:.1} MiB beside it",
             self.arm,
             placement.pinned.len(),
             self.units.len(),
             b.max_batch,
+            b.max_batch + placement.pinned.len(),
             budget as f64 / (1u64 << 30) as f64,
+            fetch.ring,
+            fetch.bytes.0 as f64 / (1u64 << 20) as f64,
         );
         let cfg = PoolCfg {
             arena_refresh: pin.arena_refresh,
@@ -644,7 +664,7 @@ impl<'a> PoolPlan<'a> {
             policy: pin.cache_policy,
             two_q: pin.two_q,
             trace: pin.trace_path,
-            fetch_ring: pin.fetch_ring,
+            fetch,
         };
         Ok((placement, cfg))
     }

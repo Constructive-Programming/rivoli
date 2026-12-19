@@ -145,20 +145,9 @@ impl<L> F4Pin<L> {
         let Opened { st, f4, resident } = open(dir, &d, pin.expert_source)?;
         let geom = routed_geom(&f4, pin.expert_source)
             .with_context(|| format!("{} routed geometry", d.label))?;
-        // P6: the RAM scale heads are device bytes like any other, so the partition sees the
-        // budget without them. Their buffer is the one allocation made before the decision,
-        // because its size is the packed records' and is known only once they are encoded.
-        let capacity = pin
-            .capacity
-            .checked_sub(geom.ram_heads_mapped())
-            .with_context(|| {
-                format!(
-                    "--scales-in-ram needs {} B, more than the {} B budget",
-                    geom.ram_heads_mapped(),
-                    pin.capacity
-                )
-            })?;
-        let pin = PinCfg { capacity, ..pin };
+        // The RAM scale heads (`--scales-in-ram`) are the one allocation made before the
+        // decision, because their size is the packed records' and is known only once they are
+        // encoded; `PoolPlan::decide` charges them, with the fetch ring, from `geom`.
         // Option 2: the freed PRIMARY bytes leave the resident set BEFORE the partition,
         // because that is the GTT the pinned routed experts are sized from (P6).
         let spec = head_spec(d.hidden, d.vocab, d.rms_norm_eps);
@@ -169,7 +158,8 @@ impl<L> F4Pin<L> {
         // ZERO shared blocks: the shared expert is fp8 e4m3 and RESIDENT, so the routed set
         // holds `n_experts` blocks with none folded in.
         let batch = Batch::union(d.top_k, d.rows, 0, f4.expert_slot())?;
-        let (placement, pool) = PoolPlan::for_set(d.label, &f4, tier_cap, batch).decide(pin)?;
+        let (placement, pool) =
+            PoolPlan::for_set(d.label, &f4, tier_cap, batch).decide(pin, &geom)?;
         log_residency(d.label, tier_cap, &f4, placement.pinned.len());
         let mut tier = DeviceTier::new(tier_cap)?;
         let embed = place_bf16(&mut tier, &st, "embed.weight")?;

@@ -24,6 +24,10 @@ refuse hybrid "FormatPlan" --mode hybrid --bench 1
 refuse dsa "only --attn dense decodes today" --attn dsa --bench 1
 refuse streaming "only --attn dense decodes today" --attn streaming --bench 1
 refuse mtp "deferred past parity" --mtp --bench 1
+# The three V4.1 expert-read knobs (legality/expert_read.rs's two consts).
+refuse scales-in-ram "streams no V4.1 snapshot" --scales-in-ram --bench 1
+refuse expert-copy "streams no V4.1 snapshot" --expert-copy "$SCRATCH" --bench 1
+refuse fetch-ring "wired into the DeepSeek V4.1 pin only" --fetch-ring 64 --bench 1
 refuse_clap_exclusivity
 
 # --- bench cell: the one supported matrix cell, ids pinned to the recorded run ------

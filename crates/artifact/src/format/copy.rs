@@ -27,6 +27,9 @@ use crate::quant::ExpertBlocks;
 /// The file both trees name their checkpoint revision in.
 const REVISION: &str = "REVISION";
 
+/// Why `open_copy` refuses a copy of another revision; `tests/smoke-v41.sh` quotes it.
+const COPY_OF_ANOTHER_REVISION: &str = "a copy of another revision streams another model's experts";
+
 /// `dir`'s checkpoint revision, trimmed.
 fn revision(dir: &str) -> Result<String> {
     let path = format!("{dir}/{REVISION}");
@@ -139,7 +142,7 @@ impl ExpertSet {
         ensure!(
             want == have,
             "{dir} is a copy of revision {have}, the snapshot at {snapshot_dir} is {want}: rebuild \
-             the copy (pack_snapshot) — a copy of another revision streams another model's experts"
+             the copy (pack_snapshot) — {COPY_OF_ANOTHER_REVISION}"
         );
         let mut layers = Vec::new();
         for layer in d.layers()? {
