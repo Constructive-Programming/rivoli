@@ -455,9 +455,38 @@ fn check_extents(picks: &[(usize, usize)], cfg: TierCfg) -> Result<()> {
     Ok(())
 }
 
-/// Place every pick: each expert's regions read on the host into one block-aligned,
-/// slot-sized buffer ([`read_regions_into`]: a layer file's aligned raw region straight in, a
-/// snapshot's or a compressed block's through staging), then that slot copied to the slab.
+/// Copy `picks` into `slab`, pick `j` into slot `j`: each expert's regions read on the host into
+/// ONE reused slot-sized buffer ([`read_regions_into`]: a layer file's aligned raw region
+/// straight in, a snapshot's or a compressed block's through staging), then that slot copied.
+///
+/// **Why one slot, never a slab-sized host buffer.** With ~109 GiB of a 125 GiB box pinned
+/// (`--max-mem 108` plus the bounce arena), the DSpark drafter's 2.4 GB pageable buffer handed
+/// to one `hipMemcpy` hung, and the stuck process had ~2.5 GB swapped out, about that buffer's
+/// size. The same load took 3.95 s with no target resident, and the binary that hung ran
+/// clean at `--max-mem 100` (all 2026-12-19). The bet is that a ~18 MB slot rewritten on every
+/// copy stays resident. It is not yet shown green at 108: `tests/dspark-lossless.sh` at its
+/// default is the run that settles it.
+pub(crate) fn fill_slab(
+    slab: &mut SecondaryBuf,
+    set: &ExpertSet,
+    picks: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<()> {
+    let stride = set.expert_slot();
+    let mut host = AlignedBuf::zeroed(stride);
+    let mut staging = Vec::new();
+    for (j, (layer, expert)) in picks.into_iter().enumerate() {
+        read_regions_into(
+            &set.read_regions(layer, expert)?,
+            host.as_mut_slice(),
+            &mut staging,
+        )
+        .and_then(|()| slab.copy_in_at(j * stride, host.as_slice()))
+        .with_context(|| format!("secondary slab: expert ({layer}, {expert}) to slot {j}"))?;
+    }
+    Ok(())
+}
+
+/// Place every pick through [`fill_slab`], recording each pick's slot.
 fn preload_into(
     slab: &mut SecondaryBuf,
     set: &ExpertSet,
@@ -466,16 +495,12 @@ fn preload_into(
 ) -> Result<()> {
     let stride = set.expert_slot();
     let offs = set.slot_offsets();
-    let mut host = AlignedBuf::zeroed(stride);
-    let mut staging = Vec::new();
     let started = Instant::now();
+    fill_slab(slab, set, picks.iter().copied())?;
     for (j, &(layer, expert)) in picks.iter().enumerate() {
-        let regions = set.read_regions(layer, expert)?;
-        read_regions_into(&regions, host.as_mut_slice(), &mut staging)
-            .with_context(|| format!("secondary tier: read expert ({layer}, {expert})"))?;
-        slab.copy_in_at(j * stride, host.as_slice())?;
-        // SAFETY: slot `j` lies inside the slab and every offset the set states lies inside
-        // one expert block — the artifact's own layout, validated when the set opened.
+        // SAFETY: slot `j` lies inside the slab (`fill_slab` just bounds-checked its copy) and
+        // every offset the set states lies inside one expert block — the artifact's own
+        // layout, validated when the set opened.
         let slot = unsafe { slot_at(slab.ptr().add(j * stride), &offs) };
         slots.insert(expert_key(layer, expert), slot);
     }

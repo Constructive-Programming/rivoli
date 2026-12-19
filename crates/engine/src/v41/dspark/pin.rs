@@ -7,11 +7,10 @@
 use crate::device::DeviceBuf;
 use crate::resident::{Bf16Weight, Fp8Mlp, Fp8Weight, HyperConn};
 use crate::secondary::{SecondaryBuf, SecondaryTier, probe_secondary};
+use crate::secondary_moe::fill_slab;
 use crate::v4::f4_pin::{SLACK, hc_triple};
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{
-    AlignedBuf, Dtype, ExpertSet, Safetensors, SetDims, read_regions_into,
-};
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors, SetDims};
 use rivoli_artifact::quant::{read_f32, v41_mtp_expert_base};
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
 use rivoli_artifact::v41_home::V41Home;
@@ -66,19 +65,11 @@ fn place_hc(tier: &mut SecondaryTier, st: &Safetensors, base: &str) -> Result<Hy
     hc_triple(base, |name| tier.place_f32(st, name))
 }
 
-/// Every expert of drafter layer `layer`, slot after slot, through the set's own region reads
-/// — so the slab's slot layout is the one `f4`'s offsets describe, `.f4` file or snapshot.
+/// Every expert of drafter layer `layer`, slot after slot, through [`fill_slab`] — so the slab's
+/// slot layout is the one `f4`'s offsets describe, and the host never holds more than one slot.
 fn load_expert_slab(dev: DeviceId, layer: usize, f4: &ExpertSet) -> Result<SecondaryBuf> {
-    let slot = f4.expert_slot();
-    let total = f4.n_experts() * slot;
-    let mut host = AlignedBuf::zeroed(total);
-    let mut staging = Vec::new();
-    for (e, dst) in host.as_mut_slice().chunks_exact_mut(slot).enumerate() {
-        read_regions_into(&f4.read_regions(layer, e)?, dst, &mut staging)
-            .with_context(|| format!("read DSpark L{layer:02} expert {e}"))?;
-    }
-    let mut buf = SecondaryBuf::new(dev, total)?;
-    buf.copy_in_at(0, host.as_slice())?;
+    let mut buf = SecondaryBuf::new(dev, f4.n_experts() * f4.expert_slot())?;
+    fill_slab(&mut buf, f4, (0..f4.n_experts()).map(|e| (layer, e)))?;
     Ok(buf)
 }
 
