@@ -7,8 +7,9 @@
 //! transposed `(expert_in, moe_inter)`, which keeps the byte count and so passes every
 //! length check ever written.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, bail, ensure};
 
+use super::compressed::LayerCodec;
 use super::meta::FormatMeta;
 use crate::quant::{
     f4_expert_bytes, f4_expert_stride, i4_expert_bytes, i4_expert_stride, mxfp8_expert_bytes,
@@ -58,6 +59,16 @@ pub const NVFP4_MAGIC: [u8; 4] = *b"NV4\0";
 pub const EXPERT_HEADER_BYTES: usize = 40;
 
 impl ExpertHeader {
+    /// Version 1: fixed-stride blocks, `reserved == 0`.
+    pub const VERSION_V1: u32 = FormatMeta::VERSION;
+    /// Version 2: indexed blocks, each raw or chunked-zstd, `reserved` carries chunk count.
+    pub const VERSION_V2: u32 = 2;
+    /// Version 3: indexed blocks, each raw or Wave32 rANS (`FLAG_RANS`), `reserved == 0`.
+    pub const VERSION_V3: u32 = 3;
+    /// Version 4: indexed MXFP8 blocks, each raw or fused Wave32 rANS (`FLAG_RANS_MXFP8`),
+    /// `reserved == 0`.
+    pub const VERSION_V4: u32 = 4;
+
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
     /// with the file it describes and still look self-consistent.
@@ -74,6 +85,63 @@ impl ExpertHeader {
             stride: stride as u64,
             reserved: 0,
         }
+    }
+
+    /// A version-2 header for `chunks` chunks per expert block (stored in `reserved`'s low
+    /// byte; upper 56 bits must stay zero). Refuses a zero chunk count.
+    pub fn new_v2(magic: [u8; 4], d: LayerDims, chunks: u8) -> Result<Self> {
+        ensure!(chunks >= 1, "chunked-zstd header requires chunks >= 1");
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V2;
+        h.reserved = u64::from(chunks);
+        Ok(h)
+    }
+
+    /// A version-3 header for a Wave32 rANS layer file; `reserved` is zero.
+    pub fn new_v3(magic: [u8; 4], d: LayerDims) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V3;
+        h.reserved = 0;
+        h
+    }
+
+    /// A version-4 header for a fused MXFP8 Wave32 rANS layer file; `reserved` is zero.
+    pub fn new_v4(magic: [u8; 4], d: LayerDims) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V4;
+        h.reserved = 0;
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1, 3, and 4; for version 2 validates the reserved
+    /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
+    pub fn chunks_per_block(&self) -> Result<u8> {
+        match self.version {
+            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 => Ok(0),
+            Self::VERSION_V2 => {
+                ensure!(
+                    self.reserved >> 8 == 0,
+                    "v2 header reserved {:#x} has nonzero upper bits",
+                    self.reserved
+                );
+                let chunks = (self.reserved & 0xFF) as u8;
+                ensure!(chunks >= 1, "v2 header chunks_per_block is 0");
+                Ok(chunks)
+            }
+            other => bail!("unsupported expert header version {other}"),
+        }
+    }
+
+    /// The codec an indexed (v2/v3/v4) layer file's compressed blocks use; `None` for a v1
+    /// file, whose blocks sit at a fixed stride.
+    pub fn layer_codec(&self) -> Result<Option<LayerCodec>> {
+        Ok(match self.version {
+            Self::VERSION_V1 => None,
+            Self::VERSION_V2 => Some(LayerCodec::Zstd(self.chunks_per_block()?)),
+            Self::VERSION_V3 => Some(LayerCodec::Rans),
+            Self::VERSION_V4 => Some(LayerCodec::RansMxfp8),
+            other => bail!("unsupported expert header version {other}"),
+        })
     }
 
     /// Serialize to the 40-byte on-disk header.
@@ -104,7 +172,7 @@ impl ExpertHeader {
     /// compile-time truth once both callers switched to `[u8; EXPERT_HEADER_BYTES]` (the
     /// 40-byte read below, and `to_bytes()` in the tests). A guard that cannot fire is
     /// worse than none, so the type carries the length instead.
-    pub(super) fn from_bytes(b: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<Self> {
+    pub fn from_bytes(b: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<Self> {
         let h = Self {
             magic: b[0..4].try_into()?,
             version: u32::from_le_bytes(b[4..8].try_into()?),
@@ -123,13 +191,47 @@ impl ExpertHeader {
                 h.magic
             );
         }
-        ensure!(
-            h.version == FormatMeta::VERSION,
-            ".{} version {} != {}",
-            fmt.ext(),
-            h.version,
-            FormatMeta::VERSION
-        );
+        match h.version {
+            Self::VERSION_V1 => {}
+            Self::VERSION_V2 => {
+                ensure!(
+                    fmt.magic().is_some(),
+                    ".i4 is headerless and cannot carry a v2 header"
+                );
+                h.chunks_per_block()?;
+            }
+            Self::VERSION_V3 => {
+                ensure!(
+                    fmt.magic().is_some(),
+                    ".i4 is headerless and cannot carry a v3 header"
+                );
+                ensure!(
+                    h.reserved == 0,
+                    "v3 header reserved {:#x} must be zero",
+                    h.reserved
+                );
+            }
+            Self::VERSION_V4 => {
+                ensure!(
+                    fmt == RoutedFmt::MxFp8,
+                    ".{} cannot carry a v4 fused-MXFP8 header",
+                    fmt.ext()
+                );
+                ensure!(
+                    h.reserved == 0,
+                    "v4 header reserved {:#x} must be zero",
+                    h.reserved
+                );
+            }
+            other => bail!(
+                ".{} version {other} is not one of {}, {}, {}, {}",
+                fmt.ext(),
+                Self::VERSION_V1,
+                Self::VERSION_V2,
+                Self::VERSION_V3,
+                Self::VERSION_V4
+            ),
+        }
         Ok(h)
     }
 }
@@ -234,6 +336,12 @@ impl RoutedFmt {
         }
     }
 
+    /// Blocks in one layer file: the routed experts, plus the shared one where the format
+    /// has one.
+    pub fn total_blocks(self, n_experts: usize) -> usize {
+        n_experts + usize::from(self.has_shared())
+    }
+
     /// The six byte offsets of this format's projections inside one expert block, in
     /// descriptor field order. Beside [`Self::geometry`] because the block SIZE and the
     /// layout INSIDE it are one fact about a format — and because **no downstream check can
@@ -299,82 +407,6 @@ pub struct LayerDims {
     pub expert_in: usize,
     pub moe_inter: usize,
     pub stride: usize,
-}
-
-/// Open one layer file O_DIRECT and confront it with `want`: its LENGTH first, then — where
-/// the format carries one ([`RoutedFmt::magic`]) — its 40-byte header.
-pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<std::fs::File> {
-    let (layer, ext) = (want.layer, fmt.ext());
-    let path = format!("{dir}/L{layer:02}.{ext}");
-    let f = super::set::open_direct(&path).with_context(|| format!("open {path}"))?;
-    let len = f.metadata()?.len() as usize;
-    // Routed blocks, plus the shared one only where the format has one. Both terms come
-    // from `fmt`, so the block count and `shared_block`'s refusal cannot disagree.
-    let bytes = fmt.hbytes() + (want.n_experts + usize::from(fmt.has_shared())) * want.stride;
-    ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
-    if fmt.magic().is_some() {
-        check_layer_header(&path, fmt, want)?;
-    }
-    Ok(f)
-}
-
-/// Parse a layer file's 40-byte header and confront it with the dims the set is being opened
-/// against. Headerless `.i4` never reaches here — see [`open_layer`].
-fn check_layer_header(path: &str, fmt: RoutedFmt, want: LayerDims) -> Result<()> {
-    // Header via a separate BUFFERED fd — the O_DIRECT one belongs to the streamer, and 40
-    // bytes at offset 0 is neither length- nor buffer-aligned.
-    //
-    // Read EXACTLY the header. This was `std::fs::read(path)`, which pulls the WHOLE layer
-    // file through the page cache to look at 40 bytes of it — and the cost was not small.
-    // **Measured on the GLM arm 2026-08-05**, both binaries built before either ran and the
-    // two alternated three times with no `cargo build` between them
-    // (`tests/artifact.rs::artifact_reads_back` over `/var/db/rivoli/glm52-vq3-full`, 76
-    // `.vq3` layers, medians):
-    //
-    //     std::fs::read   180.1 s   298.49 GB read from the block device
-    //     40-byte pread     0.038 s   0.48 MB
-    //
-    // ~4700x, and it is startup on EVERY run — a one-time cost amortizes against nothing. V4
-    // pays the same shape at 43 x 3,422,556,160 = 147 GB. A pre-existing defect in shipped
-    // GLM code that the `.f4` reader walked into, not one `.f4` introduced.
-    let mut raw = [0u8; EXPERT_HEADER_BYTES];
-    let mut hf =
-        std::fs::File::open(path).with_context(|| format!("open {path} for its header"))?;
-    std::io::Read::read_exact(&mut hf, &mut raw).with_context(|| format!("read {path} header"))?;
-    let h = ExpertHeader::from_bytes(&raw, fmt)?;
-    let LayerDims {
-        layer,
-        n_experts,
-        expert_in,
-        moe_inter,
-        stride,
-    } = want;
-    // `stride` is checked too, and it was not before. The converter writes the value it
-    // INDEXED BLOCKS WITH (`ExpertHeader::new`'s doc says why it is passed rather than
-    // re-derived) while `RoutedFmt::geometry` re-derives it here — so without this conjunct
-    // the header's one non-redundant field had no reader, and a writer whose stride disagreed
-    // with this build's would pass every check on a file of the right total length.
-    ensure!(
-        h.layer as usize == layer
-            && h.n_experts as usize == n_experts
-            && h.expert_in as usize == expert_in
-            && h.moe_inter as usize == moe_inter
-            && h.stride as usize == stride,
-        // `expert_in (hidden_size)` rather than bare `expert_in`: whoever reads this
-        // is holding a config.json and an artifact, and `expert_in` is a name that
-        // appears in neither. For GLM and V4 the value IS `hidden_size`; on K3 it
-        // is `routed_expert_hidden_size`, which is why both are named.
-        "{path}: header (layer {} experts {} expert_in {} moe_inter {} stride {}) \
-         disagrees with config (layer {layer} experts {n_experts} \
-         expert_in [hidden_size / routed_expert_hidden_size] {expert_in} \
-         moe_inter [moe_intermediate_size] {moe_inter} stride {stride})",
-        h.layer,
-        h.n_experts,
-        h.expert_in,
-        h.moe_inter,
-        h.stride
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -488,5 +520,52 @@ mod tests {
                 .magic,
             F4_MAGIC
         );
+    }
+
+    /// Version 2 carries `chunks_per_block` in the low byte of `reserved`; every malformed
+    /// version/reserved combination is refused at parse as well as by `chunks_per_block`.
+    #[test]
+    fn v2_headers_roundtrip_and_refuse_bad_version_or_reserved() {
+        let dims = dims_6144x2048(f4_expert_stride(6144, 2048));
+        let v1 = ExpertHeader::new(F4_MAGIC, dims);
+        assert_eq!(v1.chunks_per_block().unwrap(), 0);
+        let v2 = ExpertHeader::new_v2(F4_MAGIC, dims, 16).unwrap();
+        assert_eq!(v2.version, ExpertHeader::VERSION_V2);
+        assert_eq!(v2.reserved, 16);
+        let back = ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::F4).unwrap();
+        assert_eq!(back.chunks_per_block().unwrap(), 16);
+
+        assert!(ExpertHeader::new_v2(F4_MAGIC, dims, 0).is_err());
+        let mut bytes = v2.to_bytes();
+        bytes[32..40].copy_from_slice(&(1u64 << 8 | 16).to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        bytes[32..40].copy_from_slice(&0u64.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        let mut bytes = v2.to_bytes();
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::F4).is_err());
+        // Headerless `.i4` can never be v2, and a magic mismatch still fails.
+        assert!(ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::I4).is_err());
+        assert!(ExpertHeader::from_bytes(&v2.to_bytes(), RoutedFmt::MxFp8).is_err());
+        let mut bad = v2;
+        bad.reserved = 1u64 << 8;
+        assert!(bad.chunks_per_block().is_err());
+        bad.version = 9;
+        assert!(bad.chunks_per_block().is_err());
+    }
+
+    #[test]
+    fn v3_headers_roundtrip_and_refuse_bad_reserved_or_headerless() {
+        let dims = dims_6144x2048(mxfp8_expert_stride(4608, 2304));
+        let v3 = ExpertHeader::new_v3(MXFP8_MAGIC, dims);
+        assert_eq!(v3.version, ExpertHeader::VERSION_V3);
+        assert_eq!(v3.reserved, 0);
+        let back = ExpertHeader::from_bytes(&v3.to_bytes(), RoutedFmt::MxFp8).unwrap();
+        assert_eq!(back.version, ExpertHeader::VERSION_V3);
+        assert_eq!(back.chunks_per_block().unwrap(), 0);
+        assert!(ExpertHeader::from_bytes(&v3.to_bytes(), RoutedFmt::I4).is_err());
+        let mut bytes = v3.to_bytes();
+        bytes[32..40].copy_from_slice(&1u64.to_le_bytes());
+        assert!(ExpertHeader::from_bytes(&bytes, RoutedFmt::MxFp8).is_err());
     }
 }

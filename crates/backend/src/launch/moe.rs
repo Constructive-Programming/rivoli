@@ -4,7 +4,9 @@
 
 use super::{Checked, by_rows, elementwise, not_positive_finite, rivoli_act_quant_f8, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
-use rivoli_abi::geom::{ACT_QUANT_BLOCK, F4_GROUP, ROWS_PER_BLOCK, WAVE};
+use rivoli_abi::geom::{
+    ACT_QUANT_BLOCK, F4_GROUP, FMX8_BLOCK, FMX8_GROUPS, FMX8_LDS_BYTES, ROWS_PER_BLOCK, WAVE,
+};
 use rivoli_abi::kernarg::{
     AccDrain, AccDrainTo, MOE_GATHER_ROWS, MOE_WMMA_COLS, MOE_WMMA_LDS_BYTES, MOE_WMMA_ROWS, MoeF4,
     MoeF4Gather, MoeF4Situ, MoeI4, MoeSpan, MoeVq,
@@ -338,9 +340,9 @@ pub(crate) unsafe fn rivoli_moe_expert_range_f4_gather(
 /// # Safety
 /// `launch` must launch `table`'s statics against `a`'s buffers, and `lds` must be what those
 /// kernels' dynamic-LDS use requires; `stream` is live or null.
-unsafe fn situ_range(
+unsafe fn situ_range_with(
     a: &MoeF4Situ,
-    c: DescRows,
+    (c, dim_unit): (DescRows, i32),
     table: &[SituPair<'_>],
     launch: impl Fn(&Kernel<MoeF4Situ>, Geometry) -> i32,
 ) -> i32 {
@@ -351,8 +353,17 @@ unsafe fn situ_range(
     let pass = |second: bool, g: Geometry| launch(if second { down } else { gateup }, g);
     let span = a.range.span;
     let rows = (c.n_desc, pair.map(drop));
-    let checked = f4_checked(&span, rows, F4_GROUP as i32, &[a.b1, a.b2]);
+    let checked = f4_checked(&span, rows, dim_unit, &[a.b1, a.b2]);
     two_pass((span, checked), pass, LdsBytes(0))
+}
+
+unsafe fn situ_range(
+    a: &MoeF4Situ,
+    c: DescRows,
+    table: &[SituPair<'_>],
+    launch: impl Fn(&Kernel<MoeF4Situ>, Geometry) -> i32,
+) -> i32 {
+    unsafe { situ_range_with(a, (c, F4_GROUP as i32), table, launch) }
 }
 
 /// # Safety
@@ -422,4 +433,29 @@ pub(crate) unsafe fn rivoli_moe_expert_range_nvfp4_situ(
     let nv4_pair = [(&MOE_GATEUP_NVFP4_SITU, &MOE_DOWN_NVFP4_WEIGHTED)];
     // SAFETY: the launcher contract covers both passes' buffers and the blocks' factor tails.
     unsafe { situ_range(&a, rows, &nv4_pair, |k, g| k.launch(g, stream, &a)) }
+}
+
+static MOE_GATEUP_MXFP8_RANS_SITU: Kernel<MoeF4Situ> = Kernel::new(c"moe_gateup_mxfp8_rans_situ");
+static MOE_DOWN_MXFP8_RANS_WEIGHTED: Kernel<MoeF4Situ> =
+    Kernel::new(c"moe_down_mxfp8_rans_weighted");
+
+/// # Safety
+/// The `launch_moe_expert_range_mxfp8_rans_situ` contract.
+pub(crate) unsafe fn rivoli_moe_expert_range_mxfp8_rans_situ(
+    a: MoeF4Situ,
+    dr: DescRows,
+    s: *mut c_void,
+) -> i32 {
+    let fmx8_pair = [(&MOE_GATEUP_MXFP8_RANS_SITU, &MOE_DOWN_MXFP8_RANS_WEIGHTED)];
+    let geom = Geometry {
+        blocks: (a.range.span.e_count as u32) * FMX8_GROUPS,
+        threads: FMX8_BLOCK,
+        lds: LdsBytes(FMX8_LDS_BYTES),
+    };
+    // SAFETY: the launcher contract covers both passes' buffers and valid FMX8 records.
+    unsafe {
+        situ_range_with(&a, (dr, (WAVE * 4) as i32), &fmx8_pair, |k, _| {
+            k.launch(geom, s, &a)
+        })
+    }
 }

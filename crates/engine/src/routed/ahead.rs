@@ -21,7 +21,7 @@
 //! `i`'s misses can be marked loaded.
 
 use super::{ExpertSlot, ResolvedBatch, RoutedPool, Selection, expert_key, slot_at};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 impl RoutedPool {
     /// [`Self::submit_holding`] holding nothing: the one-batch-at-a-time protocol.
@@ -38,11 +38,15 @@ impl RoutedPool {
     /// (`resident::PoolPlan::decide`'s floor); holding batch `i` while batch `i + 1` is
     /// admitted needs two, and with one the admission would find nothing it may evict.
     pub fn holds_two(&self, batch: usize) -> bool {
-        self.arena.budget() >= 2 * batch * self.geom.stride
+        self.scratch.is_none() && self.arena.budget() >= 2 * batch * self.geom.pool_stride()
     }
 
     /// The current slots of resident `experts` of `layer`, into `out` (cleared first).
     pub fn reslot(&self, layer: usize, experts: &[usize], out: &mut Vec<ExpertSlot>) -> Result<()> {
+        ensure!(
+            self.scratch.is_none(),
+            "reslot is unsupported on compressed-in-RAM pools"
+        );
         out.clear();
         for &e in experts {
             let (hot, idx) = self

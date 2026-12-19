@@ -19,12 +19,13 @@ use crate::launch::{
     rivoli_argmax, rivoli_embed_bf16_row_bcast, rivoli_embed_i8_row, rivoli_flag_nonfinite,
     rivoli_gemm_bf16, rivoli_gemv_bf16, rivoli_gemv_bf16_r4, rivoli_gemv_bf16_r8, rivoli_gemv_f32,
     rivoli_gemv_fp8, rivoli_gemv_fp8_bf16, rivoli_gemv_fp8_r4, rivoli_gemv_fp8_r8, rivoli_gemv_i4,
-    rivoli_gemv_i8, rivoli_gemv_vq, rivoli_hash_rows, rivoli_vadd, rivoli_vq_encode,
+    rivoli_gemv_i8, rivoli_gemv_vq, rivoli_hash_rows, rivoli_rans_decode, rivoli_vadd,
+    rivoli_vq_encode,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
     Argmax, EmbedBf16, EmbedI8, FlagNonfinite, GemmBf16, Gemv, GemvFp8, GemvFp8Bf16, InPlaceBinary,
-    Scaled, Vq, VqEncode,
+    RansDecode, Scaled, Vq, VqEncode,
 };
 use std::ffi::c_void;
 
@@ -553,6 +554,21 @@ launchers! {
         cbnorm: *const f32,
         n: usize as i32,
         idx: *mut u16,
+    );
+
+    /// Wave32 12-bit tiled rANS decode: one workgroup per 256 KiB tile, four waves of 32 lanes
+    /// per block, the decode table built in LDS from the tile's frequency table.
+    ///
+    /// # Safety
+    /// `src` is a complete `RAN3` record (`raw_len` uncompressed bytes, a non-zero multiple of
+    /// 128); `dst` is `raw_len` writable bytes and does not overlap `src`; both outlive
+    /// `stream`'s completion. `stream` is a live `hipStream_t`, or null.
+    launch_rans_decode => rivoli_rans_decode(RansDecode { src, dst, raw_len: raw_len as u32, n_tiles: n_tiles as u32 }, stream), "rans_decode" (
+        src: *const u8,
+        dst: *mut u8,
+        raw_len: usize,
+        n_tiles: usize,
+        stream: *mut c_void,
     );
 
 }

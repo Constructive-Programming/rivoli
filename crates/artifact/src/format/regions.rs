@@ -10,9 +10,10 @@
 //! two shards, 0 of 31,488 runs starting on a 4 KiB boundary, 43 ending inside their shard's
 //! last 4 KiB.
 //!
-//! So an expert becomes up to six `(fd, begin, len, slot_off)` [`ReadRegion`]s. Each is read
-//! as its aligned superset ([`ReadWindow`]) and only its useful window is copied to
-//! `slot + slot_off`; the six kernel pointers then address the useful bytes wherever the
+//! So an expert becomes up to six [`ReadRegion`]s: an fd, a [`DiskSpan`] and a slot offset.
+//! Each is read as its aligned superset ([`ReadWindow`]) and only its useful window lands at
+//! `slot + slot_off` — copied, or decoded where the span is a compressed block of an indexed
+//! layer file ([`super::compressed`]); the six kernel pointers then address the useful bytes wherever the
 //! regions put them. The slot layout is derived per expert and must be the SAME for every
 //! expert of a set ([`ExpertSet::open_snapshot`] refuses otherwise), because a routed pool
 //! carries one set of six projection offsets.
@@ -21,6 +22,7 @@ use anyhow::{Context, Result, ensure};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
+use super::compressed::BlockCodec;
 use super::expert::F4_NAMING_V4;
 use super::set::{Blocks, ExpertSet, SetDims};
 use super::tensors::Safetensors;
@@ -65,13 +67,48 @@ impl ReadWindow {
     }
 }
 
-/// One contiguous read of an expert: `len` bytes at file offset `begin` of `fd`, landing at
-/// byte `slot_off` of the expert's slot.
+/// One block's extent on disk and what it becomes: `len` bytes at file offset `begin`, which
+/// `codec` decodes to `raw_len` bytes. A raw span (every snapshot region, every v1 layer-file
+/// block) has `raw_len == len`; a compressed block starts block-aligned and shrinks on disk.
+/// The one statement of a read's source, shared by the host reader, the routed geometry's
+/// table and the demand ring's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpan {
+    pub begin: usize,
+    pub len: usize,
+    pub raw_len: usize,
+    pub codec: BlockCodec,
+}
+
+impl DiskSpan {
+    /// A span stored verbatim: `len` bytes that land as they are.
+    pub fn raw(begin: usize, len: usize) -> Self {
+        Self {
+            begin,
+            len,
+            raw_len: len,
+            codec: BlockCodec::Raw,
+        }
+    }
+
+    /// The same bytes taken as stored — a compressed record kept whole rather than decoded,
+    /// which is what a compressed-in-RAM pool slot holds.
+    pub fn as_stored(self) -> Self {
+        Self::raw(self.begin, self.len)
+    }
+
+    /// The aligned superset an O_DIRECT read of this span fetches.
+    pub fn window(self) -> ReadWindow {
+        ReadWindow::of(self.begin, self.len)
+    }
+}
+
+/// One contiguous read of an expert: `span` of `fd`, landing at byte `slot_off` of the
+/// expert's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadRegion {
     pub fd: RawFd,
-    pub begin: usize,
-    pub len: usize,
+    pub span: DiskSpan,
     pub slot_off: usize,
 }
 
@@ -86,11 +123,20 @@ pub struct ReadRegion {
 /// timing-dependent cross-expert corruption, which is the shape of the defect in
 /// `docs/investigations/glm-nondeterminism.md`. Two overlapping regions leave one projection
 /// holding another's bytes. An unaligned offset would let [`read_regions_into`]'s direct read,
-/// which writes its window's tail padding, reach into the next region.
+/// which writes its window's tail padding, reach into the next region. A region's extent is
+/// its `raw_len`, which a raw region's copy writes as `len` — so a raw span whose two lengths
+/// differ is refused too, or the extent checked would not be the extent written.
 pub fn check_slot_fit(regions: &[ReadRegion], stride: usize) -> Result<()> {
+    for r in regions {
+        let DiskSpan { len, raw_len, .. } = r.span;
+        ensure!(
+            r.span.codec.is_compressed() || len == raw_len,
+            "raw region of {len} bytes claims {raw_len} raw: a raw read lands as it is stored"
+        );
+    }
     let mut spans: Vec<(usize, usize)> = regions
         .iter()
-        .map(|r| (r.slot_off, r.slot_off + r.len))
+        .map(|r| (r.slot_off, r.slot_off + r.span.raw_len))
         .collect();
     spans.sort_unstable();
     let mut end = 0;
@@ -115,8 +161,8 @@ pub fn check_slot_fit(regions: &[ReadRegion], stride: usize) -> Result<()> {
 /// read STRAIGHT into the slot (a rivoli layer file's one region into an [`AlignedBuf`] or a
 /// pool slot: no copy, as the preload always did); the fit rule is what keeps the window's
 /// tail padding off the next region. Any other is read into `staging` and its useful window
-/// copied to `slot[slot_off..]`; `staging` grows on demand and is the caller's, so a loop over
-/// a set allocates it once.
+/// copied to `slot[slot_off..]`, or — for a compressed region — decoded there by its codec;
+/// `staging` grows on demand and is the caller's, so a loop over a set allocates it once.
 pub fn read_regions_into(
     regions: &[ReadRegion],
     slot: &mut [u8],
@@ -125,8 +171,9 @@ pub fn read_regions_into(
     let cap = slot.len();
     check_slot_fit(regions, cap)?;
     for r in regions {
-        let w = ReadWindow::of(r.begin, r.len);
-        let direct = w.sub == 0
+        let w = r.span.window();
+        let direct = r.span.codec == BlockCodec::Raw
+            && w.sub == 0
             && r.slot_off + w.nbytes <= cap
             && slot[r.slot_off..].as_ptr().align_offset(ALIGN) == 0;
         if direct {
@@ -136,7 +183,8 @@ pub fn read_regions_into(
             let buf = staged(staging, w.nbytes)?;
             let got = pread_full(r.fd, buf, w.start)?;
             whole(r, w, got)?;
-            slot[r.slot_off..r.slot_off + r.len].copy_from_slice(&buf[w.useful()]);
+            let dst = &mut slot[r.slot_off..r.slot_off + r.span.raw_len];
+            r.span.codec.decode_into(&buf[w.useful()], dst)?;
         }
     }
     Ok(())
@@ -324,8 +372,7 @@ impl SnapshotTable {
             .zip(&self.shape)
             .map(|(&(shard, begin), s)| ReadRegion {
                 fd: self.files[shard].as_raw_fd(),
-                begin,
-                len: s.len,
+                span: DiskSpan::raw(begin, s.len),
                 slot_off: s.slot_off,
             })
             .collect())
@@ -399,7 +446,7 @@ impl ExpertSet {
 fn open_shard(path: &Path) -> Result<std::fs::File> {
     let shown = path.display();
     #[cfg(not(test))]
-    return super::set::open_direct(&path.to_string_lossy())
+    return super::layer_file::open_direct(&path.to_string_lossy())
         .with_context(|| format!("open {shown} O_DIRECT"));
     #[cfg(test)]
     return std::fs::File::open(path).with_context(|| format!("open {shown}"));

@@ -255,9 +255,9 @@ impl SecondaryMoETier {
     /// Place `picks` into one slab on `dev` and preload them from the artifact.
     ///
     /// **The read is the pool's own**: [`read_regions_into`] places every region's useful
-    /// window at its slot offset — the same bytes at the same offsets the demand path would
-    /// have produced, which is what makes a preloaded tier bit-identical to a lazily-filled
-    /// one.
+    /// window at its slot offset, decoding a compressed block — the same raw bytes at the same
+    /// offsets the demand path would have produced, which is what makes a preloaded tier
+    /// bit-identical to a lazily-filled one.
     pub fn build(
         dev: DeviceId,
         set: &ExpertSet,
@@ -456,8 +456,8 @@ fn check_extents(picks: &[(usize, usize)], cfg: TierCfg) -> Result<()> {
 }
 
 /// Place every pick: each expert's regions read on the host into one block-aligned,
-/// slot-sized buffer ([`read_regions_into`]: a layer file's aligned region straight in, a
-/// snapshot's through staging), then that slot copied to the slab.
+/// slot-sized buffer ([`read_regions_into`]: a layer file's aligned raw region straight in, a
+/// snapshot's or a compressed block's through staging), then that slot copied to the slab.
 fn preload_into(
     slab: &mut SecondaryBuf,
     set: &ExpertSet,
@@ -471,7 +471,8 @@ fn preload_into(
     let started = Instant::now();
     for (j, &(layer, expert)) in picks.iter().enumerate() {
         let regions = set.read_regions(layer, expert)?;
-        read_regions_into(&regions, host.as_mut_slice(), &mut staging)?;
+        read_regions_into(&regions, host.as_mut_slice(), &mut staging)
+            .with_context(|| format!("secondary tier: read expert ({layer}, {expert})"))?;
         slab.copy_in_at(j * stride, host.as_slice())?;
         // SAFETY: slot `j` lies inside the slab and every offset the set states lies inside
         // one expert block — the artifact's own layout, validated when the set opened.

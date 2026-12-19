@@ -100,6 +100,15 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     ("split_q_gate_rows", "kernel_qwen_prefill_ops.rs"),
     ("topk_rows_i32", "kernel_qwen_prefill_ops.rs"),
     ("vaxpy_rows", "kernel_qwen_prefill_ops.rs"),
+    // Wave32 12-bit tiled rANS decode of routed-expert v3 records: new in the rewrite, no C
+    // twin; `kernel_rans_decode.rs` scores the decode byte-for-byte against the CPU codec.
+    ("rans_decode", "kernel_rans_decode.rs"),
+    // Fused on-the-fly Wave32 11-bit 4-state-ILP rANS + MXFP8 MoE pair: no C twin;
+    // `kernel_moe_mxfp8_rans.rs` scores bit-for-bit against `launch_moe_expert_range_mxfp8_situ`.
+    (
+        "moe_expert_range_mxfp8_rans_situ",
+        "kernel_moe_mxfp8_rans.rs",
+    ),
 ];
 
 /// The [`ORACLE_VALIDATED`] both-ends check: each waived name is a row name (`rowed`), and its

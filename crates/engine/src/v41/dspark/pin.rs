@@ -74,7 +74,8 @@ fn load_expert_slab(dev: DeviceId, layer: usize, f4: &ExpertSet) -> Result<Secon
     let mut host = AlignedBuf::zeroed(total);
     let mut staging = Vec::new();
     for (e, dst) in host.as_mut_slice().chunks_exact_mut(slot).enumerate() {
-        read_regions_into(&f4.read_regions(layer, e)?, dst, &mut staging)?;
+        read_regions_into(&f4.read_regions(layer, e)?, dst, &mut staging)
+            .with_context(|| format!("read DSpark L{layer:02} expert {e}"))?;
     }
     let mut buf = SecondaryBuf::new(dev, total)?;
     buf.copy_in_at(0, host.as_slice())?;

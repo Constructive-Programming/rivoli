@@ -80,7 +80,7 @@ fn snapshot_regions_place_the_converters_projection_bytes() {
     for e in 0..2 {
         let regions = set.read_regions(0, e).unwrap();
         assert_eq!(regions.len(), 2, "scales and weights are two runs");
-        unaligned += regions.iter().filter(|r| r.begin % ALIGN != 0).count();
+        unaligned += regions.iter().filter(|r| r.span.begin % ALIGN != 0).count();
         let mut slot = vec![0u8; set.expert_slot()];
         read_regions_into(&regions, &mut slot, &mut staging).unwrap();
         let oracle = F4Expert {
@@ -99,8 +99,8 @@ fn snapshot_regions_place_the_converters_projection_bytes() {
     let eof = std::fs::metadata(format!("{dir}/b-weights.safetensors"))
         .unwrap()
         .len() as usize;
-    assert_eq!(last.begin + last.len, eof);
-    let w = ReadWindow::of(last.begin, last.len);
+    assert_eq!(last.span.begin + last.span.len, eof);
+    let w = ReadWindow::of(last.span.begin, last.span.len);
     assert!(w.start + w.nbytes > eof);
 }
 
@@ -137,14 +137,14 @@ fn read_window_covers_the_useful_bytes_from_an_aligned_start() {
 fn region(slot_off: usize, len: usize) -> ReadRegion {
     ReadRegion {
         fd: -1,
-        begin: 0,
-        len,
+        span: DiskSpan::raw(0, len),
         slot_off,
     }
 }
 
 /// The slot-fit rule passes adjacent block-aligned regions in any order, and refuses each of
-/// the three ways a region can corrupt another: overlap, overrun, an unaligned offset.
+/// the four ways a region can corrupt another: overlap, overrun, an unaligned offset, and a
+/// raw span whose written length is not the extent checked.
 #[test]
 fn slot_fit_refuses_overlap_overrun_and_an_unaligned_offset() {
     let fits = [region(ALIGN, 100), region(0, ALIGN)];
@@ -163,6 +163,17 @@ fn slot_fit_refuses_overlap_overrun_and_an_unaligned_offset() {
         (
             "unaligned",
             vec![region(0, 10), region(ALIGN + 8, 10)],
+            4 * ALIGN,
+        ),
+        (
+            "raw lengths disagree",
+            vec![ReadRegion {
+                span: DiskSpan {
+                    len: ALIGN + 1,
+                    ..DiskSpan::raw(0, 10)
+                },
+                ..region(0, 10)
+            }],
             4 * ALIGN,
         ),
     ];
@@ -185,8 +196,7 @@ fn direct_and_staged_reads_land_the_same_bytes() {
     let fd = file.as_raw_fd();
     let r = ReadRegion {
         fd,
-        begin: ALIGN,
-        len: ALIGN + 5,
+        span: DiskSpan::raw(ALIGN, ALIGN + 5),
         slot_off: 0,
     };
     let mut backing = AlignedBuf::zeroed(2 * ALIGN + 1);
@@ -195,11 +205,14 @@ fn direct_and_staged_reads_land_the_same_bytes() {
         let slot = &mut backing.as_mut_slice()[shift..shift + 2 * ALIGN];
         slot.fill(0);
         read_regions_into(&[r], slot, &mut staging).unwrap();
-        assert_eq!(&slot[..r.len], &data[ALIGN..2 * ALIGN + 5], "shift {shift}");
+        assert_eq!(
+            &slot[..r.span.len],
+            &data[ALIGN..2 * ALIGN + 5],
+            "shift {shift}"
+        );
         assert_eq!(!staging.is_empty(), staged, "shift {shift}: wrong path");
         let past = ReadRegion {
-            begin: 2 * ALIGN,
-            len: ALIGN + 1,
+            span: DiskSpan::raw(2 * ALIGN, ALIGN + 1),
             ..r
         };
         let err = read_regions_into(&[past], slot, &mut staging).unwrap_err();

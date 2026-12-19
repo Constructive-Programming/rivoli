@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: Every GPU kernel launcher in the tree as a row — 107 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 107/107/0 (107 launchers, 107 with oracles, 0 deferred; its liveness census reads 94 with production callers and 13 classified uncalled, while the kernel census reads 149 Rust kernels, 66 C-twin rows, 41 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 13 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling (among them `qk_norm` and `act_quant_f8`, whose callers went with V4-Flash-0731), ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4.1 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
+verdict: Every GPU kernel launcher in the tree as a row — 111 of them, the same population `crates/cli/tests/kernel_coverage.rs` censuses at 111/111/0 (111 launchers, 111 with oracles, 0 deferred; its liveness census reads 98 with production callers and 13 classified uncalled, while the kernel census reads 159 Rust kernels, 66 C-twin rows, 45 oracle-validated and 1 argued exemption) — with the models that call it, the production site that calls it, and the mode that reaches it, all derived from the `launchers!` DSL and from the engine's own call sites rather than from memory. It also carries the 13 launchers that NO production code calls, each classified with the evidence that puts it in a category: superseded by a shipped sibling (among them `qk_norm` and `act_quant_f8`, whose callers went with V4-Flash-0731), ahead of an arm that has not chosen on-device decode (inkling S4), or pending a deferred milestone (M13's GLM DSA). Reuse is measured, not hoped for: Qwen's S6 engine now calls 33 launchers, V4.1 25, and `argmax` serves all five architectures through one implementation. The uncalled table is enforced, not remembered — `kernel_coverage.rs`'s liveness census refuses an uncalled launcher absent from it, a stale row, and a row naming a launcher that no longer exists.
 ---
 
 # The kernel inventory
@@ -19,8 +19,8 @@ column is a query, and a query can be wrong.
   four were, until `hash_rows` (L1), the two block scorers (L3) and `gdn_recurrent_f32` (L2)
   became `launchers!` rows when their kernels moved to Rust — the scorers' rows live in
   `hip.rs`. The TU column names the Rust file for every launcher, every kernel being Rust after
-  the Phase 1 integration.) **107** in total, which is the same population
-  `kernel_coverage.rs` prints (`107 launchers: 107 with oracles, 0 deferred`, measured by
+  the Phase 1 integration.) **111** in total, which is the same population
+  `kernel_coverage.rs` prints (`111 launchers: 111 with oracles, 0 deferred`, measured by
   `--nocapture` on a deviceless run) — two independent derivations agreeing is the only reason
   the count is stated rather than counted. (CORRECTED 2026-11-25: the sentence read 66, the
   population before the inkling rows and S6's MXFP8 expert range landed — the census figure is
@@ -30,11 +30,14 @@ column is a query, and a query can be wrong.
   whose ten rows main's table lacked: `engram_gate_f32`, `bf16_scale_inplace_f32`,
   `row_topk16_f32`, `grouped_dyn_conv_f32`, `gemv_bf16_r4`/`_r8`, `gemv_fp8_r4`/`_r8`,
   `moe_expert_range_f4_batch` and `moe_expert_range_nvfp4_situ`. The union was taken row by row;
-  the census re-derived the count, `--nocapture`, deviceless.)
+  the census re-derived the count, `--nocapture`, deviceless. CORRECTED 2026-12-19: 111 — merge
+  of main's lossless-compression launchers (`rans_decode`, `moe_expert_range_mxfp8_rans_situ`)
+  into the standard-formats branch; the census counts the merged table at 111, re-derived
+  `--nocapture`, deviceless.)
 * **Model columns.** A cell is lit only by a **production** reference: an import from or a call
   through the ABI wall inside `crates/engine/src/**` or `crates/cli/src/**`. Test files never
   light a cell. That distinction is the table's whole point: `kernel_coverage.rs` asks *"does an
-  oracle exercise this launcher?"* and answers yes for all 107, while 13 of them have no caller in
+  oracle exercise this launcher?"* and answers yes for all 111, while 13 of them have no caller in
   any binary anyone ships. Coverage and liveness are different questions, and only this table
   asks the second one. (CORRECTED 2026-11-25: 66/13, from the same stale pair the Rows bullet
   records. CORRECTED 2026-11-30: 70/11 — S6's Qwen engine shipped, its forward pass calls 18
@@ -46,7 +49,8 @@ column is a query, and a query can be wrong.
   production callers, and the merged uncalled table holds eleven rows, which the heading had
   stated as 12 until the liveness census refused the disagreement. CORRECTED 2026-12-19: 94/13 —
   the V4-0731 arm's deletion left `qk_norm` with no production caller, and the shared expert's
-  block-128 branch it alone took left `act_quant_f8` with none.)
+  block-128 branch it alone took left `act_quant_f8` with none. CORRECTED 2026-12-19: 98/13 —
+  the merge with main's compression rows, every one of which has a production caller.)
 * **`Activated at`.** The module and the enclosing function of the production reference, so a row
   can be re-checked by opening one file. Where the mode is decided by a dispatch rather than a
   location, the dispatch is named (e.g. `RoutedFmt::{I4,Vq3}` in `glm/mlp.rs`).
@@ -241,6 +245,7 @@ column is a query, and a query can be wrong.
 | `moe_expert_range_f4_situ` | `moe_expert_range_f4_situ` | moe_f4.rs | · | · | **✓** | · | · | k3/forward :: expert_range |
 | `moe_expert_range_f4_situ_f32` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |
+| `moe_expert_range_mxfp8_rans_situ` | *(no C twin)* | rans.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_nvfp4_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `gated_delta_recurrent_f32` | `gated_delta_recurrent_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
 | `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/gdn :: step_token |
@@ -255,6 +260,7 @@ column is a query, and a query can be wrong.
 | `index_score_blocks_f32` | `index_score_blocks_f32` | indexer.rs | · | · | · | · | **✓** | qwen/indexer :: select_for_query |
 | `engram_gate_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/forward :: apply_engram |
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/attn :: fold_weight_scale |
+| `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
 ## The 13 that no production code calls
 

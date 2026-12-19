@@ -120,6 +120,15 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     // rowed by a bit-identity `ROWS` entry — the two census questions stay separate.
     ("moe_gateup_mxfp8_situ", "moe_expert_range_mxfp8_situ"),
     ("moe_down_mxfp8_weighted", "moe_expert_range_mxfp8_situ"),
+    // Fused on-the-fly Wave32 11-bit 4-state-ILP rANS + MXFP8 pair (zero-scratch compressed-in-RAM).
+    (
+        "moe_gateup_mxfp8_rans_situ",
+        "moe_expert_range_mxfp8_rans_situ",
+    ),
+    (
+        "moe_down_mxfp8_rans_weighted",
+        "moe_expert_range_mxfp8_rans_situ",
+    ),
     // Inkling 2 Mini's native NVFP4 pair (N2, 2026-12-01): the same skeleton, `ORACLE_VALIDATED`.
     ("moe_gateup_nvfp4_situ", "moe_expert_range_nvfp4_situ"),
     ("moe_down_nvfp4_weighted", "moe_expert_range_nvfp4_situ"),

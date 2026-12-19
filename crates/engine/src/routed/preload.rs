@@ -10,7 +10,7 @@
 //! decode a pool that is 100% resident.
 //!
 //! **P4: this moves bytes, never text.** The slot each expert lands in, and the offset
-//! within it, are exactly what the miss path would have produced (`geom.spec` for the
+//! within it, are exactly what the miss path would have produced (`geom.regions` for the
 //! source, `arena` placement for the destination), so a preloaded run and a lazily-filled
 //! one decode bit-identical ids — which is why the P4 arm's pinned side may now see
 //! `first_misses == 0` while still agreeing with its streamed side.
@@ -29,6 +29,7 @@
 //!    goes through `alloc` (policy + arena), never through `submit`, so both counters
 //!    stay 0.
 
+use super::geom::PoolKind;
 use super::{RoutedGeom, RoutedPool, expert_key};
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::{ReadRegion, read_regions_into};
@@ -51,6 +52,8 @@ struct SlotRead<'a> {
     regions: &'a [ReadRegion],
     /// This expert's slot base in the pool's HOST mapping.
     dst: usize,
+    /// Store the compressed record itself (compressed-in-RAM pool) instead of decoding.
+    keep_compressed: bool,
 }
 
 impl RoutedPool {
@@ -73,7 +76,7 @@ impl RoutedPool {
         // arena's gap cannot close, so the whole set is placed with zero evictions and
         // zero relocations. Under it, `place_all`'s population check is unreachable — and
         // it is still there, because that is the claim this function is trusted on.
-        if total.saturating_mul(self.geom.stride) > self.arena.budget() {
+        if total.saturating_mul(self.geom.pool_stride()) > self.arena.budget() {
             return Ok(0);
         }
         let started = Instant::now();
@@ -105,10 +108,10 @@ impl RoutedPool {
         #[cfg(feature = "trace")]
         rivoli_backend::device_sync()?;
         let reads = self.read_list(&population)?;
-        fill_slots(&reads, self.geom.stride)?;
+        fill_slots(&reads, self.geom.pool_stride())?;
         self.mark_all_loaded();
         let secs = started.elapsed().as_secs_f64().max(1e-6);
-        let gib = (total as f64 * self.geom.stride as f64) / (1u64 << 30) as f64;
+        let gib = (total as f64 * self.geom.pool_stride() as f64) / (1u64 << 30) as f64;
         tracing::info!(
             "routed pool preload: all {total} routed experts loaded in {secs:.2} s ({:.1} GiB/s)",
             gib / secs,
@@ -145,8 +148,9 @@ impl RoutedPool {
                 format!("preload: (layer {layer}, expert {expert}) has no slot")
             })?;
             reads.push(SlotRead {
-                regions: self.geom.spec(layer, expert)?,
+                regions: self.geom.regions(layer, expert)?,
                 dst: self.host_ptr(hot, idx) as usize,
+                keep_compressed: self.geom.kind() != PoolKind::Raw,
             });
         }
         Ok(reads)
@@ -196,7 +200,7 @@ fn all_experts(geom: &RoutedGeom) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// `VmmBuf::ptr_mut` records for the io_uring DMA fill: the reading kernel's dispatch packet
 /// carries a system-scope acquire that invalidates the GPU caches, and here the preload
 /// additionally precedes every launch that could have cached anything in this VMM.
-fn fill_slots(reads: &[SlotRead<'_>], stride: usize) -> Result<()> {
+fn fill_slots(reads: &[SlotRead<'_>], slot_len: usize) -> Result<()> {
     let per_thread = reads.len().div_ceil(PRELOAD_THREADS).max(1);
     std::thread::scope(|scope| {
         // Every worker is spawned BEFORE the first join: joining as we go would serialize
@@ -206,7 +210,7 @@ fn fill_slots(reads: &[SlotRead<'_>], stride: usize) -> Result<()> {
             workers.push(scope.spawn(move || {
                 let mut staging = Vec::new();
                 part.iter()
-                    .try_for_each(|r| read_slot(r, stride, &mut staging))
+                    .try_for_each(|r| read_slot(r, slot_len, &mut staging))
             }));
         }
         for w in workers {
@@ -219,12 +223,28 @@ fn fill_slots(reads: &[SlotRead<'_>], stride: usize) -> Result<()> {
     })
 }
 
-/// Read one expert's regions into its `stride`-byte slot.
-fn read_slot(r: &SlotRead<'_>, stride: usize, staging: &mut Vec<u8>) -> Result<()> {
-    // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `stride` writable
+/// Read one expert's regions into its `slot_len`-byte slot: decoded where the region is a
+/// compressed block the pool holds raw, kept as stored where the pool holds compressed
+/// records ([`DiskSpan::as_stored`](rivoli_artifact::format::DiskSpan::as_stored)).
+fn read_slot(r: &SlotRead<'_>, slot_len: usize, staging: &mut Vec<u8>) -> Result<()> {
+    // SAFETY: `r.dst` is one slot's host base in the pool VMM and owns `slot_len` writable
     // bytes; the read list gives every slot exactly one owner, so no other thread (and no
     // device work — the preload runs before the first launch) touches it. The regions' fds
     // belong to the `ExpertSet` the geometry was tabulated from, which outlives the pool.
-    let slot = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, stride) };
-    read_regions_into(r.regions, slot, staging).context("routed pool preload")
+    let slot = unsafe { std::slice::from_raw_parts_mut(r.dst as *mut u8, slot_len) };
+    let stored: Vec<ReadRegion>;
+    let regions = if r.keep_compressed {
+        stored = r
+            .regions
+            .iter()
+            .map(|g| ReadRegion {
+                span: g.span.as_stored(),
+                ..*g
+            })
+            .collect();
+        &stored
+    } else {
+        r.regions
+    };
+    read_regions_into(regions, slot, staging).context("routed pool preload")
 }

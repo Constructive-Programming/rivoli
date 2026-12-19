@@ -52,6 +52,8 @@ pub mod qwen_config;
 /// `Result`, because this checkpoint's template calls `raise_exception` in NINE places and
 /// three of them are reachable from an ordinary OpenAI client — see the module header.
 pub mod qwen_encoding;
+pub mod rans;
+pub mod rans_mxfp8;
 pub mod schema;
 pub mod tiktoken;
 pub mod tokenizer;
@@ -67,3 +69,5 @@ pub mod v41_home;
 /// than a file because the reference module is 2822 lines against this tree's 800-line cap — see
 /// its header for the split.
 pub mod v4_encoding;
+/// Chunked-zstd codec with checksum-bearing frames, used by ExpertHeader v2 blocks.
+pub mod zstd;

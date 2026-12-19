@@ -1,0 +1,216 @@
+//! The second half of a reap: moving or decoding one completed read's arena window into its
+//! destination, per codec, and the divergence folds that bracket that hop.
+
+use super::Streamer;
+#[cfg(feature = "corruption-probe")]
+use crate::fetch::asyncfetch::FoldProbe;
+use crate::fetch::stage;
+use anyhow::Result;
+use rivoli_artifact::format::BlockCodec;
+use std::ffi::c_void;
+use std::time::Instant;
+
+/// Which of the two bracket positions a divergence fold serves — see the BRACKET THE
+/// COPY comment in [`Streamer::reap`]. The position selects everything: the accumulator,
+/// the mode, the log label, and the subject buffer, because the buffer IS what the
+/// position means (pre-copy = the arena window the read landed in, post-copy = the pool
+/// slot the copy targeted).
+#[cfg(feature = "corruption-probe")]
+#[derive(Clone, Copy)]
+pub(super) enum FoldSide {
+    /// Pre-copy: `bh` hashes what the drive delivered into the pinned arena.
+    Bounce,
+    /// Post-copy: `sc` hashes what arrived in the pool slot.
+    Slot,
+}
+
+impl Streamer {
+    /// Move or decode slot `ud`'s bounce window into its destination according to its codec.
+    ///
+    /// A raw read has two paths to one destination: by default `hipMemcpyAsync` (SDMA) on the
+    /// fetch stream, and under `--copy-via-cpu` (or a cacheable bounce arena) a HOST memcpy,
+    /// right here on the reaper thread. The CPU path is the candidate FIX and its argument is a
+    /// subtraction: after it, NO GPU agent anywhere reads memory the NVMe's DMA wrote. The arena
+    /// is read only by the CPU — the visibility the io_uring CQE actually guarantees (and the
+    /// one btrfs's datasum check already spends) — and the slot is written only by the CPU,
+    /// whose writes to this VMM are verified GPU-coherent (`kernels/vmm.hip`; the resident
+    /// tier's startup load spends the same property at 281 GB). The ticket still signals on
+    /// the fetch stream after this returns, so the consumer side is byte-identical.
+    ///
+    /// # Safety
+    /// `src` is slot `ud`'s arena window holding the just-read bytes, which cover its window's
+    /// useful end (checked at completion); the destination and a non-null `decode_dst` own the
+    /// write extents [`Streamer::queue`]'s contract names for this codec; `stream` is live.
+    pub(super) unsafe fn transfer_slot(
+        &mut self,
+        ud: usize,
+        src: *mut u8,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let (read, dst) = self.queued[ud];
+        let w = read.window();
+        match read.codec {
+            BlockCodec::Zstd(chunks) => unsafe { self.decode_zstd(ud, src, chunks) }?,
+            BlockCodec::Rans => unsafe { self.decode_rans(ud, src, stream) }?,
+            BlockCodec::Raw if self.cpu_copy || self.cpu_bounce => {
+                // SAFETY: the useful window ends at or before `nbytes <= span`, inside this
+                // slot's arena window; `dst.ptr` owns `len` bytes (`queue`'s contract).
+                let src = unsafe { src.add(w.sub) };
+                unsafe { std::ptr::copy_nonoverlapping(src, dst.ptr, w.len) };
+                self.issued[1] += 1;
+                self.log_applied_once(format!(
+                    "COPY VIA CPU applied: host memcpy of {} B, arena slot {ud} -> pool slot",
+                    w.len
+                ));
+            }
+            // Fused MXFP8 rANS: the compressed `FMX8` record goes whole into the pool slot; the
+            // fused MoE kernel decodes it on the fly from there.
+            BlockCodec::RansMxfp8 => unsafe { self.copy_window(ud, 0..w.nbytes, stream) }?,
+            BlockCodec::Raw => unsafe { self.copy_window(ud, w.useful(), stream) }?,
+        }
+        Ok(())
+    }
+
+    /// Where slot `ud`'s transfer leaves the bytes the consumer reads, and how many: the
+    /// decode target and `raw_len` for a decoded block, the pool slot and the aligned record
+    /// for one kept whole, the pool slot and `len` for a raw read.
+    pub(super) fn landed(&self, ud: usize) -> (*mut u8, usize) {
+        let (read, dst) = self.queued[ud];
+        match read.codec {
+            BlockCodec::Raw => (dst.ptr, read.len),
+            BlockCodec::RansMxfp8 => (dst.ptr, read.window().nbytes),
+            BlockCodec::Zstd(_) | BlockCodec::Rans if dst.decode_dst.is_null() => {
+                (dst.ptr, read.raw_len)
+            }
+            BlockCodec::Zstd(_) | BlockCodec::Rans => (dst.decode_dst, read.raw_len),
+        }
+    }
+
+    /// CPU-decode slot `ud`'s chunked-zstd record straight into its destination.
+    ///
+    /// # Safety
+    /// As [`Self::transfer_slot`].
+    unsafe fn decode_zstd(&mut self, ud: usize, src: *mut u8, chunks: u8) -> Result<()> {
+        let read = self.queued[ud].0;
+        let (into, raw_len) = self.landed(ud);
+        // A compressed read starts block-aligned (`queue`), so its record is the window.
+        let record = unsafe { std::slice::from_raw_parts(src, read.len) };
+        let dst = unsafe { std::slice::from_raw_parts_mut(into, raw_len) };
+        let t = Instant::now();
+        rivoli_artifact::zstd::decompress_chunks_into(record, chunks, dst)?;
+        self.decode_ns += t.elapsed().as_nanos() as u64;
+        self.decoded_blocks += 1;
+        self.log_applied_once(format!(
+            "CPU ZSTD DECODE applied: {} B -> {raw_len} B (slot {ud}, {chunks} chunks)",
+            read.window().nbytes
+        ));
+        Ok(())
+    }
+
+    /// GPU-decode slot `ud`'s rANS record into its destination, or — for a pool that keeps the
+    /// record — copy the record into the pool slot and decode it into `decode_dst`, both on
+    /// `stream`.
+    ///
+    /// # Safety
+    /// As [`Self::transfer_slot`].
+    unsafe fn decode_rans(&mut self, ud: usize, src: *mut u8, stream: *mut c_void) -> Result<()> {
+        let (read, dst) = self.queued[ud];
+        let nbytes = read.window().nbytes;
+        let n_tiles = read
+            .raw_len
+            .div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
+        if !dst.decode_dst.is_null() {
+            // The record persists in the pool slot via SDMA; the decode reads the pinned
+            // bounce `src`, on the same stream.
+            unsafe { self.copy_window(ud, 0..nbytes, stream) }?;
+        }
+        let (into, raw_len) = self.landed(ud);
+        unsafe { rivoli_backend::launch_rans_decode(src, into, raw_len, n_tiles, stream) }?;
+        self.decoded_blocks += 1;
+        self.log_applied_once(format!(
+            "GPU RANS DECODE applied: {nbytes} B -> {raw_len} B (slot {ud}, {n_tiles} tiles)"
+        ));
+        Ok(())
+    }
+
+    /// SDMA-copy bytes `within` slot `ud`'s arena window into its pool destination on
+    /// `stream`, counted in `issued[0]` — a kept rANS record's copy included, since it is an
+    /// SDMA copy too.
+    ///
+    /// # Safety
+    /// `within` lies inside the read's window (`nbytes <= span`, checked in `queue`), whose
+    /// bytes the completed read wrote; the destination owns `within.len()` writable bytes, and
+    /// both outlive the copy; `stream` is live.
+    unsafe fn copy_window(
+        &mut self,
+        ud: usize,
+        within: std::ops::Range<usize>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let (read, dst) = self.queued[ud];
+        // SAFETY: `ud < entries` and `within` ends inside this slot's `span`-byte window.
+        let src = unsafe { self.arena.add(ud * self.span + within.start) };
+        unsafe { stage::copy_to_slot(dst.ptr, src, within.len(), stream) }.map_err(|e| {
+            anyhow::anyhow!("{:?} staging copy failed on slot {ud} ({e})", read.codec)
+        })?;
+        self.issued[0] += 1;
+        Ok(())
+    }
+
+    /// One divergence fold at either bracket position: pick the buffer extent the armed
+    /// mode calls for and enqueue ONE `hash_rows` on the fetch stream. `i_base = ud * n` is
+    /// non-zero so payload swaps between slots move the fold. LOGGED, NOT `?`: a failure
+    /// must not abandon the batch mid-reap and turn the instrument into the bug.
+    ///
+    /// # Safety
+    /// `Bounce`: the arena window holds the read's window `nbytes` readable bytes; `Slot`: the
+    /// landing [`Self::landed`] names holds its bytes, live until this read's signal.
+    #[cfg(feature = "corruption-probe")]
+    pub(super) unsafe fn launch_fold(&self, ud: usize, side: FoldSide, stream: *mut c_void) {
+        let f = &self.queued[ud].1.fold;
+        // SAFETY: `ud < entries` and every read's superset fits `span` (checked in `queue`).
+        let (mode, acc, label, base, bytes) = match side {
+            FoldSide::Bounce => {
+                let src = unsafe { self.arena.add(ud * self.span) };
+                let nbytes = self.queued[ud].0.window().nbytes;
+                (f.bh_mode, f.bh, "bh", src as *const f32, nbytes)
+            }
+            FoldSide::Slot => {
+                let (slot, len) = self.landed(ud);
+                (f.sc_mode, f.sc, "sc", slot as *const f32, len)
+            }
+        };
+        let n = bytes / 4;
+        let (buf, count, stride) = match mode {
+            FoldProbe::Off => (base, 0, 1),
+            FoldProbe::Full => (base, n, 1),
+            // Every cache line of the buffer, ~1/32 of its bytes — a sweep that COVERS it,
+            // so unlike reading one line at the front it could actually be a fix.
+            FoldProbe::Line => (base, n, f.line_stride),
+            // Same size, same bandwidth, same duration — a buffer that is NOT the subject.
+            FoldProbe::Decoy => (f.decoy, n, 1),
+            // Same launch and the same stream-boundary cache maintenance, ~no work.
+            FoldProbe::Nop => (f.decoy, 1, 1),
+        };
+        if count == 0 {
+            return;
+        }
+        // SAFETY: caller's contract — `buf` owns `count` readable f32, `acc` is one live
+        // device u64, `stream` is live.
+        let r = unsafe {
+            rivoli_backend::launch_hash_rows(
+                buf,
+                rivoli_backend::HashSpan {
+                    n: count,
+                    stride,
+                    i_base: (ud as u64) * n as u64,
+                },
+                acc,
+                stream,
+            )
+        };
+        if let Err(e) = r {
+            tracing::error!("divergence probe: {label} fold failed on slot {ud} ({e:#})");
+        }
+    }
+}

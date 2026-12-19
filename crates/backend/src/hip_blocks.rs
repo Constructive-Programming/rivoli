@@ -28,7 +28,8 @@ use crate::launch::{
     rivoli_moe_expert_range, rivoli_moe_expert_range_f4, rivoli_moe_expert_range_f4_batch,
     rivoli_moe_expert_range_f4_gather, rivoli_moe_expert_range_f4_situ,
     rivoli_moe_expert_range_f4_situ_f32, rivoli_moe_expert_range_i4,
-    rivoli_moe_expert_range_mxfp8_situ, rivoli_moe_expert_range_nvfp4_situ,
+    rivoli_moe_expert_range_mxfp8_rans_situ, rivoli_moe_expert_range_mxfp8_situ,
+    rivoli_moe_expert_range_nvfp4_situ,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -458,6 +459,32 @@ launchers! {
     /// `wexpert` is `>= e_start + e_count` f32; `h` is `>= (e_start + e_count) · inter` f32,
     /// **also 16-byte aligned**; `acc` is `expert_in` u64. All outlive `stream`'s completion.
     launch_moe_expert_range_mxfp8_situ => rivoli_moe_expert_range_mxfp8_situ(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_mxfp8_situ" (
+        x: *const f32,
+        expert_in: usize as i32,
+        inter: usize as i32,
+        e_start: usize as i32,
+        e_count: usize as i32,
+        n_desc: usize as i32,
+        descs: *const ExpertDescF4,
+        wexpert: *const f32,
+        b1: f32,
+        b2: f32,
+        h: *mut f32,
+        acc: *mut u64,
+        nrow: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// Fused on-the-fly Wave32 11-bit 4-state-ILP rANS decompression + MXFP8 SiTU MoE range.
+    ///
+    /// Reads compressed `FMX8` records directly from `descs[e].gate_packed` with zero
+    /// intermediate scratch VMM traffic, producing bit-identical outputs to
+    /// [`launch_moe_expert_range_mxfp8_situ`] for `expert_in` and `inter` multiples of 128.
+    ///
+    /// # Safety
+    /// Same contract as [`launch_moe_expert_range_mxfp8_situ`], except each descriptor's
+    /// `gate_packed` points to a valid `FMX8` record for `(expert_in, inter)`.
+    launch_moe_expert_range_mxfp8_rans_situ => rivoli_moe_expert_range_mxfp8_rans_situ(MoeF4Situ { range: MoeRange { x, descs, h, wexpert, acc, span: MoeSpan { hidden: expert_in as i32, inter: inter as i32, e_start: e_start as i32, e_count: e_count as i32 } }, b1, b2 }, DescRows { n_desc: n_desc as i32, nrow: nrow as i32 }, stream), "moe_expert_range_mxfp8_rans_situ" (
         x: *const f32,
         expert_in: usize as i32,
         inter: usize as i32,

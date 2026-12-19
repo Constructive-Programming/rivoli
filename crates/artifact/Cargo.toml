@@ -16,6 +16,10 @@ memmap2 = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 safetensors = { version = "0.8.0", default-features = false, features = ["alloc"] }
+# Bundled C zstd (CI has no `libzstd-dev`) with direct control over
+# `ZSTD_c_checksumFlag = 1` and `ZSTD_getFrameHeader` verification, and zero intermediate
+# allocations decoding straight into the caller's slice.
+zstd-sys = { version = "2", default-features = false }
 # The trained BPE vocab is 19.3 MB of data; hand-rolling its decoder would be the
 # archetypal wheel to not reinvent. `default-features = false` + `fancy-regex` is the
 # reference's own feature choice (`old:Cargo.toml` @ 6b7f496) — it drops `onig` (a C

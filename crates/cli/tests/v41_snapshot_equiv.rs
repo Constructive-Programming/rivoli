@@ -195,8 +195,8 @@ fn region_census(fams: &[Family]) -> RegionCensus {
         for r in fams[f].set.read_regions(l, e).unwrap() {
             let shard = std::fs::metadata(format!("/proc/self/fd/{}", r.fd)).unwrap();
             c.regions += 1;
-            c.unaligned += usize::from(!r.begin.is_multiple_of(ALIGN));
-            if r.begin + r.len > shard.len() as usize - ALIGN {
+            c.unaligned += usize::from(!r.span.begin.is_multiple_of(ALIGN));
+            if r.span.begin + r.span.len > shard.len() as usize - ALIGN {
                 c.tail += 1;
                 c.tail_owners.insert((f, l, e));
             }
@@ -241,11 +241,11 @@ fn plants(fam: &Family, (l, e): (usize, usize), oracle: &F4Expert<'_>) -> usize 
     assert_eq!(verdict, GATE_DOWN_SWAPPED, "{l}/{e} swap plant");
     let scales = regions
         .iter()
-        .position(|r| (r.slot_off..r.slot_off + r.len).contains(&at[1]))
+        .position(|r| (r.slot_off..r.slot_off + r.span.len).contains(&at[1]))
         .unwrap();
     for shift in [1, ALIGN] {
         let mut early = regions.clone();
-        early[scales].begin -= shift;
+        early[scales].span.begin -= shift;
         read_regions_into(&early, &mut slot, &mut staging).unwrap();
         let verdict = oracle.agree(&slot, at).unwrap();
         assert_eq!(verdict, SCALES_WRONG, "{l}/{e} -{shift} plant");

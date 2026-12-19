@@ -18,12 +18,14 @@
 use std::os::unix::fs::FileExt;
 
 use rivoli_artifact::format::{
-    Dtype, EXPERT_HEADER_BYTES, ExpertSet, F4_MAGIC, LayerInputs, LayerShape, MXFP8_MAGIC,
-    Mxfp8Layer, RoutedFmt, SafeWriter, Safetensors, SetDims, TensorData, VQ3_MAGIC,
-    mxfp8_expert_prefix, mxfp8_layer_range, mxfp8_source,
+    BlockCodec, CompressedLayerSpec, Dtype, EXPERT_HEADER_BYTES, ExpertFile, ExpertHeader,
+    ExpertSet, F4_MAGIC, LayerDims, LayerInputs, LayerShape, MXFP8_MAGIC, Mxfp8Layer, ReadRegion,
+    RoutedFmt, SafeWriter, Safetensors, SetDims, TensorData, VQ3_MAGIC, mxfp8_expert_prefix,
+    mxfp8_layer_range, mxfp8_source, write_compressed_expert_layer, write_expert_layer,
 };
 use rivoli_artifact::quant::{
-    VQ_ALIGN, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups, mxfp8_slot_offsets,
+    ExpertBlocks, VQ_ALIGN, mxfp8_expert_bytes, mxfp8_expert_stride, mxfp8_groups,
+    mxfp8_slot_offsets,
 };
 
 /// The synthetic expert-block dims. Small's real ones are 4608x2304 with 384 experts
@@ -195,17 +197,21 @@ fn a_repacked_layer_opens_and_its_gate_and_up_slots_are_the_deinterleaved_source
     assert_eq!(head.len(), VQ_ALIGN + DIMS.experts * stride);
     assert_eq!(EXPERT_HEADER_BYTES, 40);
 
-    // The reader: geometry, slots and the aligned read spec the streamer consumes.
+    // The reader: geometry, slots and the aligned read region the streamer consumes.
     let set = ExpertSet::open_routed(&out, RoutedFmt::MxFp8, set_dims(DIMS)).unwrap();
     assert_eq!(set.fmt(), RoutedFmt::MxFp8);
     assert_eq!(set.slot_offsets(), mxfp8_slot_offsets(h, i));
     assert_eq!(set.n_experts(), DIMS.experts);
-    let regions = set.read_regions(0, 1).unwrap();
-    assert_eq!(regions.len(), 1, "a layered block is one region");
-    assert_eq!(regions[0].begin, VQ_ALIGN + stride);
-    assert_eq!(regions[0].len, mxfp8_expert_bytes(h, i));
-    assert_eq!(regions[0].slot_off, 0);
-    assert_eq!(regions[0].begin % VQ_ALIGN, 0);
+    let region = one_region(&set, 0, 1);
+    assert_eq!(region.span.begin, VQ_ALIGN + stride);
+    assert_eq!(region.span.len, mxfp8_expert_bytes(h, i));
+    assert_eq!(region.span.raw_len, mxfp8_expert_bytes(h, i));
+    assert_eq!(region.span.codec, BlockCodec::Raw);
+    assert_eq!(region.slot_off, 0);
+    assert!(region.span.begin.is_multiple_of(VQ_ALIGN));
+    let mut via_set = vec![0u8; region.span.raw_len];
+    set.read_expert_into(0, 1, &mut via_set).unwrap();
+    assert_eq!(via_set, read_block(&out, 1, DIMS));
 
     // The de-interleave, row by row: gate slot = even source rows, up slot = odd ones, and the
     // scale grids follow their weights.
@@ -293,6 +299,269 @@ fn an_e8m0_nan_scale_byte_is_refused_at_repack_and_writes_no_file() {
     // Nothing was published: `write_expert_layer` renames a tmp file into place, so a refusal
     // in the fill leaves no `L00.mxfp8` for a later run to "reuse" unverified.
     assert!(std::fs::metadata(format!("{out}/L00.mxfp8")).is_err());
+}
+
+const V2_EXPERTS: usize = 2;
+const V2_HIDDEN: usize = 128;
+const V2_INTER: usize = 64;
+const V2_CHUNKS: u8 = 16;
+
+fn layer_dims(fmt: RoutedFmt, layer: usize) -> LayerDims {
+    let (stride, _) = fmt.geometry(V2_HIDDEN, V2_INTER);
+    LayerDims {
+        layer,
+        n_experts: V2_EXPERTS,
+        expert_in: V2_HIDDEN,
+        moe_inter: V2_INTER,
+        stride,
+    }
+}
+
+fn v2_blocks(fmt: RoutedFmt) -> ExpertBlocks {
+    let (stride, bytes) = fmt.geometry(V2_HIDDEN, V2_INTER);
+    ExpertBlocks {
+        stride,
+        bytes,
+        count: fmt.total_blocks(V2_EXPERTS),
+    }
+}
+
+fn set_dims_range(n_layers: usize) -> SetDims {
+    SetDims::new(0..n_layers, V2_EXPERTS, V2_HIDDEN, V2_INTER)
+}
+
+fn payload(e: usize, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i % 23 + e * 31 + i / 7) % 251) as u8)
+        .collect()
+}
+
+fn fill_payload(e: usize, slot: &mut [u8]) -> anyhow::Result<()> {
+    slot.copy_from_slice(&payload(e, slot.len()));
+    Ok(())
+}
+
+fn fill_rans_payload(e: usize, slot: &mut [u8]) -> anyhow::Result<()> {
+    let bytes = rans_payload(e, slot.len());
+    slot.copy_from_slice(&bytes);
+    Ok(())
+}
+
+fn rans_payload(e: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i % 17 + e * 5) % 256) as u8).collect()
+}
+
+/// One test layer file: where it goes, its format, and its layer id.
+#[derive(Clone, Copy)]
+struct TestLayer<'a> {
+    dir: &'a str,
+    fmt: RoutedFmt,
+    layer: usize,
+}
+
+impl TestLayer<'_> {
+    fn path(self) -> String {
+        format!("{}/L{:02}.{}", self.dir, self.layer, self.fmt.ext())
+    }
+
+    fn magic(self) -> [u8; 4] {
+        self.fmt.magic().unwrap()
+    }
+
+    fn dims(self) -> LayerDims {
+        layer_dims(self.fmt, self.layer)
+    }
+}
+
+fn write_compressed_test_layer(
+    at: TestLayer<'_>,
+    header: ExpertHeader,
+    fill: fn(usize, &mut [u8]) -> anyhow::Result<()>,
+) -> usize {
+    let blocks = v2_blocks(at.fmt);
+    write_compressed_expert_layer(
+        CompressedLayerSpec::default_level(&at.path(), header, blocks),
+        fill,
+    )
+    .unwrap();
+    blocks.bytes
+}
+
+fn write_v3_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
+    let at = TestLayer { dir, fmt, layer };
+    let header = ExpertHeader::new_v3(at.magic(), at.dims());
+    write_compressed_test_layer(at, header, fill_rans_payload)
+}
+
+fn write_v2_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
+    let at = TestLayer { dir, fmt, layer };
+    let header = ExpertHeader::new_v2(at.magic(), at.dims(), V2_CHUNKS).unwrap();
+    write_compressed_test_layer(at, header, fill_payload)
+}
+
+fn write_v1_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
+    let at = TestLayer { dir, fmt, layer };
+    let blocks = v2_blocks(fmt);
+    let header = ExpertHeader::new(at.magic(), at.dims()).to_bytes();
+    write_expert_layer(
+        ExpertFile::new(&at.path(), &header),
+        blocks,
+        blocks.stride * blocks.count,
+        fill_payload,
+    )
+    .unwrap();
+    blocks.bytes
+}
+
+#[derive(Clone, Copy)]
+struct LayerExpect {
+    fmt: RoutedFmt,
+    layer: usize,
+    bytes: usize,
+    codec: BlockCodec,
+}
+
+/// A layer file's expert is exactly one region, at slot offset 0.
+fn one_region(set: &ExpertSet, layer: usize, expert: usize) -> ReadRegion {
+    let regions = set.read_regions(layer, expert).unwrap();
+    assert_eq!(regions.len(), 1, "a layered block is one region");
+    assert_eq!(regions[0].slot_off, 0);
+    regions[0]
+}
+
+fn check_region(r: ReadRegion, expect: LayerExpect) {
+    assert_eq!((r.span.raw_len, r.span.codec), (expect.bytes, expect.codec));
+    assert_eq!(r.span.codec.zstd_chunks(), expect.codec.zstd_chunks());
+    assert!(r.span.begin.is_multiple_of(VQ_ALIGN));
+    if expect.codec.is_compressed() {
+        assert!(r.span.len < expect.bytes);
+    } else {
+        assert_eq!(r.span.len, expect.bytes);
+    }
+}
+
+fn check_layer(set: &ExpertSet, expect: LayerExpect) {
+    for e in 0..V2_EXPERTS {
+        check_region(one_region(set, expect.layer, e), expect);
+        let mut got = vec![0u8; expect.bytes];
+        set.read_expert_into(expect.layer, e, &mut got).unwrap();
+        assert_eq!(got, payload(e, expect.bytes), "L{} e{e}", expect.layer);
+    }
+    if expect.fmt == RoutedFmt::Vq3 {
+        let shared = set.shared_block(expect.layer).unwrap();
+        assert_eq!(shared, payload(V2_EXPERTS, expect.bytes));
+    }
+}
+
+fn all_formats_round_trip(
+    tag: &str,
+    write: fn(&str, RoutedFmt, usize) -> usize,
+    expect_codec: BlockCodec,
+) {
+    let dir = scratch(tag);
+    for fmt in [
+        RoutedFmt::MxFp8,
+        RoutedFmt::F4,
+        RoutedFmt::Vq3,
+        RoutedFmt::Nvfp4,
+    ] {
+        let sub = format!("{dir}/{}", fmt.ext());
+        std::fs::create_dir_all(&sub).unwrap();
+        let bytes = write(&sub, fmt, 0);
+        let set = ExpertSet::open_routed(&sub, fmt, set_dims_range(1)).unwrap();
+        assert_eq!(
+            set.any_compressed(),
+            expect_codec.is_compressed(),
+            "{fmt:?}"
+        );
+        check_layer(
+            &set,
+            LayerExpect {
+                fmt,
+                layer: 0,
+                bytes,
+                codec: expect_codec,
+            },
+        );
+    }
+}
+
+#[test]
+fn v2_layers_round_trip_for_every_routed_format_including_shared_block() {
+    all_formats_round_trip(
+        "v2_all_formats",
+        write_v2_layer,
+        BlockCodec::Zstd(V2_CHUNKS),
+    );
+}
+
+#[test]
+fn v1_layers_still_round_trip_for_every_routed_format_including_shared_block() {
+    all_formats_round_trip("v1_all_formats", write_v1_layer, BlockCodec::Raw);
+}
+
+#[test]
+fn v3_rans_layers_round_trip_for_mxfp8_and_f4() {
+    let dir = scratch("v3_rans");
+    for fmt in [RoutedFmt::MxFp8, RoutedFmt::F4] {
+        let sub = format!("{dir}/{}", fmt.ext());
+        std::fs::create_dir_all(&sub).unwrap();
+        let bytes = write_v3_layer(&sub, fmt, 0);
+        let set = ExpertSet::open_routed(&sub, fmt, set_dims_range(1)).unwrap();
+        assert!(set.any_compressed(), "{fmt:?}");
+        for e in 0..V2_EXPERTS {
+            let r = one_region(&set, 0, e);
+            assert_eq!(r.span.codec, BlockCodec::Rans, "{fmt:?} e{e}");
+            assert_eq!(r.span.raw_len, bytes);
+            let mut got = vec![0u8; bytes];
+            set.read_expert_into(0, e, &mut got).unwrap();
+            assert_eq!(got, rans_payload(e, bytes), "{fmt:?} e{e}");
+        }
+    }
+}
+
+#[test]
+fn a_v2_header_disagreeing_with_the_config_dims_is_refused() {
+    let dir = scratch("v2_dim_mismatch");
+    let good = format!("{dir}/good");
+    std::fs::create_dir_all(&good).unwrap();
+    write_v2_layer(&good, RoutedFmt::MxFp8, 0);
+    let bad = format!("{dir}/bad");
+    std::fs::create_dir_all(&bad).unwrap();
+    let mut bytes = std::fs::read(format!("{good}/L00.mxfp8")).unwrap();
+    bytes[16..20].copy_from_slice(&(V2_HIDDEN as u32 + 32).to_le_bytes());
+    std::fs::write(format!("{bad}/L00.mxfp8"), &bytes).unwrap();
+    let Err(err) = ExpertSet::open_routed(&bad, RoutedFmt::MxFp8, set_dims_range(1)) else {
+        panic!("a header dim mismatch must not open");
+    };
+    assert!(
+        format!("{err:#}").contains("disagrees with config"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn mixed_v1_and_v2_layers_open_and_decode_side_by_side() {
+    let dir = scratch("mixed_v1_v2");
+    let bytes0 = write_v2_layer(&dir, RoutedFmt::MxFp8, 0);
+    let bytes1 = write_v1_layer(&dir, RoutedFmt::MxFp8, 1);
+    assert_eq!(bytes0, bytes1);
+    let set = ExpertSet::open_routed(&dir, RoutedFmt::MxFp8, set_dims_range(2)).unwrap();
+    assert!(set.any_compressed());
+    for (layer, bytes, codec) in [
+        (0, bytes0, BlockCodec::Zstd(V2_CHUNKS)),
+        (1, bytes1, BlockCodec::Raw),
+    ] {
+        check_layer(
+            &set,
+            LayerExpect {
+                fmt: RoutedFmt::MxFp8,
+                layer,
+                bytes,
+                codec,
+            },
+        );
+    }
 }
 
 #[test]

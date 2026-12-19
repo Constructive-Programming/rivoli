@@ -1,5 +1,5 @@
 //! The routed set's STATIC geometry: the pool key packing, the six projection offsets
-//! resolved to device addresses, and the per-`(layer,expert)` O_DIRECT read-spec table.
+//! resolved to device addresses, and the per-`(layer,expert)` O_DIRECT read-region table.
 //!
 //! Split out of `routed.rs` when that file crossed the 800-line soft cap
 //! (`crates/cli/build.rs`); the cut is by cohesion, not by size. Nothing here holds
@@ -8,8 +8,9 @@
 //! interaction with eviction, relocation or the fetch ring. The comments carrying the
 //! measurements that justified each choice travel with their code.
 
+use crate::fetch::stream::ALIGN;
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
+use rivoli_artifact::format::{BlockCodec, ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
 
 /// One projection's two addresses inside an expert's pool slot.
 ///
@@ -77,6 +78,38 @@ pub fn expert_key(layer: usize, expert: usize) -> u32 {
     ((layer as u32) << 16) | expert as u32
 }
 
+/// What one resident pool slot holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PoolKind {
+    /// Raw (or CPU-decoded zstd) experts, `stride` bytes each.
+    Raw,
+    /// Every block is rANS and the records are smaller than the raw slot: the pool stores
+    /// compressed records and decodes into a per-layer scratch slot on demand.
+    Rans,
+    /// Every block is fused MXFP8 rANS (`FMX8`) and the records are smaller than the raw slot:
+    /// the pool stores compressed records with ZERO decode scratch VMM and the fused MoE kernel
+    /// consumes them straight from the slot.
+    FusedMxfp8,
+}
+
+/// What a pool slot holds, and the bytes it occupies, from the table. A set whose every block
+/// is rANS (or every block fused MXFP8 rANS) with records smaller than the raw slot keeps them
+/// compressed in a slot sized to the largest aligned record; any other set holds raw experts at
+/// `stride`.
+fn pool_kind(table: &[ReadRegion], stride: usize) -> (PoolKind, usize) {
+    let max_disk = table
+        .iter()
+        .map(|r| r.span.window().nbytes)
+        .max()
+        .unwrap_or(stride);
+    let all = |f: fn(BlockCodec) -> bool| table.iter().all(|r| f(r.span.codec));
+    match (all(BlockCodec::is_rans), all(BlockCodec::is_rans_mxfp8)) {
+        (true, _) if max_disk < stride => (PoolKind::Rans, max_disk),
+        (_, true) if max_disk < stride => (PoolKind::FusedMxfp8, max_disk),
+        _ => (PoolKind::Raw, stride),
+    }
+}
+
 /// The routed set's geometry: the projection offsets, which format decodes it, the slot
 /// stride, and the per-`(layer,expert)` read table. ONE per pool — the arena still has two
 /// ends (that is 2Q's shape), but both ends hold this same layout, so compaction is always a
@@ -86,13 +119,17 @@ pub struct RoutedGeom {
     pub(super) off: [usize; 6],
     pub(super) fmt: RoutedFmt,
     pub(super) stride: usize,
+    /// Bytes one resident pool slot occupies: `stride` for a raw pool, or the largest
+    /// compressed record's aligned superset for a compressed one ([`PoolKind`]).
+    pool_stride: usize,
+    kind: PoolKind,
     /// `per_expert` regions per `(layer - first_layer) * n_experts + expert`, flattened.
     table: Vec<ReadRegion>,
     per_expert: usize,
     /// The row basis of `table`, kept WITH the table rather than beside it in
     /// [`RoutedPool`](super::RoutedPool): `(layer - first_layer) * n_experts + expert`
     /// indexed with a `first_layer` from somewhere else reads a different layer's expert
-    /// and fails no check. [`RoutedGeom::spec`] is the only reader, so there is no second
+    /// and fails no check. [`RoutedGeom::regions`] is the only reader, so there is no second
     /// copy to disagree — which is why the pool has no guard comparing bases, and why it
     /// should not grow one.
     first_layer: usize,
@@ -126,20 +163,20 @@ impl RoutedGeom {
         }
         ensure!(!table.is_empty(), "an empty routed set");
         let stride = src.expert_slot();
-        // Expert 0 alone: a set's layout is uniform — a layer file's one region has a constant
-        // length at offset 0, and `ExpertSet::open_snapshot` refuses any expert whose lengths
-        // or offsets differ from the first.
-        check_slot_fit(&table[..per_expert], stride)
-            .with_context(|| format!("routed .{} slot", src.fmt().ext()))?;
-        Ok(Self {
+        let (kind, pool_stride) = pool_kind(&table, stride);
+        let me = Self {
             off: src.slot_offsets(),
             fmt: src.fmt(),
             stride,
+            pool_stride,
+            kind,
             table,
             per_expert,
             first_layer,
             n_experts,
-        })
+        };
+        me.check_reads_fit_their_slots()?;
+        Ok(me)
     }
 
     /// Regions per expert — how many reads (and staging slots) one miss costs.
@@ -149,15 +186,80 @@ impl RoutedGeom {
 
     /// The longest single read, which sizes a bounce slot.
     pub(super) fn max_read(&self) -> usize {
-        self.table.iter().map(|r| r.len).max().unwrap_or(0)
+        self.table.iter().map(|r| r.span.len).max().unwrap_or(0)
     }
 
-    /// The cold-read spec for `(layer, expert)`, by ABSOLUTE layer id.
+    /// Whether any block is chunked zstd, which the CPU decodes out of the bounce arena.
+    pub(super) fn any_zstd(&self) -> bool {
+        self.table.iter().any(|r| r.span.codec.is_zstd())
+    }
+
+    /// **Every region must land inside one slot, and every compressed record must start
+    /// block-aligned, fit a pool slot as its aligned superset, and shrink.**
+    ///
+    /// Every expert is checked, not expert 0 as a representative: a set's layout is uniform
+    /// today (a layer file's one region sits at offset 0 with the expert's raw length, and
+    /// `ExpertSet::open_snapshot` refuses an expert whose lengths or offsets differ from the
+    /// first), but the device copies this licenses are unchecked, so the fact they rest on is
+    /// proven here rather than borrowed from another crate. The record conditions likewise
+    /// re-assert what an indexed file's open already validated (`parse_and_check_entry`: an
+    /// aligned offset, `disk_len <= stride`, `disk_len < expert_bytes`), at the boundary that
+    /// spends them. ≤ 38,000 rows, well under a millisecond at open.
+    fn check_reads_fit_their_slots(&self) -> Result<()> {
+        let fmt = self.fmt.ext();
+        ensure!(
+            self.stride.is_multiple_of(ALIGN),
+            "routed .{fmt} slot stride {} is not a multiple of the {ALIGN}-byte O_DIRECT block",
+            self.stride,
+        );
+        for (row, regions) in self.table.chunks(self.per_expert).enumerate() {
+            let (layer, expert) = (
+                self.first_layer + row / self.n_experts,
+                row % self.n_experts,
+            );
+            check_slot_fit(regions, self.stride)
+                .with_context(|| format!("routed .{fmt} slot of ({layer},{expert})"))?;
+            for r in regions.iter().filter(|r| r.span.codec.is_compressed()) {
+                self.check_record(r)
+                    .with_context(|| format!("routed .{fmt} block ({layer},{expert})"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One compressed record: block-aligned, its aligned superset inside a pool slot from the
+    /// region's slot offset (the extent a kept record's copy writes), and smaller than the
+    /// block it decodes to.
+    fn check_record(&self, r: &ReadRegion) -> Result<()> {
+        let (span, w) = (r.span, r.span.window());
+        ensure!(
+            w.sub == 0 && r.slot_off + w.nbytes <= self.pool_stride && span.len < span.raw_len,
+            "compressed record at {} needs {} disk bytes of {} raw, against a {}-byte pool \
+             slot: it must start on the {ALIGN}-byte block, fit the slot, and shrink",
+            span.begin,
+            w.nbytes,
+            span.raw_len,
+            self.pool_stride,
+        );
+        Ok(())
+    }
+
+    /// Bytes one resident pool slot occupies — see [`PoolKind`].
+    pub(super) fn pool_stride(&self) -> usize {
+        self.pool_stride
+    }
+
+    /// What a resident pool slot holds.
+    pub(super) fn kind(&self) -> PoolKind {
+        self.kind
+    }
+
+    /// The cold-read regions for `(layer, expert)`, by ABSOLUTE layer id.
     ///
     /// The `layer - first_layer` subtraction lives here, with the table it indexes:
     /// indexing the table with its own basis removes the disagreement instead of
     /// checking for it.
-    pub(super) fn spec(&self, layer: usize, expert: usize) -> Result<&[ReadRegion]> {
+    pub(super) fn regions(&self, layer: usize, expert: usize) -> Result<&[ReadRegion]> {
         let i = (self.row(layer)? * self.n_experts + expert) * self.per_expert;
         self.table
             .get(i..i + self.per_expert)
@@ -174,7 +276,7 @@ impl RoutedGeom {
     /// `ExpertSet::read_regions` bounds `expert`, but that ran at table-BUILD time; nothing
     /// re-checked it at lookup.
     ///
-    /// Split out from [`Self::spec`] so [`RoutedPool::submit`](super::RoutedPool::submit)
+    /// Split out from [`Self::regions`] so [`RoutedPool::submit`](super::RoutedPool::submit)
     /// can run it BEFORE it mutates anything — see the range check at the top of `submit`
     /// for why that ordering is not a style preference.
     fn row(&self, layer: usize) -> Result<usize> {
@@ -189,7 +291,7 @@ impl RoutedGeom {
         })
     }
 
-    /// Is `(layer, expert)` addressable? The pre-flight half of [`Self::spec`].
+    /// Is `(layer, expert)` addressable? The pre-flight half of [`Self::regions`].
     pub(super) fn addressable(&self, layer: usize, expert: usize) -> Result<()> {
         self.row(layer)?;
         ensure!(
@@ -226,3 +328,6 @@ impl RoutedGeom {
         self.table.len() / self.per_expert
     }
 }
+
+#[cfg(test)]
+mod tests;

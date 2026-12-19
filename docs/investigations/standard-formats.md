@@ -101,6 +101,12 @@ against the upstream fp8's 735 GB (9.2 vs 22.65 GB of cold expert bytes per toke
      it is unit-tested against all three violations.
    - *One slot layout per pool.* The six projection offsets are the pool's, not the expert's,
      so `ExpertSet::open_snapshot` refuses a set whose experts' region layouts differ, by name.
+   **CORRECTED 2026-12-19** (merge with main's lossless compression): `ExpertSet::read_spec`
+   above is now `ExpertSet::read_regions`, and a region's source is a `DiskSpan` — begin, disk
+   length, raw length, codec — so an indexed (v2/v3/v4) layer file's compressed block is one
+   region like any other: `read_regions_into` decodes it into the slot, the ring's `queue`
+   takes the same span, and `RoutedGeom::check_reads_fit_their_slots` additionally holds every
+   compressed record to a block-aligned start, the pool slot, and a shrink.
    The e8m0 NaN code (`0xff`) gets no load-path check: the routed scales DMA straight into the
    pool and the host never sees them. Instead the equivalence gate scans every e8m0 byte of
    1214 once (§4).
