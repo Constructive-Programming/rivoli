@@ -281,6 +281,26 @@ ids must not change.
   6.1 GB would be held as ~0.74 GB. The caveat: Engram lookups are random rows of 8 B, while
   a rANS record decodes 256 KiB tiles. Holding those compressed costs a tile decode per
   lookup, and step 2 must price that separately from the per-expert decode.
+- **2026-12-19** — D6 step 2 measured on the device (window 6, `kryptt/stdfmt-loader` @
+  `550588f`, `crates/engine/tests/rans_decode_v41_scales.rs`; recorded with its red proof in
+  `docs/measurement/gate-red-proofs.md` §37). The sample is 64 experts, one per (layer
+  i%40, expert (i·97)%384), each record the w1/w2/w3 `.scale` tensors in name order:
+  70,778,880 B raw, 8,807,008 B encoded (12.44%, beside step 1's 12.59% over all experts).
+  Every GPU decode is byte-identical to the source. The standalone RAN4 kernel decodes one
+  record per launch:
+
+  | decode | first (event / wall) | median of 64, event | median of 64, wall |
+  |---|---|---|---|
+  | one record, 1,105,920 B | 4000.2 / 4139.7 µs | 61.0 µs (18.12 GB/s) | 109.3 µs (10.12 GB/s) |
+  | 24 records back to back, one stream | 1356.7 / 1376.4 µs | 1347.8 µs (19.69 GB/s) | 1368.4 µs (19.40 GB/s) |
+
+  The first single run includes the module load. For one record, launch and sync take the
+  wall to 1.8× the event time; back to back, each launch costs ~56 µs. **The µs figures are
+  indicative only:** other tenants held the host load average at 12.6–17.8 during both arms
+  (contention witness empty). The plant (`raw_len - 512`) went red at the byte compare,
+  17,567 of 1,105,920 bytes, first at 1,062,912, and no guard fired. The Engram per-lookup
+  tile decode was NOT priced here and is still owed before Engram scales can be held
+  compressed. Next is step 3, the witnessed A/B of arms A, B and C.
 
 - **2026-12-19** — origin/main `a1edfa1` merged (`3a6939b`) and the first device halves
   paid (`gate-red-proofs.md` §36). Hot 1214 greedy A-vs-A on the pre-merge `89c8beb` binary,
