@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
+verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. Lossless compression is exempt from the standard-formats rule (§5 D5). Holding V4.1's expert and Engram scales compressed in RAM, which makes each expert one read, is the next measurement (§5 D6, which absorbs D4).
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -172,7 +172,48 @@ ids must not change.
   batch the reads first, measure the remaining split cost, and let P6 decide the pin from
   measured ms per GB against the expert pool's.
 
+- **D4 corrected 2026-12-19: absorbed by D6.** The owner accepted D6, which measures the
+  Engram scale arrays together with the expert scales, held compressed in RAM. The analysis
+  above is kept as D6's starting point. It stands for the raw-pin option D6 is measured against.
+- **D5 — lossless compression: exempt from the standard-formats rule** (owner,
+  2026-12-19). The merged codecs (`docs/investigations/lossless-routed-compression.md`:
+  ExpertHeader v2 zstd, v3 RAN4 rANS, v4 fused rANS + MXFP8 GEMV, the compressed-in-RAM
+  `RoutedPool`) stay, together with the bytes they read. A compressed copy is admitted
+  because it is a bit-exact function of the upstream checkpoint. A requantization is not.
+  Still open is which form each model uses: an on-disk compressed file, or a copy compressed
+  at load time from the safetensors. It is decided per model by measurement. Inkling is
+  where the gain is (16–24% smaller, +15–25% tok/s).
+- **D6 — V4.1: hold the expert and Engram scales compressed in RAM. MEASURE FIRST** (owner,
+  2026-12-19). A census of the 1214 hot copy (every 9th shard, 282 MB of expert bytes,
+  order-0, `/var/cache/rivoli/scratch/v41-entropy/ent.py`) puts the fp4 weights at 97.1% of
+  raw (nibble entropy 3.89/4 bits) and the e8m0 scales at 11.5% (0.92/8 bits). The scales are
+  6% of expert bytes, about 17 GB raw over 15,744 experts and about 2 GB at that ratio. The
+  fused v4 kernel is MXFP8-only, and a fused fp4 variant would compress weights that shrink
+  ~3%, so it is not worth building. Whole-expert compressed residency buys ~8% more slots and
+  pays a decode on every hit, so it is rejected for V4.1. The proposal: at load time, read
+  every expert's scale tensors from the safetensors, rANS-encode them into a fixed host
+  region, and decode an expert's scales on the GPU with the merged standalone RAN4 kernel at
+  fetch time. Each expert miss then reads only its 17.7 MB weight region. That is one read
+  instead of two: 6% fewer bytes per miss, the ring back from 64 to 32 entries, and the
+  bounce arena back from 1,080 MiB to ~570 MiB. The order is fixed, and each step reports
+  before the next starts:
+  1. **Deviceless:** the real `rans::encode_block` ratio over every expert's scales (table
+     and tile overhead included), the CPU encode wall at load, and a CPU `decode_block_into`
+     round trip that is bit-exact.
+  2. **Device:** the RAN4 decode time for one expert's scales (~1.1 MB) and for a top-k
+     batch, witnessed.
+  3. **Gate, before any merge:** a witnessed decode A/B on hot NVMe, release build. Arm A
+     is two regions with raw scales. Arm B is one region with the scales from compressed
+     RAM. Both arms run at the same free memory, with the ~2 GB charged to B's budget (P6).
+     B's greedy ids must be byte-identical to A's. B stays only if its tok/s beats A
+     beyond the measured A-vs-A floor.
+
 ## Worklog
+
+- **2026-12-19** — D5 and D6 decided by the owner, D4 absorbed into D6. The 1214 scale
+  census was taken (D6). The merged compression work (`41a4248`..`a1edfa1`) and the loader
+  branch both rewrite `fetch/stream.rs`, `routed.rs`, `routed/geom.rs` and
+  `routed/preload.rs`. Integrating `origin/main` precedes D6 step 2.
 
 - **2026-12-14** — D1–D3 decided by the owner; deletion of GLM, rivoli-quantized and 1017
   artifacts started (`/var/cache/rivoli/scratch/delete.log`).
