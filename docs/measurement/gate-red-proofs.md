@@ -3043,3 +3043,48 @@ proved nothing. A first Engram plant (reading the scales from the weight column)
 compile (`field scales is never read` under `warnings = deny`), and a first prompt-store plant
 (`Err(_) => {}`) did not compile (`unreachable pattern`); both are kept here as plants that
 reddened the build, not the test.
+
+## 36. The origin/main merge's read path, and its device halves (added 2026-12-19)
+
+Merge commit `3a6939b` (`kryptt/stdfmt-loader`, parents `89c8beb` and `a1edfa1`) made
+`DiskSpan` the one read source and gave the routed pool's slot checks and the codec dispatch
+their own tests. Deviceless plants, each `cmp`-restored:
+
+| plant | observed |
+|---|---|
+| `BlockCodec::decode_into`'s `Rans` arm wired to the mxfp8 decoder | `decode_into_dispatches_each_codec_to_its_own_decoder` red (panic in the rANS row) |
+| `check_slot_fit`'s raw-length clause replaced by `true \|\|` | `raw lengths disagree passed` |
+| `v41_snapshot_equiv` decoding `&buf[..w.useful().end]` (window start kept) | red at `v41_snapshot_equiv.rs:297`, `trunk layers.0.ffn.experts.0` every projection false |
+
+Device halves, PAID 2026-12-19 in window 4 on binaries built from `40e8771` (flocked; logs in
+`/var/cache/rivoli/scratch/park-2026-12-19/w4/`). Before and after every arm both GPUs read
+17/13 MiB GTT with KFD empty, and the kernel log held 0 userptr, OOM, hung or fault lines;
+these arms took those snapshots only, with no in-arm contention witness (the two
+`run_arm` scripts below had one).
+
+| arm | observed |
+|---|---|
+| `routed::geom`: `a_well_formed_table_passes_the_slot_checks`, `every_broken_slot_precondition_is_refused`, `pool_kind_keeps_records_only_when_every_block_is_one_rans_codec_and_smaller` | 3/3 green |
+| plant: `.take(1)` on `check_reads_fit_their_slots`' chunk loop (`geom.rs:215`), so only expert 0 is checked; the planted line was printed from the tree before the build, the planted binary differs from the rebuilt clean one, and the source was `cmp`-restored | red, exit 101, at `geom/tests.rs:137` on the FIRST case, `unaligned compressed record accepted` — its bad region is expert 1, which the plant skips. The loop stops at the first accepted case, so the later cases (the later-expert-past-stride row among them) did not run under the plant and are not proven by it |
+| `compressed_pool_rans` | 1/1 |
+| `kernel_moe_mxfp8_rans` | 2/2 (1 ignored) |
+| `vmm_cpu_decode_visibility` | 1/1 |
+
+**The DSpark drafter's load hang is NOT red-proofed, and nothing here proves a fix.** On
+2026-12-19 at 07:38Z, `tests/dspark-lossless.sh` at its default `--max-mem 108` hung inside the
+drafter load (`89c8beb` release binary; the arm's witness read 31 MiB GTT before it and its
+guard passed). The first global OOM came ~61 min later and the process was still stuck ~80 min in; at
+09:56 CET the stuck process had ~2.5 GB swapped out, about one layer's 2.4 GB host slab.
+`40e8771` then made the slab copy one ~18 MB slot at a time (`secondary_moe::fill_slab`).
+Window 4 reran the OLD binary at 108 with `--dspark`, capped at 300 s, and it did NOT hang
+(rc 0, 82/118 drafts accepted; its throughput is unwitnessed), even though available memory
+fell to ~1.2 GB and swap rose by ~2.2 GiB during the load — the same swap-out that sat beside
+the hang, without one. `40e8771` was GREEN at 108 under `run_arm` (1024 ids over both prompts
+and both min-conf values). The only red is the single unrepeated run, so `40e8771`'s green is
+a green and nothing more. Unrecorded differences between the hung run and the rerun, any of
+which could explain it: the page-cache state left by the preceding runs, node-wide memory
+outside rivoli (12 GiB anonymous at the later OOM, not attributed to any one tenant), and
+concurrent CPU load. A reproduction would need those held and sampled per arm. The drafter
+alone, with no target resident, loaded on the replugged RX 5700 in 3.95 s (window 2,
+`w2/B.out`) and 5.27 s (window 4, `w4/1-drafter-iso.out`); that rules out a card that cannot
+take the load at all, not a card that fails under pressure.

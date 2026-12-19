@@ -459,13 +459,10 @@ fn check_extents(picks: &[(usize, usize)], cfg: TierCfg) -> Result<()> {
 /// ONE reused slot-sized buffer ([`read_regions_into`]: a layer file's aligned raw region
 /// straight in, a snapshot's or a compressed block's through staging), then that slot copied.
 ///
-/// **Why one slot, never a slab-sized host buffer.** With ~109 GiB of a 125 GiB box pinned
-/// (`--max-mem 108` plus the bounce arena), the DSpark drafter's 2.4 GB pageable buffer handed
-/// to one `hipMemcpy` hung, and the stuck process had ~2.5 GB swapped out, about that buffer's
-/// size. The same load took 3.95 s with no target resident, and the binary that hung ran
-/// clean at `--max-mem 100` (all 2026-12-19). The bet is that a ~18 MB slot rewritten on every
-/// copy stays resident. It is not yet shown green at 108: `tests/dspark-lossless.sh` at its
-/// default is the run that settles it.
+/// **Why one slot, never a slab-sized host buffer.** A slab-sized host buffer is gigabytes of
+/// pageable memory (2.4 GB per DSpark drafter layer) next to ~109 GiB pinned at `--max-mem
+/// 108`; one slot is ~18 MB. That removes a suspect in an unexplained drafter-load hang, not a
+/// proven cause (`gate-red-proofs.md` §36).
 pub(crate) fn fill_slab(
     slab: &mut SecondaryBuf,
     set: &ExpertSet,
