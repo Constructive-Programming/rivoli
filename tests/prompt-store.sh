@@ -18,6 +18,11 @@
 # previous run left can neither satisfy nor poison this one. Those rows age out of the
 # model's LRU.
 # Replies are compared as text, a lower bound on id divergence.
+# Preconditions, neither checked up front: (1) the URL's database host resolves from where this
+# runs. From rh-anine's host shell the cluster name does not, every store operation fails, and
+# the gate ends VACUOUS after all four arms; port-forward instead (e.g. `kubectl -n ai
+# port-forward svc/db 15432:5432`) and point a 0600 copy of the URL file at 127.0.0.1:15432.
+# (2) RIVOLI_V41_ART names the hot snapshot: the cold default below is too slow to finish.
 set -uo pipefail
 bin=${1:?usage: prompt-store.sh <bin> <url-file> <scratch> [--expect-red]}
 url=${2:?url file} SCRATCH=${3:?scratch dir} red=${4:-}
@@ -27,7 +32,7 @@ cp "$bin" "$SCRATCH/rivoli" && head -c 16 /dev/urandom >>"$SCRATCH/rivoli" || ex
 bin=$SCRATCH/rivoli
 # shellcheck source=tests/gpu-witness.sh
 source "$(dirname "$0")/gpu-witness.sh"
-# The cold copy: hot NVMe has no room for the snapshot's 425 GB (2026-12-18).
+# Cold by default; a 774-token prefill from NFS took 849 s (2026-12-19), so set RIVOLI_V41_ART.
 model=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214} port=18931
 drafter=$model
 

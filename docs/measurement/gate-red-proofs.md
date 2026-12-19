@@ -3057,10 +3057,12 @@ their own tests. Deviceless plants, each `cmp`-restored:
 | `v41_snapshot_equiv` decoding `&buf[..w.useful().end]` (window start kept) | red at `v41_snapshot_equiv.rs:297`, `trunk layers.0.ffn.experts.0` every projection false |
 
 Device halves, PAID 2026-12-19 in window 4 on binaries built from `40e8771` (flocked; logs in
-`/var/cache/rivoli/scratch/park-2026-12-19/w4/`). Before and after every arm both GPUs read
-17/13 MiB GTT with KFD empty, and the kernel log held 0 userptr, OOM, hung or fault lines;
-these arms took those snapshots only, with no in-arm contention witness (the two
-`run_arm` scripts below had one).
+`/var/cache/rivoli/scratch/park-2026-12-19/w4/`). Before every arm both GPUs read 17/13 MiB
+GTT with KFD empty. After some arms the arm's own KFD pid was still listed, and the timed-out
+prompt-store arm left its server orphaned holding 86 GiB GTT (`serve`'s `RETURN` trap does not
+run when `timeout` kills the parent shell). The kernel log held 8311 `init_user_pages: Failed
+to get user pages` lines and 0 OOM, hung or fault lines. These arms took before/after
+snapshots only, with no in-arm contention witness (the two `run_arm` scripts below had one).
 
 | arm | observed |
 |---|---|
@@ -3069,6 +3071,17 @@ these arms took those snapshots only, with no in-arm contention witness (the two
 | `compressed_pool_rans` | 1/1 |
 | `kernel_moe_mxfp8_rans` | 2/2 (1 ignored) |
 | `vmm_cpu_decode_visibility` | 1/1 |
+
+`tests/prompt-store.sh`, PAID 2026-12-19 (window 5) with `rivoli-40e8771` on the hot 1214
+snapshot: GREEN, rc 0, arms a, b and c all SAME as ctl; b logged `restored 774 of 796 tokens`
+and prefilled the suffix in 4.2 s, c logged `restored 774 of 774 tokens` with 0 expert reads.
+Contention witness clean on all four arms (`run_arm`, empty witness files, 31 MiB GTT before
+each). The kernel log holds 2756 `init_user_pages` lines and 0 OOM, hung or fault lines, but
+its last line (14:22:28 CET) precedes arm c's prefill by 2 s, so it does not cover the run's end
+(`/var/cache/rivoli/scratch/park-2026-12-19/w5b/`). The first attempt (`w5/`) was VACUOUS
+because the database host did not resolve from the host shell; the rerun went through a
+port-forward (the script's header). Window 4's attempt was INCONCLUSIVE: `RIVOLI_V41_ART` was
+unset, it read the cold NFS snapshot, and it hit the window driver's 1500 s timeout.
 
 **The DSpark drafter's load hang is NOT red-proofed, and nothing here proves a fix.** On
 2026-12-19 at 07:38Z, `tests/dspark-lossless.sh` at its default `--max-mem 108` hung inside the

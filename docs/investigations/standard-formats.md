@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); step 2's deletions landed 2026-12-19 (the V4-0731 arm, convert_v4, convert_v41, convert_v41_dspark, v4_config, the V4-0731 prompt dialect); first GPU arms paid 2026-12-19 (gate-red-proofs.md §36), tests/prompt-store.sh owed on hot storage, and the rest of the converter teardown is next. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
+verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); step 2's deletions landed 2026-12-19 (the V4-0731 arm, convert_v4, convert_v41, convert_v41_dspark, v4_config, the V4-0731 prompt dialect); first GPU arms paid 2026-12-19 (gate-red-proofs.md §36), tests/prompt-store.sh green on hot storage, and the rest of the converter teardown is next. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -224,8 +224,7 @@ ids must not change.
   `--max-mem 84 --no-secondary-gpu`: 7.80/8.06 tok/s, 128/128 ids identical, witnesses empty
   (`/var/cache/rivoli/scratch/park-2026-12-19/step8/`). `tests/dspark-lossless.sh` green at
   108 on `40e8771`; the one earlier hang there is unexplained (§36).
-  `tests/prompt-store.sh` is INCONCLUSIVE: with `RIVOLI_V41_ART` unset it read the cold NFS
-  snapshot and hit the window driver's 1500 s timeout; it is owed on hot storage.
+  `tests/prompt-store.sh` green on hot storage with `40e8771` (§36).
 
 - **2026-12-19** — step 2's deletions (`kryptt/stdfmt-loader`, deviceless): the V4-0731
   engine arm (`V4Pin`, `v4/attn.rs`, `v4/blocksel.rs`, `v4/moe.rs`, `Arch::DeepseekV4` and its
