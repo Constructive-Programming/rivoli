@@ -3126,3 +3126,53 @@ concurrent CPU load. A reproduction would need those held and sampled per arm. T
 alone, with no target resident, loaded on the replugged RX 5700 in 3.95 s (window 2,
 `w2/B.out`) and 5.27 s (window 4, `w4/1-drafter-iso.out`); that rules out a card that cannot
 take the load at all, not a card that fails under pressure.
+
+## 37. Window 6 on `550588f`: the rANS decode probe on V4.1 expert scales, and two re-verifications (added 2026-12-19, device)
+
+Four arms, run by the coordinator under `run_arm` on binaries built from `550588f` (clean
+worktree) outside the lock. Every witness file is empty. Logs:
+`/var/cache/rivoli/scratch/stdfmt-loader/w6/`, and `pstore/` beside it for the prompt-store arm
+(its URL copy has been deleted). The commit, the rc values, the dspark GTT, the after-run checks
+and the load averages are from the coordinator's console, written to `w6/coordinator.log`. The
+host was quiet for the dspark arm (load average 5.4 on 32 cores). The prompt-store arm ran at 4.1
+rising to 19.1 and the two probe arms at 12.6 to 17.8, from other tenants' CPU work (rtk, bun),
+not the GPU. So the probe's microsecond figures below are indicative only; its byte checks are
+unaffected.
+
+| arm | observed |
+|---|---|
+| `v41_dspark`, `RIVOLI_V41_ART` unset (the `tests/v41-snapshot.path` default) | rc 0, 2 passed, drafter 100% resident on the RX 5700 in 5.78 s, no skip line; GTT 31 MiB before the arm |
+| `tests/prompt-store.sh`, release binary, hot snapshot, port-forwarded database | rc 0, GREEN: a, b, c all SAME as ctl; b restored 774 of 796 tokens, c 774 of 774; no `serve` process left and the lock free afterwards |
+| `rans_decode_v41_scales`, clean | rc 0, 1 passed; figures below |
+| `rans_decode_v41_scales`, plant (`launch` passes `raw_len - 512`) | rc 101 at `rans_decode_v41_scales.rs:99`: `GPU decode differs from the source scales: 17567 of 1105920 bytes, first at 1062912`; no launch guard fired |
+
+The probe's sample: 64 experts, one per (layer `i % 40`, expert `(i * 97) % 384`), each record
+the expert's w1, w2 and w3 `.scale` tensors concatenated (1,105,920 B raw); 70,778,880 B raw in
+all, encoded with `rans::encode_block` to 8,807,008 B (12.44%). Event and wall times are
+microseconds per run; the medians are over 64 runs after the first.
+
+| decode | first (event / wall) | median event | median wall |
+|---|---|---|---|
+| one record | 4000.2 / 4139.7 µs | 61.0 µs (18.12 GB/s raw) | 109.3 µs (10.12 GB/s) |
+| 24 records back to back, one stream | 1356.7 / 1376.4 µs | 1347.8 µs (19.69 GB/s) | 1368.4 µs (19.40 GB/s) |
+
+The single record's first run includes the process's first launch, so it pays the module load.
+The batch's first run follows the single runs, so it is warm.
+
+**The plant's first mismatch landed 128 B after the prediction, and the cause is a write race,
+not tile granularity.** At 1,105,408 B the last tile (byte 1,048,576 on) holds 444 quads of
+128 B, so its four waves start at quads 0, 111, 222 and 333. Each wave still writes the 112
+quads its record metadata names. Wave 1's first quad (the data for quad 112) and wave 0's last
+quad (quad 111, correct) therefore race for position 111, the predicted first mismatch at
+1,048,576 + 111 x 128 = 1,062,784. The observed first mismatch is 1,062,912, quad 112, so
+position 111 holds correct bytes: quads 111 and 112 of that record differ, so wave 0's write
+landed last there. The 1,062,784 prediction was a bound at quad level only. Every later position
+up to quad 444 holds a later wave's data, shifted by 128, 256 or 384 B (one, two or three quads,
+by wave), and quads 445 to 447 (384 B) stay zero. The 17,567 differing bytes are 17,183 of the
+42,624 shifted bytes plus that tail. A host simulation by the round's correctness reviewer
+reproduces the observation exactly: record 1 (layer 1, expert 97) with the earlier wave landing
+last at all three shared quads (111, 222, 333) gives 17,567 differing, first at 1,062,912. All 8
+combinations of which wave lands last go red, with 17,554 to 17,617 differing and the first at
+1,062,789 or 1,062,912. The red does not depend on the race: the zero tail cannot match, because
+the probe asserts that no source byte is 0x00. So the first mismatch's position depends on the
+race, and the red itself is deterministic.
