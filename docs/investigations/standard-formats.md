@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. Lossless compression is exempt from the standard-formats rule (§5 D5). Holding V4.1's expert and Engram scales compressed in RAM, which makes each expert one read, is the next measurement (§5 D6, which absorbs D4).
+verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. Lossless compression is exempt from the standard-formats rule, and compressed copies live on disk (§5 D5). Holding V4.1's expert and Engram scales compressed in RAM, which makes each expert one read, is the next measurement (§5 D6, which absorbs D4).
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -175,14 +175,15 @@ ids must not change.
 - **D4 corrected 2026-12-19: absorbed by D6.** The owner accepted D6, which measures the
   Engram scale arrays together with the expert scales, held compressed in RAM. The analysis
   above is kept as D6's starting point. It stands for the raw-pin option D6 is measured against.
-- **D5 — lossless compression: exempt from the standard-formats rule** (owner,
-  2026-12-19). The merged codecs (`docs/investigations/lossless-routed-compression.md`:
+- **D5 — lossless compression: exempt from the standard-formats rule, and compressed copies
+  live ON DISK** (owner, 2026-12-19; on disk confirmed the same day: "nvme reads are where
+  the wins start"). The merged codecs (`docs/investigations/lossless-routed-compression.md`:
   ExpertHeader v2 zstd, v3 RAN4 rANS, v4 fused rANS + MXFP8 GEMV, the compressed-in-RAM
-  `RoutedPool`) stay, together with the bytes they read. A compressed copy is admitted
-  because it is a bit-exact function of the upstream checkpoint. A requantization is not.
-  Still open is which form each model uses: an on-disk compressed file, or a copy compressed
-  at load time from the safetensors. It is decided per model by measurement. Inkling is
-  where the gain is (16–24% smaller, +15–25% tok/s).
+  `RoutedPool`) stay, and so does the container they read, which makes that container the one
+  rivoli on-disk format left. A compressed copy is admitted because it is a bit-exact function
+  of the pinned upstream checkpoint. It must carry the checkpoint revision it was made from and
+  pass `compress_routed --verify` before it is used. A requantization is never admitted.
+  Inkling is where the gain is measured (16–24% fewer NVMe bytes, +15–25% tok/s).
 - **D6 — V4.1: hold the expert and Engram scales compressed in RAM. MEASURE FIRST** (owner,
   2026-12-19). A census of the 1214 hot copy (every 9th shard, 282 MB of expert bytes,
   order-0, `/var/cache/rivoli/scratch/v41-entropy/ent.py`) puts the fp4 weights at 97.1% of
@@ -207,6 +208,11 @@ ids must not change.
      RAM. Both arms run at the same free memory, with the ~2 GB charged to B's budget (P6).
      B's greedy ids must be byte-identical to A's. B stays only if its tok/s beats A
      beyond the measured A-vs-A floor.
+  **Arm C, added 2026-12-19 under D5 (on-disk copies admitted):** a compressed on-disk copy of
+  the 1214 experts. Each expert is one contiguous record with rANS-coded scales (12.59%) and
+  raw fp4 weights (rANS gains ~3% on them). One read per expert and ~5–8% fewer NVMe bytes
+  per miss, with no ~2 GB pin. C enters the step-3 A/B beside B, under the same identity and
+  floor rules. The pin is decided by P6 from measured ms per GB. B and C can also combine.
 
 ## Worklog
 
