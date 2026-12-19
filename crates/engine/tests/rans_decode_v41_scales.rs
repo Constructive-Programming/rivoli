@@ -24,9 +24,10 @@
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_artifact::rans::encode_block;
 use rivoli_backend::gpustream::HipStream;
+use rivoli_engine::fetch::stream::rans_decode_record;
 
 mod common;
-use common::{DeviceBuf, Timing, dev, rans_decode_record, time_on, v41_snapshot_dir, zeros};
+use common::{DeviceBuf, Timing, dev, time_on, v41_snapshot_dir, zeros};
 
 /// Experts sampled, spread over every layer and the expert range.
 /// A name outside the snapshot fails at `typed`, so a wrong shape constant cannot pass silently.

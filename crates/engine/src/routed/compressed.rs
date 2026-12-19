@@ -13,7 +13,7 @@ use super::geom::PoolKind;
 use super::{PoolCfg, RoutedGeom};
 use crate::device::VmmBuf;
 use crate::fetch::asyncfetch::Ticket;
-use crate::fetch::stream::ALIGN;
+use crate::fetch::stream::{ALIGN, rans_decode_record};
 use anyhow::{Result, ensure};
 use rivoli_backend::Stream;
 
@@ -55,15 +55,13 @@ impl CompressedScratch {
         scratch_idx: usize,
         raw_len: usize,
     ) -> Result<Ticket> {
-        let n_tiles = raw_len.div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
         // SAFETY: `comp_src` is the resident compressed slot; `slot_ptr` owns `raw_len`
         // bytes in the scratch VMM; `flush_hits` completes before `submit` returns.
         unsafe {
-            rivoli_backend::launch_rans_decode(
+            rans_decode_record(
                 comp_src,
                 self.slot_ptr(scratch_idx),
                 raw_len,
-                n_tiles,
                 self.stream.raw(),
             )
         }?;

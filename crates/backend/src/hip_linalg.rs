@@ -556,11 +556,13 @@ launchers! {
         idx: *mut u16,
     );
 
-    /// Wave32 12-bit tiled rANS decode: one workgroup per 256 KiB tile, four waves of 32 lanes
-    /// per block, the decode table built in LDS from the tile's frequency table.
+    /// Wave32 11-bit 4×-ILP tiled rANS decode: one workgroup per
+    /// [`RANS_TILE_BYTES`](rivoli_abi::geom::RANS_TILE_BYTES) tile,
+    /// [`RANS_WAVES_PER_TILE`](rivoli_abi::geom::RANS_WAVES_PER_TILE) waves of 32 lanes per
+    /// block, the decode table built in LDS from the tile's frequency table.
     ///
     /// # Safety
-    /// `src` is a complete `RAN3` record (`raw_len` uncompressed bytes, a non-zero multiple of
+    /// `src` is a complete `RAN4` record (`raw_len` uncompressed bytes, a non-zero multiple of
     /// 128); `dst` is `raw_len` writable bytes and does not overlap `src`; both outlive
     /// `stream`'s completion. `stream` is a live `hipStream_t`, or null.
     launch_rans_decode => rivoli_rans_decode(RansDecode { src, dst, raw_len: raw_len as u32, n_tiles: n_tiles as u32 }, stream), "rans_decode" (

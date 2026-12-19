@@ -10,12 +10,13 @@
 
 use rivoli_artifact::rans::{
     RANS_RECORD_HEADER_BYTES, RANS_TILE_BYTES, RANS_TILE_META_BYTES, decode_block_into,
-    encode_block,
+    encode_block, rans_tile_count,
 };
 use rivoli_backend::hip::launch_rans_decode;
+use rivoli_engine::fetch::stream::rans_decode_record;
 
 mod common;
-use common::{assert_guards, back, dev, rans_decode_record, stream, time_on, zeros};
+use common::{assert_guards, back, dev, stream, time_on, zeros};
 
 /// Byte offset of the `stream_u16s` section: the fixed header plus one metadata table per tile.
 fn stream_offset(record: &[u8]) -> usize {
@@ -180,7 +181,7 @@ fn bench_one_expert(label: &str, path: &str, n_experts: usize) {
     f.read_exact(&mut raw).expect("read expert");
 
     let record = encode_block(&raw).expect("encode");
-    let n_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
+    let n_tiles = rans_tile_count(raw_len);
     let srcs: Vec<_> = (0..8).map(|_| dev(&record)).collect();
     let mut dst = zeros(raw_len);
     let s = stream();

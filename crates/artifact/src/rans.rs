@@ -1,10 +1,11 @@
 //! Wave32 11-bit 4×-ILP tiled rANS (`RAN4`) for lossless routed-expert blocks.
 //!
-//! The record is self-describing: a 16-byte header, one 1552-byte metadata block per
-//! 128 KiB tile, then the shared little-endian `u16` stream. Each tile is split across two
-//! waves of 32 lanes; each lane maintains four independent 32-bit rANS states (`K = 4`)
-//! decoding four bytes in parallel per quad through one 128-byte coalesced store. The CPU
-//! decoder below is the byte-exact reference for the GPU kernel.
+//! The record is self-describing: a 16-byte header, one [`RANS_TILE_META_BYTES`] metadata
+//! block per [`RANS_TILE_BYTES`] tile, then the shared little-endian `u16` stream. Each tile
+//! is split across [`RANS_WAVES_PER_TILE`] waves of 32 lanes; each lane maintains four
+//! independent 32-bit rANS states (`K = 4`) decoding four bytes in parallel per quad through
+//! one 128-byte coalesced store. The CPU decoder below is the byte-exact reference for the GPU
+//! kernel.
 
 use anyhow::{Context, Result, ensure};
 /// Bits of the probability scale (`M = 2048`).
@@ -21,6 +22,11 @@ pub const RANS_TILE_BYTES: usize = 256 * 1024;
 pub const RANS_WAVES_PER_TILE: u32 = 4;
 /// Bytes per quad: 4 bytes × 32 lanes.
 pub const RANS_QUAD_BYTES: usize = 128;
+/// Tiles in a record of `raw_len` uncompressed bytes: the count the encoder writes and every
+/// decoder, CPU or GPU, must be handed.
+pub const fn rans_tile_count(raw_len: usize) -> usize {
+    raw_len.div_ceil(RANS_TILE_BYTES)
+}
 /// Little-endian `b"RAN4"`.
 pub const RANS_RECORD_MAGIC: u32 = 0x5241_4E34;
 /// Fixed record header bytes.
@@ -84,7 +90,7 @@ pub fn encode_block(raw: &[u8]) -> Result<Vec<u8>> {
         raw.len()
     );
     let raw_len = u32::try_from(raw.len()).context("rANS raw length exceeds u32")?;
-    let n_tiles = raw.len().div_ceil(RANS_TILE_BYTES);
+    let n_tiles = rans_tile_count(raw.len());
     let n_tiles_u32 = u32::try_from(n_tiles).context("rANS tile count exceeds u32")?;
     let tiles = encode_tiles(raw, n_tiles)?;
     let mut metas = Vec::with_capacity(n_tiles);
@@ -268,7 +274,7 @@ fn wave_partition(tile_quads: usize, wave: usize) -> (usize, usize) {
     partition_range(tile_quads, WAVES, wave)
 }
 
-/// Bit-width / frequency-total configuration for a rANS codec (`12`-bit `RAN3` or `11`-bit `FMX8`).
+/// Bit-width / frequency-total configuration for a rANS codec (`RAN4` or `FMX8`, both 11-bit).
 #[derive(Clone, Copy)]
 pub(crate) struct RansSpec {
     pub(crate) bits: u32,
@@ -316,10 +322,10 @@ pub(crate) fn normalize_freqs_for(slices: &[&[u8]], spec: RansSpec) -> [u16; 256
 }
 
 /// Scale byte counts to exact `RANS_M` with every present symbol at least 1.
-const RAN3_SPEC: RansSpec = RansSpec { bits: RANS_BITS };
+const RAN4_SPEC: RansSpec = RansSpec { bits: RANS_BITS };
 
 fn normalize_freqs(bytes: &[u8]) -> [u16; 256] {
-    normalize_freqs_for(&[bytes], RAN3_SPEC)
+    normalize_freqs_for(&[bytes], RAN4_SPEC)
 }
 
 /// Cumulative frequency table summing to `spec.m()`.
@@ -338,7 +344,7 @@ pub(crate) fn cdf_of_for(freqs: &[u16; 256], spec: RansSpec) -> Result<[u32; 256
 }
 
 fn cdf_of(freqs: &[u16; 256]) -> Result<[u32; 256]> {
-    cdf_of_for(freqs, RAN3_SPEC)
+    cdf_of_for(freqs, RAN4_SPEC)
 }
 
 /// Single-symbol rANS encode step at `spec` precision.
@@ -361,7 +367,7 @@ pub(crate) fn encode_sym_for(
 }
 
 fn encode_lane(state: &mut u32, sym: u8, table: &FreqTable, stack: &mut Vec<u16>) {
-    encode_sym_for(state, sym, (table, RAN3_SPEC), stack);
+    encode_sym_for(state, sym, (table, RAN4_SPEC), stack);
 }
 
 fn encode_wave(
@@ -423,7 +429,7 @@ fn parse_record_header<'a>(record: &'a [u8], dst_len: usize) -> Result<RecordLay
     );
     let n_tiles = usize::try_from(le_u32(record, 8)?).context("rANS n_tiles exceeds usize")?;
     ensure!(le_u32(record, 12)? == 0, "rANS header reserved must be 0");
-    let want_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
+    let want_tiles = rans_tile_count(raw_len);
     ensure!(
         n_tiles == want_tiles,
         "rANS n_tiles {n_tiles} != {want_tiles}"
@@ -539,7 +545,7 @@ pub(crate) fn build_lut_for(meta: &[u8], spec: RansSpec) -> Result<Vec<u32>> {
 }
 
 fn build_lut(meta: &[u8]) -> Result<Vec<u32>> {
-    build_lut_for(meta, RAN3_SPEC)
+    build_lut_for(meta, RAN4_SPEC)
 }
 
 fn decode_byte_step(

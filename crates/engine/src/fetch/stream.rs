@@ -91,6 +91,7 @@ pub use rivoli_artifact::format::DiskSpan;
 mod transfer;
 #[cfg(feature = "corruption-probe")]
 use transfer::FoldSide;
+pub use transfer::rans_decode_record;
 
 /// Destination bytes needed to O_DIRECT-read `len` bytes starting at an arbitrary
 /// file offset: the aligned superset, upper-bounded independent of the offset so a

@@ -17,12 +17,13 @@ use rivoli_backend::hip::{
     ExpertDescF4, SituRangeLaunch, device_sync, launch_moe_expert_range_mxfp8_rans_situ,
     launch_moe_expert_range_mxfp8_situ,
 };
+use rivoli_engine::fetch::stream::rans_decode_record;
 use std::ptr::null_mut;
 
 mod common;
 
 use common::moe::f4_descs;
-use common::{DeviceBuf, dev, f32b, rans_decode_record, time_on};
+use common::{DeviceBuf, dev, f32b, time_on};
 
 struct Rng(u64);
 
@@ -248,8 +249,8 @@ fn fused_mxfp8_rans_guards_refuse_invalid_args() {
     }
 }
 
-fn decode_unfused_batch(ran3_bufs: &[DeviceBuf], sc_bufs: &[DeviceBuf], raw_len: usize) {
-    for (src, dst) in ran3_bufs.iter().zip(sc_bufs) {
+fn decode_unfused_batch(ran4_bufs: &[DeviceBuf], sc_bufs: &[DeviceBuf], raw_len: usize) {
+    for (src, dst) in ran4_bufs.iter().zip(sc_bufs) {
         unsafe { rans_decode_record(src.ptr(), dst.ptr() as *mut u8, raw_len, null_mut()) }
             .unwrap();
     }
@@ -264,12 +265,12 @@ fn bench_one_shape(label: &str, (hidden, inter): (usize, usize), n_exp: usize) {
     ));
     let d_w = dev(&f32b(&vec![0.25f32; n_exp]));
     let raw = make_raw_expert(&mut rng, hidden, inter);
-    let (ran3, fmx8) = (
+    let (ran4, fmx8) = (
         encode_block(&raw).unwrap(),
         encode_mxfp8_expert(&raw, hidden, inter).unwrap(),
     );
     let raw_bufs: Vec<DeviceBuf> = (0..n_exp).map(|_| dev(&raw)).collect();
-    let ran3_bufs: Vec<DeviceBuf> = (0..n_exp).map(|_| dev(&ran3)).collect();
+    let ran4_bufs: Vec<DeviceBuf> = (0..n_exp).map(|_| dev(&ran4)).collect();
     let fmx8_bufs: Vec<DeviceBuf> = (0..n_exp).map(|_| dev(&fmx8)).collect();
     let sc_bufs: Vec<DeviceBuf> = (0..n_exp).map(|_| zero_buf(raw_len)).collect();
     let (d_raw_descs, d_sc_descs, d_fmx8_descs) = (
@@ -295,7 +296,7 @@ fn bench_one_shape(label: &str, (hidden, inter): (usize, usize), n_exp: usize) {
     );
     let raw_us = time_loop(20, || run_range(launch_moe_expert_range_mxfp8_situ, &r_raw));
     let unfused_us = time_loop(20, || {
-        decode_unfused_batch(&ran3_bufs, &sc_bufs, raw_len);
+        decode_unfused_batch(&ran4_bufs, &sc_bufs, raw_len);
         run_range(launch_moe_expert_range_mxfp8_situ, &r_sc);
     });
     let fused_us = time_loop(20, || {

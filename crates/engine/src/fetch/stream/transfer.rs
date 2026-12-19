@@ -1,5 +1,6 @@
 //! The second half of a reap: moving or decoding one completed read's arena window into its
-//! destination, per codec, and the divergence folds that bracket that hop.
+//! destination, per codec, and the divergence folds that bracket that hop — plus the whole-record
+//! rANS decode it shares with the resident compressed pool.
 
 use super::Streamer;
 #[cfg(feature = "corruption-probe")]
@@ -9,6 +10,24 @@ use anyhow::Result;
 use rivoli_artifact::format::BlockCodec;
 use std::ffi::c_void;
 use std::time::Instant;
+
+/// Decode one whole `RAN4` record of `raw_len` bytes from `src` into `dst` on `stream`. The tile
+/// count is derived from `raw_len` exactly as the encoder derived it, never passed, so a caller
+/// cannot hand the launcher a count its record disagrees with.
+///
+/// # Safety
+/// `src` holds the whole record, `dst` is `raw_len` writable bytes not overlapping it, both
+/// outlive `stream`'s completion, and `stream` is live (or null for the default stream).
+pub unsafe fn rans_decode_record(
+    src: *const u8,
+    dst: *mut u8,
+    raw_len: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let n_tiles = rivoli_artifact::rans::rans_tile_count(raw_len);
+    // SAFETY: the caller's contract.
+    unsafe { rivoli_backend::launch_rans_decode(src, dst, raw_len, n_tiles, stream) }
+}
 
 /// Which of the two bracket positions a divergence fold serves — see the BRACKET THE
 /// COPY comment in [`Streamer::reap`]. The position selects everything: the accumulator,
@@ -116,19 +135,17 @@ impl Streamer {
     unsafe fn decode_rans(&mut self, ud: usize, src: *mut u8, stream: *mut c_void) -> Result<()> {
         let (read, dst) = self.queued[ud];
         let nbytes = read.window().nbytes;
-        let n_tiles = read
-            .raw_len
-            .div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
         if !dst.decode_dst.is_null() {
             // The record persists in the pool slot via SDMA; the decode reads the pinned
             // bounce `src`, on the same stream.
             unsafe { self.copy_window(ud, 0..nbytes, stream) }?;
         }
         let (into, raw_len) = self.landed(ud);
-        unsafe { rivoli_backend::launch_rans_decode(src, into, raw_len, n_tiles, stream) }?;
+        unsafe { rans_decode_record(src, into, raw_len, stream) }?;
         self.decoded_blocks += 1;
         self.log_applied_once(format!(
-            "GPU RANS DECODE applied: {nbytes} B -> {raw_len} B (slot {ud}, {n_tiles} tiles)"
+            "GPU RANS DECODE applied: {nbytes} B -> {raw_len} B (slot {ud}, {} tiles)",
+            rivoli_artifact::rans::rans_tile_count(raw_len)
         ));
         Ok(())
     }

@@ -32,7 +32,7 @@ pub const FLAG_RANS_MXFP8: u32 = 3;
 pub enum LayerCodec {
     /// Chunked zstd (v2), with the layer's chunks-per-block count.
     Zstd(u8),
-    /// Wave32 12-bit tiled rANS (v3).
+    /// Wave32 11-bit 4×-ILP tiled rANS (`RAN4`, v3).
     Rans,
     /// Fused MXFP8 Wave32 11-bit 4-state rANS (v4, zero-scratch GPU GEMV).
     RansMxfp8,

@@ -239,26 +239,6 @@ pub fn dev(b: &[u8]) -> rivoli_engine::device::DeviceBuf {
     d
 }
 
-/// Decode one whole `RAN4` record of `raw_len` bytes from `src` into `dst` on `stream`, with the
-/// tile count the record's own encoder used. Every whole-record decode in the suites goes through
-/// this; only `kernel_rans_decode.rs`'s guard rows pass their own tile counts, because they plant
-/// bad ones.
-///
-/// # Safety
-/// `src` holds the whole record, `dst` is `raw_len` writable bytes not overlapping it, and both
-/// outlive `stream`'s completion.
-#[cfg(feature = "rocm")]
-pub unsafe fn rans_decode_record(
-    src: *const u8,
-    dst: *mut u8,
-    raw_len: usize,
-    stream: *mut std::ffi::c_void,
-) -> anyhow::Result<()> {
-    let n_tiles = raw_len.div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
-    // SAFETY: the caller's contract.
-    unsafe { rivoli_backend::hip::launch_rans_decode(src, dst, raw_len, n_tiles, stream) }
-}
-
 /// A fresh non-blocking stream, for the oracles that launch onto one rather than onto null.
 ///
 /// **A real stream and not `null_mut()` is a deliberate choice each caller inherits**: the
