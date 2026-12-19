@@ -299,24 +299,23 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) copy_via_cpu: bool,
 
-    /// D6 arm B (V4.1 only): rANS-pack every routed expert's scale run into host RAM at load,
-    /// charged to the device budget, so a miss reads only the expert's weight run from disk and
-    /// the GPU decodes its scales from RAM beside the read.
+    /// V4.1 only: rANS-pack every routed expert's scale run into host RAM at load, charged to
+    /// the device budget, so a miss reads only the expert's weight run from disk and the GPU
+    /// decodes its scales from RAM beside the read.
     ///
-    /// The applied line `expert source applied: scales-in-ram: ...` is the evidence it ran.
+    /// The log line `expert source applied: scales-in-ram: ...` confirms it took effect.
     #[arg(long, conflicts_with = "expert_copy")]
     pub(crate) scales_in_ram: bool,
 
-    /// D6 arm C (V4.1 only): stream routed experts from this rANS-head copy of the snapshot
-    /// (`pack_snapshot` writes it), one contiguous read per miss. Refused unless the copy was
-    /// written from this snapshot's revision.
+    /// V4.1 only: stream routed experts from this rANS-head copy of the snapshot (written by
+    /// `pack_snapshot`), one contiguous read per miss. Refused unless the copy was written from
+    /// this snapshot's revision.
     #[arg(long, value_name = "DIR")]
     pub(crate) expert_copy: Option<String>,
 
-    /// A power-of-two floor under the routed pool's fetch ring (V4.1 only) — the control that
-    /// runs a one-read-per-miss arm at the two-read arm's ring (64), so a difference between
-    /// them is not the ring's.
-    #[arg(long, value_name = "N")]
+    /// V4.1 only: a floor under the routed pool's fetch ring, which is otherwise sized from one
+    /// layer's worst-case reads. A power of two.
+    #[arg(long, value_name = "N", value_parser = power_of_two)]
     pub(crate) fetch_ring: Option<usize>,
 
     /// DIAGNOSTIC: write a per-layer divergence log here — three device-folded quantities
@@ -498,4 +497,14 @@ pub(crate) fn requested_flags(a: &Args, explicit: &Explicit) -> Vec<Flag> {
             .map(|(_, f)| *f),
     );
     flags
+}
+
+/// `--fetch-ring`'s value: the ring is a power of two, so anything else is refused at parse time.
+fn power_of_two(raw: &str) -> Result<usize, String> {
+    let n: usize = raw.parse().map_err(|e| format!("{e}"))?;
+    if n.is_power_of_two() {
+        Ok(n)
+    } else {
+        Err(format!("{n} is not a power of two"))
+    }
 }

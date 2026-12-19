@@ -1,7 +1,9 @@
 //! A rANS-head COPY of an upstream snapshot's routed experts (D6 arm C): one v5 layer file per
 //! layer, each expert one contiguous record — its scale head as a `RAN4` record, then its weight
 //! tail verbatim ([`BlockCodec::RansHead`](super::compressed::BlockCodec::RansHead)) — so a miss
-//! is ONE read of ~5–8% fewer bytes, where the snapshot costs two.
+//! is ONE read where the snapshot costs two, of 5.1% fewer bytes over V4.1's 40 layers
+//! (273,950,822,400 B against the snapshot's 288,777,830,400, `pack_snapshot --size-only`,
+//! 2026-12-19).
 //!
 //! Admitted by D5 because it is a bit-exact function of the pinned checkpoint, and held to D5's
 //! two conditions here: the copy carries the `REVISION` of the snapshot it was made from and
@@ -26,10 +28,40 @@ use crate::quant::ExpertBlocks;
 const REVISION: &str = "REVISION";
 
 /// `dir`'s checkpoint revision, trimmed.
-pub fn revision(dir: &str) -> Result<String> {
+fn revision(dir: &str) -> Result<String> {
     let path = format!("{dir}/{REVISION}");
     let rev = std::fs::read_to_string(&path).with_context(|| format!("read {path}"))?;
     Ok(rev.trim().to_owned())
+}
+
+/// Refuse to write a copy of `snapshot_dir` into `out_dir` unless `out_dir` is absent or empty,
+/// or already holds a copy of the same revision. A copy's ONE `REVISION` vouches for every layer
+/// file beside it, so layers written from two revisions into one directory would open as one copy.
+pub fn check_copy_target(snapshot_dir: &str, out_dir: &str) -> Result<()> {
+    let want = revision(snapshot_dir)?;
+    let Ok(mut entries) = std::fs::read_dir(out_dir) else {
+        return Ok(());
+    };
+    match revision(out_dir) {
+        Ok(have) => ensure!(
+            have == want,
+            "{out_dir} holds a copy of revision {have}, the snapshot is {want}: write into an \
+             empty directory"
+        ),
+        Err(_) => ensure!(
+            entries.next().is_none(),
+            "{out_dir} is not empty and records no revision (an interrupted copy?): write into \
+             an empty directory"
+        ),
+    }
+    Ok(())
+}
+
+/// Record `snapshot_dir`'s revision as the copy's. Written after the layer files, so an
+/// interrupted write leaves a directory [`ExpertSet::open_copy`] refuses.
+pub fn stamp_revision(snapshot_dir: &str, out_dir: &str) -> Result<()> {
+    let to = format!("{out_dir}/{REVISION}");
+    std::fs::write(&to, revision(snapshot_dir)? + "\n").with_context(|| format!("write {to}"))
 }
 
 /// One layer's copy file as the snapshot set dictates it: its dims, its head, and blocks that are

@@ -190,7 +190,7 @@ fn build_fixture() -> Fixture {
             trace: None,
             arena_refresh: false,
             copy_via_cpu: false,
-            min_ring: None,
+            fetch_ring: None,
         },
         RoutedGeom::new(&set).expect("geometry"),
     )

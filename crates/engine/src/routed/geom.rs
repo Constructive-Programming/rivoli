@@ -201,10 +201,14 @@ impl RoutedGeom {
         );
         let per_expert = table.len() / rows;
         if let Some(h) = &ram {
+            // The RAM decode writes `[0, head)` of every slot, which the table no longer reads:
+            // the head must be this set's own, or the slot keeps bytes neither path wrote.
+            let want = src.scale_head()?;
             ensure!(
-                h.at.len() == rows,
-                "{} RAM scale records for {rows} experts",
-                h.at.len()
+                h.at.len() == rows && h.head == want,
+                "{} RAM scale records of {} B for {rows} experts whose scale head is {want} B",
+                h.at.len(),
+                h.head,
             );
         }
         let stride = src.expert_slot();
@@ -315,7 +319,7 @@ impl RoutedGeom {
     }
 
     /// Device bytes the RAM scale heads occupy, 0 without them — charged to the budget (P6).
-    pub fn ram_bytes(&self) -> usize {
+    pub fn ram_heads_mapped(&self) -> usize {
         self.ram.as_ref().map_or(0, |h| h.buf.mapped())
     }
 

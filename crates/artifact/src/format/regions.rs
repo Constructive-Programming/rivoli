@@ -384,6 +384,13 @@ impl SnapshotTable {
 }
 
 impl ExpertSet {
+    /// [`Self::open_snapshot`] under DeepSeek-V4's own tensor names
+    /// ([`crate::quant::v4_expert_base`]), the trunk's routed experts.
+    pub fn open_v4_snapshot(st: &Safetensors, d: SetDims) -> Result<Self> {
+        let n = d.n_experts;
+        Self::open_snapshot(st, &|l, e| crate::quant::v4_expert_base(l, e, n), d)
+    }
+
     /// Open the routed FP4 experts of an UPSTREAM snapshot, read in place; `name(layer,
     /// expert)` is an expert's tensor prefix (`layers.3.ffn.experts.7`), its projections
     /// spelled as DeepSeek-V4 spells them ([`F4_NAMING_V4`]).

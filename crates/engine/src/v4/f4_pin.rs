@@ -43,9 +43,7 @@ struct Opened {
 fn open(dir: &str, d: &F4Dims, source: &ExpertSource) -> Result<Opened> {
     let st = Safetensors::open_dir(dir)?;
     let dims = SetDims::new(0..d.n_layers, d.n_experts, d.hidden, d.moe_inter);
-    let n = d.n_experts;
-    let name = |l, e| v4_expert_base(l, e, n);
-    let snap = ExpertSet::open_snapshot(&st, &name, dims)?;
+    let snap = ExpertSet::open_v4_snapshot(&st, dims)?;
     let f4 = match source {
         ExpertSource::Copy(copy) => ExpertSet::open_copy(copy, dir, &snap, dims)?,
         ExpertSource::Snapshot | ExpertSource::ScalesInRam => snap,
@@ -152,11 +150,11 @@ impl<L> F4Pin<L> {
         // because its size is the packed records' and is known only once they are encoded.
         let capacity = pin
             .capacity
-            .checked_sub(geom.ram_bytes())
+            .checked_sub(geom.ram_heads_mapped())
             .with_context(|| {
                 format!(
                     "--scales-in-ram needs {} B, more than the {} B budget",
-                    geom.ram_bytes(),
+                    geom.ram_heads_mapped(),
                     pin.capacity
                 )
             })?;

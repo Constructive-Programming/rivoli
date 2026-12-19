@@ -98,6 +98,12 @@ impl BlockCodec {
         matches!(self, Self::RansMxfp8)
     }
 
+    /// Whether a block's decode runs on the GPU straight out of the read's bounce window, which
+    /// must then be HIP-pinned.
+    pub fn gpu_decodes_from_bounce(self) -> bool {
+        matches!(self, Self::Rans | Self::RansHead(_))
+    }
+
     /// Decode one block's on-disk `record` into `dst`, which is the block's raw length. A raw
     /// record lands as it is.
     pub fn decode_into(self, record: &[u8], dst: &mut [u8]) -> Result<()> {
@@ -366,6 +372,20 @@ pub struct CompressedLayerStats {
     pub disk_bytes: u64,
     pub compressed_blocks: usize,
     pub raw_blocks: usize,
+}
+
+impl std::fmt::Display for CompressedLayerStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pct = match self.raw_bytes {
+            0 => 0.0,
+            raw => 100.0 * self.disk_bytes as f64 / raw as f64,
+        };
+        write!(
+            f,
+            "raw {} bytes, disk {} bytes ({pct:.1}%), {} compressed / {} raw blocks",
+            self.raw_bytes, self.disk_bytes, self.compressed_blocks, self.raw_blocks
+        )
+    }
 }
 
 /// Parameters for [`write_compressed_expert_layer`], bundled so the destination, header,

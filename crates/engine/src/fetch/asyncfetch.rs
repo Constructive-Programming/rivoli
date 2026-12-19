@@ -582,8 +582,8 @@ impl Reaper {
                 )?
             };
             if let Some(h) = r.ram {
-                // SAFETY: `h.record` lies in the pool geometry's RAM-head buffer, which outlives the
-                // pool and its fetch ring; `h.dst` is the head of the slot `r.dst` heads, owned the
+                // SAFETY: `h.record` lies in the pool geometry's RAM-head buffer, which the pool
+                // drops only after this thread is joined (`RoutedPool::fetch` is declared first); `h.dst` is the head of the slot `r.dst` heads, owned the
                 // same way until this read's ticket resolves; `fetch` is live.
                 unsafe { streamer.decode_from_ram(h, fetch.raw()) }?;
             }

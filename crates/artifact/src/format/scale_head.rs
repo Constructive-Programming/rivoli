@@ -16,8 +16,9 @@ use super::regions::{ALIGN, ReadRegion, read_regions_into};
 use super::set::ExpertSet;
 use crate::rans;
 
-/// Record starts in a [`PackedHeads`] buffer sit on this boundary, so every record the GPU
-/// decodes starts at least as aligned as one read into the bounce arena.
+/// Record starts in a [`PackedHeads`] buffer sit on this boundary: the alignment every device
+/// placement here gets (`DeviceTier::place`), and more than the 4-byte granularity a `RAN4`
+/// record is written in. The padding costs under 256 B a record, ~3.9 MB over V4.1's 15,360.
 pub const HEAD_RECORD_ALIGN: usize = 256;
 
 impl ExpertSet {
@@ -76,9 +77,11 @@ pub struct PackedHeads {
 /// Read and rANS-encode every expert's head, in parallel across the cores.
 ///
 /// The probe that priced this (D6 step 1) encoded the 15,744 heads in 21.2 s on one thread and
-/// read the 17.4 GB they come from in most of the rest of a 94.9 s wall; spread over the cores
-/// the encode is the small half. The reads are the set's own `pread`s, one worker per core, so
-/// they keep the NVMe queue deep.
+/// read the 17.4 GB they come from in most of the rest of a 94.9 s wall. In parallel the encode
+/// all but disappears: `pack_snapshot --size-only`, which encodes every head the same way,
+/// covered V4.1's 15,360 in 3.7 s wall on 32 cores with the scales page-cached (2026-12-19), so
+/// a cold load pays the reads. They are the set's own `pread`s, one worker per core, so they
+/// keep the NVMe queue deep.
 pub fn pack_heads(set: &ExpertSet) -> Result<PackedHeads> {
     let head = set.scale_head()?;
     let layers = set.layers();

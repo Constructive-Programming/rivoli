@@ -26,19 +26,11 @@
 # exit: 0 green · 1 red · 2 refused at setup · 3 an arm DISCARDED on contention (run_arm's)
 set -uo pipefail
 
-EXPECT_RED="" EXPECT_ARM=""
-case "${1:-}" in
-    --expect-red=*) EXPECT_RED=1 EXPECT_ARM=${1#--expect-red=}; shift ;;
-    --expect-red) EXPECT_RED=1; shift ;;
-esac
+# shellcheck source=tests/v41-arms.sh
+source "$(dirname "$0")/v41-arms.sh" d6-ab D6 128  # BIN TOKENS MAXMEM ART SCRATCH, arm, judge_ids
+if expect_red_arg "${1:-}"; then shift; fi
 COPY=${1:-}
 [ -n "$COPY" ] && [ -f "$COPY/REVISION" ] || { echo "usage: $0 [--expect-red[=ARM]] COPY_DIR (a pack_snapshot copy)" >&2; exit 2; }
-
-BIN=${D6_BIN:-${CARGO_TARGET_DIR:-}/release/rivoli}
-TOKENS=${D6_TOKENS:-128}
-MAXMEM=${D6_MAXMEM:-108}
-# shellcheck source=tests/v41-arms.sh
-source "$(dirname "$0")/v41-arms.sh" d6-ab  # ART LOCK SCRATCH, arm, first_diff, PROSE
 
 # name | mode the applied line must name | ring | line the path prints when it first runs | flags
 ARMS=(
@@ -71,29 +63,18 @@ for row in "${ARMS[@]}"; do
     if [ -n "$ran" ] && ! grep -q "$ran" "$log"; then
         echo "RED   $name: configured but never ran (no '$ran' line)"; reds+=("$name"); continue
     fi
-    [ "$name" = a1 ] && continue
-    d=$(first_diff "$SCRATCH/a1.ids" "$SCRATCH/$name.ids")
-    [ "$(wc -l < "$SCRATCH/$name.ids")" -eq "$(wc -l < "$SCRATCH/a1.ids")" ] || d="count"
-    checked=$((checked + n))
-    if [ "$d" = none ]; then
-        echo "GREEN $name: $n ids identical to a1"
-    else
-        echo "RED   $name: ids differ from a1 (first differing position: $d)"; reds+=("$name")
-    fi
+    [ "$name" = a1 ] || judge_ids a1 "$name" || reds+=("$name")
 done
 
-[ "$checked" -gt 0 ] || { echo "VACUOUS: no ids compared" >&2; exit 1; }
 # Speed, reported and never gated: a bigger-than-floor win over BOTH A arms is a KEEP.
-awk -v a1="${TOKS[a1]}" -v a2="${TOKS[a2]}" -v b="${TOKS[b]}" -v c="${TOKS[c]}" \
-    -v b64="${TOKS[b64]}" -v c64="${TOKS[c64]}" 'BEGIN {
-    floor = a1 > a2 ? a1 - a2 : a2 - a1; top = a1 > a2 ? a1 : a2
-    printf "A-vs-A floor %.2f tok/s (a1 %.2f, a2 %.2f)\n", floor, a1, a2
-    split("b c b64 c64", n, " "); v["b"] = b; v["c"] = c; v["b64"] = b64; v["c64"] = c64
-    for (i = 1; i <= 4; i++)
-        printf "  %-4s %.2f tok/s: %+.2f over the better A -> %s\n", n[i], v[n[i]], v[n[i]] - top,
-            (v[n[i]] - top > floor ? "KEEP" : "DROP")
-}'
-echo "compared $checked ids; scratch $SCRATCH"
-[ -z "$EXPECT_RED" ] || judge_expect_red "$EXPECT_ARM" "${reds[@]}"
-[ ${#reds[@]} -eq 0 ] || exit 1
-echo "GREEN: every expert source decodes a1's ids"
+a1=${TOKS[a1]} a2=${TOKS[a2]}
+awk -v a1="$a1" -v a2="$a2" 'BEGIN { printf "A-vs-A floor %.2f tok/s (a1 %.2f, a2 %.2f)\n", (a1 > a2 ? a1 - a2 : a2 - a1), a1, a2 }'
+for row in "${ARMS[@]}"; do
+    name=${row%%|*}
+    case $name in a1 | a2) continue ;; esac
+    awk -v n="$name" -v v="${TOKS[$name]}" -v a1="$a1" -v a2="$a2" 'BEGIN {
+        floor = a1 > a2 ? a1 - a2 : a2 - a1; top = a1 > a2 ? a1 : a2
+        printf "  %-4s %.2f tok/s: %+.2f over the better A -> %s\n", n, v, v - top, (v - top > floor ? "KEEP" : "DROP")
+    }'
+done
+finish_gate "every expert source decodes a1's ids" "${reds[@]}"

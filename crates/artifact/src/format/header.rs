@@ -7,7 +7,7 @@
 //! transposed `(expert_in, moe_inter)`, which keeps the byte count and so passes every
 //! length check ever written.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::compressed::LayerCodec;
 use super::meta::FormatMeta;
@@ -153,7 +153,9 @@ impl ExpertHeader {
             Self::VERSION_V2 => Some(LayerCodec::Zstd(self.chunks_per_block()?)),
             Self::VERSION_V3 => Some(LayerCodec::Rans),
             Self::VERSION_V4 => Some(LayerCodec::RansMxfp8),
-            Self::VERSION_V5 => Some(LayerCodec::RansHead(self.reserved as u32)),
+            Self::VERSION_V5 => Some(LayerCodec::RansHead(
+                u32::try_from(self.reserved).context("v5 head exceeds u32")?,
+            )),
             other => bail!("unsupported expert header version {other}"),
         })
     }
@@ -212,15 +214,14 @@ impl ExpertHeader {
     /// The version-specific half of [`Self::from_bytes`]: a known version, its `reserved` encoding,
     /// and the formats that may carry it.
     fn check_version(&self, fmt: RoutedFmt) -> Result<()> {
-        let h = self;
-        match h.version {
+        match self.version {
             Self::VERSION_V1 => {}
             Self::VERSION_V2 => {
                 ensure!(
                     fmt.magic().is_some(),
                     ".i4 is headerless and cannot carry a v2 header"
                 );
-                h.chunks_per_block()?;
+                self.chunks_per_block()?;
             }
             Self::VERSION_V3 => {
                 ensure!(
@@ -228,9 +229,9 @@ impl ExpertHeader {
                     ".i4 is headerless and cannot carry a v3 header"
                 );
                 ensure!(
-                    h.reserved == 0,
+                    self.reserved == 0,
                     "v3 header reserved {:#x} must be zero",
-                    h.reserved
+                    self.reserved
                 );
             }
             Self::VERSION_V4 => {
@@ -240,21 +241,21 @@ impl ExpertHeader {
                     fmt.ext()
                 );
                 ensure!(
-                    h.reserved == 0,
+                    self.reserved == 0,
                     "v4 header reserved {:#x} must be zero",
-                    h.reserved
+                    self.reserved
                 );
             }
             Self::VERSION_V5 => {
-                let head = h.reserved;
+                let head = self.reserved;
                 ensure!(
                     fmt == RoutedFmt::F4
                         && head > 0
                         && head.is_multiple_of(crate::quant::VQ_ALIGN as u64)
-                        && head < h.stride,
+                        && head < self.stride,
                     "v5 rANS-head header needs an .f4 file and a nonzero block-aligned head inside \
                      the {}-byte stride; got .{} with head {head}",
-                    h.stride,
+                    self.stride,
                     fmt.ext()
                 );
             }

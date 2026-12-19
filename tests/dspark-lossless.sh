@@ -23,19 +23,11 @@
 # exit: 0 green · 1 red · 2 refused at setup · 3 an arm DISCARDED on contention (run_arm's)
 set -uo pipefail
 
-EXPECT_RED="" EXPECT_PROMPT=""
-case "${1:-}" in
-    --expect-red=*) EXPECT_RED=1 EXPECT_PROMPT=${1#--expect-red=}; shift ;;
-    --expect-red) EXPECT_RED=1; shift ;;
-esac
+# shellcheck source=tests/v41-arms.sh
+source "$(dirname "$0")/v41-arms.sh" dspark-lossless DSPARK 256  # BIN TOKENS MAXMEM ART SCRATCH, arm
+if expect_red_arg "${1:-}"; then shift; fi
 CONFS=("$@")
 [ ${#CONFS[@]} -gt 0 ] || CONFS=(0.85 0.7)
-
-BIN=${DSPARK_BIN:-${CARGO_TARGET_DIR:-}/release/rivoli}
-TOKENS=${DSPARK_TOKENS:-256}
-MAXMEM=${DSPARK_MAXMEM:-108}
-# shellcheck source=tests/v41-arms.sh
-source "$(dirname "$0")/v41-arms.sh" dspark-lossless  # ART LOCK SCRATCH, arm, first_diff, PROSE
 # The drafter is the snapshot's own `mtp.*` layers.
 DRAFT=${RIVOLI_DSPARK_ART:-$ART}
 [ -f "$DRAFT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $DRAFT" >&2; exit 2; }
@@ -53,20 +45,8 @@ for prompt in prose code; do
     for c in "${CONFS[@]}"; do
         name="dspark-$prompt-$c"
         arm "$name" "${pargs[@]}" --dspark "$DRAFT" --dspark-min-conf "$c"
-        [ "$(wc -l < "$SCRATCH/$name.ids")" -eq "$n" ] || { echo "RED $name: id count differs from greedy"; reds+=("$prompt"); continue; }
-        d=$(first_diff "$SCRATCH/greedy-$prompt.ids" "$SCRATCH/$name.ids")
-        checked=$((checked + n))
-        if [ "$d" = none ]; then
-            echo "GREEN $name: $n ids identical to greedy"
-        else
-            echo "RED   $name: first differing id at position $d of $n"
-            reds+=("$prompt")
-        fi
+        judge_ids "greedy-$prompt" "$name" || reds+=("$prompt")
     done
 done
 
-[ "$checked" -gt 0 ] || { echo "VACUOUS: no ids compared" >&2; exit 1; }
-echo "compared $checked ids; scratch $SCRATCH"
-[ -z "$EXPECT_RED" ] || judge_expect_red "$EXPECT_PROMPT" "${reds[@]}"
-[ ${#reds[@]} -eq 0 ] || exit 1
-echo "GREEN: DSpark is lossless on every arm"
+finish_gate "DSpark is lossless on every arm" "${reds[@]}"

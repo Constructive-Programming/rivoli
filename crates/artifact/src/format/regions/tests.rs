@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::super::expert::{F4_NAMING_V4, F4Expert};
 use super::super::fixtures::{
-    DIMS, FILE_ORDER, open_snapshot_fixture as open, tmpdir, write_fixture,
+    DIMS, FILE_ORDER, fixture_dims, open_snapshot_fixture as open, tmpdir, write_fixture,
 };
 use super::*;
 
@@ -15,9 +15,9 @@ use super::*;
 #[test]
 fn snapshot_regions_place_the_converters_projection_bytes() {
     let dir = tmpdir("regions_place");
-    write_fixture(&dir, &[FILE_ORDER, FILE_ORDER]);
+    write_fixture(&dir, &[FILE_ORDER, FILE_ORDER], DIMS);
     let st = Safetensors::open_dir(&dir).unwrap();
-    let set = open(&st, 2).unwrap();
+    let set = open(&st, fixture_dims(2, DIMS)).unwrap();
     let mut unaligned = 0;
     let mut staging = Vec::new();
     for e in 0..2 {
@@ -52,9 +52,14 @@ fn snapshot_regions_place_the_converters_projection_bytes() {
 #[test]
 fn a_set_with_two_slot_layouts_is_refused() {
     let dir = tmpdir("regions_mixed");
-    write_fixture(&dir, &[FILE_ORDER, ["w1", "w3", "w2"]]);
+    write_fixture(&dir, &[FILE_ORDER, ["w1", "w3", "w2"]], DIMS);
     let st = Safetensors::open_dir(&dir).unwrap();
-    let err = format!("{:#}", open(&st, 2).err().expect("mixed layouts open"));
+    let err = format!(
+        "{:#}",
+        open(&st, fixture_dims(2, DIMS))
+            .err()
+            .expect("mixed layouts open")
+    );
     assert!(err.contains("x.0.1: region layout"), "{err}");
 }
 

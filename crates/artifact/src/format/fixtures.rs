@@ -132,9 +132,12 @@ impl Drop for F4Fixture {
 // three weight matrices in the other, in w1/w2/w3 order (not slot order), behind an odd-length
 // filler so no region starts on a block boundary, the last one ending at end-of-file.
 
+/// `(expert_in, moe_inter)`. An expert's scale run here is 3,072 B, NOT a whole O_DIRECT block,
+/// so the weight run's slot offset exercises the snapshot layout's block rounding.
+pub(crate) const DIMS: (usize, usize) = (256, 128);
 /// Large enough that an expert's scale head (48 KiB) outweighs a `RAN4` record's fixed per-tile
-/// cost, so the copy fixture's records actually shrink; 4 KiB heads did not.
-pub(crate) const DIMS: (usize, usize) = (1024, 512);
+/// cost, so a rANS-head record actually shrinks; [`DIMS`]' 4 KiB head did not.
+pub(crate) const HEAD_DIMS: (usize, usize) = (1024, 512);
 /// Upstream order inside each run: w1, w2, w3 — gate, DOWN, up.
 pub(crate) const FILE_ORDER: [&str; 3] = ["w1", "w2", "w3"];
 
@@ -149,15 +152,14 @@ fn bytes(n: usize, seed: usize, scale: bool) -> Vec<u8> {
         .collect()
 }
 
-fn shape(proj: &str) -> (usize, usize) {
-    let (i, m) = DIMS;
+fn shape(proj: &str, (i, m): (usize, usize)) -> (usize, usize) {
     if proj == "w2" { (i, m) } else { (m, i) }
 }
 
 /// Write the two-shard snapshot fixture `format::regions`' tests describe: `scales.safetensors` (filler, then each expert's three scale grids) and
 /// `weights.safetensors` (each expert's three weight matrices). `order[e]` is expert e's
-/// within-run tensor order.
-pub(crate) fn write_fixture(dir: &str, order: &[[&str; 3]]) {
+/// within-run tensor order; `dims` is `(expert_in, moe_inter)`.
+pub(crate) fn write_fixture(dir: &str, order: &[[&str; 3]], dims: (usize, usize)) {
     let mut sc = SafeWriter::new();
     sc.add(
         "filler",
@@ -167,7 +169,7 @@ pub(crate) fn write_fixture(dir: &str, order: &[[&str; 3]]) {
     let mut wt = SafeWriter::new();
     for (e, ord) in order.iter().enumerate() {
         for (k, proj) in ord.iter().enumerate() {
-            let (o, i) = shape(proj);
+            let (o, i) = shape(proj, dims);
             let seed = 10 * e + k + 1;
             sc.add(
                 format!("x.0.{e}.{proj}.scale"),
@@ -185,21 +187,22 @@ pub(crate) fn write_fixture(dir: &str, order: &[[&str; 3]]) {
     wt.write(&format!("{dir}/b-weights.safetensors")).unwrap();
 }
 
-pub(crate) fn open_snapshot_fixture(
-    st: &Safetensors,
-    n_experts: usize,
-) -> anyhow::Result<ExpertSet> {
+pub(crate) fn open_snapshot_fixture(st: &Safetensors, d: SetDims) -> anyhow::Result<ExpertSet> {
     let name = |l: usize, e: usize| format!("x.{l}.{e}");
-    let dims = SetDims::new(0..1, n_experts, DIMS.0, DIMS.1);
-    ExpertSet::open_snapshot(st, &name, dims)
+    ExpertSet::open_snapshot(st, &name, d)
 }
 
-/// `n_experts` uniform fixture experts written under a fresh `tag` directory and opened as a
-/// snapshot set: the directory and the set.
+/// The one-layer set dims of `n_experts` fixture experts at `(expert_in, moe_inter)`.
+pub(crate) fn fixture_dims(n_experts: usize, (i, m): (usize, usize)) -> SetDims {
+    SetDims::new(0..1, n_experts, i, m)
+}
+
+/// `n_experts` uniform [`HEAD_DIMS`] fixture experts written under a fresh `tag` directory and
+/// opened as a snapshot set: the directory and the set.
 pub(crate) fn snapshot_fixture(tag: &str, n_experts: usize) -> (String, ExpertSet) {
     let dir = tmpdir(tag);
-    write_fixture(&dir, &vec![FILE_ORDER; n_experts]);
+    write_fixture(&dir, &vec![FILE_ORDER; n_experts], HEAD_DIMS);
     let st = Safetensors::open_dir(&dir).unwrap();
-    let set = open_snapshot_fixture(&st, n_experts).unwrap();
+    let set = open_snapshot_fixture(&st, fixture_dims(n_experts, HEAD_DIMS)).unwrap();
     (dir, set)
 }

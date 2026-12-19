@@ -64,8 +64,17 @@ struct LayerOpen<'a> {
     want: LayerDims,
     len: u64,
     expert_bytes: usize,
-    /// Opened as a rANS-head copy: v5 required rather than refused.
-    copy: bool,
+    opening: Opening,
+}
+
+/// What a layer file is opened as.
+#[derive(Clone, Copy)]
+enum Opening {
+    /// A routed set in its format's own block geometry; a v5 rANS-head copy is refused.
+    Routed,
+    /// A v5 rANS-head copy, required, whose blocks are each `expert_bytes` long — its snapshot's
+    /// slot image.
+    Copy { expert_bytes: usize },
 }
 
 /// Open one layer file O_DIRECT and confront it with `want`: its 40-byte header where the
@@ -76,8 +85,7 @@ struct LayerOpen<'a> {
 /// offsets do not describe, so opened as `fmt` it would stream every projection from the wrong
 /// place and fail no other check. [`open_copy_layer`] is its only opener.
 pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<LayerFile> {
-    let expert_bytes = fmt.geometry(want.expert_in, want.moe_inter).1;
-    open_any(dir, fmt, want, (expert_bytes, false))
+    open_any(dir, fmt, want, Opening::Routed)
 }
 
 /// Open one v5 rANS-head copy file, whose blocks are each `expert_bytes` long — its snapshot's
@@ -87,15 +95,14 @@ pub(super) fn open_copy_layer(
     want: LayerDims,
     expert_bytes: usize,
 ) -> Result<LayerFile> {
-    open_any(dir, RoutedFmt::F4, want, (expert_bytes, true))
+    open_any(dir, RoutedFmt::F4, want, Opening::Copy { expert_bytes })
 }
 
-fn open_any(
-    dir: &str,
-    fmt: RoutedFmt,
-    want: LayerDims,
-    (expert_bytes, copy): (usize, bool),
-) -> Result<LayerFile> {
+fn open_any(dir: &str, fmt: RoutedFmt, want: LayerDims, opening: Opening) -> Result<LayerFile> {
+    let expert_bytes = match opening {
+        Opening::Routed => fmt.geometry(want.expert_in, want.moe_inter).1,
+        Opening::Copy { expert_bytes } => expert_bytes,
+    };
     let (layer, ext) = (want.layer, fmt.ext());
     let path = format!("{dir}/L{layer:02}.{ext}");
     let file = open_direct(&path).with_context(|| format!("open {path}"))?;
@@ -105,7 +112,7 @@ fn open_any(
         want,
         len: file.metadata()?.len(),
         expert_bytes,
-        copy,
+        opening,
     };
     let layout = if fmt.magic().is_none() {
         at.fixed(0)?
@@ -158,7 +165,7 @@ impl LayerOpen<'_> {
         let codec = h.layer_codec()?;
         let is_copy = matches!(codec, Some(LayerCodec::RansHead(_)));
         ensure!(
-            is_copy == self.copy,
+            is_copy == matches!(self.opening, Opening::Copy { .. }),
             "{path}: {}",
             if is_copy {
                 "a rANS-head (v5) copy file; open it beside its snapshot with ExpertSet::open_copy"

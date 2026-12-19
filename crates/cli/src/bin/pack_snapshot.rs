@@ -9,10 +9,11 @@
 //! snapshot's slot image; `--verify-only` does that without writing.
 
 use anyhow::{Context, Result, ensure};
-use rivoli::convert::RepackFlags;
-use rivoli_artifact::format::copy::{copy_layer_bytes, write_copy_layer};
+use rivoli::convert::{RepackFlags, compare_blocks};
+use rivoli_artifact::format::copy::{
+    check_copy_target, copy_layer_bytes, stamp_revision, write_copy_layer,
+};
 use rivoli_artifact::format::{ExpertSet, Safetensors, SetDims};
-use rivoli_artifact::quant::v4_expert_base;
 use rivoli_artifact::v41_config::V41Config;
 use std::ops::Range;
 
@@ -50,11 +51,16 @@ fn pack(a: &Args) -> Result<()> {
     let t = cfg.text();
     let all = 0..t.num_hidden_layers;
     let layers = a.flags.range.layers(all.clone())?;
-    let n = t.n_routed_experts;
-    let dims = |r: Range<usize>| SetDims::new(r, n, t.hidden_size, t.moe_intermediate_size);
+    let dims = |r: Range<usize>| {
+        SetDims::new(
+            r,
+            t.n_routed_experts,
+            t.hidden_size,
+            t.moe_intermediate_size,
+        )
+    };
     let st = Safetensors::open_dir(&a.src_dir)?;
-    let name = |l, e| v4_expert_base(l, e, n);
-    let snap = ExpertSet::open_snapshot(&st, &name, dims(all))?;
+    let snap = ExpertSet::open_v4_snapshot(&st, dims(all))?;
     let d = dims(layers.clone());
     if a.size_only {
         let mut total = 0;
@@ -76,24 +82,17 @@ fn pack(a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// The copy's layer files over `d`'s range, then its `REVISION` — last, so an interrupted run
-/// leaves a directory `open_copy` refuses rather than one it opens with layers missing.
+/// The copy's layer files over `d`'s range into an empty directory or one holding a copy of this
+/// revision, then its `REVISION` — last, so an interrupted run leaves a directory `open_copy`
+/// refuses rather than one it opens with layers missing.
 fn write(a: &Args, snap: &ExpertSet, d: SetDims) -> Result<()> {
+    check_copy_target(&a.src_dir, &a.out_dir)?;
     std::fs::create_dir_all(&a.out_dir).with_context(|| format!("create {}", a.out_dir))?;
     for l in d.layers()? {
-        let s = write_copy_layer(&a.out_dir, snap, d, l)?;
-        println!(
-            "L{l:02}: {} of {} blocks compressed, {} B on disk for {} B raw",
-            s.compressed_blocks,
-            s.compressed_blocks + s.raw_blocks,
-            s.disk_bytes,
-            s.raw_bytes
-        );
+        let stats = write_copy_layer(&a.out_dir, snap, d, l)?;
+        println!("L{l:02}: {stats}");
     }
-    let from = format!("{}/REVISION", a.src_dir);
-    std::fs::copy(&from, format!("{}/REVISION", a.out_dir))
-        .with_context(|| format!("copy {from}"))?;
-    Ok(())
+    stamp_revision(&a.src_dir, &a.out_dir)
 }
 
 /// Every expert of the range read through the copy, byte-compared against the snapshot's slot
@@ -106,10 +105,7 @@ fn verify(a: &Args, snap: &ExpertSet, d: SetDims) -> Result<()> {
         for e in 0..snap.n_experts() {
             snap.read_expert_into(l, e, &mut want)?;
             copy.read_expert_into(l, e, &mut have)?;
-            ensure!(
-                want == have,
-                "verify: expert ({l},{e}) differs from the snapshot"
-            );
+            compare_blocks(&format!("L{l:02}"), e, &want, &have)?;
             checked += 1;
         }
     }

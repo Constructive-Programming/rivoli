@@ -4,12 +4,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::format::BlockCodec;
-use crate::format::fixtures::{DIMS, snapshot_fixture, tmpdir};
+use crate::format::fixtures::{HEAD_DIMS, fixture_dims, snapshot_fixture, tmpdir};
 
 const EXPERTS: usize = 3;
 
 fn dims() -> SetDims {
-    SetDims::new(0..1, EXPERTS, DIMS.0, DIMS.1)
+    fixture_dims(EXPERTS, HEAD_DIMS)
 }
 
 /// The snapshot fixture with a REVISION, its set, and a copy of it written into `<tag>_copy`.
@@ -17,12 +17,9 @@ fn snapshot_and_copy(tag: &str) -> (String, String, ExpertSet) {
     let (snap_dir, snap) = snapshot_fixture(tag, EXPERTS);
     std::fs::write(format!("{snap_dir}/REVISION"), "abc123\n").unwrap();
     let copy_dir = tmpdir(&format!("{tag}_copy"));
-    std::fs::copy(
-        format!("{snap_dir}/REVISION"),
-        format!("{copy_dir}/REVISION"),
-    )
-    .unwrap();
+    check_copy_target(&snap_dir, &copy_dir).unwrap();
     let stats = write_copy_layer(&copy_dir, &snap, dims(), 0).unwrap();
+    stamp_revision(&snap_dir, &copy_dir).unwrap();
     assert_eq!(
         stats.compressed_blocks, EXPERTS,
         "every expert stored as a rANS-head record"
@@ -88,4 +85,19 @@ fn a_copy_opened_as_a_plain_f4_set_is_refused() {
     let err = ExpertSet::open_routed(&copy_dir, RoutedFmt::F4, dims()).err();
     let err = format!("{:#}", err.expect("a v5 copy opened as .f4"));
     assert!(err.contains("open_copy"), "{err}");
+}
+
+/// A copy's one REVISION vouches for every layer beside it, so the writer refuses a directory
+/// holding a copy of another revision — and one holding files but no revision — while a copy of
+/// the same revision may gain layers.
+#[test]
+fn a_copy_target_of_another_revision_is_refused() {
+    let (snap_dir, copy_dir, _snap) = snapshot_and_copy("copy_target");
+    check_copy_target(&snap_dir, &copy_dir).expect("same revision: more layers may join");
+    std::fs::write(format!("{copy_dir}/REVISION"), "def456\n").unwrap();
+    let err = format!("{:#}", check_copy_target(&snap_dir, &copy_dir).unwrap_err());
+    assert!(err.contains("revision def456"), "{err}");
+    std::fs::remove_file(format!("{copy_dir}/REVISION")).unwrap();
+    let err = format!("{:#}", check_copy_target(&snap_dir, &copy_dir).unwrap_err());
+    assert!(err.contains("records no revision"), "{err}");
 }

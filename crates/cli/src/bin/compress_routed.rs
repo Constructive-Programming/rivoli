@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
-use rivoli::convert::VerifyFlags;
+use rivoli::convert::{VerifyFlags, compare_blocks};
 use rivoli_artifact::format::{
     CompressedLayerSpec, CompressedLayerStats, EXPERT_HEADER_BYTES, ExpertHeader, ExpertSet,
     LayerDims, RoutedFmt, SetDims, write_compressed_expert_layer,
@@ -61,7 +61,7 @@ fn main() -> Result<()> {
         process_layer(&args, file)?;
     }
     if !args.verify.stop_after_checks("compress_routed") {
-        copy_static_files(&args.src_dir, &args.out_dir)?;
+        copy_static_files(Path::new(&args.src_dir), Path::new(&args.out_dir))?;
     }
     Ok(())
 }
@@ -136,10 +136,11 @@ fn trim_dir(path: &str) -> &str {
 }
 
 /// Top-level regular files in `dir`, paired with their names.
-fn regular_files(dir: &str) -> Result<Vec<(String, PathBuf)>> {
+fn regular_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir).with_context(|| format!("read_dir {dir}"))? {
-        let entry = entry.with_context(|| format!("read entry in {dir}"))?;
+    let shown = dir.display();
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read_dir {shown}"))? {
+        let entry = entry.with_context(|| format!("read entry in {shown}"))?;
         if !entry.file_type()?.is_file() {
             continue;
         }
@@ -156,7 +157,7 @@ fn regular_files(dir: &str) -> Result<Vec<(String, PathBuf)>> {
 fn discover_layers(src_dir: &str) -> Result<Vec<LayerFile>> {
     let mut layers = Vec::new();
     let mut saw_i4 = false;
-    for (name, _) in regular_files(src_dir)? {
+    for (name, _) in regular_files(Path::new(src_dir))? {
         let Some((layer, ext)) = layer_name_parts(&name) else {
             continue;
         };
@@ -214,12 +215,13 @@ fn has_shared(fmt: RoutedFmt) -> bool {
 
 /// Parse the 40-byte little-endian header's geometry. Magic, version, stride and file length
 /// are confronted when [`ExpertSet::open_routed`] opens the one-layer set.
-fn read_header(path: &str) -> Result<LayerDims> {
+fn read_header(path: &Path) -> Result<LayerDims> {
+    let shown = path.display();
     let mut file =
-        std::fs::File::open(path).with_context(|| format!("open {path} for its header"))?;
+        std::fs::File::open(path).with_context(|| format!("open {shown} for its header"))?;
     let mut raw = [0u8; EXPERT_HEADER_BYTES];
     file.read_exact(&mut raw)
-        .with_context(|| format!("read {path} header"))?;
+        .with_context(|| format!("read {shown} header"))?;
     let u32_at = |at: usize| -> Result<usize> {
         let bytes: [u8; 4] = raw[at..at + 4]
             .try_into()
@@ -241,7 +243,7 @@ fn read_header(path: &str) -> Result<LayerDims> {
 
 fn process_layer(args: &Args, file: LayerFile) -> Result<()> {
     let src_path = file.path(&args.src_dir);
-    let dims = read_header(&src_path)?;
+    let dims = read_header(Path::new(&src_path))?;
     ensure!(
         dims.layer == file.layer,
         "{src_path}: header layer {} disagrees with filename layer {}",
@@ -268,15 +270,7 @@ fn process_layer(args: &Args, file: LayerFile) -> Result<()> {
             eprintln!("compress_routed: {out_path} exists, reusing");
         } else {
             let stats = write_layer(&out_path, &plan, &src_set, args.codec)?;
-            eprintln!(
-                "compress_routed: wrote {out_path} — raw {} bytes, disk {} bytes ({:.1}%), \
-                 {} compressed / {} raw blocks",
-                stats.raw_bytes,
-                stats.disk_bytes,
-                ratio_percent(&stats),
-                stats.compressed_blocks,
-                stats.raw_blocks
-            );
+            eprintln!("compress_routed: wrote {out_path} — {stats}");
         }
     }
     if args.verify.verify() {
@@ -285,13 +279,6 @@ fn process_layer(args: &Args, file: LayerFile) -> Result<()> {
         verify_layer(&src_set, &out_set, &plan)?;
     }
     Ok(())
-}
-
-fn ratio_percent(stats: &CompressedLayerStats) -> f64 {
-    if stats.raw_bytes == 0 {
-        return 0.0;
-    }
-    100.0 * stats.disk_bytes as f64 / stats.raw_bytes as f64
 }
 
 fn write_layer(
@@ -351,31 +338,14 @@ fn verify_layer(src: &ExpertSet, out: &ExpertSet, plan: &LayerPlan) -> Result<()
     Ok(())
 }
 
-fn compare_blocks(label: &str, block: usize, want: &[u8], got: &[u8]) -> Result<()> {
-    if want == got {
-        return Ok(());
-    }
-    let offset = want
-        .iter()
-        .zip(got)
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| want.len().min(got.len()));
-    bail!(
-        "verify {label} block {block}: byte mismatch at offset {offset} \
-         (source {} bytes, output {} bytes)",
-        want.len(),
-        got.len()
-    );
-}
-
 /// Copy every top-level regular file that is neither a layer file nor a `.part` leftover into
 /// `out_dir`, skipping files already present at the source's length.
-fn copy_static_files(src_dir: &str, out_dir: &str) -> Result<()> {
+fn copy_static_files(src_dir: &Path, out_dir: &Path) -> Result<()> {
     for (name, src) in regular_files(src_dir)? {
         if name.ends_with(".part") || is_layer_file_name(&name) {
             continue;
         }
-        let dst = Path::new(out_dir).join(&name);
+        let dst = out_dir.join(&name);
         let src_len = std::fs::metadata(&src)?.len();
         if std::fs::metadata(&dst).is_ok_and(|m| m.len() == src_len) {
             continue;

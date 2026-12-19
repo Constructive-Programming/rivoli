@@ -1,17 +1,25 @@
 # shellcheck shell=bash
-# The V4.1 id-identity gates' shared half (dspark-lossless.sh, d6-ab.sh): the setup and refusals,
-# one greedy bench arm under the GPU lock, and the id comparison arms are judged by. Sourced,
-# never executed, with the gate's scratch stem as its argument:
+# The V4.1 id-identity gates' shared half (dspark-lossless.sh, d6-ab.sh): the setup, knobs and
+# refusals, one greedy bench arm under the GPU lock, and the id comparison arms are judged by.
+# Sourced, never executed, before the gate reads its own arguments:
 #
-#   BIN=... TOKENS=... MAXMEM=...; source "$(dirname "$0")/v41-arms.sh" <stem>
+#   source "$(dirname "$0")/v41-arms.sh" <stem> <ENV_PREFIX> <default tokens>
 #
-# Sets ART (the snapshot), LOCK and SCRATCH, and sources gpu-witness.sh (run_arm).
+# Reads <ENV_PREFIX>_BIN (default $CARGO_TARGET_DIR/release/rivoli), <ENV_PREFIX>_TOKENS and
+# <ENV_PREFIX>_MAXMEM (default 108) into BIN, TOKENS and MAXMEM; sets ART (the snapshot), LOCK and
+# SCRATCH; sources gpu-witness.sh (run_arm) and expect-red.sh (expect_red_arg, EXPECT_RED).
+# shellcheck source=tests/expect-red.sh
+source "$(dirname "${BASH_SOURCE[0]}")/expect-red.sh"
+knob() { printf '%s' "${!1:-$2}"; }  # $1 = variable name, $2 = default
 # shellcheck source=tests/v41-snapshot.sh
 source "$(dirname "${BASH_SOURCE[0]}")/v41-snapshot.sh"
 ART=$V41_SNAPSHOT
 LOCK=/var/run/sys-gpu.lock
 source "$(dirname "${BASH_SOURCE[0]}")/scratch.sh"  # never /tmp: tests/scratch.sh
 SCRATCH=$(scratch_dir "$1")
+BIN=$(knob "$2_BIN" "${CARGO_TARGET_DIR:-}/release/rivoli")
+TOKENS=$(knob "$2_TOKENS" "$3")
+MAXMEM=$(knob "$2_MAXMEM" 108)
 source "$(dirname "${BASH_SOURCE[0]}")/gpu-witness.sh"  # LOCK + SCRATCH are its contract
 
 [ -x "$BIN" ] || { echo "FAIL: no release binary at $BIN (build first, outside the lock)" >&2; exit 2; }
@@ -37,11 +45,29 @@ first_diff() { # $1 $2 = id files → first differing 0-based position, or "none
     paste -d' ' "$1" "$2" | awk '$1 != $2 { print NR - 1; found = 1; exit } END { if (!found) print "none" }'
 }
 
-judge_expect_red() { # $1 = the member that must be red ('' = any), rest = the red names; exits
-    local want=$1; shift
-    [ $# -gt 0 ] || { echo "EXPECT-RED FAILED: every arm green"; exit 1; }
-    if [ -n "$want" ] && [[ " $* " != *" $want "* ]]; then
-        echo "EXPECT-RED FAILED: $want not among the red"; exit 1
+
+judge_ids() { # $1 = reference arm, $2 = arm; adds to `checked`, fails when the ids differ
+    local n d
+    n=$(wc -l < "$SCRATCH/$2.ids")
+    d=$(first_diff "$SCRATCH/$1.ids" "$SCRATCH/$2.ids")
+    [ "$n" -eq "$(wc -l < "$SCRATCH/$1.ids")" ] || d="the count ($n ids)"
+    checked=$((checked + n))
+    if [ "$d" = none ]; then
+        echo "GREEN $2: $n ids identical to $1"
+        return 0
     fi
-    echo "EXPECT-RED OK: reddened as required"; exit 0
+    echo "RED   $2: ids differ from $1 at $d"
+    return 1
+}
+
+finish_gate() { # $1 = the green verdict, rest = the red names; exits
+    local green=$1; shift
+    # VACUOUS only when nothing was compared AND nothing went red: an arm refused before its
+    # comparison is a red, not an empty run.
+    [ "$checked" -gt 0 ] || [ $# -gt 0 ] || { echo "VACUOUS: no ids compared" >&2; exit 1; }
+    echo "compared $checked ids; scratch $SCRATCH"
+    [ -z "$EXPECT_RED" ] || judge_expect_red "$EXPECT_FRAG" "$@"
+    [ $# -eq 0 ] || exit 1
+    echo "GREEN: $green"
+    exit 0
 }

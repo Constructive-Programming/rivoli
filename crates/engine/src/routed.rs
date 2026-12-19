@@ -84,7 +84,7 @@ pub struct PoolCfg<'a> {
     /// `crate::fetch::stream::FetchKnobs::cpu_copy`.
     pub copy_via_cpu: bool,
     /// `--fetch-ring`: a power-of-two floor under the computed ring, or `None`.
-    pub min_ring: Option<usize>,
+    pub fetch_ring: Option<usize>,
 }
 
 /// One layer's routed selection — the router's picks, in RANK order (load-bearing for
@@ -124,6 +124,14 @@ pub struct ResolvedBatch {
 /// rebalance the arena emits a relocation, which we execute as a synchronous device
 /// memcpy of the expert's bytes and remap its key. `slot_of`/`key_at` are inverse maps.
 pub struct RoutedPool {
+    /// Per-expert async cold-fetch: owns the io_uring demand ring on a reaper thread
+    /// and signals each miss's [`Ticket`] when its bytes land. The expert stream awaits
+    /// these; there is no batch join.
+    ///
+    /// **Declared first, so it drops first**: its drop joins the reaper thread, which writes
+    /// into `buf`'s slots and reads `geom`'s RAM scale heads, so both must outlive it — a pool
+    /// dropped on an error path while a job is in flight would otherwise free them under it.
+    fetch: AsyncFetch,
     #[allow(dead_code)] // RAII owner of the pool VMM; addressed via `base`/`host_base`
     buf: VmmBuf,
     /// The DEVICE base: what every expert descriptor's six projection pointers are built
@@ -166,10 +174,6 @@ pub struct RoutedPool {
     /// Uncompressed decode destination for compressed-in-RAM pools (none otherwise).
     scratch: Option<compressed::CompressedScratch>,
     geom: RoutedGeom,
-    /// Per-expert async cold-fetch: owns the io_uring demand ring on a reaper thread
-    /// and signals each miss's [`Ticket`] when its bytes land. The expert stream awaits
-    /// these; there is no batch join.
-    fetch: AsyncFetch,
     hits: u64,
     misses: u64,
     /// Compaction relocations executed. Counted because arena relocation was the standing
@@ -243,13 +247,13 @@ impl RoutedPool {
         // snapshot's two regions per expert make max_batch 24 ring 64 again; that cost is
         // owed its own number (`standard-formats.md` §3.2).
         let ring = (cfg.max_batch * geom.per_expert() + 4).next_power_of_two();
-        if let Some(floor) = cfg.min_ring {
+        if let Some(floor) = cfg.fetch_ring {
             ensure!(
                 floor.is_power_of_two(),
                 "--fetch-ring {floor} is not a power of two"
             );
         }
-        let ring = ring.max(cfg.min_ring.unwrap_or(0));
+        let ring = ring.max(cfg.fetch_ring.unwrap_or(0));
         geom.log_reads(ring);
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,

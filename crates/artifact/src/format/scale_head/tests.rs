@@ -3,7 +3,7 @@
 //! slot bytes it replaces.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
-use crate::format::fixtures::{DIMS, snapshot_fixture};
+use crate::format::fixtures::{HEAD_DIMS, snapshot_fixture};
 
 const EXPERTS: usize = 3;
 
@@ -20,8 +20,9 @@ fn image(set: &ExpertSet, e: usize) -> Vec<u8> {
 fn a_miss_with_the_head_in_ram_reads_only_the_weight_run() {
     let (_, set) = snapshot_fixture("head_split", EXPERTS);
     let head = set.scale_head().unwrap();
-    // Three scale grids of 128x256/32 bytes, rounded up to the block the weights start on.
-    let (i, m) = DIMS;
+    // Three scale grids of moe_inter x expert_in / 32 bytes, rounded up to the block the
+    // weights start on.
+    let (i, m) = HEAD_DIMS;
     assert_eq!(head, (3 * m * i / 32).next_multiple_of(ALIGN));
     for e in 0..EXPERTS {
         let regions = set.read_regions(0, e).unwrap();

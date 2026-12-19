@@ -466,7 +466,7 @@ pub struct PinCfg<'a> {
     pub batch_rows: usize,
     /// Where a routed miss reads from; only V4.1's pin spends anything but `Snapshot`.
     pub expert_source: &'a crate::seam::ExpertSource,
-    /// `--fetch-ring`: [`PoolCfg::min_ring`].
+    /// `--fetch-ring`: [`PoolCfg::fetch_ring`].
     pub fetch_ring: Option<usize>,
 }
 
@@ -644,7 +644,7 @@ impl<'a> PoolPlan<'a> {
             policy: pin.cache_policy,
             two_q: pin.two_q,
             trace: pin.trace_path,
-            min_ring: pin.fetch_ring,
+            fetch_ring: pin.fetch_ring,
         };
         Ok((placement, cfg))
     }

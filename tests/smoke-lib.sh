@@ -33,15 +33,8 @@
 #      evidence. Revert the plant afterwards. The same `red()` serves both modes, so the proof is
 #      of THIS gate rather than of a bespoke reading.
 
-# `--expect-red[=FRAGMENT]` as $1: sets EXPECT_RED/EXPECT_FRAG and succeeds when it consumed the
-# argument, so a gate with flags of its own can loop over it.
-expect_red_arg() { # $1 = the argument to read
-    case "${1:-}" in
-        --expect-red=*) EXPECT_RED=1 EXPECT_FRAG=${1#--expect-red=} ;;
-        --expect-red) EXPECT_RED=1 ;;
-        *) return 1 ;;
-    esac
-}
+# shellcheck source=tests/expect-red.sh
+source "$(dirname "${BASH_SOURCE[0]}")/expect-red.sh"  # expect_red_arg
 
 smoke_setup() { # $1 scratch stem, $2 default port ('' = none; SMOKE_PORT overrides), rest = "$@"
     local stem=$1 port=$2 here

@@ -86,7 +86,6 @@ use std::time::Instant;
 /// and matches the page/VMM granularity. One constant with the artifact crate's host reader,
 /// whose [`DiskSpan::window`] is the alignment arithmetic both paths use.
 pub use rivoli_artifact::format::ALIGN;
-use rivoli_artifact::format::BlockCodec;
 pub use rivoli_artifact::format::DiskSpan;
 
 mod transfer;
@@ -382,7 +381,7 @@ impl Streamer {
                 "compressed read must start block-aligned (sub-offset {})",
                 w.sub
             );
-            if matches!(span.codec, BlockCodec::Rans | BlockCodec::RansHead(_)) {
+            if span.codec.gpu_decodes_from_bounce() {
                 ensure!(
                     !self.cpu_bounce,
                     "GPU rANS decode requires a HIP-pinned bounce arena (cpu_bounce must be false)"
