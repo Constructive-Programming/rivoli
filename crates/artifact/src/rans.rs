@@ -72,7 +72,7 @@ struct TileMeta {
     waves: [WaveMeta; WAVES],
 }
 
-/// Encode one block with Wave32 12-bit tiled rANS.
+/// Encode one block with Wave32 11-bit tiled rANS.
 ///
 /// Tiles encode in parallel across cores and assemble in tile order, so the output is
 /// deterministic. Refuses empty or non-128-byte-multiple input.
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn single_symbol_tiles_use_freq_4096_and_round_trip() {
+    fn single_symbol_tiles_use_freq_m_and_round_trip() {
         for len in [RANS_QUAD_BYTES, RANS_TILE_BYTES] {
             let raw = vec![0u8; len];
             let record = round_trip(&raw);

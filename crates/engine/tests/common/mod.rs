@@ -63,6 +63,7 @@ mod geometry;
 mod reference;
 mod rows;
 mod scoring;
+mod timing;
 mod upload;
 mod v4;
 
@@ -75,13 +76,23 @@ mod v4;
 // ONE grouped `use` rather than an attribute per line, and the grouping is what keeps the
 // suppression honest: the allow covers the re-export block and nothing else, so a genuinely
 // dead `use` inside a submodule still reports. A file-level `#![allow(unused_imports)]` here
-// would propagate down the module tree into all six files and suppress exactly that — the
+// would propagate down the module tree into every submodule and suppress exactly that — the
 // same argument the `DeviceBuf` re-export in `upload.rs` makes about attributing ONE item.
 #[allow(unused_imports)]
-pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, upload::*, v4::*};
+pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, timing::*, upload::*, v4::*};
 
 #[cfg(feature = "rocm")]
 pub mod moe;
+
+/// The DeepSeek-V4.1-1214 snapshot: `RIVOLI_V41_ART`, else the shell gates' default
+/// (`tests/v41-snapshot.path`, embedded here so the two cannot drift).
+pub fn v41_snapshot_dir() -> String {
+    std::env::var("RIVOLI_V41_ART").unwrap_or_else(|_| {
+        include_str!("../../../../tests/v41-snapshot.path")
+            .trim()
+            .to_string()
+    })
+}
 
 // (`walk` stayed with its consumers — the cli crate's registry meta-gates own the one
 // copy; the kernel-oracle scaffolding here never walks the tree.)

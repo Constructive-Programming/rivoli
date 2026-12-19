@@ -11,19 +11,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rivoli_artifact::quant::{mxfp8_expert_bytes, mxfp8_slot_offsets};
-use rivoli_artifact::rans::{RANS_TILE_BYTES, encode_block};
+use rivoli_artifact::rans::encode_block;
 use rivoli_artifact::rans_mxfp8::encode_mxfp8_expert;
 use rivoli_backend::hip::{
     ExpertDescF4, SituRangeLaunch, device_sync, launch_moe_expert_range_mxfp8_rans_situ,
-    launch_moe_expert_range_mxfp8_situ, launch_rans_decode,
+    launch_moe_expert_range_mxfp8_situ,
 };
 use std::ptr::null_mut;
-use std::time::Instant;
 
 mod common;
 
 use common::moe::f4_descs;
-use common::{DeviceBuf, dev, f32b};
+use common::{DeviceBuf, dev, f32b, rans_decode_record, time_on};
 
 struct Rng(u64);
 
@@ -125,13 +124,7 @@ fn time_loop(iters: usize, mut body: impl FnMut()) -> f64 {
     for _ in 0..3 {
         body();
     }
-    device_sync().unwrap();
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        body();
-    }
-    device_sync().unwrap();
-    t0.elapsed().as_secs_f64() * 1e6 / iters as f64
+    time_on(null_mut(), || (0..iters).for_each(|_| body())).wall_us / iters as f64
 }
 
 fn assert_bit_exact_range(
@@ -256,18 +249,9 @@ fn fused_mxfp8_rans_guards_refuse_invalid_args() {
 }
 
 fn decode_unfused_batch(ran3_bufs: &[DeviceBuf], sc_bufs: &[DeviceBuf], raw_len: usize) {
-    let n_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
     for (src, dst) in ran3_bufs.iter().zip(sc_bufs) {
-        unsafe {
-            launch_rans_decode(
-                src.ptr(),
-                dst.ptr() as *mut u8,
-                raw_len,
-                n_tiles,
-                null_mut(),
-            )
+        unsafe { rans_decode_record(src.ptr(), dst.ptr() as *mut u8, raw_len, null_mut()) }
             .unwrap();
-        }
     }
 }
 

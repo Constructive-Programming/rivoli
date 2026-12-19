@@ -13,16 +13,13 @@ use rivoli_engine::secondary::probe_secondary;
 use rivoli_engine::v41::dspark::{DsparkDrafter, DsparkPin};
 use std::path::Path;
 
-/// `RIVOLI_V41_ART`, else the shell gates' default (`tests/v41-snapshot.path`, embedded here).
-fn snapshot_dir() -> String {
-    std::env::var("RIVOLI_V41_ART")
-        .unwrap_or_else(|_| include_str!("../../../tests/v41-snapshot.path").trim().to_string())
-}
+mod common;
+use common::v41_snapshot_dir;
 
 /// The loaded pin, its config, the card it sits on, and the load's wall time — or `None` with
 /// the reason printed, which is how both tests below skip on a box that cannot run them.
 fn fixture() -> Option<(DsparkPin, V41Config, String, f64)> {
-    let dir = snapshot_dir();
+    let dir = v41_snapshot_dir();
     assert!(
         Path::new(&dir)
             .join("model.safetensors.index.json")
