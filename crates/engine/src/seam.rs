@@ -453,6 +453,8 @@ impl<'a> Engine<'a> {
     /// than on an `Arch` handed alongside it.
     #[cfg(feature = "rocm")]
     pub fn open(dir: &str, cfg: ArchCfg<'a>, spec: OpenSpec) -> Result<Engine<'a>> {
+        // Before anything this process allocates on the device, or the guard counts it.
+        crate::device::guard_sole_tenant()?;
         tracing::info!("secondary-GPU offload enabled: {}", spec.secondary_gpu);
         // `--trace` writes the pool's records; an Inkling artifact with no routed pool has no
         // arena to record, and the flag would otherwise be a recorded command line spending
