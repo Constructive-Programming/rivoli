@@ -68,6 +68,11 @@ impl ExpertHeader {
     /// Version 4: indexed MXFP8 blocks, each raw or fused Wave32 rANS (`FLAG_RANS_MXFP8`),
     /// `reserved == 0`.
     pub const VERSION_V4: u32 = 4;
+    /// Version 5: indexed `.f4` blocks in an upstream SNAPSHOT's slot layout (scale run first),
+    /// each raw or a rANS-head record (`FLAG_RANS_HEAD`); `reserved` is the head's raw length, a
+    /// nonzero multiple of the O_DIRECT block inside the stride. Opened only beside the snapshot
+    /// it was made from (`ExpertSet::open_copy`), which supplies the slot layout.
+    pub const VERSION_V5: u32 = 5;
 
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
@@ -113,11 +118,19 @@ impl ExpertHeader {
         h
     }
 
-    /// Chunks per expert block: `0` for versions 1, 3, and 4; for version 2 validates the reserved
+    /// A version-5 header for a rANS-head copy whose first `head` raw bytes are rANS-coded.
+    pub fn new_v5(magic: [u8; 4], d: LayerDims, head: u32) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V5;
+        h.reserved = u64::from(head);
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1, 3, 4 and 5; for version 2 validates the reserved
     /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
     pub fn chunks_per_block(&self) -> Result<u8> {
         match self.version {
-            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 => Ok(0),
+            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 | Self::VERSION_V5 => Ok(0),
             Self::VERSION_V2 => {
                 ensure!(
                     self.reserved >> 8 == 0,
@@ -140,6 +153,7 @@ impl ExpertHeader {
             Self::VERSION_V2 => Some(LayerCodec::Zstd(self.chunks_per_block()?)),
             Self::VERSION_V3 => Some(LayerCodec::Rans),
             Self::VERSION_V4 => Some(LayerCodec::RansMxfp8),
+            Self::VERSION_V5 => Some(LayerCodec::RansHead(self.reserved as u32)),
             other => bail!("unsupported expert header version {other}"),
         })
     }
@@ -191,6 +205,14 @@ impl ExpertHeader {
                 h.magic
             );
         }
+        h.check_version(fmt)?;
+        Ok(h)
+    }
+
+    /// The version-specific half of [`Self::from_bytes`]: a known version, its `reserved` encoding,
+    /// and the formats that may carry it.
+    fn check_version(&self, fmt: RoutedFmt) -> Result<()> {
+        let h = self;
         match h.version {
             Self::VERSION_V1 => {}
             Self::VERSION_V2 => {
@@ -223,16 +245,27 @@ impl ExpertHeader {
                     h.reserved
                 );
             }
+            Self::VERSION_V5 => {
+                let head = h.reserved;
+                ensure!(
+                    fmt == RoutedFmt::F4
+                        && head > 0
+                        && head.is_multiple_of(crate::quant::VQ_ALIGN as u64)
+                        && head < h.stride,
+                    "v5 rANS-head header needs an .f4 file and a nonzero block-aligned head inside \
+                     the {}-byte stride; got .{} with head {head}",
+                    h.stride,
+                    fmt.ext()
+                );
+            }
             other => bail!(
-                ".{} version {other} is not one of {}, {}, {}, {}",
+                ".{} version {other} is not one of {}..={}",
                 fmt.ext(),
                 Self::VERSION_V1,
-                Self::VERSION_V2,
-                Self::VERSION_V3,
-                Self::VERSION_V4
+                Self::VERSION_V5
             ),
         }
-        Ok(h)
+        Ok(())
     }
 }
 

@@ -4,67 +4,10 @@
 //! filler so no region starts on a block boundary, the last one ending at end-of-file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::super::expert::{F4_NAMING_V4, F4Expert};
-use super::super::fixtures::tmpdir;
-use super::super::tensors::{SafeWriter, TensorData};
+use super::super::fixtures::{
+    DIMS, FILE_ORDER, open_snapshot_fixture as open, tmpdir, write_fixture,
+};
 use super::*;
-use crate::format::Dtype;
-
-const DIMS: (usize, usize) = (256, 128);
-/// Upstream order inside each run: w1, w2, w3 — gate, DOWN, up.
-const FILE_ORDER: [&str; 3] = ["w1", "w2", "w3"];
-
-/// Deterministic, per-tensor-distinct bytes; scales stay inside the e8m0 band real
-/// checkpoints use (never 0xff).
-fn bytes(n: usize, seed: usize, scale: bool) -> Vec<u8> {
-    (0..n)
-        .map(|k| match scale {
-            true => (100 + (k * 3 + seed) % 40) as u8,
-            false => ((k * 7 + seed * 13) % 251) as u8,
-        })
-        .collect()
-}
-
-fn shape(proj: &str) -> (usize, usize) {
-    let (i, m) = DIMS;
-    if proj == "w2" { (i, m) } else { (m, i) }
-}
-
-/// Write the fixture: `scales.safetensors` (filler, then each expert's three scale grids) and
-/// `weights.safetensors` (each expert's three weight matrices). `order[e]` is expert e's
-/// within-run tensor order.
-fn write_fixture(dir: &str, order: &[[&str; 3]]) {
-    let mut sc = SafeWriter::new();
-    sc.add(
-        "filler",
-        Dtype::U8,
-        TensorData::new(vec![4099], vec![7u8; 4099]),
-    );
-    let mut wt = SafeWriter::new();
-    for (e, ord) in order.iter().enumerate() {
-        for (k, proj) in ord.iter().enumerate() {
-            let (o, i) = shape(proj);
-            let seed = 10 * e + k + 1;
-            sc.add(
-                format!("x.0.{e}.{proj}.scale"),
-                Dtype::F8E8M0,
-                TensorData::new(vec![o, i / 32], bytes(o * i / 32, seed, true)),
-            );
-            wt.add(
-                format!("x.0.{e}.{proj}.weight"),
-                Dtype::I8,
-                TensorData::new(vec![o, i / 2], bytes(o * i / 2, seed, false)),
-            );
-        }
-    }
-    sc.write(&format!("{dir}/a-scales.safetensors")).unwrap();
-    wt.write(&format!("{dir}/b-weights.safetensors")).unwrap();
-}
-
-fn open(st: &Safetensors, n_experts: usize) -> Result<ExpertSet> {
-    let name = |l: usize, e: usize| format!("x.{l}.{e}");
-    let dims = SetDims::new(0..1, n_experts, DIMS.0, DIMS.1);
-    ExpertSet::open_snapshot(st, &name, dims)
-}
 
 /// The six projections read through the regions land where the six slot offsets say, and
 /// hold exactly the bytes the converter's `.f4` block holds at ITS offsets — for both

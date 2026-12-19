@@ -8,8 +8,11 @@
 //! interaction with eviction, relocation or the fetch ring. The comments carrying the
 //! measurements that justified each choice travel with their code.
 
+use crate::device::VmmBuf;
+use crate::fetch::asyncfetch::RamDecode;
 use crate::fetch::stream::ALIGN;
 use anyhow::{Context, Result, ensure};
+use rivoli_artifact::format::scale_head::{PackedHeads, split_at_head};
 use rivoli_artifact::format::{BlockCodec, ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
 
 /// One projection's two addresses inside an expert's pool slot.
@@ -114,7 +117,6 @@ fn pool_kind(table: &[ReadRegion], stride: usize) -> (PoolKind, usize) {
 /// stride, and the per-`(layer,expert)` read table. ONE per pool — the arena still has two
 /// ends (that is 2Q's shape), but both ends hold this same layout, so compaction is always a
 /// same-size move and no check has to keep two copies agreeing.
-#[derive(Clone)]
 pub struct RoutedGeom {
     pub(super) off: [usize; 6],
     pub(super) fmt: RoutedFmt,
@@ -134,6 +136,16 @@ pub struct RoutedGeom {
     /// should not grow one.
     first_layer: usize,
     n_experts: usize,
+    /// `--scales-in-ram`: every expert's scale head, which `table` then leaves out.
+    ram: Option<RamHeads>,
+}
+
+/// D6 arm B's host half: each expert's scale head as one `RAN4` record in a device-visible
+/// buffer, in `table`'s row order, decoded into `[0, head)` of its slot on every miss.
+struct RamHeads {
+    buf: VmmBuf,
+    at: Vec<(usize, usize)>,
+    head: usize,
 }
 
 impl RoutedGeom {
@@ -151,17 +163,50 @@ impl RoutedGeom {
     /// than none; the fix is that the set knows its own format, so there is nothing left
     /// to pair wrongly.
     pub fn new(src: &ExpertSet) -> Result<Self> {
+        Self::build(src, None)
+    }
+
+    /// [`Self::new`] with every expert's scale head held in RAM (`--scales-in-ram`): the table
+    /// keeps only the regions past `packed.head`, and [`Self::ram_decode`] names the rest.
+    pub fn with_ram_heads(src: &ExpertSet, packed: PackedHeads) -> Result<Self> {
+        let PackedHeads { bytes, at, head } = packed;
+        let mut buf = VmmBuf::new(bytes.len())?;
+        buf.write_at(0, &bytes)?;
+        Self::build(src, Some(RamHeads { buf, at, head }))
+    }
+
+    fn build(src: &ExpertSet, ram: Option<RamHeads>) -> Result<Self> {
         let layers = src.layers();
         let n_experts = src.n_experts();
         let first_layer = layers.start;
-        let per_expert = src.regions_per_expert();
-        let mut table = Vec::with_capacity(layers.len() * n_experts * per_expert);
+        let rows = layers.len() * n_experts;
+        let mut table = Vec::with_capacity(rows * src.regions_per_expert());
         for l in layers {
             for e in 0..n_experts {
-                table.extend(src.read_regions(l, e)?);
+                let regions = src.read_regions(l, e)?;
+                table.extend(match &ram {
+                    Some(h) => split_at_head(&regions, h.head).1,
+                    None => regions,
+                });
             }
         }
         ensure!(!table.is_empty(), "an empty routed set");
+        // Uniform by construction (a snapshot refuses an expert laid out unlike the first, and
+        // `scale_head` puts each of its regions wholly on one side), re-asserted where the row
+        // arithmetic below spends it.
+        ensure!(
+            table.len().is_multiple_of(rows),
+            "{} read regions do not split evenly over {rows} experts",
+            table.len()
+        );
+        let per_expert = table.len() / rows;
+        if let Some(h) = &ram {
+            ensure!(
+                h.at.len() == rows,
+                "{} RAM scale records for {rows} experts",
+                h.at.len()
+            );
+        }
         let stride = src.expert_slot();
         let (kind, pool_stride) = pool_kind(&table, stride);
         let me = Self {
@@ -174,6 +219,7 @@ impl RoutedGeom {
             per_expert,
             first_layer,
             n_experts,
+            ram,
         };
         me.check_reads_fit_their_slots()?;
         Ok(me)
@@ -242,6 +288,70 @@ impl RoutedGeom {
             self.pool_stride,
         );
         Ok(())
+    }
+
+    /// `(layer, expert)`'s RAM scale record and its decode into the slot at `slot`, or `None`
+    /// when the table already reads the whole expert.
+    pub(super) fn ram_decode(
+        &self,
+        layer: usize,
+        expert: usize,
+        slot: *mut u8,
+    ) -> Result<Option<RamDecode>> {
+        let Some(h) = &self.ram else {
+            return Ok(None);
+        };
+        let row = self.row(layer)? * self.n_experts + expert;
+        let &(off, len) =
+            h.at.get(row)
+                .context("unreachable: `row` bounds the index")?;
+        Ok(Some(RamDecode {
+            // SAFETY: `off + len` lies inside the packed buffer `pack_heads` wrote these from.
+            record: unsafe { h.buf.ptr().add(off) },
+            len,
+            dst: slot,
+            raw_len: h.head,
+        }))
+    }
+
+    /// Device bytes the RAM scale heads occupy, 0 without them — charged to the budget (P6).
+    pub fn ram_bytes(&self) -> usize {
+        self.ram.as_ref().map_or(0, |h| h.buf.mapped())
+    }
+
+    /// Whether the table leaves every expert's scale head to [`Self::ram_decode`].
+    pub(super) fn holds_ram_heads(&self) -> bool {
+        self.ram.is_some()
+    }
+
+    /// The applied line D6's gate requires of every arm, once at pool open: the source mode,
+    /// the reads and mean bytes one miss costs from disk and from RAM, and the fetch ring.
+    pub(super) fn log_reads(&self, ring: usize) {
+        let experts = self.total_experts() as f64;
+        let disk: usize = self.table.iter().map(|r| r.span.window().nbytes).sum();
+        let ram: usize = self
+            .ram
+            .iter()
+            .flat_map(|h| &h.at)
+            .map(|&(_, len)| len)
+            .sum();
+        let codec = |f: fn(&BlockCodec) -> bool| self.table.iter().any(|r| f(&r.span.codec));
+        let mode = if self.ram.is_some() {
+            "scales-in-ram"
+        } else if codec(|c| matches!(c, BlockCodec::RansHead(_))) {
+            "rans-head-copy"
+        } else if codec(|c| c.is_compressed()) {
+            "compressed"
+        } else {
+            "raw"
+        };
+        tracing::info!(
+            "expert source applied: {mode}: {} read(s)/miss, {:.0} B/miss from disk, {:.0} B/miss \
+             from RAM; ring {ring}",
+            self.per_expert,
+            disk as f64 / experts,
+            ram as f64 / experts,
+        );
     }
 
     /// Bytes one resident pool slot occupies — see [`PoolKind`].

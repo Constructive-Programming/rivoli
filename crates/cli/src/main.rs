@@ -31,7 +31,7 @@ use rivoli_artifact::{
 };
 use rivoli_core::cache::TwoQSplit;
 use rivoli_core::legality::{Arch, Flag, Mode, Outcome, decide};
-use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
+use rivoli_engine::{ArchCfg, Engine, ExpertSource, OpenSpec, PoolKnobs};
 
 // Private to the binary rather than `pub` in `lib.rs`: these have exactly one consumer,
 // the `rivoli` process, and publishing it would invent a crate API nobody imports. Its
@@ -334,6 +334,12 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
             mtp: a.mtp,
             dspark_dir: a.dspark.clone(),
             dspark_min_conf: a.dspark_min_conf,
+            expert_source: match (&a.expert_copy, a.scales_in_ram) {
+                (Some(dir), _) => ExpertSource::Copy(dir.clone()),
+                (None, true) => ExpertSource::ScalesInRam,
+                (None, false) => ExpertSource::Snapshot,
+            },
+            fetch_ring: a.fetch_ring,
         },
     )?;
     if let Some(url_file) = &a.prompt_store {

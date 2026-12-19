@@ -1,0 +1,91 @@
+//! Arm C's claims, deviceless: a copy written from the snapshot fixture opens beside it, each
+//! expert is ONE region, and that region decodes to the snapshot's slot image byte for byte; a
+//! copy of another revision, or one opened as a plain `.f4`, is refused.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use super::*;
+use crate::format::BlockCodec;
+use crate::format::fixtures::{DIMS, snapshot_fixture, tmpdir};
+
+const EXPERTS: usize = 3;
+
+fn dims() -> SetDims {
+    SetDims::new(0..1, EXPERTS, DIMS.0, DIMS.1)
+}
+
+/// The snapshot fixture with a REVISION, its set, and a copy of it written into `<tag>_copy`.
+fn snapshot_and_copy(tag: &str) -> (String, String, ExpertSet) {
+    let (snap_dir, snap) = snapshot_fixture(tag, EXPERTS);
+    std::fs::write(format!("{snap_dir}/REVISION"), "abc123\n").unwrap();
+    let copy_dir = tmpdir(&format!("{tag}_copy"));
+    std::fs::copy(
+        format!("{snap_dir}/REVISION"),
+        format!("{copy_dir}/REVISION"),
+    )
+    .unwrap();
+    let stats = write_copy_layer(&copy_dir, &snap, dims(), 0).unwrap();
+    assert_eq!(
+        stats.compressed_blocks, EXPERTS,
+        "every expert stored as a rANS-head record"
+    );
+    (snap_dir, copy_dir, snap)
+}
+
+#[test]
+fn a_copy_record_is_one_read_and_round_trips_the_snapshot_image() {
+    let (snap_dir, copy_dir, snap) = snapshot_and_copy("copy_round_trip");
+    let copy = ExpertSet::open_copy(&copy_dir, &snap_dir, &snap, dims()).unwrap();
+    assert_eq!(copy.slot_offsets(), snap.slot_offsets());
+    assert_eq!(copy.expert_slot(), snap.expert_slot());
+    let head = snap.scale_head().unwrap() as u32;
+    let file_len = std::fs::metadata(format!("{copy_dir}/L00.f4"))
+        .unwrap()
+        .len();
+    assert_eq!(
+        copy_layer_bytes(&snap, dims(), 0).unwrap(),
+        file_len,
+        "size projection"
+    );
+    for e in 0..EXPERTS {
+        let regions = copy.read_regions(0, e).unwrap();
+        assert_eq!(regions.len(), 1, "expert {e}: one read");
+        let r = regions[0];
+        assert_eq!(r.span.codec, BlockCodec::RansHead(head));
+        assert!(
+            r.span.len < snap.expert_slot(),
+            "expert {e}: the record shrinks"
+        );
+        let (mut want, mut got) = (vec![0u8; snap.expert_slot()], vec![0u8; snap.expert_slot()]);
+        snap.read_expert_into(0, e, &mut want).unwrap();
+        copy.read_expert_into(0, e, &mut got).unwrap();
+        assert!(
+            want == got,
+            "expert {e}: copy image differs from the snapshot's"
+        );
+    }
+}
+
+#[test]
+fn a_copy_of_another_revision_is_refused() {
+    let (snap_dir, copy_dir, snap) = snapshot_and_copy("copy_revision");
+    std::fs::write(format!("{copy_dir}/REVISION"), "def456\n").unwrap();
+    let err = format!(
+        "{:#}",
+        ExpertSet::open_copy(&copy_dir, &snap_dir, &snap, dims())
+            .err()
+            .unwrap()
+    );
+    assert!(
+        err.contains("revision def456") && err.contains("abc123"),
+        "{err}"
+    );
+}
+
+/// The copy's files are `.f4`-named; opened as a plain `.f4` set they would be read in `.f4`'s
+/// slot layout, which is not the snapshot's — refused, not streamed.
+#[test]
+fn a_copy_opened_as_a_plain_f4_set_is_refused() {
+    let (_snap_dir, copy_dir, _snap) = snapshot_and_copy("copy_as_f4");
+    let err = ExpertSet::open_routed(&copy_dir, RoutedFmt::F4, dims()).err();
+    let err = format!("{:#}", err.expect("a v5 copy opened as .f4"));
+    assert!(err.contains("open_copy"), "{err}");
+}

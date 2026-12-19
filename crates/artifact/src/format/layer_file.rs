@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use std::os::fd::AsRawFd;
 
-use super::compressed::{self, IndexDims, LayerIndex};
+use super::compressed::{self, IndexDims, LayerCodec, LayerIndex};
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, LayerDims, RoutedFmt};
 use super::regions::{DiskSpan, ReadRegion};
 
@@ -40,6 +40,14 @@ impl LayerFile {
         })
     }
 
+    /// The codec this file's compressed blocks use; `None` for a v1 file.
+    pub(super) fn codec(&self) -> Option<LayerCodec> {
+        match &self.layout {
+            LayerLayout::Fixed { .. } => None,
+            LayerLayout::Indexed(i) => Some(i.codec),
+        }
+    }
+
     /// Whether this file holds at least one compressed (zstd or rANS) block.
     pub(super) fn any_compressed(&self) -> bool {
         match &self.layout {
@@ -56,12 +64,38 @@ struct LayerOpen<'a> {
     want: LayerDims,
     len: u64,
     expert_bytes: usize,
+    /// Opened as a rANS-head copy: v5 required rather than refused.
+    copy: bool,
 }
 
 /// Open one layer file O_DIRECT and confront it with `want`: its 40-byte header where the
 /// format carries one ([`RoutedFmt::magic`]), its exact length for v1, or its validated index
 /// table for v2/v3/v4.
+///
+/// A v5 rANS-head copy file is refused here: it holds a SNAPSHOT's slot layout, which `fmt`'s
+/// offsets do not describe, so opened as `fmt` it would stream every projection from the wrong
+/// place and fail no other check. [`open_copy_layer`] is its only opener.
 pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<LayerFile> {
+    let expert_bytes = fmt.geometry(want.expert_in, want.moe_inter).1;
+    open_any(dir, fmt, want, (expert_bytes, false))
+}
+
+/// Open one v5 rANS-head copy file, whose blocks are each `expert_bytes` long — its snapshot's
+/// slot image — whatever `.f4`'s own block geometry says. Any other version is refused.
+pub(super) fn open_copy_layer(
+    dir: &str,
+    want: LayerDims,
+    expert_bytes: usize,
+) -> Result<LayerFile> {
+    open_any(dir, RoutedFmt::F4, want, (expert_bytes, true))
+}
+
+fn open_any(
+    dir: &str,
+    fmt: RoutedFmt,
+    want: LayerDims,
+    (expert_bytes, copy): (usize, bool),
+) -> Result<LayerFile> {
     let (layer, ext) = (want.layer, fmt.ext());
     let path = format!("{dir}/L{layer:02}.{ext}");
     let file = open_direct(&path).with_context(|| format!("open {path}"))?;
@@ -70,7 +104,8 @@ pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<L
         fmt,
         want,
         len: file.metadata()?.len(),
-        expert_bytes: fmt.geometry(want.expert_in, want.moe_inter).1,
+        expert_bytes,
+        copy,
     };
     let layout = if fmt.magic().is_none() {
         at.fixed(0)?
@@ -81,7 +116,7 @@ pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<L
         file,
         layout,
         stride: want.stride,
-        expert_bytes: at.expert_bytes,
+        expert_bytes,
     })
 }
 
@@ -120,7 +155,18 @@ impl LayerOpen<'_> {
             .with_context(|| format!("read {path} header"))?;
         let h = ExpertHeader::from_bytes(&raw, self.fmt)?;
         check_header_dims(path, &h, self.want)?;
-        let Some(codec) = h.layer_codec()? else {
+        let codec = h.layer_codec()?;
+        let is_copy = matches!(codec, Some(LayerCodec::RansHead(_)));
+        ensure!(
+            is_copy == self.copy,
+            "{path}: {}",
+            if is_copy {
+                "a rANS-head (v5) copy file; open it beside its snapshot with ExpertSet::open_copy"
+            } else {
+                "not a rANS-head (v5) copy file"
+            }
+        );
+        let Some(codec) = codec else {
             return self.fixed(self.fmt.hbytes());
         };
         let index = compressed::read_and_validate_index(

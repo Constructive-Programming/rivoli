@@ -110,6 +110,14 @@ pub(super) enum Blocks {
     },
     /// An upstream snapshot read in place ([`super::regions`]).
     Snapshot(super::regions::SnapshotTable),
+    /// A rANS-head copy of a snapshot ([`super::copy`]): one v5 layer file per layer, one region
+    /// per expert at slot base, in the snapshot's slot layout — `stride` and `proj` are the
+    /// snapshot's, taken from it at open, so the two cannot disagree.
+    Copy {
+        layers: Vec<LayerFile>,
+        stride: usize,
+        proj: [usize; 6],
+    },
 }
 
 impl ExpertSet {
@@ -124,6 +132,7 @@ impl ExpertSet {
                 fmt.slot_offsets(d.expert_in, d.moe_inter),
             ),
             Blocks::Snapshot(t) => (RoutedFmt::F4, t.stride, t.proj),
+            Blocks::Copy { stride, proj, .. } => (RoutedFmt::F4, *stride, *proj),
         };
         Self {
             blocks,
@@ -170,6 +179,11 @@ impl ExpertSet {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self::from_blocks(d, Blocks::Layered { fmt, layers }))
+    }
+
+    /// Whether this set reads an upstream snapshot in place.
+    pub(super) fn is_snapshot(&self) -> bool {
+        matches!(self.blocks, Blocks::Snapshot(_))
     }
 
     /// Which routed format this set holds.
@@ -233,7 +247,9 @@ impl ExpertSet {
         );
         let row = layer - self.first_layer;
         match &self.blocks {
-            Blocks::Layered { layers, .. } => Ok(vec![layers[row].region(expert)?]),
+            Blocks::Layered { layers, .. } | Blocks::Copy { layers, .. } => {
+                Ok(vec![layers[row].region(expert)?])
+            }
             Blocks::Snapshot(t) => t.regions(row * self.n_experts + expert),
         }
     }
@@ -241,7 +257,7 @@ impl ExpertSet {
     /// Regions per expert, the same for every expert of the set.
     pub fn regions_per_expert(&self) -> usize {
         match &self.blocks {
-            Blocks::Layered { .. } => 1,
+            Blocks::Layered { .. } | Blocks::Copy { .. } => 1,
             Blocks::Snapshot(t) => t.regions_per_expert(),
         }
     }
@@ -250,7 +266,9 @@ impl ExpertSet {
     /// regions are always raw.
     pub fn any_compressed(&self) -> bool {
         match &self.blocks {
-            Blocks::Layered { layers, .. } => layers.iter().any(LayerFile::any_compressed),
+            Blocks::Layered { layers, .. } | Blocks::Copy { layers, .. } => {
+                layers.iter().any(LayerFile::any_compressed)
+            }
             Blocks::Snapshot(_) => false,
         }
     }
@@ -271,7 +289,9 @@ impl ExpertSet {
     /// garbage and call it a shared expert. The check is on the FORMAT, which is the fact.
     pub fn shared_block(&self, layer: usize) -> Result<Vec<u8>> {
         let Blocks::Layered { fmt, layers } = &self.blocks else {
-            anyhow::bail!("a snapshot set has no shared block: its shared expert is resident");
+            anyhow::bail!(
+                "a snapshot set or its copy has no shared block: the shared expert is resident"
+            );
         };
         ensure!(
             fmt.has_shared(),

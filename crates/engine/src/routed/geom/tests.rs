@@ -41,6 +41,7 @@ fn geom(table: Vec<ReadRegion>) -> RoutedGeom {
         table,
         per_expert: 1,
         first_layer: 0,
+        ram: None,
     }
 }
 

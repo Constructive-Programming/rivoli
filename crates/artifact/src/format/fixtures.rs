@@ -8,7 +8,9 @@
 //! visibility is the only edit.
 #![allow(clippy::unwrap_used, clippy::expect_used)] // fixtures: a panic here IS the report
 
+use super::Dtype;
 use super::expert::{F4_NAMING_V4, F4Expert, F4Naming};
+use super::set::{ExpertSet, SetDims};
 use super::tensors::{SafeWriter, Safetensors, TensorData};
 
 /// A fresh, empty scratch directory for one test. Every test here needs one and each
@@ -122,4 +124,82 @@ impl Drop for F4Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+// --- the upstream-snapshot fixture -------------------------------------------------------
+//
+// Laid out the way the upstream snapshot is: every expert's three scale grids in one shard, its
+// three weight matrices in the other, in w1/w2/w3 order (not slot order), behind an odd-length
+// filler so no region starts on a block boundary, the last one ending at end-of-file.
+
+/// Large enough that an expert's scale head (48 KiB) outweighs a `RAN4` record's fixed per-tile
+/// cost, so the copy fixture's records actually shrink; 4 KiB heads did not.
+pub(crate) const DIMS: (usize, usize) = (1024, 512);
+/// Upstream order inside each run: w1, w2, w3 — gate, DOWN, up.
+pub(crate) const FILE_ORDER: [&str; 3] = ["w1", "w2", "w3"];
+
+/// Deterministic, per-tensor-distinct bytes; scales stay inside the e8m0 band real
+/// checkpoints use (never 0xff).
+fn bytes(n: usize, seed: usize, scale: bool) -> Vec<u8> {
+    (0..n)
+        .map(|k| match scale {
+            true => (100 + (k * 3 + seed) % 40) as u8,
+            false => ((k * 7 + seed * 13) % 251) as u8,
+        })
+        .collect()
+}
+
+fn shape(proj: &str) -> (usize, usize) {
+    let (i, m) = DIMS;
+    if proj == "w2" { (i, m) } else { (m, i) }
+}
+
+/// Write the two-shard snapshot fixture `format::regions`' tests describe: `scales.safetensors` (filler, then each expert's three scale grids) and
+/// `weights.safetensors` (each expert's three weight matrices). `order[e]` is expert e's
+/// within-run tensor order.
+pub(crate) fn write_fixture(dir: &str, order: &[[&str; 3]]) {
+    let mut sc = SafeWriter::new();
+    sc.add(
+        "filler",
+        Dtype::U8,
+        TensorData::new(vec![4099], vec![7u8; 4099]),
+    );
+    let mut wt = SafeWriter::new();
+    for (e, ord) in order.iter().enumerate() {
+        for (k, proj) in ord.iter().enumerate() {
+            let (o, i) = shape(proj);
+            let seed = 10 * e + k + 1;
+            sc.add(
+                format!("x.0.{e}.{proj}.scale"),
+                Dtype::F8E8M0,
+                TensorData::new(vec![o, i / 32], bytes(o * i / 32, seed, true)),
+            );
+            wt.add(
+                format!("x.0.{e}.{proj}.weight"),
+                Dtype::I8,
+                TensorData::new(vec![o, i / 2], bytes(o * i / 2, seed, false)),
+            );
+        }
+    }
+    sc.write(&format!("{dir}/a-scales.safetensors")).unwrap();
+    wt.write(&format!("{dir}/b-weights.safetensors")).unwrap();
+}
+
+pub(crate) fn open_snapshot_fixture(
+    st: &Safetensors,
+    n_experts: usize,
+) -> anyhow::Result<ExpertSet> {
+    let name = |l: usize, e: usize| format!("x.{l}.{e}");
+    let dims = SetDims::new(0..1, n_experts, DIMS.0, DIMS.1);
+    ExpertSet::open_snapshot(st, &name, dims)
+}
+
+/// `n_experts` uniform fixture experts written under a fresh `tag` directory and opened as a
+/// snapshot set: the directory and the set.
+pub(crate) fn snapshot_fixture(tag: &str, n_experts: usize) -> (String, ExpertSet) {
+    let dir = tmpdir(tag);
+    write_fixture(&dir, &vec![FILE_ORDER; n_experts]);
+    let st = Safetensors::open_dir(&dir).unwrap();
+    let set = open_snapshot_fixture(&st, n_experts).unwrap();
+    (dir, set)
 }

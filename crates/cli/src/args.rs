@@ -299,6 +299,26 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) copy_via_cpu: bool,
 
+    /// D6 arm B (V4.1 only): rANS-pack every routed expert's scale run into host RAM at load,
+    /// charged to the device budget, so a miss reads only the expert's weight run from disk and
+    /// the GPU decodes its scales from RAM beside the read.
+    ///
+    /// The applied line `expert source applied: scales-in-ram: ...` is the evidence it ran.
+    #[arg(long, conflicts_with = "expert_copy")]
+    pub(crate) scales_in_ram: bool,
+
+    /// D6 arm C (V4.1 only): stream routed experts from this rANS-head copy of the snapshot
+    /// (`pack_snapshot` writes it), one contiguous read per miss. Refused unless the copy was
+    /// written from this snapshot's revision.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) expert_copy: Option<String>,
+
+    /// A power-of-two floor under the routed pool's fetch ring (V4.1 only) — the control that
+    /// runs a one-read-per-miss arm at the two-read arm's ring (64), so a difference between
+    /// them is not the ring's.
+    #[arg(long, value_name = "N")]
+    pub(crate) fetch_ring: Option<usize>,
+
     /// DIAGNOSTIC: write a per-layer divergence log here — three device-folded quantities
     /// (the MoE's input, its SwiGLU intermediate, the exit residual) plus what the router
     /// saw, picked and where the pool put it.

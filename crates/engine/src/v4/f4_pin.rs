@@ -22,7 +22,7 @@ use crate::resident::{
     try_offload_bf16_head,
 };
 use crate::routed::{RoutedGeom, RoutedPool};
-use crate::seam::Fetched;
+use crate::seam::{ExpertSource, Fetched};
 use crate::secondary::SecondaryHead;
 use crate::secondary_moe::{SecondaryMoETier, TierCfg, TierRequest, plan_tier};
 use anyhow::{Context, Result, ensure};
@@ -38,14 +38,40 @@ struct Opened {
     resident: usize,
 }
 
-fn open(dir: &str, d: &F4Dims) -> Result<Opened> {
+/// `source` picks the routed set: the snapshot itself, or under `--expert-copy` the rANS-head
+/// copy, which is opened against the snapshot and refused unless it was written from it.
+fn open(dir: &str, d: &F4Dims, source: &ExpertSource) -> Result<Opened> {
     let st = Safetensors::open_dir(dir)?;
-    let dims = |range| SetDims::new(range, d.n_experts, d.hidden, d.moe_inter);
+    let dims = SetDims::new(0..d.n_layers, d.n_experts, d.hidden, d.moe_inter);
     let n = d.n_experts;
     let name = |l, e| v4_expert_base(l, e, n);
-    let f4 = ExpertSet::open_snapshot(&st, &name, dims(0..d.n_layers))?;
+    let snap = ExpertSet::open_snapshot(&st, &name, dims)?;
+    let f4 = match source {
+        ExpertSource::Copy(copy) => ExpertSet::open_copy(copy, dir, &snap, dims)?,
+        ExpertSource::Snapshot | ExpertSource::ScalesInRam => snap,
+    };
     let resident = V41Home::Trunk.placed_bytes(&st)?;
     Ok(Opened { st, f4, resident })
+}
+
+/// The routed geometry, with every expert's scale head rANS-packed into RAM under
+/// `--scales-in-ram`.
+fn routed_geom(f4: &ExpertSet, source: &ExpertSource) -> Result<RoutedGeom> {
+    match source {
+        ExpertSource::ScalesInRam => {
+            let t = std::time::Instant::now();
+            let packed = rivoli_artifact::format::scale_head::pack_heads(f4)?;
+            tracing::info!(
+                "scales-in-ram: {} scale heads of {} B packed into {} B in {:.1} s",
+                packed.at.len(),
+                packed.head,
+                packed.bytes.len(),
+                t.elapsed().as_secs_f64()
+            );
+            RoutedGeom::with_ram_heads(f4, packed)
+        }
+        ExpertSource::Snapshot | ExpertSource::Copy(_) => RoutedGeom::new(f4),
+    }
 }
 
 /// Alignment slack added to the tier cap before the partition.
@@ -118,8 +144,23 @@ impl<L> F4Pin<L> {
         pin: PinCfg<'_>,
         place: impl FnOnce(Fp8Source<'_>, usize) -> Result<Vec<L>>,
     ) -> Result<Self> {
-        let Opened { st, f4, resident } = open(dir, &d)?;
-        let geom = RoutedGeom::new(&f4).with_context(|| format!("{} routed geometry", d.label))?;
+        let Opened { st, f4, resident } = open(dir, &d, pin.expert_source)?;
+        let geom = routed_geom(&f4, pin.expert_source)
+            .with_context(|| format!("{} routed geometry", d.label))?;
+        // P6: the RAM scale heads are device bytes like any other, so the partition sees the
+        // budget without them. Their buffer is the one allocation made before the decision,
+        // because its size is the packed records' and is known only once they are encoded.
+        let capacity = pin
+            .capacity
+            .checked_sub(geom.ram_bytes())
+            .with_context(|| {
+                format!(
+                    "--scales-in-ram needs {} B, more than the {} B budget",
+                    geom.ram_bytes(),
+                    pin.capacity
+                )
+            })?;
+        let pin = PinCfg { capacity, ..pin };
         // Option 2: the freed PRIMARY bytes leave the resident set BEFORE the partition,
         // because that is the GTT the pinned routed experts are sized from (P6).
         let spec = head_spec(d.hidden, d.vocab, d.rms_norm_eps);

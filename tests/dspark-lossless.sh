@@ -32,42 +32,16 @@ CONFS=("$@")
 [ ${#CONFS[@]} -gt 0 ] || CONFS=(0.85 0.7)
 
 BIN=${DSPARK_BIN:-${CARGO_TARGET_DIR:-}/release/rivoli}
-# shellcheck source=tests/v41-snapshot.sh
-source "$(dirname "$0")/v41-snapshot.sh"
-ART=$V41_SNAPSHOT
-# The drafter is the snapshot's own `mtp.*` layers.
-DRAFT=${RIVOLI_DSPARK_ART:-$ART}
 TOKENS=${DSPARK_TOKENS:-256}
 MAXMEM=${DSPARK_MAXMEM:-108}
-LOCK=/var/run/sys-gpu.lock
-source "$(dirname "$0")/scratch.sh"  # never /tmp: tests/scratch.sh
-SCRATCH=$(scratch_dir dspark-lossless)
-source "$(dirname "$0")/gpu-witness.sh"  # LOCK + SCRATCH are its contract
+# shellcheck source=tests/v41-arms.sh
+source "$(dirname "$0")/v41-arms.sh" dspark-lossless  # ART LOCK SCRATCH, arm, first_diff, PROSE
+# The drafter is the snapshot's own `mtp.*` layers.
+DRAFT=${RIVOLI_DSPARK_ART:-$ART}
+[ -f "$DRAFT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $DRAFT" >&2; exit 2; }
 
-[ -x "$BIN" ] || { echo "FAIL: no release binary at $BIN (build first, outside the lock)" >&2; exit 2; }
-[ -e "$LOCK" ] || { echo "FAIL: GPU lock file missing: $LOCK" >&2; exit 2; }
-for d in "$ART" "$DRAFT"; do
-    [ -f "$d/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $d" >&2; exit 2; }
-done
-
-# Prose replaced the binary's default prompt 2026-12-09: once V4.1 bench honoured EOS (6db369b,
-# tokenizer_config's `eos_token`), "The sky is blue because" ended after 5 ids and the arm
-# refused at setup. A document continuation does not reach a natural stop inside 256 tokens.
-PROSE='Chapter One. The history of the lighthouse keepers of the northern coast is long, and most of it was never written down. What follows is'
+# The prose prompt is v41-arms.sh's PROSE; the code prompt is this gate's second.
 CODE='Write a complete Rust implementation of a lock-free ring buffer with detailed comments explaining memory ordering: #![feature(no_std)] // ... Provide the full implementation.'
-
-arm() { # $1 = name, rest = extra args; leaves $SCRATCH/$1.ids (ids only, no header)
-    local name=$1; shift
-    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.log" "$BIN" "$ART" \
-        --bench "$TOKENS" --max-mem "$MAXMEM" --ctx 2048 --dump-ids "$SCRATCH/$name.raw" "$@"
-    local rc=$?
-    [ $rc -eq 0 ] || { echo "arm $name exited $rc (log: $SCRATCH/$name.log)" >&2; exit $(( rc == 3 ? 3 : 2 )); }
-    grep -v '^#' "$SCRATCH/$name.raw" > "$SCRATCH/$name.ids"
-}
-
-first_diff() { # $1 $2 = id files → first differing 0-based position, or "none"
-    paste -d' ' "$1" "$2" | awk '$1 != $2 { print NR - 1; found = 1; exit } END { if (!found) print "none" }'
-}
 
 reds=() checked=0
 for prompt in prose code; do
@@ -93,12 +67,6 @@ done
 
 [ "$checked" -gt 0 ] || { echo "VACUOUS: no ids compared" >&2; exit 1; }
 echo "compared $checked ids; scratch $SCRATCH"
-if [ -n "$EXPECT_RED" ]; then
-    [ ${#reds[@]} -gt 0 ] || { echo "EXPECT-RED FAILED: every arm green"; exit 1; }
-    if [ -n "$EXPECT_PROMPT" ] && [[ " ${reds[*]} " != *" $EXPECT_PROMPT "* ]]; then
-        echo "EXPECT-RED FAILED: prompt $EXPECT_PROMPT not among the red"; exit 1
-    fi
-    echo "EXPECT-RED OK: reddened as required"; exit 0
-fi
+[ -z "$EXPECT_RED" ] || judge_expect_red "$EXPECT_PROMPT" "${reds[@]}"
 [ ${#reds[@]} -eq 0 ] || exit 1
 echo "GREEN: DSpark is lossless on every arm"

@@ -5,6 +5,7 @@
 use super::Streamer;
 #[cfg(feature = "corruption-probe")]
 use crate::fetch::asyncfetch::FoldProbe;
+use crate::fetch::asyncfetch::RamDecode;
 use crate::fetch::stage;
 use anyhow::Result;
 use rivoli_artifact::format::BlockCodec;
@@ -27,6 +28,14 @@ pub unsafe fn rans_decode_record(
     let n_tiles = rivoli_artifact::rans::rans_tile_count(raw_len);
     // SAFETY: the caller's contract.
     unsafe { rivoli_backend::launch_rans_decode(src, dst, raw_len, n_tiles, stream) }
+}
+
+/// One SDMA hop out of a slot's arena window: the bytes `within` it, landing `at` bytes past
+/// the destination's base — 0 for a raw read or a kept record, the head's length for a rANS-head
+/// record's verbatim tail.
+struct Hop {
+    within: std::ops::Range<usize>,
+    at: usize,
 }
 
 /// Which of the two bracket positions a divergence fold serves — see the BRACKET THE
@@ -71,6 +80,7 @@ impl Streamer {
         match read.codec {
             BlockCodec::Zstd(chunks) => unsafe { self.decode_zstd(ud, src, chunks) }?,
             BlockCodec::Rans => unsafe { self.decode_rans(ud, src, stream) }?,
+            BlockCodec::RansHead(head) => unsafe { self.decode_rans_head(ud, head, stream) }?,
             BlockCodec::Raw if self.cpu_copy || self.cpu_bounce => {
                 // SAFETY: the useful window ends at or before `nbytes <= span`, inside this
                 // slot's arena window; `dst.ptr` owns `len` bytes (`queue`'s contract).
@@ -97,6 +107,7 @@ impl Streamer {
         let (read, dst) = self.queued[ud];
         match read.codec {
             BlockCodec::Raw => (dst.ptr, read.len),
+            BlockCodec::RansHead(_) => (dst.ptr, read.raw_len),
             BlockCodec::RansMxfp8 => (dst.ptr, read.window().nbytes),
             BlockCodec::Zstd(_) | BlockCodec::Rans if dst.decode_dst.is_null() => {
                 (dst.ptr, read.raw_len)
@@ -150,6 +161,52 @@ impl Streamer {
         Ok(())
     }
 
+    /// Slot `ud`'s rANS-head copy record (`--expert-copy`, D6 arm C): SDMA the verbatim tail
+    /// to `dst + head`, and GPU-decode the head record from the bounce arena into `dst`, both
+    /// on `stream` — one read per miss, the scale run inflated on the device.
+    ///
+    /// # Safety
+    /// As [`Self::transfer_slot`]; `dst` owns the block's `raw_len` bytes.
+    unsafe fn decode_rans_head(&mut self, ud: usize, head: u32, stream: *mut c_void) -> Result<()> {
+        let read = self.queued[ud].0;
+        let rec = rivoli_artifact::format::rans_head_record_len(read.len, read.raw_len, head)?;
+        let head = head as usize;
+        let tail = Hop {
+            within: rec..read.len,
+            at: head,
+        };
+        unsafe { self.copy_window_at(ud, tail, stream) }?;
+        let (into, _) = self.landed(ud);
+        // SAFETY: slot `ud`'s arena window holds the whole record (`rec <= len <= span`), and
+        // `into` owns `raw_len >= head` bytes.
+        let src = unsafe { self.arena.add(ud * self.span) };
+        unsafe { rans_decode_record(src, into, head, stream) }?;
+        self.decoded_blocks += 1;
+        self.log_applied_once(format!(
+            "RANS-HEAD COPY applied: {} B read -> {head} B head decoded + {} B tail copied \
+             (slot {ud})",
+            read.len,
+            read.len - rec
+        ));
+        Ok(())
+    }
+
+    /// Enqueue one RAM-resident scale record's decode into its pool slot on `stream`
+    /// (`--scales-in-ram`, D6 arm B), counted in [`Self::ram_bytes`].
+    ///
+    /// # Safety
+    /// `h.record` holds `h.len` readable bytes of one `RAN4` record and `h.dst` owns `h.raw_len`
+    /// writable bytes, both until this read's ticket resolves; `stream` is live.
+    pub unsafe fn decode_from_ram(&mut self, h: RamDecode, stream: *mut c_void) -> Result<()> {
+        unsafe { rans_decode_record(h.record, h.dst, h.raw_len, stream) }?;
+        self.ram_bytes += h.len as u64;
+        self.log_applied_once(format!(
+            "SCALES FROM RAM applied: {} B record -> {} B head, decoded beside the weight read",
+            h.len, h.raw_len
+        ));
+        Ok(())
+    }
+
     /// SDMA-copy bytes `within` slot `ud`'s arena window into its pool destination on
     /// `stream`, counted in `issued[0]` — a kept rANS record's copy included, since it is an
     /// SDMA copy too.
@@ -164,10 +221,21 @@ impl Streamer {
         within: std::ops::Range<usize>,
         stream: *mut c_void,
     ) -> Result<()> {
+        unsafe { self.copy_window_at(ud, Hop { within, at: 0 }, stream) }
+    }
+
+    /// [`Self::copy_window`] into the destination `hop.at` bytes past its base.
+    ///
+    /// # Safety
+    /// As [`Self::copy_window`], with the destination owning `hop.at + hop.within.len()` bytes.
+    unsafe fn copy_window_at(&mut self, ud: usize, hop: Hop, stream: *mut c_void) -> Result<()> {
+        let Hop { within, at } = hop;
         let (read, dst) = self.queued[ud];
-        // SAFETY: `ud < entries` and `within` ends inside this slot's `span`-byte window.
+        // SAFETY: `ud < entries` and `within` ends inside this slot's `span`-byte window; `at`
+        // lies inside the destination (caller's contract).
         let src = unsafe { self.arena.add(ud * self.span + within.start) };
-        unsafe { stage::copy_to_slot(dst.ptr, src, within.len(), stream) }.map_err(|e| {
+        let into = unsafe { dst.ptr.add(at) };
+        unsafe { stage::copy_to_slot(into, src, within.len(), stream) }.map_err(|e| {
             anyhow::anyhow!("{:?} staging copy failed on slot {ud} ({e})", read.codec)
         })?;
         self.issued[0] += 1;

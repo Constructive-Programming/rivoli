@@ -203,6 +203,25 @@ pub struct OpenSpec {
     /// `--dspark-min-conf`: minimum top-16 softmax confidence (`0.0..=1.0`) for keeping a
     /// DSpark draft row; `0.0` disables confidence truncation.
     pub dspark_min_conf: f32,
+    /// `--scales-in-ram` / `--expert-copy`: where a V4.1 miss's bytes come from. V4.1 only.
+    pub expert_source: ExpertSource,
+    /// `--fetch-ring N`: a floor under the routed pool's computed fetch ring (a power of two),
+    /// so an arm with one read per miss can be run at the two-read arm's ring as a control.
+    /// V4.1 only.
+    pub fetch_ring: Option<usize>,
+}
+
+/// Where a V4.1 routed miss reads its expert from (`standard-formats.md` §5 D6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExpertSource {
+    /// The snapshot as converted: two raw reads per miss, scales then weights.
+    #[default]
+    Snapshot,
+    /// Every expert's scale run rANS-packed into host RAM at load (charged to the budget, P6):
+    /// a miss reads only the weight run and the GPU inflates the scales beside it.
+    ScalesInRam,
+    /// A rANS-head copy directory written by `pack_snapshot`: one contiguous record per miss.
+    Copy(String),
 }
 
 /// The routed-expert pool's startup knobs — the ones that describe a POOL, which every routed
@@ -444,6 +463,11 @@ impl<'a> Engine<'a> {
             let msg = rivoli_core::legality::INKLING_TRACE_NEEDS_POOL;
             anyhow::ensure!(pooled || k.trace_path.is_none(), "{msg}");
         }
+        anyhow::ensure!(
+            matches!(cfg, ArchCfg::V41(..))
+                || (spec.expert_source == ExpertSource::Snapshot && spec.fetch_ring.is_none()),
+            "--scales-in-ram, --expert-copy and --fetch-ring are DeepSeek V4.1 only"
+        );
         // One budget for every arm, computed before the match: a budget that differed by
         // architecture would look like a residency difference in every log line it produced.
         let capacity = device_budget(spec.max_mem_gib)?;
@@ -688,7 +712,12 @@ fn open_v41<'a>(
         spec.dspark_min_conf
     );
     let secondary = spec.secondary_gpu && spec.dspark_dir.is_none();
-    let pin = crate::v41::pin::V41Pin::build(dir, cfg, pin_cfg(capacity, knobs, secondary))?;
+    let pin = crate::resident::PinCfg {
+        expert_source: &spec.expert_source,
+        fetch_ring: spec.fetch_ring,
+        ..pin_cfg(capacity, knobs, secondary)
+    };
+    let pin = crate::v41::pin::V41Pin::build(dir, cfg, pin)?;
     let drafter = match spec.dspark_dir.as_deref() {
         Some(d) => {
             tracing::info!(

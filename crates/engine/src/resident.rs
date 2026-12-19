@@ -464,6 +464,10 @@ pub struct PinCfg<'a> {
     /// Token rows one routed submit may carry: 1, unless `--verify-probe K` asks Inkling's k-row
     /// verify for `K` — so a build carrying the probe places experts as stock until the flag.
     pub batch_rows: usize,
+    /// Where a routed miss reads from; only V4.1's pin spends anything but `Snapshot`.
+    pub expert_source: &'a crate::seam::ExpertSource,
+    /// `--fetch-ring`: [`PoolCfg::min_ring`].
+    pub fetch_ring: Option<usize>,
 }
 
 impl PinCfg<'static> {
@@ -486,6 +490,8 @@ impl PinCfg<'static> {
             // primary-only path unless it explicitly opts in.
             secondary_gpu: false,
             batch_rows: 1,
+            expert_source: &crate::seam::ExpertSource::Snapshot,
+            fetch_ring: None,
         }
     }
 }
@@ -638,6 +644,7 @@ impl<'a> PoolPlan<'a> {
             policy: pin.cache_policy,
             two_q: pin.two_q,
             trace: pin.trace_path,
+            min_ring: pin.fetch_ring,
         };
         Ok((placement, cfg))
     }

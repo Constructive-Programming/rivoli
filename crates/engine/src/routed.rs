@@ -83,6 +83,8 @@ pub struct PoolCfg<'a> {
     /// candidate fix; no GPU agent then reads IO-written memory. See
     /// `crate::fetch::stream::FetchKnobs::cpu_copy`.
     pub copy_via_cpu: bool,
+    /// `--fetch-ring`: a power-of-two floor under the computed ring, or `None`.
+    pub min_ring: Option<usize>,
 }
 
 /// One layer's routed selection — the router's picks, in RANK order (load-bearing for
@@ -241,6 +243,14 @@ impl RoutedPool {
         // snapshot's two regions per expert make max_batch 24 ring 64 again; that cost is
         // owed its own number (`standard-formats.md` §3.2).
         let ring = (cfg.max_batch * geom.per_expert() + 4).next_power_of_two();
+        if let Some(floor) = cfg.min_ring {
+            ensure!(
+                floor.is_power_of_two(),
+                "--fetch-ring {floor} is not a power of two"
+            );
+        }
+        let ring = ring.max(cfg.min_ring.unwrap_or(0));
+        geom.log_reads(ring);
         let fetch = AsyncFetch::new(Streamer::new(
             ring as u32,
             slot_span(geom.max_read()),
@@ -706,3 +716,21 @@ impl RoutedPool {
 
 #[cfg(test)]
 mod ticket_tests;
+
+impl Drop for RoutedPool {
+    /// The run's miss cost as MEASURED, once at teardown, beside the expected figure the pool's
+    /// applied line printed at open: every hit and miss of the run (prefill included), and the
+    /// bytes the reaper actually read from disk and decoded from RAM for them.
+    fn drop(&mut self) {
+        let [disk, ram] = self.fetch.bytes();
+        let per_miss = |b: u64| b.checked_div(self.misses).unwrap_or(0);
+        tracing::info!(
+            "routed pool totals: {} hits, {} misses; {disk} B from disk ({} B/miss), {ram} B \
+             from RAM ({} B/miss)",
+            self.hits,
+            self.misses,
+            per_miss(disk),
+            per_miss(ram),
+        );
+    }
+}

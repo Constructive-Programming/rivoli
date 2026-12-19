@@ -49,6 +49,8 @@
 
 /// The indexed v2 container: per-block raw-or-chunked-zstd records and their validation.
 pub mod compressed;
+/// D6 arm C: a snapshot's experts as one rANS-head record each, on disk.
+pub mod copy;
 pub mod expert;
 pub mod header;
 pub mod layer;
@@ -60,6 +62,8 @@ pub mod mxfp8_repack;
 /// Routed experts as byte regions: an upstream snapshot streamed in place.
 pub mod regions;
 pub mod repack;
+/// D6: an expert's scale head, held rANS-coded in RAM (arm B) or cut off a record (arm C).
+pub mod scale_head;
 pub mod set;
 pub mod tensors;
 
@@ -75,8 +79,8 @@ pub(crate) mod fixtures;
 /// API change, and this block is what keeps the two separate.
 pub use compressed::{
     CompressedLayerSpec, CompressedLayerStats, FLAG_RANS, FLAG_RAW, FLAG_ZSTD, INDEX_ENTRY_BYTES,
-    IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, read_and_validate_index,
-    write_compressed_expert_layer, write_rans_expert_layer,
+    IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, rans_head_record_len,
+    read_and_validate_index, write_compressed_expert_layer, write_rans_expert_layer,
 };
 pub use expert::{F4_NAMING_K3, F4_NAMING_V4, F4Expert, F4Naming};
 pub use header::{

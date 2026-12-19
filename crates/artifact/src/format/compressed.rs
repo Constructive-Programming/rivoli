@@ -26,6 +26,9 @@ pub const FLAG_ZSTD: u32 = 1;
 pub const FLAG_RANS: u32 = 2;
 /// Block is a fused MXFP8 Wave32 rANS record (`FMX8`, `disk_len >= 32 && disk_len < expert_bytes`).
 pub const FLAG_RANS_MXFP8: u32 = 3;
+/// Block is a rANS-head record (v5): a `RAN4` record of the block's first `head` raw bytes, then
+/// the remaining raw bytes stored verbatim — see [`BlockCodec::RansHead`].
+pub const FLAG_RANS_HEAD: u32 = 4;
 
 /// Compression codec a layer file's compressed blocks use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,9 @@ pub enum LayerCodec {
     Rans,
     /// Fused MXFP8 Wave32 11-bit 4-state rANS (v4, zero-scratch GPU GEMV).
     RansMxfp8,
+    /// rANS head + raw tail (v5): the first `head` raw bytes of every block as one `RAN4` record,
+    /// the rest verbatim after it.
+    RansHead(u32),
 }
 
 impl LayerCodec {
@@ -45,6 +51,7 @@ impl LayerCodec {
             Self::Zstd(_) => FLAG_ZSTD,
             Self::Rans => FLAG_RANS,
             Self::RansMxfp8 => FLAG_RANS_MXFP8,
+            Self::RansHead(_) => FLAG_RANS_HEAD,
         }
     }
 
@@ -54,6 +61,7 @@ impl LayerCodec {
             Self::Zstd(k) => BlockCodec::Zstd(k),
             Self::Rans => BlockCodec::Rans,
             Self::RansMxfp8 => BlockCodec::RansMxfp8,
+            Self::RansHead(h) => BlockCodec::RansHead(h),
         }
     }
 }
@@ -65,6 +73,12 @@ pub enum BlockCodec {
     Zstd(u8),
     Rans,
     RansMxfp8,
+    /// The block's first `head` raw bytes as one `RAN4` record, then its remaining
+    /// `raw_len - head` bytes verbatim — so the record's length is `disk_len` minus that tail, and
+    /// nothing else needs storing. A V4.1 expert's e8m0 scale run is its head (12.6% under rANS)
+    /// and its e2m1 weights the tail (97% of raw under any order-0 coder, so kept as they are):
+    /// one contiguous read per expert, decoded on the GPU from the bounce arena.
+    RansHead(u32),
 }
 
 impl BlockCodec {
@@ -98,6 +112,14 @@ impl BlockCodec {
             Self::Zstd(chunks) => zstd::decompress_chunks_into(record, chunks, dst),
             Self::Rans => rans::decode_block_into(record, dst),
             Self::RansMxfp8 => rans_mxfp8::decode_mxfp8_expert_into(record, dst),
+            Self::RansHead(head) => {
+                let (rec, tail) =
+                    record.split_at(rans_head_record_len(record.len(), dst.len(), head)?);
+                let (head_dst, tail_dst) = dst.split_at_mut(head as usize);
+                rans::decode_block_into(rec, head_dst)?;
+                tail_dst.copy_from_slice(tail);
+                Ok(())
+            }
         }
     }
 
@@ -105,9 +127,25 @@ impl BlockCodec {
     pub fn zstd_chunks(self) -> u8 {
         match self {
             Self::Zstd(k) => k,
-            Self::Raw | Self::Rans | Self::RansMxfp8 => 0,
+            Self::Raw | Self::Rans | Self::RansMxfp8 | Self::RansHead(_) => 0,
         }
     }
+}
+
+/// The `RAN4` record's length inside a rANS-head block of `disk_len` bytes that decodes to
+/// `raw_len`, whose first `head` raw bytes are the record's: what the verbatim tail leaves. The
+/// one statement of that cut, so the CPU decode, the GPU transfer and the index check cannot
+/// make it at different places.
+pub fn rans_head_record_len(disk_len: usize, raw_len: usize, head: u32) -> Result<usize> {
+    let tail = raw_len.checked_sub(head as usize);
+    tail.and_then(|t| disk_len.checked_sub(t))
+        .filter(|&r| r >= RANS_RECORD_HEADER_BYTES && r.is_multiple_of(4))
+        .with_context(|| {
+            format!(
+                "a rANS-head block of {disk_len} bytes cannot hold a record of head {head} and \
+                 the tail of a {raw_len}-byte block"
+            )
+        })
 }
 
 /// One block's location and encoding in a v2 layer file.
@@ -211,6 +249,13 @@ fn check_entry_len(i: usize, e: IndexEntry, dims: IndexDims) -> Result<()> {
                 disk_len >= k * 4 && disk_len < bytes,
                 "block {i}: zstd disk_len {disk_len} outside {}..{bytes}",
                 k * 4
+            );
+        }
+        BlockCodec::RansHead(head) => {
+            rans_head_record_len(disk_len, bytes, head).with_context(|| format!("block {i}"))?;
+            ensure!(
+                disk_len < bytes,
+                "block {i}: rANS-head disk_len {disk_len} does not shrink {bytes}"
             );
         }
         c @ (BlockCodec::Rans | BlockCodec::RansMxfp8) => {
@@ -395,6 +440,7 @@ pub fn write_compressed_expert_layer(
             "invalid v2 geometry: chunks={chunks}, bytes={}",
             geometry.bytes
         ),
+        LayerCodec::RansHead(_) => {}
         LayerCodec::Rans | LayerCodec::RansMxfp8 => ensure!(
             header.reserved == 0,
             "v{} header reserved {:#x} must be zero",
@@ -461,6 +507,12 @@ fn compress_block(
             header.expert_in as usize,
             header.moe_inter as usize,
         )?)),
+        LayerCodec::RansHead(head) => {
+            let (head, tail) = raw.split_at(head as usize);
+            let mut record = rans::encode_block(head)?;
+            record.extend_from_slice(tail);
+            Ok(Some(record))
+        }
     }
 }
 

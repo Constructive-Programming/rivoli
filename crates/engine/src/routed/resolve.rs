@@ -36,6 +36,7 @@ impl SlotTargets {
             group,
             decode_dst: self.decode_dst,
             fold,
+            ram: None,
         }
     }
 }
@@ -86,6 +87,9 @@ impl RoutedPool {
             });
             let regions = self.geom.regions(sel.layer, e)?;
             reads.extend(regions.iter().map(|r| t.read(r, group, sel.fold)));
+            // `--scales-in-ram`: the expert's scale head rides its first read, decoded from RAM
+            // while the weight run streams.
+            reads[misses[group].first_read].ram = self.geom.ram_decode(sel.layer, e, t.host)?;
         }
         // Queue this batch's misses to be marked loaded at the next layer.
         for m in &misses {

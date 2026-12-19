@@ -560,6 +560,12 @@ mod tier {
         pub fn host_mut(&mut self) -> *mut u8 {
             self.ptr_mut()
         }
+
+        /// Bytes the mapping holds: the length asked for, rounded up to the allocation
+        /// granularity — what a caller charging this buffer to a budget must count.
+        pub fn mapped(&self) -> usize {
+            self.m.mapped
+        }
     }
 
     impl Drop for VmmBuf {

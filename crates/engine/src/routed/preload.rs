@@ -67,7 +67,7 @@ impl RoutedPool {
     /// actually honour.
     pub fn preload_all(&mut self) -> Result<usize> {
         let total = self.geom.total_experts();
-        if self.trace.is_some() || total == 0 {
+        if total == 0 || self.preload_bypassed() {
             return Ok(0);
         }
         // The precondition, and the reason a partial preload is never attempted: with
@@ -137,6 +137,13 @@ impl RoutedPool {
             self.policy.begin_batch();
         }
         Ok(())
+    }
+
+    /// Runs on which the whole-set preload must not run: under `--trace`, and under
+    /// `--scales-in-ram`, whose table is not a whole expert (and whose pool, holding the whole
+    /// set, would have no misses for the RAM heads to save).
+    fn preload_bypassed(&self) -> bool {
+        self.trace.is_some() || self.geom.holds_ram_heads()
     }
 
     /// The per-expert read list, in population order: each expert's regions and its slot's

@@ -86,6 +86,7 @@ use std::time::Instant;
 /// and matches the page/VMM granularity. One constant with the artifact crate's host reader,
 /// whose [`DiskSpan::window`] is the alignment arithmetic both paths use.
 pub use rivoli_artifact::format::ALIGN;
+use rivoli_artifact::format::BlockCodec;
 pub use rivoli_artifact::format::DiskSpan;
 
 mod transfer;
@@ -209,6 +210,9 @@ pub struct Streamer {
     /// On-disk bytes reaped, and uncompressed bytes produced.
     disk_bytes: u64,
     raw_bytes: u64,
+    /// Scale-record bytes decoded from host RAM (`--scales-in-ram`) — what a miss costs that
+    /// `disk_bytes` does not see.
+    ram_bytes: u64,
 }
 
 // SAFETY: the ring + arena are exclusively owned by whoever holds the `Streamer`.
@@ -307,6 +311,7 @@ impl Streamer {
             decoded_blocks: 0,
             disk_bytes: 0,
             raw_bytes: 0,
+            ram_bytes: 0,
         })
     }
 }
@@ -358,8 +363,8 @@ impl Streamer {
     ///
     /// # Safety
     /// Until this read's [`reap`](Self::reap) work has retired, `dst` must own: `len` writable
-    /// bytes for a raw span; `raw_len` for a span decoded into it (zstd, or rANS with a null
-    /// `decode_dst`); the window's `nbytes` — `len` rounded up to [`ALIGN`] — for a record kept
+    /// bytes for a raw span; `raw_len` for a span decoded into it (zstd, a rANS head, or
+    /// rANS with a null `decode_dst`); the window's `nbytes` — `len` rounded up to [`ALIGN`] — for a record kept
     /// whole (fused MXFP8, or rANS with a non-null `decode_dst`, which must then own `raw_len`).
     /// `slot` must not be in use by a read whose bounce copy has not yet retired (the caller's
     /// ticket gate).
@@ -377,7 +382,7 @@ impl Streamer {
                 "compressed read must start block-aligned (sub-offset {})",
                 w.sub
             );
-            if span.codec.is_rans() {
+            if matches!(span.codec, BlockCodec::Rans | BlockCodec::RansHead(_)) {
                 ensure!(
                     !self.cpu_bounce,
                     "GPU rANS decode requires a HIP-pinned bounce arena (cpu_bounce must be false)"
@@ -593,6 +598,10 @@ impl Streamer {
 
     pub fn raw_bytes(&self) -> u64 {
         self.raw_bytes
+    }
+
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_bytes
     }
 }
 
