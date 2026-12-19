@@ -5,10 +5,14 @@
 //! (`standard-formats.md` §3.2), and the slot layout [`ExpertSet::open_snapshot`] derives keeps
 //! that order: the scale run at slot offset 0 (1,105,920 B, already a whole number of O_DIRECT
 //! blocks) and the weight run at the next block boundary. The head is that boundary. It is the
-//! part that compresses — rANS takes it to 12.59% over all 15,744 experts, against 97.1% for the
-//! e2m1 weights (D6 step 1) — so both compressed arms of D6 cut the expert there: arm B holds every
-//! head rANS-coded in RAM and reads only the tail on a miss ([`pack_heads`]), arm C stores head
-//! and tail as one record on disk ([`super::copy`]).
+//! part that compresses — rANS takes it to 12.59% over all 15,744 experts in the snapshot,
+//! against 97.1% for the e2m1 weights (D6 step 1) — so both compressed arms of D6 cut the
+//! expert there: arm B holds every head rANS-coded in RAM and reads only the tail on a miss
+//! ([`pack_heads`]), arm C stores head and tail as one record on disk ([`super::copy`]).
+//!
+//! The snapshot's 15,744 are 40 decoder layers × 384 = 15,360, which the routed pool streams
+//! and `--scales-in-ram` packs, plus 3 MTP blocks × 128 = 384, which the DSpark drafter keeps
+//! resident and nothing here touches.
 
 use anyhow::{Context, Result, ensure};
 
