@@ -1,28 +1,17 @@
-//! What a V4 layer IS — its class, its compressor's shape, and the attention widths every
-//! kernel on the path assumes. Arithmetic over `V4Config` and nothing else: no device, no
-//! feature gate, and every relation checked at the point of use rather than trusted.
+//! What a V4-family layer IS — its class and its compressor's shape. Arithmetic and nothing
+//! else: no device, no feature gate, and every relation checked at the point of use rather
+//! than trusted.
 //!
-//! Ported from `old:src/kvcompress.rs` (the host half) and `old:src/attn.rs::v4::Dims`.
-//! The two lived apart there because the compressor and the attention block were written in
-//! different stages; they are one file here because they answer one question — what shape is
-//! this layer — and because a `Geom` built for one compressor and a `Dims` built for another
-//! layer is precisely the pairing neither file could refuse on its own.
+//! Ported from `old:src/kvcompress.rs` (the host half). The attention widths live in
+//! `crate::v41::geometry`.
 
-use anyhow::{Result, bail, ensure};
-use rivoli_artifact::v4_config::V4Config;
 use rivoli_backend::abi::CompGeom;
 
-/// The block size V4's attention weights are quantized on — `weight_block_size: [128, 128]`
-/// in the checkpoint's `quantization_config`, and also the block every quantized `Linear`
-/// quantizes its ACTIVATION on. The KV entry's partial quantization is the one place that is
-/// not 128; it is [`KV_QUANT_BLOCK`] and is spelled at its call site.
-pub const FP8_BLOCK: usize = 128;
-
 /// `act_quant(kv[..., :-rope_head_dim], **64**, …)` — the reference's KV entry finish, and
-/// NOT the 128 every `Linear` uses.
+/// NOT the block every `Linear` quantizes its activation on.
 ///
-/// Kept as a named constant beside [`FP8_BLOCK`] so the two are visibly different numbers
-/// rather than one number someone rounded. The reference engine recorded a first-principles
+/// Kept as a named constant so it is visibly a different number from the `Linear` block rather
+/// than one number someone rounded. The reference engine recorded a first-principles
 /// argument that this choice "provably cannot be observed" — ue8m0 scales are powers of two
 /// and e4m3 is exactly scale-invariant under those — and then MEASURED it wrong: the
 /// invariance holds only while both blockings keep every value inside e4m3's range, and at a
@@ -47,9 +36,8 @@ const INDEXED_RATIO: usize = 4;
 /// load-bearing lie.** [`LayerKind::from_ratio`] receives one already-extracted ratio and
 /// never sees the layer index or the table's length — and that table is LONGER than the model
 /// (its tail entries describe the checkpoint's speculative blocks, which this arm does not
-/// run). The guard that catches a tail entry reaching a main-path layer is
-/// `V4Config::compress_ratio`, which bounds-checks against `n_layers`. So prefer
-/// [`LayerKind::from_config`], which goes through it.
+/// run). The guard that catches a tail entry reaching a main-path layer is the config's own
+/// bounds-checked accessor on the V4.1 config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
     /// `compress_ratio == 0`: no compressor, no indexer, base `rope_theta`, **no YaRN**.
@@ -69,20 +57,8 @@ pub enum LayerKind {
 }
 
 impl LayerKind {
-    /// Classify `layer` through `V4Config::compress_ratio`, which bounds-checks against
-    /// `n_layers` rather than against the ratio table's own length.
-    ///
-    /// Preferred over [`LayerKind::from_ratio`]: same classification, reached via the one
-    /// accessor that refuses to hand back a speculative block's ratio for a main-path layer.
-    /// `V4Config::layer_has_compressor` and `layer_has_indexer` answer two of the same
-    /// questions one at a time; this returns the whole classification at once, so a caller
-    /// cannot pair a compressor decision from one call with a pooling width from another.
-    pub fn from_config(cfg: &V4Config, layer: usize) -> Result<Self> {
-        Ok(Self::from_ratio(cfg.compress_ratio(layer)?))
-    }
-
-    /// Classify one layer from a raw ratio. Prefer [`LayerKind::from_config`] where a config
-    /// is in hand — this one trusts the caller to have indexed the table correctly.
+    /// Classify one layer from a raw ratio. This trusts the caller to have indexed the ratio
+    /// table correctly — see the type's doc for which accessor bounds-checks it.
     pub fn from_ratio(ratio: usize) -> Self {
         match ratio {
             0 => Self::Plain,
@@ -297,148 +273,6 @@ impl Geom {
     }
 }
 
-/// Everything the attention block needs that does not vary between calls.
-///
-/// A struct because they are nine numbers in a row and every one is plausible in another's
-/// position — `n_heads` and `index_n_heads` are both 64 on this checkpoint, `head_dim` and
-/// `o_lora_rank` and `q_lora_rank` are all four figures, and a transposed pair indexes a real
-/// row and produces a finite answer.
-#[derive(Clone, Copy, Debug)]
-pub struct Dims {
-    pub dim: usize,
-    pub n_heads: usize,
-    pub head_dim: usize,
-    pub rope_head_dim: usize,
-    pub q_lora_rank: usize,
-    pub o_groups: usize,
-    pub o_lora_rank: usize,
-    /// `sliding_window` — the ring's size, and the base row of the compressed region.
-    pub window: usize,
-    pub norm_eps: f32,
-}
-
-impl Dims {
-    /// Derive from the artifact's config, validating every relation the kernels assume.
-    pub fn from_config(cfg: &V4Config) -> Result<Self> {
-        // `f64` in the config because JSON numbers are, `f32` here because the kernels are.
-        // The narrowing ROUNDS — this checkpoint's eps is representable in neither format —
-        // but it lands on the same bits as the f32 literal, so there is no double-rounding
-        // surprise, and the absolute error is thirteen orders below the norm it perturbs.
-        let d = Self {
-            dim: cfg.hidden,
-            n_heads: cfg.n_heads,
-            head_dim: cfg.head_dim,
-            rope_head_dim: cfg.qk_rope_head_dim,
-            q_lora_rank: cfg.q_lora_rank,
-            o_groups: cfg.o_groups,
-            o_lora_rank: cfg.o_lora_rank,
-            window: cfg.sliding_window,
-            norm_eps: cfg.rms_norm_eps as f32,
-        };
-        d.validate()?;
-        Ok(d)
-    }
-
-    /// Every relation the kernels assume, checked against the values actually held.
-    ///
-    /// Called by [`Dims::from_config`] AND at the attention block's entry: this type is
-    /// `Copy` with public fields, so a struct literal or a later field assignment skips the
-    /// constructor entirely — and the struct literal is exactly what a test harness writes,
-    /// which is the shape a layer loop copies by default. Sealing the fields stops the
-    /// literal and not the mutation, and costs every reader an accessor; checking at the
-    /// point of use stops both, for a handful of integer compares against a 4096-wide GEMV.
-    pub fn validate(&self) -> Result<()> {
-        self.no_extent_is_zero()?;
-        self.rotary_fits_inside_a_head()?;
-        self.every_quantized_row_is_a_whole_number_of_blocks()?;
-        // The grouped output projection reads its input as `o_groups` contiguous runs of
-        // [`Dims::group_width`], so a ragged split reshapes into the wrong stride rather than
-        // failing. Stated as the WIDTH multiplying back, not as a divisibility, because that
-        // width is the number the launcher is handed — the config's own validator asks the
-        // divisibility question and this one asks what the call site actually passes.
-        let outputs = self.n_heads * self.head_dim;
-        ensure!(
-            self.group_width() * self.o_groups == outputs,
-            "v4 attention: {outputs} attention outputs do not split into {} equal o_groups",
-            self.o_groups
-        );
-        Ok(())
-    }
-
-    /// One output group's width — the reduction extent the grouped projection is launched
-    /// with. `o_groups` is non-zero by [`Dims::no_extent_is_zero`], which runs first.
-    pub fn group_width(&self) -> usize {
-        self.n_heads * self.head_dim / self.o_groups
-    }
-
-    /// EVERY extent, not just the three that read as counts.
-    ///
-    /// `is_multiple_of` admits zero (`0.is_multiple_of(128)` is true) and so do `0 > 0` and
-    /// `0.is_multiple_of(2)`, so without this sweep a zero width passes every check below and
-    /// surfaces as an opaque numeric guard code from whichever launcher happens to run first.
-    /// `rope_head_dim == 0` is the interesting one: it means no rotary at all, which is a
-    /// legal-looking config and a completely different model.
-    fn no_extent_is_zero(&self) -> Result<()> {
-        for (v, what) in [
-            (self.window, "sliding_window"),
-            (self.n_heads, "n_heads"),
-            (self.o_groups, "o_groups"),
-            (self.dim, "hidden"),
-            (self.head_dim, "head_dim"),
-            (self.rope_head_dim, "qk_rope_head_dim"),
-            (self.q_lora_rank, "q_lora_rank"),
-            (self.o_lora_rank, "o_lora_rank"),
-        ] {
-            if v == 0 {
-                bail!("v4 attention: {what} is zero");
-            }
-        }
-        Ok(())
-    }
-
-    fn rotary_fits_inside_a_head(&self) -> Result<()> {
-        let (hd, rd) = (self.head_dim, self.rope_head_dim);
-        ensure!(
-            rd <= hd && rd.is_multiple_of(2),
-            "v4 attention: qk_rope_head_dim {rd} must be even and at most head_dim {hd}"
-        );
-        // The one extent the zero sweep cannot reach, because it is DERIVED. A config with
-        // `qk_rope_head_dim == head_dim` — "rotate the whole head", which looks entirely
-        // ordinary — clears the bound above (`hd > hd` is false), is even, and then satisfies
-        // the block test below because `0.is_multiple_of(64)` is TRUE. It reached the
-        // quantizer with a zero extent and came back as an opaque guard code: late, and
-        // exactly what the sweep exists to prevent.
-        ensure!(
-            hd != rd,
-            "v4 attention: head_dim - qk_rope_head_dim is zero"
-        );
-        ensure!(
-            (hd - rd).is_multiple_of(KV_QUANT_BLOCK),
-            "v4 attention: head_dim - qk_rope_head_dim = {} is not a multiple of \
-             {KV_QUANT_BLOCK}, the KV entry's partial quantization block",
-            hd - rd
-        );
-        Ok(())
-    }
-
-    /// The activation quantizer asserts its row is a whole number of blocks. These are the
-    /// three `Linear` inputs, all at [`FP8_BLOCK`]; the KV entry's partial span is checked
-    /// above at its own block size.
-    fn every_quantized_row_is_a_whole_number_of_blocks(&self) -> Result<()> {
-        for (n, what) in [
-            (self.dim, "hidden"),
-            (self.q_lora_rank, "q_lora_rank"),
-            (self.o_groups * self.o_lora_rank, "o_groups*o_lora_rank"),
-        ] {
-            ensure!(
-                n.is_multiple_of(FP8_BLOCK),
-                "v4 attention: {what} = {n} is not a multiple of {FP8_BLOCK}"
-            );
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
@@ -472,6 +306,29 @@ mod tests {
         assert_eq!((a.d(), a.cd(), a.ents()), (128, 256, 8));
     }
 
+    /// The two live attention geometries disagree on both derived fields in OPPOSITE directions —
+    /// the shape trap between ratio 4 and ratio 128 stated as an inequality rather than as prose.
+    #[test]
+    fn the_two_attention_geometries_differ_in_opposite_directions() {
+        let g4 = Geom::attention(LayerKind::Overlap, 512, 64, 1e-6).expect("ratio 4");
+        let g128 = Geom::attention(LayerKind::NonOverlap(128), 512, 64, 1e-6).expect("ratio 128");
+        assert_eq!((g4.cd(), g4.ents(), g4.state_len()), (1024, 8, 8192));
+        assert_eq!(
+            (g128.cd(), g128.ents(), g128.state_len()),
+            (512, 128, 65536)
+        );
+        assert!(
+            g4.cd() > g128.cd() && g4.ents() < g128.ents(),
+            "ratio 128 HALVES the projection width and multiplies the window — a loader that \
+             inferred one from the other would be right on exactly one of the two layers"
+        );
+        // Both owe the PARTIAL fp8 finish, which is what separates them from the indexer's
+        // nested compressor at the identical dimensions.
+        for g in [g4, g128] {
+            assert_eq!(g.quantize(), Quantize::PartialFp8);
+        }
+    }
+
     /// Neither constructor may produce a geometry for a layer that has no such compressor —
     /// the states this type exists to make unrepresentable.
     #[test]
@@ -480,40 +337,5 @@ mod tests {
         assert!(Geom::indexer(LayerKind::from_ratio(0), 128, 64, 1e-6).is_none());
         assert!(Geom::indexer(LayerKind::from_ratio(128), 128, 64, 1e-6).is_none());
         assert!(Geom::attention(LayerKind::from_ratio(128), 512, 64, 1e-6).is_some());
-    }
-
-    /// The dims a struct literal can hold that `from_config` would never produce, each
-    /// refused by name. Every case starts from a set that PASSES, so no case can be passing
-    /// for another's reason.
-    #[test]
-    fn validate_refuses_each_degenerate_width_by_name() {
-        let ok = Dims {
-            dim: 4096,
-            n_heads: 64,
-            head_dim: 512,
-            rope_head_dim: 64,
-            q_lora_rank: 1024,
-            o_groups: 8,
-            o_lora_rank: 1024,
-            window: 128,
-            norm_eps: 1e-6,
-        };
-        ok.validate().expect("the shipped widths must validate");
-        /// One perturbation of an otherwise-valid `Dims` — a struct literal's worth of
-        /// damage, which is the mutation path `validate` exists to survive.
-        type Perturb = fn(&mut Dims);
-        let cases: [(Perturb, &str); 5] = [
-            (|d| d.rope_head_dim = 0, "qk_rope_head_dim is zero"),
-            (|d| d.rope_head_dim = 63, "must be even"),
-            (|d| d.rope_head_dim = 512, "is zero"),
-            (|d| d.q_lora_rank = 1000, "not a multiple of"),
-            (|d| d.o_groups = 7, "do not split into"),
-        ];
-        for (break_it, want) in cases {
-            let mut d = ok;
-            break_it(&mut d);
-            let msg = format!("{}", d.validate().expect_err("must refuse"));
-            assert!(msg.contains(want), "wrong refusal for {d:?}: {msg}");
-        }
     }
 }

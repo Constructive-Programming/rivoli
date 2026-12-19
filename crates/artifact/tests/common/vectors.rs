@@ -1,5 +1,5 @@
-//! The gold-vector plumbing shared by `v4_encoding_gold.rs` and `v41_encoding_gold.rs`: locate a
-//! checkpoint's `encoding/tests/` folder and read its `(input, output)` pairs.
+//! The gold-vector plumbing of `v41_encoding_gold.rs`: locate a checkpoint's `encoding/tests/`
+//! folder and read its `(input, output)` pairs.
 //!
 //! Moved here from `v4_encoding_gold.rs` (2026-12-09) when the V4.1 gold suite became its
 //! second caller — that file's port note had named exactly this trigger ("move it out when …

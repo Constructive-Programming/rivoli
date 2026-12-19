@@ -27,7 +27,6 @@ use rivoli_artifact::{
     k3_config::K3Config,
     qwen_config::QwenConfig,
     tokenizer::Tokenizer,
-    v4_config::V4Config,
     v41_config::V41Config,
 };
 use rivoli_core::cache::TwoQSplit;
@@ -164,13 +163,6 @@ fn main() -> Result<()> {
             let cfg = GlimmerConfig::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::Glimmer(&cfg))
         }
-        // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
-        // have a routed FORMAT — the checkpoint's experts are `.f4` and there is nothing for
-        // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
-        Arch::DeepseekV4 => {
-            let cfg = V4Config::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::V4(&cfg, pool_knobs(&a)))
-        }
         // The match went EXHAUSTIVE when this arm landed (M9): the "no decode path" bail
         // that stood here would now be an unreachable pattern, which is the design working —
         // a fifth architecture reopens the hole and the compiler reports it.
@@ -192,9 +184,11 @@ fn main() -> Result<()> {
             let cfg = QwenConfig::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::Qwen(&cfg, pool_knobs(&a)))
         }
-        // The eighth architecture: routed like V4 (`.f4` pool, no format choice), with its own
-        // config type because the checkpoint is a different architecture — forty layers, fp8
-        // at `[32, 32]`, four shared KV producers, two Engram tables.
+        // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
+        // have a routed FORMAT — the checkpoint's experts are FP4 and there is nothing for
+        // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
+        // Its own config type: forty layers, fp8 at `[32, 32]`, four shared KV producers, two
+        // Engram tables.
         Arch::V41 => {
             let cfg = V41Config::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::V41(&cfg, pool_knobs(&a)))

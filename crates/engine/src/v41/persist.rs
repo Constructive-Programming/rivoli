@@ -132,12 +132,11 @@ impl V41Engine<'_> {
         ensure!(
             [ring.len(), region.len(), keys.len()] == self.stored_lens(i, pos) && carry_free,
             "layer {}: stored sections do not match this engine's geometry",
-            self.range.start + i
+            i
         );
         if comp.is_some() {
-            for member in self.kv_members(self.range.start + i) {
-                let idx = member - self.range.start;
-                self.layers[idx].cache.copy_in_at(win * row, region)?;
+            for member in self.kv_members(i) {
+                self.layers[member].cache.copy_in_at(win * row, region)?;
             }
         }
         if let Some(cache) = self.layers[i]

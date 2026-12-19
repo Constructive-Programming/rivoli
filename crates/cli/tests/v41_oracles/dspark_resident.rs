@@ -1,6 +1,6 @@
-//! The DSpark drafter's resident set: which `mtp.*` tensors are copied, widened or paired, and
-//! how. A module of its own so the snapshot gate (`crates/cli/tests/v41_snapshot_equiv.rs`)
-//! can score the loader against exactly what this converter would write.
+//! FROZEN ORACLE: the DSpark drafter's resident set of `convert_v41_dspark` (deleted
+//! 2026-12-19) — which `mtp.*` tensors that converter copied, widened or paired, and how — so
+//! `v41_snapshot_equiv.rs` can score the snapshot loader against exactly what it wrote.
 
 use anyhow::{Context, Result};
 use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors};

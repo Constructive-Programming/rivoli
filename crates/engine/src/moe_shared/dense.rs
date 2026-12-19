@@ -1,17 +1,15 @@
 //! The two dense halves of the MoE path that need no pool: the router GEMV and the shared
-//! expert. V4 and V4.1 call them from [`super::MoeState`]; DSpark's drafter calls them directly,
-//! so one launch sequence serves all three.
+//! expert. The V4.1 engine calls them from [`super::MoeState`]; DSpark's drafter calls them
+//! directly, so one launch sequence serves both.
 
 use crate::resident::Fp8Mlp;
 use crate::v4::engine::Fp8Bf16Gemv;
-use crate::v4::geometry::FP8_BLOCK;
 use anyhow::Result;
 use rivoli_backend::{
-    NULL_STREAM, launch_act_quant_f8, launch_act_quant_f8_prefix, launch_gemv_f32,
-    launch_swiglu_clamped_bf16,
+    NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_f32, launch_swiglu_clamped_bf16,
 };
 
-/// The router's weight pointer (`[n_routed_experts, dim]` f32 on both V4 and V4.1).
+/// The router's weight pointer (`[n_routed_experts, dim]` f32).
 #[derive(Clone, Copy)]
 pub(crate) enum GateWeight {
     F32(*const f32),
@@ -49,8 +47,8 @@ impl GateWeight {
 }
 
 /// One shared-expert pass: its activation-side GEMV geometry (`from_xq`: the quantized input,
-/// `m`, `k = dim`, the fp8 block and the stream that orders the chain), and its buffers. V4 and
-/// V4.1 run it on `shared_stream` beside the routed experts; DSpark on the null stream.
+/// `m`, `k = dim`, the fp8 block and the stream that orders the chain), and its buffers. The
+/// engine runs it on `shared_stream` beside the routed experts; DSpark on the null stream.
 #[derive(Clone, Copy)]
 pub(crate) struct SharedMlp {
     pub from_xq: Fp8Bf16Gemv,
@@ -64,9 +62,8 @@ pub(crate) struct SharedMlp {
 }
 
 impl SharedMlp {
-    /// gate/up, clamped SwiGLU, re-quantize, down. The re-quantization is the dedicated kernel
-    /// at its own block (128) and the prefix kernel at any other (V4.1 and DSpark run 32), so
-    /// each arm launches exactly what it launched before the chain was shared.
+    /// gate/up, clamped SwiGLU, re-quantize (the prefix kernel at the caller's block, 32 on
+    /// every caller), down.
     ///
     /// # Safety
     /// The buffers hold the sizes their fields name, the weights are resident placements, none
@@ -93,11 +90,7 @@ impl SharedMlp {
                 from_xq.proj(w, inter, dst)?;
             }
             launch_swiglu_clamped_bf16(g, u, m * inter, limit, g, stream)?;
-            if block == FP8_BLOCK {
-                launch_act_quant_f8(g, m, inter, stream)?;
-            } else {
-                launch_act_quant_f8_prefix(g, g, m, inter, inter, block, stream)?;
-            }
+            launch_act_quant_f8_prefix(g, g, m, inter, inter, block, stream)?;
             let from_g = Fp8Bf16Gemv {
                 x: g.cast_const(),
                 k: inter,

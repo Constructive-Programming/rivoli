@@ -1,9 +1,10 @@
-//! Rows for `kernels/blockindex.hip`'s two launchers at the shapes `v4/blocksel.rs` and
-//! `v4/kvcompress.rs` launch: the rotated fp4 simulator over `m · 64` query-head rows of
-//! `index_head_dim` 128 (decode m = 1, a prefill tile of 7) and over the compressor's emitted rows,
-//! plus every power-of-two width the launcher admits; the bf16 block scorer at the fp32 twin's
-//! shapes (`inputs::SCORE_BLOCKS_DIMS`). `act_quant_f4_rotated` is in place in production — the
-//! only way it is launched — so its row is in place.
+//! Rows for `kernels/blockindex.hip`'s two launchers at the shapes V4-0731's `v4/blocksel.rs`
+//! and `v4/kvcompress.rs` launched (both deleted 2026-12-19; V4.1's `v41/attn.rs` indexer
+//! launches both kernels, with 32 index heads rather than 64): the rotated fp4 simulator over
+//! `m · 64` query-head rows of `index_head_dim` 128 (decode m = 1, a prefill tile of 7) and over
+//! the compressor's emitted rows, plus every power-of-two width the launcher admits; the bf16
+//! block scorer at the fp32 twin's shapes (`inputs::SCORE_BLOCKS_DIMS`). `act_quant_f4_rotated`
+//! is in place in production — the only way it is launched — so its row is in place.
 //!
 //! The `.hip` file named here is deleted from the tree; cite it at tag `archive/hip-kernels`.
 

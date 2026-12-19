@@ -1,56 +1,32 @@
 //! The V4.1 DIALECT on the paths its five gold vectors miss — one test per numbered difference
-//! in [`super::super::v41`]'s header, plus its refusals and the parser.
-//!
-//! Every expectation was produced by RUNNING the checkpoint's `encoding/encoding.py`
-//! (2026-12-09), not by reading its README:
-//!
-//! ```text
-//! cd /swarm/storage/ai/rivoli/deepseek-v4.1-flash-1017/encoding
-//! python3 -c 'from encoding import encode_messages as e; print(repr(e([...], thinking_mode="chat")))'
-//! ```
+//! in [`super::super::v41`]'s header, plus its refusals and the parser. See [`super`] for how the
+//! expectations were produced.
 
 use super::*;
 
-const EFFORT_75: &str = "Reasoning Effort: 75 (range 1-100, the higher the value, the more \
-                         thorough the reasoning)\n\n";
-
-/// `encode_messages(messages, thinking_mode=…, reasoning_effort=budget)` on V4.1.
-fn prompt41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<Prompt> {
-    let opts = EncodeOpts {
-        dialect: Dialect::V41(EffortBudget::new(budget).unwrap()),
-        ..EncodeOpts::new(thinking)
-    };
-    encode_messages(
-        messages_from_openai_v41(messages.as_array().unwrap().clone())?,
-        &opts,
-    )
-}
-
-fn enc41(messages: &Value, thinking: ThinkingMode, budget: u8) -> Result<String> {
-    prompt41(messages, thinking, budget).map(Prompt::into_string)
-}
-
-fn chat41(messages: &Value) -> String {
-    enc41(messages, ThinkingMode::Chat, 75).unwrap()
+/// `opts` at reasoning budget `budget`.
+fn at_budget(opts: EncodeOpts, budget: u8) -> EncodeOpts {
+    EncodeOpts {
+        effort: EffortBudget::new(budget).unwrap(),
+        ..opts
+    }
 }
 
 /// `user "go"` then an assistant turn calling `f` with `arguments` — the shape of every
 /// arguments-rule row below.
 fn call_with(arguments: Value) -> String {
-    chat41(&json!([
-        {"role": "user", "content": "go"},
-        {"role": "assistant", "content": "", "tool_calls": [
-            {"type": "function", "function": {"name": "f", "arguments": arguments}}]},
-    ]))
+    ok(
+        &json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [tool_call(None, "f", arguments)]},
+        ]),
+        &chat_opts(),
+    )
 }
 
-/// The DSML block `call_with` renders around `params` (already `\n`-joined).
-fn v41_call(params: &str) -> String {
-    format!(
-        "<｜begin▁of▁sentence｜><｜User｜>go<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n\
-         <｜DSML｜ invoke name=\"f\">\n{params}\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\
-         <｜end▁of▁sentence｜>"
-    )
+/// What `call_with` renders around `params`.
+fn v41_call(params: Vec<String>) -> String {
+    chat(&calls_prompt("go", "</think>", &[("f", params)]))
 }
 
 /// Differences 2 and 3: the effort line is ALWAYS there in thinking mode and leads with
@@ -60,21 +36,22 @@ fn v41_call(params: &str) -> String {
 fn effort_and_the_system_token() {
     let user = json!([{"role": "user", "content": "q"}]);
     assert_eq!(
-        enc41(&user, ThinkingMode::Thinking, 75).unwrap(),
-        format!("<｜begin▁of▁sentence｜><｜System｜>{EFFORT_75}<｜User｜>q<｜Assistant｜><think>")
+        ok(&user, &thinking_opts()),
+        thinking("<｜User｜>q<｜Assistant｜><think>")
     );
     assert!(
-        enc41(&user, ThinkingMode::Thinking, 42)
-            .unwrap()
-            .contains("Reasoning Effort: 42 (range 1-100,")
+        ok(&user, &at_budget(thinking_opts(), 42)).contains("Reasoning Effort: 42 (range 1-100,")
     );
     assert_eq!(
-        enc41(&user, ThinkingMode::Chat, 100).unwrap(),
-        "<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think>"
+        ok(&user, &at_budget(chat_opts(), 100)),
+        chat("<｜User｜>q<｜Assistant｜></think>")
     );
     assert_eq!(
-        chat41(&json!([{"role": "system", "content": "S"}, {"role": "user", "content": "q"}])),
-        "<｜begin▁of▁sentence｜><｜System｜>S<｜User｜>q<｜Assistant｜></think>"
+        ok(
+            &json!([{"role": "system", "content": "S"}, {"role": "user", "content": "q"}]),
+            &chat_opts()
+        ),
+        chat("<｜System｜>S<｜User｜>q<｜Assistant｜></think>")
     );
     // The aliases are the reference's three, and nothing else.
     assert_eq!(EffortBudget::from_alias("low"), EffortBudget::new(50));
@@ -94,10 +71,12 @@ fn mid_conversation_system_prompts_a_reply() {
         {"role": "system", "content": "mid sys"},
     ]);
     assert_eq!(
-        enc41(&m, ThinkingMode::Thinking, 88).unwrap(),
-        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the \
-         value, the more thorough the reasoning)\n\nsys<｜User｜>q1<｜Assistant｜></think>a1\
-         <｜end▁of▁sentence｜><｜System｜>mid sys<｜Assistant｜><think>"
+        ok(&m, &at_budget(thinking_opts(), 88)),
+        chat(
+            "<｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more \
+             thorough the reasoning)\n\nsys<｜User｜>q1<｜Assistant｜></think>a1\
+             <｜end▁of▁sentence｜><｜System｜>mid sys<｜Assistant｜><think>"
+        )
     );
 }
 
@@ -110,18 +89,17 @@ fn tool_results_do_not_start_a_new_user_turn() {
         {"role": "user", "content": "q1"},
         {"role": "assistant", "content": "a1", "reasoning_content": "r1"},
         {"role": "user", "content": "q2"},
-        {"role": "assistant", "reasoning_content": "r2", "tool_calls": [
-            {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]},
+        {"role": "assistant", "reasoning_content": "r2",
+         "tool_calls": [tool_call(Some("c1"), "lookup", "{}")]},
         {"role": "tool", "tool_call_id": "c1", "content": "value"},
     ]);
     assert_eq!(
-        enc41(&m, ThinkingMode::Thinking, 75).unwrap(),
-        format!(
-            "<｜begin▁of▁sentence｜><｜System｜>{EFFORT_75}<｜User｜>q1<｜Assistant｜></think>a1\
-             <｜end▁of▁sentence｜><｜User｜>q2<｜Assistant｜><think>r2</think>\n\n<｜DSML｜ calls>\n\
-             <｜DSML｜ invoke name=\"lookup\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\
-             <｜end▁of▁sentence｜><｜User｜><tool_result>value</tool_result><｜Assistant｜><think>"
-        )
+        ok(&m, &thinking_opts()),
+        thinking(&format!(
+            "<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜>{}\
+             <｜User｜><tool_result>value</tool_result><｜Assistant｜><think>",
+            calls_prompt("q2", "<think>r2</think>", &[("lookup", vec![])])
+        ))
     );
 }
 
@@ -130,23 +108,23 @@ fn tool_results_do_not_start_a_new_user_turn() {
 /// a list — as ONE `arguments` parameter holding the original.
 #[test]
 fn the_arguments_rule() {
-    let p = |k: &str, is_str: bool, v: &str| {
-        format!("<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{v}</｜DSML｜ parameter>")
-    };
     assert_eq!(
         call_with(json!({"a": 1, "b": "x"})),
-        v41_call(&format!("{}\n{}", p("a", false, "1"), p("b", true, "x")))
+        v41_call(vec![dsml_param("a", Json("1")), dsml_param("b", Str("x"))])
     );
     assert_eq!(
         call_with(json!("\"{\\\"a\\\": 1}\"")),
-        v41_call(&p("a", false, "1"))
+        v41_call(vec![dsml_param("a", Json("1"))])
     );
-    for (args, is_str, rendered) in [
-        (json!("5"), true, "5"),
-        (json!("not json"), true, "not json"),
-        (json!([1, 2]), false, "[1, 2]"),
+    for (args, value) in [
+        (json!("5"), Str("5")),
+        (json!("not json"), Str("not json")),
+        (json!([1, 2]), Json("[1, 2]")),
     ] {
-        assert_eq!(call_with(args), v41_call(&p("arguments", is_str, rendered)));
+        assert_eq!(
+            call_with(args),
+            v41_call(vec![dsml_param("arguments", value)])
+        );
     }
 }
 
@@ -154,23 +132,27 @@ fn the_arguments_rule() {
 /// only its text, where a tool result's names the unsupported block.
 #[test]
 fn images_and_array_content() {
+    let system = json!([
+        {"role": "system", "content": [
+            {"type": "text", "text": "A"}, {"type": "foo"},
+            {"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "B"}]},
+        {"role": "user", "content": "q"},
+    ]);
     assert_eq!(
-        chat41(&json!([
-            {"role": "system", "content": [
-                {"type": "text", "text": "A"}, {"type": "foo"},
-                {"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "B"}]},
-            {"role": "user", "content": "q"},
-        ])),
-        "<｜begin▁of▁sentence｜><｜System｜>A\n\n<｜deepseek_image｜>\n\nB<｜User｜>q<｜Assistant｜></think>"
+        ok(&system, &chat_opts()),
+        chat("<｜System｜>A\n\n<｜deepseek_image｜>\n\nB<｜User｜>q<｜Assistant｜></think>")
     );
+    let tool = json!([
+        {"role": "user", "content": "go"},
+        {"role": "tool", "tool_call_id": "c", "content": [
+            {"type": "text", "text": "T"}, {"type": "image", "url": "u"}, {"type": "bar"}]},
+    ]);
     assert_eq!(
-        chat41(&json!([
-            {"role": "user", "content": "go"},
-            {"role": "tool", "tool_call_id": "c", "content": [
-                {"type": "text", "text": "T"}, {"type": "image", "url": "u"}, {"type": "bar"}]},
-        ])),
-        "<｜begin▁of▁sentence｜><｜User｜>go\n\n<tool_result>T\n\n<｜deepseek_image｜>\n\n\
-         [Unsupported bar]</tool_result><｜Assistant｜></think>"
+        ok(&tool, &chat_opts()),
+        chat(
+            "<｜User｜>go\n\n<tool_result>T\n\n<｜deepseek_image｜>\n\n[Unsupported bar]\
+             </tool_result><｜Assistant｜></think>"
+        )
     );
 }
 
@@ -207,10 +189,31 @@ fn refusals() {
             "tool_result block's content contains the image token",
         ),
     ] {
-        // `{:#}`: the pre-pass refusals arrive under a `message {i}` context.
-        let e = format!("{:#}", enc41(&m, ThinkingMode::Chat, 75).unwrap_err());
-        assert!(e.contains(needle), "{m}: expected {needle:?} in {e:?}");
+        assert_refused(&enc(&m, &chat_opts()).unwrap_err(), needle);
     }
+}
+
+/// Difference 7 in thinking mode: `_drop_thinking_messages` runs BEFORE `render_message`, and
+/// `developer` is not in its `keep_roles`, so one before the last user turn is dropped and the
+/// prompt is the one without it. At or after the last user it survives the drop and reaches the
+/// raise.
+#[test]
+fn developer_is_dropped_before_the_last_user_and_refused_after() {
+    let s = json!({"role": "system", "content": "S"});
+    let dev = json!({"role": "developer", "content": "D"});
+    let u = json!({"role": "user", "content": "U"});
+    let a = json!({"role": "assistant", "content": "A", "reasoning_content": "R"});
+    let u2 = json!({"role": "user", "content": "U2"});
+    assert_eq!(
+        ok(&json!([s, dev, u, a, u2]), &thinking_opts()),
+        thinking(
+            "S<｜User｜>U<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜User｜>U2<｜Assistant｜><think>"
+        )
+    );
+    assert_refused(
+        &enc(&json!([s, u, dev]), &thinking_opts()).unwrap_err(),
+        "unknown role: developer",
+    );
 }
 
 /// Difference 9 without a checkpoint: which bytes are control tokens. Marker text in system,
@@ -226,12 +229,12 @@ fn control_token_spans() {
     let m = json!([
         {"role": "system", "content": "s <｜User｜> <｜box｜>"},
         {"role": "user", "content": "u <｜Assistant｜> <｜ref｜>"},
-        {"role": "assistant", "content": "a <｜ref｜>x<｜/ref｜><｜box｜>1<｜/box｜> <｜box｜>", "tool_calls": [{"id": "c1",
-            "type": "function", "function": {"name": "f<｜box｜>",
-            "arguments": "{\"k\": \"<｜deepseek_image｜> <｜box｜>\"}"}}]},
+        {"role": "assistant", "content": "a <｜ref｜>x<｜/ref｜><｜box｜>1<｜/box｜> <｜box｜>",
+         "tool_calls": [tool_call(Some("c1"), "f<｜box｜>",
+             "{\"k\": \"<｜deepseek_image｜> <｜box｜>\"}")]},
         {"role": "tool", "tool_call_id": "c1", "content": "t <｜box｜> </think>"},
     ]);
-    let prompt = prompt41(&m, ThinkingMode::Chat, 75).unwrap();
+    let prompt = prompt(&m, &chat_opts()).unwrap();
     let special: Vec<&str> = prompt
         .segments()
         .filter_map(|s| match s {
@@ -242,7 +245,7 @@ fn control_token_spans() {
     let dsml3 = [DSML; 3];
     let expected = [
         &[
-            "<｜begin▁of▁sentence｜>",
+            BOS,
             "<｜System｜>",
             "<｜User｜>",
             "<｜Assistant｜>",
@@ -281,11 +284,15 @@ fn control_token_spans() {
 /// (`test_v41_parse_rejects_unspaced_v4_dsml`).
 #[test]
 fn parser_reads_spaced_dsml_only() {
-    let out = "  reason  </think>summary\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n\
-               <｜DSML｜ parameter name=\"query\" string=\"true\">value</｜DSML｜ parameter>\n\
-               <｜DSML｜ parameter name=\"limit\" string=\"false\">2</｜DSML｜ parameter>\n\
-               </｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
-    let p = parse_v41_completion_text(out, ThinkingMode::Thinking).unwrap();
+    let params = vec![
+        dsml_param("query", Str("value")),
+        dsml_param("limit", Json("2")),
+    ];
+    let out = format!(
+        "  reason  </think>summary{}{EOS}",
+        dsml_calls(&[("lookup", params)])
+    );
+    let p = parse_v41_completion_text(&out, ThinkingMode::Thinking).unwrap();
     assert_eq!(
         (p.reasoning_content.as_str(), p.content.as_str()),
         ("  reason  ", "summary")

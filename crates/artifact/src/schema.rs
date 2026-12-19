@@ -1,21 +1,20 @@
 //! Model dimensions, parsed from the snapshot's `config.json`.
 //!
-//! **One type per architecture, and the type is the proof.** [`ModelConfig`] describes the
-//! MLA (multi-head latent attention) + dense-prefix lineage — GLM-5.2, DeepSeek-V3.
-//! [`V4Config`] describes DeepSeek-V4-Flash: shared-KV MQA, no dense layers, hash-routed
-//! prefix, FP4 experts. [`K3Config`] describes Kimi-K3: KDA/MLA interleaved, routed experts
-//! in a latent narrower than `hidden_size`, and — alone among the three — a config nested
-//! behind a multimodal wrapper. Each refuses the others by name at [`crate::arch::Arch`],
-//! *before* serde looks at a single dimension, so holding a value of any one of them is
-//! evidence about which architecture the snapshot is.
+//! **One type per architecture, and the type is the proof.** [`ModelConfig`] describes the MLA
+//! (multi-head latent attention) + dense-prefix lineage — GLM-5.2, DeepSeek-V3. DeepSeek-V4.1 has
+//! its own type, `V41Config`. [`K3Config`] describes Kimi-K3: KDA/MLA interleaved, routed experts
+//! in a latent narrower than `hidden_size`, and — alone among the three — a config nested behind a
+//! multimodal wrapper. Each refuses the others by name at [`crate::arch::Arch`], *before* serde
+//! looks at a single dimension, so holding a value of any one of them is evidence about which
+//! architecture the snapshot is.
 //!
-//! **Neither type may give an absent field a default.** V4's config lacks
+//! **No type may give an absent field a default.** V4.1's config lacks
 //! `kv_lora_rank`, `qk_nope_head_dim`, `v_head_dim`, `intermediate_size` and
 //! `first_k_dense_replace` *because it is not MLA and has no dense layers* — not because
 //! they are optional. `#[serde(default)]` on those five would produce a `ModelConfig` that
 //! parses, reports zeros, and launches the MLA decode path against an MQA model: fluent
 //! output, wrong text, no crash. The same rule binds the other way and binds later
-//! stages: a V4 field that S2/S3 needs is added as REQUIRED, or the guard rots.
+//! stages: a V4.1 field that a later stage needs is added as REQUIRED, or the guard rots.
 //! `#[serde(default)]` survives here only on fields that are genuinely absent from *older
 //! snapshots of the same architecture* — each one says so at its declaration.
 
@@ -165,8 +164,8 @@ pub trait ArchConfig: Sized + serde::de::DeserializeOwned {
 pub fn parse_config<T: ArchConfig>(text: &str) -> Result<T> {
     let doc: serde_json::Value = serde_json::from_str(text)?;
     let (got, declared) = arch_of_named(&doc)?;
-    // The offending STRING as well as the resolved variant: `"deepseek_v4"` is what the
-    // reader will grep the config for, and `DeepseekV4` is what the code calls it.
+    // The offending STRING as well as the resolved variant: `"deepseek_v41"` is what the
+    // reader will grep the config for, and `V41` is what the code calls it.
     ensure!(
         got == T::ARCH,
         "this snapshot declares {declared:?} ({got:?}), but this is the {:?} schema — the \
@@ -416,11 +415,9 @@ pub(crate) fn ensure_group_aligned(
 /// part of either call. The interesting part is *which width* is `expert_in` — `cfg.hidden` on
 /// V4, the 3584 latent on K3 — which is what the one-line call sites show.
 ///
-/// Two callers ([`crate::v4_config::V4Config::validate`] and, since M9 the same day,
-/// [`crate::k3_config::K3TextConfig::validate`] — which is the caller whose `expert_in` is
-/// NOT `hidden`). It is here rather than inline in `v4_config.rs` for the reason
-/// [`ensure_f32_positive`] is: the rule is about the FORMAT, which two architectures share,
-/// not about either checkpoint.
+/// One caller, [`crate::k3_config::K3TextConfig::validate`] — the caller whose `expert_in` is
+/// NOT `hidden`. It stays here for the reason [`ensure_f32_positive`] is: the rule is about the
+/// FORMAT, not about one checkpoint.
 pub(crate) fn ensure_f4_group_aligned(expert_in: usize, moe_inter: usize) -> Result<()> {
     ensure_group_aligned(expert_in, moe_inter, RoutedFmt::F4)
 }
@@ -504,7 +501,7 @@ mod tests {
     fn one_field_is_refused_on_the_four_architectures_that_already_decode() {
         for (mt, arch) in [
             ("glm_moe_dsa", "GlmMoeDsaForCausalLM"),
-            ("deepseek_v4", "DeepseekV4ForCausalLM"),
+            ("deepseek_v41", "DeepseekV41ForCausalLM"),
             ("kimi_k3", "KimiK3ForConditionalGeneration"),
             ("muse_glimmer", "MuseGlimmerForConditionalGeneration"),
         ] {

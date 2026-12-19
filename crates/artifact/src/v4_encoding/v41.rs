@@ -1,6 +1,6 @@
 //! DeepSeek-V4.1's half of [`super`]: the numeric effort budget and the image pre-pass, plus
 //! the catalogue of where `encoding.py` differs from `encoding_dsv4.py` — each difference is
-//! implemented where the V4 code it bends already lives, selected by [`super::Dialect::V41`].
+//! implemented where the V4 code it bends already lives.
 //!
 //! The reference is `encoding/encoding.py` inside the checkpoint
 //! (`/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214/encoding/`), gated byte-for-byte by
@@ -26,7 +26,9 @@
 //!    string decoded to a non-object).
 //! 6. **Images**: an `image`/`image_url` block becomes `<｜deepseek_image｜>`, and the token
 //!    written into text is refused ([`messages_from_openai_v41`]).
-//! 7. **No `developer` role** — `render_message` raises on it; refused here too.
+//! 7. **No `developer` role** — `render_message` raises on it; refused here too. In thinking
+//!    mode `_drop_thinking_messages` runs first and drops one before the last user turn, so
+//!    only one at or after it reaches the raise.
 //! 8. **Array `content` on a non-user, non-tool role** keeps only its text (and image) blocks,
 //!    `\n\n`-joined; other block types vanish. V4's port renders every block.
 //! 9. **Control tokens are tokenized by span, not by text** (1214's `tokenize_prompt`): a token
@@ -69,7 +71,7 @@ pub struct EffortBudget(u8);
 
 impl EffortBudget {
     /// `DEFAULT_REASONING_EFFORT = "high"` → 75.
-    const HIGH: Self = Self(75);
+    pub(crate) const HIGH: Self = Self(75);
 
     /// `type(effort) is int and 1 <= effort <= 100`.
     #[must_use]

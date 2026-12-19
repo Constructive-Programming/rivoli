@@ -42,17 +42,6 @@ impl Tool {
             .ok_or_else(|| anyhow::anyhow!("tool entry has no `function` object: {tool}"))?;
         Ok(Self(f.clone()))
     }
-
-    /// A function object that did NOT arrive inside an OpenAI `{"type","function"}` wrapper.
-    ///
-    /// Needed because [`Instructions::tools`] is a public field: without this, a caller
-    /// building `Instructions` by hand — rather than through [`messages_from_openai`] —
-    /// could not fill it without synthesising a wrapper it does not have. Stored verbatim,
-    /// exactly as `from_openai` stores the unwrapped object.
-    #[must_use]
-    pub const fn from_function(function: Value) -> Self {
-        Self(function)
-    }
 }
 
 /// One call the assistant made, in the OpenAI shape: `arguments` is a JSON **string**.
@@ -330,7 +319,7 @@ fn tool_content_text(content: Option<&Value>) -> Result<String> {
 
 /// The `content` of a `system`, `developer`, `user` or `assistant` turn: a string, or
 /// OpenAI's array of content parts. Absent or null becomes `""` — the reference's
-/// `content or ""`, which `developer` then rejects via its own non-empty assert.
+/// `content or ""`.
 ///
 /// Anything else is an ERROR rather than a silent `""` — `as_str().unwrap_or_default()` would
 /// drop the user's entire question and leave `<｜User｜><｜Assistant｜><think>`, a prompt that
@@ -485,26 +474,31 @@ fn body_from_openai(role: &str, msg: &Value) -> Result<Body> {
 ///
 /// The reference's `any(m.get("tools") for m in full_messages)` runs over the MERGED
 /// list, so which roles a stray `tools` key can affect is decided by what survives
-/// `merge_tool_messages`. MEASURED against the reference 2026-08-06:
+/// `merge_tool_messages`. MEASURED against 1214's `encoding.py` 2026-12-19:
 ///
 /// ```text
-///   user, tool          rebuilt into a fresh dict, key dropped -> provably INERT
+///   tool                rebuilt into a user turn, key dropped -> provably INERT
 ///                       (encoded output byte-identical with and without it)
-///   assistant,          passed through untouched -> disables drop_thinking for the WHOLE
-///   latest_reminder     conversation while rendering nothing, changing the thinking token
-///                       on every earlier turn
+///   user, folded into   its blocks are appended to the earlier turn, key dropped -> INERT
+///   a previous user turn
+///   user, standalone    key kept -> disables drop_thinking for the WHOLE conversation;
+///                       IGNORED here, a known divergence (see below)
+///   assistant,          key kept -> disables drop_thinking for the WHOLE conversation
+///   latest_reminder     while rendering nothing, changing the thinking token on every
+///                       earlier turn
 /// ```
 ///
-/// Only the second pair is refused. Refusing the first would reject input the reference
-/// accepts and ignores — an over-strict check that a round-1 version of this had, caught
-/// in review because it makes this port disagree in the *reject* direction.
+/// Only the last group is refused. `user` is not: whether its key survives depends on the
+/// turn before it, so refusing would reject the folded case the reference accepts and
+/// ignores — a disagreement in the *reject* direction. The standalone case is the price:
+/// the reference keeps thinking there and this port still drops it.
 fn ensure_tools_can_be_rendered(role: &str, body: &Body, msg: &Value) -> Result<()> {
     ensure!(
         !(matches!(body, Body::Assistant(_) | Body::LatestReminder { .. })
             && msg.get("tools").is_some_and(json_truthy)),
-        "`tools` on a `{role}` message: only `system` and `developer` render a tools \
-         block. The reference renders nothing for this one but still lets it disable \
-         drop_thinking for every turn, which is a silent whole-conversation change."
+        "`tools` on a `{role}` message: only `system` renders a tools block. The reference \
+         renders nothing for this one but still lets it disable drop_thinking for every turn, \
+         which is a silent whole-conversation change."
     );
     Ok(())
 }

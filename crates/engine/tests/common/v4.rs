@@ -1,15 +1,13 @@
-//! The DeepSeek-V4-Flash **checkpoint** scaffolding: where the checkpoint lives, how a suite
-//! skips when it is absent, the compressor weights three suites load out of it, and the two
-//! `V4Config` types a checkpoint-backed comparison holds against each other.
+//! The DeepSeek-V4 **toy-model** scaffolding: a small configuration, the model built from it, a
+//! defect-free oracle over it, and the one-layer prefill driver the checkpoint-free V4 oracle
+//! suites share.
 //!
-//! **Ported from `old:tests/common/mod.rs`'s "V4-Flash checkpoint scaffolding" region**, which
-//! `mod.rs`'s header already promised would "land in its own submodule beside the six above,
-//! not in this file" when its first consumer arrived. This is that submodule and M8 is that
-//! consumer. Bodies and their arguments travelled; what changed is named in place.
+//! **Ported from `old:tests/common/mod.rs`'s "V4-Flash checkpoint scaffolding" region**; its
+//! checkpoint half (the `config.json` pair and the compressor loader) went with the suites that
+//! read the unconverted V4-Flash checkpoint, which is in neither storage tier.
 //!
 //! Nothing here touches a device type, so it is featureless like `reference.rs` and
-//! `geometry.rs` beside it — a checkpoint reader is host work, and the suites that need a GPU
-//! carry their own gate.
+//! `geometry.rs` beside it.
 //!
 //! # What did NOT come, and why
 //!
@@ -20,136 +18,28 @@
 //! draw whose whole value is that one seed means one byte stream; the suites call `fixed_bf16`
 //! directly and multiply out the row width at the call, where the shape is visible.
 
-use rivoli_artifact::v4_config::V4Config as EngineV4Config;
-use rivoli_engine::v4::geometry::LayerKind;
-use rivoli_oracles::v4oracle::forward::{Capture, CompressorW, Defect, LayerCtx, Oracle, Sinks};
+use rivoli_oracles::v4oracle::forward::Sinks;
 use rivoli_oracles::v4oracle::toy::{self, ToyModel};
-use rivoli_oracles::v4oracle::weights::{
-    Checkpoint, NamedRng, V4Config as OracleV4Config, fixed_bf16,
-};
-use std::path::Path;
+use rivoli_oracles::v4oracle::weights::{NamedRng, V4Config as OracleV4Config};
 use std::sync::OnceLock;
 
-/// The unconverted DeepSeek-V4-Flash-0731 checkpoint — safetensors shards, `config.json`, and
-/// the 5.3 MB index the suites read.
-pub const CKPT: &str = "/var/db/rivoli/deepseek-v4-flash-0731";
-
-/// [`CKPT`] if the checkpoint is there, or `None` after printing WHY.
+/// One prelude for the V4-geometry test suites (`kernel_v4_attend.rs`, `kernel_v4_indexer.rs`,
+/// `v4_scored_selection.rs`): the layer class, the selection types, the oracle and its seeded
+/// draw. They score the same layer through the same oracle, so they name these through this
+/// module rather than each spelling its own paths into three crates — one place says which
+/// `LayerKind`, `Sel` and `fixed_bf16` the V4 suites mean.
 ///
-/// A skip and not a failure: this reads 5.3 MB of index metadata off a 167 GB checkpoint that no
-/// CI job has, and there is no `rocm` CI arm to have it. **The print is the whole contract** —
-/// libtest captures stdout on a PASSING test, so a suite that skips silently is indistinguishable
-/// from one that ran, which is why every caller returns immediately after this and asserts nothing
-/// on the empty path.
-///
-/// One body for both entry points below, because two copies of a presence check is two places for
-/// one of them to start testing a different file — and `build.rs`'s duplication gate said so on
-/// the first compile.
-fn present() -> Option<&'static str> {
-    if Path::new(CKPT)
-        .join("model.safetensors.index.json")
-        .exists()
-    {
-        return Some(CKPT);
-    }
-    eprintln!("SKIP: no checkpoint at {CKPT}");
-    None
-}
-
-/// Open the checkpoint, or skip loudly. See [`present`].
-pub fn checkpoint() -> Option<Checkpoint> {
-    Some(Checkpoint::open(Path::new(present()?)).expect("opening checkpoint"))
-}
-
-/// The two V4 configurations a checkpoint-backed comparison needs, and the assertion that
-/// they agree.
-///
-/// **They are deliberately different types and the difference is the instrument.**
-/// [`OracleV4Config::v4_flash`] HARD-CODES the shipped numbers so the oracle depends on no
-/// loader of the engine's — that independence is its whole value, and reading a dimension out
-/// of it to size a kernel launch would spend it. So every dimension a KERNEL is handed below
-/// comes from [`EngineV4Config::load`], which parses the checkpoint's own `config.json`
-/// through the engine's schema, and the oracle's copy is used for nothing but constructing
-/// the `Oracle`.
-///
-/// [`Configs::new`] then asserts the pair agrees on the six dimensions both declare. That is
-/// not redundant with either: it is the ONLY executable check that the transliteration's
-/// hard-coded constants still describe the checkpoint the kernels are being scored on. The
-/// oracle's own `assert_matches_reference_json` covers the same ground and runs only inside
-/// `bin/v4-oracle`, which is not on any `cargo test` path in this tree.
-pub struct Configs {
-    /// Parsed from the checkpoint. **The source of every dimension a launcher is handed.**
-    pub engine: EngineV4Config,
-    /// The transliteration's own constants. Used to build an `Oracle` and for nothing else.
-    pub oracle: OracleV4Config,
-}
-
-impl Configs {
-    /// Load and cross-check, or `None` when the checkpoint is absent (see [`present`]).
-    pub fn new() -> Option<Self> {
-        let engine =
-            EngineV4Config::load(present()?).expect("parsing the checkpoint's config.json");
-        let oracle = OracleV4Config::v4_flash();
-        // Pairs rather than one conjunction: the message must name WHICH dimension drifted,
-        // because the repair differs — a changed checkpoint is a re-measurement and a changed
-        // hard-code is a bug in the instrument.
-        //
-        // `qk_rope_head_dim` against `rope_head_dim` is the one rename in the list, and it is
-        // why this cannot be a derive: the two types spell the same field differently because
-        // one is named for the JSON key and the other for the reference's `ModelArgs`.
-        for (what, a, b) in [
-            ("head_dim", engine.head_dim, oracle.head_dim),
-            (
-                "rope_head_dim",
-                engine.qk_rope_head_dim,
-                oracle.rope_head_dim,
-            ),
-            (
-                "index_head_dim",
-                engine.index_head_dim,
-                oracle.index_head_dim,
-            ),
-            ("index_n_heads", engine.index_n_heads, oracle.index_n_heads),
-            ("hidden/dim", engine.hidden, oracle.dim),
-            ("n_heads", engine.n_heads, oracle.n_heads),
-            ("hc_mult", engine.hc_mult, oracle.hc_mult),
-            ("sliding_window", engine.sliding_window, oracle.window_size),
-        ] {
-            assert_eq!(
-                a, b,
-                "{what}: the checkpoint's config.json says {a} and the oracle's hard-coded \
-                 V4Config says {b}. The transliteration no longer describes the checkpoint the \
-                 kernels below are scored against, so every comparison in this suite is between \
-                 two different models."
-            );
-        }
-        // The two epsilons are f64 in the JSON and f32 in the oracle, so they are compared in
-        // the narrower domain — which is also the domain both reach a kernel in.
-        assert_eq!(
-            engine.rms_norm_eps as f32, oracle.norm_eps,
-            "norm_eps disagreement: the RMSNorm inside every pooled block would be the \
-             oracle's and not the checkpoint's"
-        );
-        Some(Self { engine, oracle })
-    }
-
-    /// This layer's compression ratio, **from the checkpoint** — the classifier every layer
-    /// class in these suites is derived through.
-    ///
-    /// `expect` and not `unwrap_or(0)`: `EngineV4Config::compress_ratio` bounds-checks against
-    /// `n_layers`, and a layer index past the end is a fixture bug rather than a plain layer.
-    pub fn ratio(&self, layer: usize) -> usize {
-        self.engine
-            .compress_ratio(layer)
-            .expect("layer index inside n_layers")
-    }
-
-    /// This layer's class, through [`Self::ratio`], so no suite spells `from_ratio` on a
-    /// number it read somewhere else.
-    pub fn kind(&self, layer: usize) -> LayerKind {
-        LayerKind::from_ratio(self.ratio(layer))
-    }
-}
+/// Every name but the three below is also used by this module's own fixture.
+pub use rivoli_oracles::v4oracle::forward::{Capture, Defect, LayerCtx, Oracle};
+pub use rivoli_oracles::v4oracle::weights::fixed_bf16;
+// `#[allow(unused_imports)]` for the reason `upload.rs` gives its `DeviceBuf` re-export: this
+// compiles into every test binary, and only the attend and scored-selection suites name the
+// layer class and the selection types.
+#[allow(unused_imports)]
+pub use rivoli_engine::v4::{
+    geometry::LayerKind,
+    select::{Extent, Sel},
+};
 
 // ---------------------------------------------------------------------------------------
 // the TOY model — the fixture every checkpoint-free V4 oracle runs on
@@ -254,90 +144,4 @@ pub fn prefill(fx: &Toy, p: Prefill<'_>) -> (Capture, Vec<f32>) {
     };
     p.o.run_layer(&step, &mut h, sinks);
     (cap, started_from)
-}
-
-/// WHICH compressor a layer's `attn.compressor.*` load is for: its ratio, its head width, and the
-/// finish it owes.
-///
-/// A struct because there are TWO compressors on an indexed layer and only `rotate` separates
-/// them — the attention one at `head_dim` with the partial fp8 finish, the indexer's nested one at
-/// `index_head_dim` with the Hadamard-and-fp4 one. `ratio` and `d` are both bare `usize`, so a
-/// transposed pair loads real tensors at a real width and the shape assertions below would pass on
-/// exactly one of the two layer classes. Naming the three moves that mistake to the call site.
-#[derive(Clone, Copy)]
-pub struct CompSpec {
-    pub ratio: usize,
-    /// The COMPRESSOR's head width, which is `head_dim` for the attention one and the much
-    /// narrower `index_head_dim` for the indexer's.
-    pub d: usize,
-    /// `true` only for the indexer's nested compressor.
-    pub rotate: bool,
-}
-
-/// One layer's `attn.compressor.*` at `spec.d` wide, with `rotate` set by WHICH compressor it is.
-///
-/// Loading these directly rather than through a whole-layer loader is the point: a layer's
-/// routed experts are 3.4 GB and none of it is read by `Oracle::compressor`.
-///
-/// The four shape assertions are the load-bearing part and each pins a trap the S2c brief
-/// names:
-///
-/// * `ape` is `[ratio, coff*d]`, so `[4, 1024]` at ratio 4 (coff 2) and `[128, 512]` at ratio
-///   128 (coff 1). A loader that inferred the width from `d` alone gets 512, which is WRONG on
-///   the ratio-4 attention compressor and right on ratio 128. The error is a silent misindex
-///   and not a length mismatch, because both widths are 512-multiples.
-/// * `wkv`/`wgate` are `[out, in]`, the torch `Linear` convention `Oracle::linear` reads: rows
-///   are the projection width, cols the model dim. Asserting `cols` here instead passed on
-///   layer 2 by coincidence of both being 4096-adjacent, and is the axis mix-up worth pinning.
-/// * `norm` is over `head_dim`, not `coff * head_dim`.
-pub fn compressor_w(ck: &Checkpoint, prefix: &str, spec: CompSpec) -> CompressorW {
-    let CompSpec { ratio, d, rotate } = spec;
-    let kind = LayerKind::from_ratio(ratio);
-    let get = |suffix: &str| {
-        ck.get(&format!("{prefix}.{suffix}"))
-            .expect("compressor tensor")
-            .to_f32()
-            .expect("compressor tensor as f32")
-    };
-    let dense = |suffix: &str| {
-        ck.dense(&format!("{prefix}.{suffix}"))
-            .expect("compressor projection")
-    };
-    let cw = CompressorW {
-        ratio,
-        overlap: kind.overlap(),
-        d,
-        rotate,
-        ape: get("ape"),
-        wkv: dense("wkv.weight"),
-        wgate: dense("wgate.weight"),
-        norm: get("norm.weight"),
-    };
-    assert_eq!(
-        cw.ape.len(),
-        ratio * kind.coff() * d,
-        "{prefix}: ape is [ratio, coff*d] = [{ratio}, {}]",
-        kind.coff() * d
-    );
-    assert_eq!(
-        cw.wkv.rows(),
-        kind.coff() * d,
-        "{prefix}: wkv projects TO coff*d"
-    );
-    assert_eq!(
-        cw.wgate.rows(),
-        kind.coff() * d,
-        "{prefix}: wgate matches wkv"
-    );
-    assert_eq!(
-        cw.wkv.cols(),
-        cw.wgate.cols(),
-        "{prefix}: both read the same model dim"
-    );
-    assert_eq!(
-        cw.norm.len(),
-        d,
-        "{prefix}: norm is over head_dim, not coff*head_dim"
-    );
-    cw
 }

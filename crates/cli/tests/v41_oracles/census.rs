@@ -1,4 +1,9 @@
-//! The exact tensor census of DeepSeek-V4.1-Flash-1017, and the resident set it implies.
+//! FROZEN ORACLE: the tensor census of `convert_v41` (deleted 2026-12-19) — the exact tensor
+//! census of DeepSeek-V4.1-Flash-1017 and the resident set it implies — kept so
+//! `v41_snapshot_equiv.rs` can score the snapshot loader against the work list that converter
+//! wrote from. Its predicate for which shards the converter mapped (`is_consumed`), its
+//! fallback revision pin and its category counts in the result went with the converter; the
+//! counts are still checked inside [`build`]. The prose below is the converter's own.
 //!
 //! **The checkpoint is 96,085 tensors in 48 shards and the five categories are pinned
 //! EXACTLY** (`docs/investigations/v41-port.md` §2): 1,246 trunk, 92,160 routed FP4 experts,
@@ -39,10 +44,6 @@ pub const TOTAL: usize = 96_085;
 /// `metadata.total_size` of the shipped index — 475.24 GiB, and the one number that closes
 /// the census against bytes rather than against a tensor count two renames could preserve.
 pub const TOTAL_BYTES: u64 = 510_286_023_000;
-
-/// The HuggingFace revision this converter was written against, used only when the snapshot's
-/// `.cache/huggingface/download/config.json.metadata` is absent (a copy that dropped dotfiles).
-pub const SOURCE_REVISION: &str = "08c8657f02291e11b6f6b63e0e16014f8e748518";
 
 /// `vision.*` / `aligner.*` / `image_*` — three families, three counts.
 const VISION_FAMILIES: [usize; 3] = [259, 4, 3];
@@ -93,26 +94,12 @@ impl Counts {
     }
 }
 
-/// Everything the converter needs that the index and the config together decide.
+/// Everything the converter needed that the index and the config together decide.
 pub struct Census {
     /// The resident set, in write order (model level, then layers ascending).
     pub resident: Vec<ResidentTensor>,
     /// The two Engram tables, in `engram_layer_ids` order.
     pub engram: Vec<EngramTable>,
-    pub counts: Counts,
-}
-
-/// A name the converter consumes: everything except the 266 vision and 2,401 MTP tensors.
-///
-/// ONE predicate, because it drives two things that have to agree — which shards
-/// `open_indexed` maps, and what the census classified as consumable. As two lists, adding a
-/// family to the census alone meant its shard was never opened, failing as "tensor not
-/// found", which points at the checkpoint rather than at the filter.
-pub fn is_consumed(name: &str) -> bool {
-    !(name.starts_with("vision.")
-        || name.starts_with("aligner.")
-        || name.starts_with("mtp.")
-        || image_embedding(name))
 }
 
 /// How one index name is accounted for. The payload is the family's own coordinate: a layer
@@ -584,9 +571,5 @@ pub fn build(src_dir: &str, cfg: &V41TextConfig) -> Result<Census> {
     }
     ensure_same_names("Engram", &engram_seen, &want_engram)?;
 
-    Ok(Census {
-        resident,
-        engram,
-        counts: obs.counts,
-    })
+    Ok(Census { resident, engram })
 }

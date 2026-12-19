@@ -60,10 +60,10 @@ pub mod tokenizer;
 /// revision. The port plan is `docs/investigations/v41-port.md`.
 pub mod v41_config;
 pub mod v41_home;
-pub mod v4_config;
-/// DeepSeek-V4's prompt encoding. A sibling of [`tokenizer`]'s GLM surface for the same reason
-/// [`glimmer_encoding`] is: V4's encoder builds a **string** that is tokenized afterwards where
-/// GLM's builds a token-ID list, and the old tree's own header says of that pair that "the two
-/// must not converge". It is a directory rather than a file because the reference module is
-/// 2822 lines against this tree's 800-line cap — see its header for the split.
+/// DeepSeek-V4.1's prompt encoding (the module keeps the V4 name its machinery was ported under). A
+/// sibling of [`tokenizer`]'s GLM surface for the same reason [`glimmer_encoding`] is: V4's encoder
+/// builds a **string** that is tokenized afterwards where GLM's builds a token-ID list, and the old
+/// tree's own header says of that pair that "the two must not converge". It is a directory rather
+/// than a file because the reference module is 2822 lines against this tree's 800-line cap — see
+/// its header for the split.
 pub mod v4_encoding;

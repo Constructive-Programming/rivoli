@@ -569,8 +569,8 @@ launchers! {
     /// Sinkhorn-normalised learned weights, and emit the `post`/`comb` the matching
     /// [`launch_hc_post`] consumes.
     ///
-    /// `iters` is `hc_sinkhorn_iters` from the config. Passing it from `V4Config` rather than
-    /// baking it in is what keeps the count from drifting from `config.json`; what the tests
+    /// `iters` is `hc_sinkhorn_iters` from the config. Passing it from the config schema rather
+    /// than baking it in is what keeps the count from drifting from `config.json`; what the tests
     /// here prove is that the parameter is LIVE (2 and 20 disagree).
     ///
     /// > **CORRECTED 2026-08-07.** This said a numerical comparison *cannot* gate the exact

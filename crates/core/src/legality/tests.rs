@@ -221,39 +221,20 @@ fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
     }
 }
 
-/// V4.1's row IS V4's, cell by cell — the interim policy, stated as an assertion rather than
-/// a comment so a future edit to either row has to say which architecture it meant. The two
-/// checkpoints differ in constants (40 layers, `[32,32]` blocks, Engram, layered KV sources),
-/// not in what any flag can ask of them, so a cell that drifted here would be the engine
-/// treating an unanswered architectural question as answered.
-#[test]
-fn v41_shares_the_v4_row_cell_by_cell() {
-    for flag in Flag::ALL {
-        assert_eq!(
-            decide(Arch::V41, flag),
-            decide(Arch::DeepseekV4, flag),
-            "{}: V4.1's interim row must match V4's",
-            flag.spelling()
-        );
-    }
-}
-
-/// DeepSeek-V4-Flash's row, cell by cell, as of M15 — the same change-detector as the two
-/// above and for the same reason: the total and anti-vacuity checks would not notice a
-/// cell being flipped, which is the one edit that changes what the engine accepts.
+/// DeepSeek-V4.1's row, cell by cell. The same change-detector as the two above and for the same
+/// reason: the total and anti-vacuity checks would not notice a cell being flipped, which is the
+/// one edit that changes what the engine accepts.
 ///
 /// **The eight `FallbackLoudly` cells are the load-bearing ones**, and they are two facts
 /// rather than one: `--mode` degrades because the checkpoint owns the routed format, and
 /// ALL FOUR `--attn` values because the checkpoint owns the attention — a window plus
-/// pooled blocks, with the trained-in block indexer ranking the blocks natively since M15.
-/// The sparse three were `Refuse` from M8 until then (the indexer was counted-not-placed
-/// and the positional stand-in imposed the 2052 ceiling); the flip is recorded here, cell
-/// by cell, with [`deepseek_v4`]'s row doc carrying the argument. The no-flags half is
-/// [`muse_glimmer`]'s doc and the property test above.
+/// pooled blocks, with the trained-in block indexer ranking the blocks natively, so there is
+/// no context ceiling a refusal could protect. [`deepseek_v41`]'s row doc carries the
+/// argument. The no-flags half is [`muse_glimmer`]'s doc and the property test above.
 #[test]
-fn deepseek_v4_row_is_the_m15_truth() {
-    let v4 = |f| decide(Arch::DeepseekV4, f);
-    every_mode_falls_back_loudly(Arch::DeepseekV4);
+fn deepseek_v41_row_cell_by_cell() {
+    let v4 = |f| decide(Arch::V41, f);
+    every_mode_falls_back_loudly(Arch::V41);
     assert!(
         matches!(v4(Flag::Attn(AttnKind::Dense)), Outcome::FallbackLoudly(_)),
         "--attn dense must fall back loudly: this arm attends a window plus pooled \
@@ -265,21 +246,24 @@ fn deepseek_v4_row_is_the_m15_truth() {
     for kind in [AttnKind::Streaming, AttnKind::Dsa, AttnKind::Misa] {
         assert_eq!(
             v4(Flag::Attn(kind)),
-            Outcome::FallbackLoudly(V4_SPARSE_ATTN_IS_NOT_A_CHOICE),
+            Outcome::FallbackLoudly(BLOCK_INDEXER_SELECTS_NATIVELY),
             "--attn {kind:?} must proceed loudly: the scored selection is native, so a \
              refusal would kill exactly the runs the flag's intent describes"
         );
     }
     assert!(
-        V4_SPARSE_ATTN_IS_NOT_A_CHOICE.contains("no context ceiling"),
-        "the const must say the 2052 ceiling is gone — its old text cited the refusal"
+        BLOCK_INDEXER_SELECTS_NATIVELY.contains("no context ceiling"),
+        "the const must say the selection imposes no context ceiling"
     );
     // The MTP refusal is V4's OWN, not the shared deferral: a user told to wait for a
     // draft head would be waiting for the wrong thing. Pinned to the named const, so
     // quoting GLM's wording is a red diff here rather than a drift.
-    assert_eq!(v4(Flag::Mtp), Outcome::Refuse(V4_MTP_NEEDS_A_KERNEL));
+    assert_eq!(
+        v4(Flag::Mtp),
+        Outcome::Refuse(MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL)
+    );
     assert!(
-        V4_MTP_NEEDS_A_KERNEL.contains("KERNEL"),
+        MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL.contains("KERNEL"),
         "V4's --mtp reason must name the kernel"
     );
     // --trace degrades rather than refusing: the capture is still written and its decode

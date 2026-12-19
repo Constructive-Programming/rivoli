@@ -9,35 +9,12 @@
 //! the reference emits, which is the only thing that can catch the drift the
 //! `encode_chat_turns` doc records below.
 //!
-//! **The seam this port cuts, and who owns the other side.** `encode_dsv4`, `Message` and
-//! `EncodeOpts` are DeepSeek-V4's, backed by `old:src/artifact/dsv4_encoding.rs` (2822
-//! lines) — **deferred to M8**, which owns the V4 path. The cut is clean because the two
-//! encoders share no framing: GLM builds a token-ID list and V4 builds a *string* that is
-//! then tokenized, and the old tree's own module header says of the pair that "the two must
-//! not converge". What crosses the seam is one helper: [`python_json`], which is here
-//! because GLM's [`tools_system_turn`] and [`tool_call_markup`] need it, and which V4's port
-//! should reach for rather than write again.
-//!
-//! > **UPDATED 2026-08-16. M8 LANDED and the seam held.** [`crate::v4_encoding`] is the other
-//! > side, split across four files because the reference module is 2822 lines against this
-//! > tree's 800-line cap. It reaches for [`python_json`] and [`json_truthy`] exactly as
-//! > predicted and writes neither again — so the pair below now has THREE callers in three
-//! > modules and `pub(crate)` is load-bearing twice over.
-//! >
-//! > **`encode_dsv4` itself did NOT come with it, deliberately.** In the reference it is one
-//! > line on this type — `self.encode(&dsv4_encoding::encode_messages(messages, opts)?)` — and
-//! > its only caller is `main.rs`'s V4 `-bench` branch, which this tree does not have yet.
-//! > Adding it now would put a `pub fn` with no caller on [`Tokenizer`], which is the shape
-//! > this header's own `json_truthy` paragraph and `encode_chat_continuation`'s deletion note
-//! > both argue against. It lands with the V4 engine arm, beside the caller that needs it;
-//! > until then `crates/artifact/tests/v4_encoding_gold.rs` exercises the same composition
-//! > (`Tokenizer::encode` over `encode_messages`'s string) and pins that every framing token
-//! > survives it as ONE id, which is the only property the wrapper would have added.
-//! >
-//! > **UPDATED: the V4 ENGINE ARM landed and brought its caller.** [`Tokenizer::encode_dsv4`]
-//! > is below, one line, with `main.rs`'s V4 `--bench` branch as the caller the paragraph
-//! > above said it would wait for. The composition test stays: it pins the property the
-//! > wrapper does not add, which is that every framing token survives tokenization as one id.
+//! **The seam to the DeepSeek encoder.** [`crate::v4_encoding`] renders V4.1's prompt as a
+//! *string* that is then tokenized, while GLM builds a token-ID list here; the old tree's own
+//! module header says of the pair that "the two must not converge". What crosses the seam is
+//! [`python_json`] and [`json_truthy`], which `v4_encoding` reaches for rather than writing
+//! again — so `pub(crate)` on the pair is load-bearing. V4.1 tokenizes through
+//! [`Tokenizer::encode_prompt`], which honours the renderer's control-token spans.
 //!
 //! `json_truthy` did NOT come with it, deliberately: in the reference its only callers are
 //! `dsv4_encoding` and `glimmer_encoding`, so porting it now would land a function with no
@@ -625,33 +602,6 @@ impl Tokenizer {
             out.push(sp.think_close);
         }
         Ok(out)
-    }
-
-    /// DeepSeek-V4's turn framing: [`crate::v4_encoding::encode_messages`] builds the STRING
-    /// and this tokenizes it.
-    ///
-    /// **The two encoders share no framing, and that is why this is a delegation rather than a
-    /// second [`Self::encode_chat_turns`].** GLM builds a token-ID list directly, from ids
-    /// looked up by name, so it never depends on the tokenizer choosing to match `[gMASK]` as
-    /// a special token inside a string. V4 builds a string with its markers written out and
-    /// relies on exactly that match — which is a real dependency on the vocab, and the reason
-    /// `crates/artifact/tests/v4_encoding_gold.rs` pins that every framing token survives this
-    /// composition as ONE id rather than several. The old tree's own module header says of the
-    /// pair that "the two must not converge"; keeping this a one-liner over a separate
-    /// renderer is what honours that.
-    pub fn encode_dsv4(
-        &self,
-        messages: Vec<crate::v4_encoding::Message>,
-        opts: &crate::v4_encoding::EncodeOpts,
-    ) -> Result<Vec<u32>> {
-        // The one arm check that is about REACHABILITY rather than today's behaviour.
-        // Unreachable now — `main.rs::frame_prompt` calls this only under `Arch::DeepseekV4`,
-        // and a V4 artifact carries `tokenizer.json` — but it was the only `pub` method whose
-        // tiktoken behaviour was "silently BPE V4's framing through K3's vocabulary" rather
-        // than "refuse loudly", which is the hazard `Vocabulary`'s enum-not-trait argument
-        // exists to prevent. Found by review 2026-08-17.
-        self.hf("DeepSeek-V4 chat framing")?;
-        self.encode(crate::v4_encoding::encode_messages(messages, opts)?.as_str())
     }
 
     /// A rendered V4.1 prompt to ids the way 1214's `tokenize_prompt` does — see

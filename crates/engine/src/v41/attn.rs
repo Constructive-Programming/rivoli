@@ -126,10 +126,7 @@ impl V41Engine<'_> {
     /// Copy `a_kv`'s row `row` into the ring slot that holds position `pos`.
     fn write_window_row(&mut self, layer: usize, row: usize, pos: usize) -> Result<()> {
         let (win, hd) = (self.geom.window, self.geom.head_dim);
-        let cache = self.layers[layer - self.range.start]
-            .cache
-            .ptr_mut()
-            .cast::<f32>();
+        let cache = self.layers[layer].cache.ptr_mut().cast::<f32>();
         let kv = self.a_kv.ptr().cast::<f32>();
         let bytes = hd * size_of::<f32>();
         // SAFETY: `a_kv` holds every row of this step; `(pos % win) * hd + hd` is inside the
@@ -148,11 +145,10 @@ impl V41Engine<'_> {
     /// `window` rows into the ring in position order.
     fn write_prompt_window(&mut self, layer: usize, at: Extent) -> Result<()> {
         let (win, hd) = (self.geom.window, self.geom.head_dim);
-        let li = layer - self.range.start;
         let m = at.seqlen;
         let row = hd * size_of::<f32>();
         let kv = self.a_kv.ptr().cast::<f32>();
-        let cache = self.layers[li].cache.ptr_mut().cast::<f32>();
+        let cache = self.layers[layer].cache.ptr_mut().cast::<f32>();
         let pf = self.pf.ptr_mut().cast::<f32>();
         // SAFETY: `a_kv` holds `m` rows; `pf` holds `max_m` prompt rows; every ring offset is
         // inside `cache`'s `window` prefix by the arithmetic below. `memcpy_dtod_async`
@@ -183,16 +179,15 @@ impl V41Engine<'_> {
     /// Run this layer's compressor, place its latents in every consumer's cache, and ingest
     /// the index keys when the layer owns them.
     fn compress_and_place(&mut self, layer: usize, at: Extent) -> Result<()> {
-        let li = layer - self.range.start;
-        let ratio = self.layers[li].ratio;
+        let ratio = self.layers[layer].ratio;
         let Some(cw) = self.pin.layer(layer)?.compressor else {
             return Ok(());
         };
-        let kind = self.layers[li].kind;
+        let kind = self.layers[layer].kind;
         let freqs = self.rope.for_layer(kind)?;
         let x = self.xw.ptr().cast::<f32>();
         let snap_rows = self.resume.snap_rows;
-        let Some(comp) = self.layers[li].comp.as_mut() else {
+        let Some(comp) = self.layers[layer].comp.as_mut() else {
             return Ok(());
         };
         let call = CompCall {
@@ -212,8 +207,7 @@ impl V41Engine<'_> {
         let base = at.start_pos / ratio;
         let win = self.geom.window;
         for member in self.kv_members(layer) {
-            let idx = member - self.range.start;
-            let dst = self.layers[idx].cache.ptr_mut().cast::<f32>();
+            let dst = self.layers[member].cache.ptr_mut().cast::<f32>();
             // SAFETY: the compressed region of every member's cache is `max_ctx/ratio` rows,
             // and `base + emitted` is bounded by the call's own position arithmetic.
             unsafe { place_latents(dst.add((win + base) * d), src, bytes)? };
@@ -230,7 +224,7 @@ impl V41Engine<'_> {
             // complete blocks; `a_kv`'s prompt rows occupy `[0, seqlen)`.
             unsafe { place_latents(tail.add(at.seqlen * d), src, bytes)? };
         }
-        if self.layers[li]
+        if self.layers[layer]
             .indexer
             .as_ref()
             .is_some_and(|i| i.wk.is_some())
@@ -249,10 +243,9 @@ impl V41Engine<'_> {
 
     /// Turn the compressor's emitted latents into index keys: one GEMM plus one RoPE per row.
     fn index_ingest(&mut self, layer: usize, emit: Emit) -> Result<()> {
-        let li = layer - self.range.start;
-        let ratio = self.layers[li].ratio;
+        let ratio = self.layers[layer].ratio;
         let ihd = self.geom.index_head_dim;
-        let Some(ix) = self.layers[li].indexer.as_ref() else {
+        let Some(ix) = self.layers[layer].indexer.as_ref() else {
             return Ok(());
         };
         let (Some(wk), Some(k_cache)) = (ix.wk.as_ref(), ix.k_cache.as_ref()) else {
@@ -265,7 +258,7 @@ impl V41Engine<'_> {
             emit.count,
             ix.k_rows
         );
-        let blocks = self.layers[li]
+        let blocks = self.layers[layer]
             .comp
             .as_ref()
             .context("an index owner without a compressor")?
@@ -313,7 +306,7 @@ impl V41Engine<'_> {
 
     /// Build this step's attend indices and upload them; returns the column count.
     fn select(&mut self, layer: usize, at: Extent) -> Result<usize> {
-        let kind = self.layers[layer - self.range.start].kind;
+        let kind = self.layers[layer].kind;
         let sel = self.sel_at(kind, at);
         self.idx_host.clear();
         let shape = if kind.compressor_ratio().is_none() {
@@ -354,7 +347,7 @@ impl V41Engine<'_> {
 
     /// One row of a decode block's attend indices, at `row.pos`; returns the width.
     fn select_row(&mut self, layer: usize, row: RowSel) -> Result<usize> {
-        let kind = self.layers[layer - self.range.start].kind;
+        let kind = self.layers[layer].kind;
         let at = Extent {
             seqlen: 1,
             start_pos: row.pos,
@@ -411,7 +404,7 @@ impl V41Engine<'_> {
     /// Run `index_scores` ONCE across all `at.seqlen` rows (1 GPU D2H instead of `m`), then
     /// apply per-row candidate masks and `scored_rows` on host into `topk_host`.
     fn batch_index_selection(&mut self, layer: usize, at: Extent) -> Result<()> {
-        let ratio = self.layers[layer - self.range.start].ratio;
+        let ratio = self.layers[layer].ratio;
         let w = ((at.start_pos + at.seqlen) / ratio).min(self.geom.index_topk);
         self.topk_width = w;
         self.topk_host.clear();
@@ -451,8 +444,7 @@ impl V41Engine<'_> {
         (layer, (at, slot, n_comp)): (usize, (Extent, usize, usize)),
         scores: &mut [f32],
     ) -> Result<Vec<Vec<i32>>> {
-        let li = layer - self.range.start;
-        let (kind, ratio) = (self.layers[li].kind, self.layers[li].ratio);
+        let (kind, ratio) = (self.layers[layer].kind, self.layers[layer].ratio);
         let spec = CandSpec {
             rows: at.query_rows(),
             n_comp,
@@ -479,7 +471,7 @@ impl V41Engine<'_> {
     /// `slot` is the row of the published selection and candidate mask this call fills; it
     /// is 0 for a whole-prompt call and the row index inside a decode block.
     fn index_selection(&mut self, layer: usize, at: Extent, slot: usize) -> Result<Vec<Vec<i32>>> {
-        let ratio = self.layers[layer - self.range.start].ratio;
+        let ratio = self.layers[layer].ratio;
         let n_comp = at.end_pos() / ratio;
         if n_comp == 0 {
             return Ok(vec![Vec::new(); at.query_rows()]);
@@ -494,7 +486,7 @@ impl V41Engine<'_> {
     /// `rows` is passed rather than read off `at`: a decode block scores all `seqlen` rows
     /// against the last row's horizon while `at.query_rows()` is 1 there.
     fn index_scores(&mut self, layer: usize, at: Extent, rows: usize) -> Result<Vec<f32>> {
-        let n_comp = (at.start_pos + rows) / self.layers[layer - self.range.start].ratio;
+        let n_comp = (at.start_pos + rows) / self.layers[layer].ratio;
         self.index_query(layer, at, rows)?;
         let bufs = ScoreBufs {
             q: self.ix_q.ptr_mut().cast(),
@@ -518,14 +510,13 @@ impl V41Engine<'_> {
     /// The indexer's q chain and its `weights_proj(x)` row, both finished for the score
     /// kernel: `iq` quantized fp4, `ix_w` scaled and bf16-rounded.
     fn index_query(&mut self, layer: usize, at: Extent, rows: usize) -> Result<()> {
-        let li = layer - self.range.start;
-        let kind = self.layers[li].kind;
+        let kind = self.layers[layer].kind;
         let g = self.geom;
         let (h, ihd) = (g.index_n_heads, g.index_head_dim);
         let (q_lora, dim) = (g.q_lora_rank, g.dim);
         let freqs = self.rope.for_layer(kind)?;
         let wq_b = self.index_pin(layer)?.wq_b;
-        let wproj = self.layers[li]
+        let wproj = self.layers[layer]
             .indexer
             .as_ref()
             .context("an index source without state")?
@@ -624,11 +615,11 @@ impl V41Engine<'_> {
 
     /// The pointer this layer scores against: its own cache on an owner, the owner's otherwise.
     fn k_cache_ptr(&self, layer: usize) -> Result<*const f32> {
-        let ix = self.layers[layer - self.range.start]
+        let ix = self.layers[layer]
             .indexer
             .as_ref()
             .context("an index source without state")?;
-        let owner = self.layers[ix.k_owner - self.range.start]
+        let owner = self.layers[ix.k_owner]
             .indexer
             .as_ref()
             .and_then(|i| i.k_cache.as_ref())
@@ -640,7 +631,7 @@ impl V41Engine<'_> {
     fn attend(&mut self, layer: usize, at: Extent, cols: usize) -> Result<()> {
         let kv = match at.is_prefill() {
             true => self.pf.ptr().cast(),
-            false => self.layers[layer - self.range.start].cache.ptr().cast(),
+            false => self.layers[layer].cache.ptr().cast(),
         };
         let call = AttnCall {
             kv,
@@ -653,7 +644,7 @@ impl V41Engine<'_> {
 
     /// One row of a decode block: its own `q`/`o` slice against the ring it just landed in.
     fn attend_row(&mut self, layer: usize, row: usize, cols: usize) -> Result<()> {
-        let kv = self.layers[layer - self.range.start].cache.ptr().cast();
+        let kv = self.layers[layer].cache.ptr().cast();
         let call = AttnCall {
             kv,
             row0: row,
@@ -718,7 +709,7 @@ impl V41Engine<'_> {
 
     /// `layer`'s rotary table and the pin placement the q and output chains read.
     fn layer_rope(&mut self, layer: usize) -> Result<(*const f32, &V41LayerPin)> {
-        let kind = self.layers[layer - self.range.start].kind;
+        let kind = self.layers[layer].kind;
         let freqs = self.rope.for_layer(kind)?;
         Ok((freqs, self.pin.layer(layer)?))
     }

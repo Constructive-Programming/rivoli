@@ -1,6 +1,6 @@
 //! The layout-equivalence gate for reading DeepSeek-V4.1-1214 IN PLACE: what the snapshot
 //! loader's views return — the routed experts' regions, the Engram rows, the resident tensors'
-//! f32 views — equals what the retiring converters (`convert_v41`, `convert_v41_dspark`) would
+//! f32 views — equals what the deleted converters (`convert_v41`, `convert_v41_dspark`) would
 //! have written into their artifact, modulo the two exact widenings that now happen at load
 //! (bf16 to f32, e8m0 to f32). `docs/investigations/standard-formats.md` §3.2 is the plan it
 //! scores.
@@ -28,7 +28,7 @@
 //! [`F4Expert::agree`] over the routed repack's spans. The loader's side is
 //! [`ExpertSet::open_snapshot`], [`EngramRows`], the `Safetensors` views and [`V41Home`]. One
 //! seam is shared: the bf16 and e8m0 widening leaves were factored into
-//! `format::tensors::view` and the converter calls them too, so the resident part also checks
+//! `format::tensors::view` and the frozen writers call them too, so the resident part also checks
 //! every widened value against an independent bit formula ([`bf16_bits`], [`e8m0_bits`]).
 //!
 //! Every count is pinned: the region and e8m0 populations to the figures an independent script
@@ -47,18 +47,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // a gate: a firing unwrap IS the report
 
 // Frozen, by convention and review (no hash pins them): these modules are what the converters
-// computed, so an edit is only to keep them compiling, never to make them agree with a loader. Their writer halves ride along; nothing here calls `run`/`write`, so those items
-// are dead in this crate by design.
-#[allow(dead_code)]
+// computed, so an edit is only to keep them compiling, never to make them agree with a loader.
+// Only what this gate calls remains of the converters, so dead code here is a defect rather
+// than a design.
 #[path = "v41_oracles/census.rs"]
 mod census;
-#[allow(dead_code)]
 #[path = "v41_oracles/dspark_resident.rs"]
 mod dspark_resident;
-#[allow(dead_code)]
 #[path = "v41_oracles/engram.rs"]
 mod engram;
-#[allow(dead_code)]
 #[path = "v41_oracles/resident.rs"]
 mod resident;
 

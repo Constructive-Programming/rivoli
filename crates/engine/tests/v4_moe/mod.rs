@@ -6,7 +6,7 @@
 //! One module because the two binaries drive the SAME dispatch: every number either reports comes
 //! out of [`Dispatch::run`] over an [`F4Experts`] upload, and a second copy of either would be a
 //! second launch sequence that could drift from the engine's while both stayed green.
-//! `v4_compressor/mod.rs` and `glimmer_anchor/mod.rs` beside this are the precedent for the shape.
+//! `glimmer_anchor/mod.rs` beside this is the precedent for the shape.
 //!
 //! Split out of `kernel_v4_moe.rs` on 2026-08-16 under the 800-line soft cap, by COHESION: the
 //! upload, the dispatch, the case builder and the two shared assertions are the instrument; the

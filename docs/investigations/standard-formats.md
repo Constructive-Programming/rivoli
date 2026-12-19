@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); the GPU arms and the converter teardown are next. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
+verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); step 2's deletions landed 2026-12-19 (the V4-0731 arm, convert_v4, convert_v41, convert_v41_dspark, v4_config, the V4-0731 prompt dialect); the GPU arms and the rest of the converter teardown are next. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. One decision open: whether to pin the Engram scale arrays (§5 D4).
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -166,6 +166,7 @@ RIVOLI_V41_ART=/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214 \
    Delete: `convert_v41`, `convert_v41_dspark`, `convert_v4`, `v4_config`, `V4Pin`,
    `v4/attn.rs`, `v4/blocksel.rs`, `Arch::DeepseekV4`, `tests/smoke-v4.sh`, V4 references.
    Shared `engine/src/v4/*` helpers that V4.1, K3, Inkling and Qwen use move rather than die.
+   *(2026-12-19: the deletions are done — see the worklog.)*
 3. **Kimi-K3**: one region per expert, resident set already byte-copied; the smallest
    change. Checkpoint is cold-only today.
 4. **Qwen3.8-Flash-Next**: cross-shard experts and BF16 scale grids; `qwen/pool.rs`
@@ -211,6 +212,20 @@ ids must not change.
   measured ms per GB against the expert pool's.
 
 ## Worklog
+
+- **2026-12-19** — step 2's deletions (`kryptt/stdfmt-loader`, deviceless): the V4-0731
+  engine arm (`V4Pin`, `v4/attn.rs`, `v4/blocksel.rs`, `v4/moe.rs`, `Arch::DeepseekV4` and its
+  legality row, which V4.1 keeps as its own), `v4_config.rs`, the three converters and their
+  tests, `tests/smoke-v4.sh` with its ids, and the V4-0731 prompt dialect with
+  `Tokenizer::encode_dsv4`. `crates/engine/src/v4/` stays, under its old name, as the shared
+  helpers V4.1 instantiates (geometry, rope, select, the rope tables, the fp8 GEMV, the HC
+  macro). The snapshot gate's frozen converter modules lost their writer halves.
+  `qk_norm` and `act_quant_f8` lost their only callers and are classified superseded in
+  `kernel-inventory.md`'s uncalled table; no kernel was deleted. The engine kernel tests that
+  read the V4-0731 checkpoint (in neither storage tier, so they could only skip) went too,
+  with the compressor harness only they used; the toy-fixture tests in those files stay. The
+  V4-0731 dialect's hermetic encoder and parser tests were ported to V4.1 bytes from 1214's
+  `encoding.py`.
 
 - **2026-12-18** — step 1 and 1214's loading, deviceless (`kryptt/stdfmt-loader`): routed
   experts as regions through the ring, the preload, the second-device tier and the DSpark slab;

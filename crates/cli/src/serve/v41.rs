@@ -1,11 +1,10 @@
 //! DeepSeek-V4.1's half of the OpenAI door: the request's prompt string, the reply's channels,
 //! and its DSML tool calls.
 //!
-//! Split out of [`super`] on [`super::inkling`]'s argument: the dispatch lives in `serve/mod.rs`,
-//! a model's framing does not. The encoder itself is `rivoli_artifact::v4_encoding` under
-//! `Dialect::V41`, gated byte-for-byte on the checkpoint's own vectors; what lives HERE is only
-//! what an OpenAI body needs that `encoding.py` does not define — each decision below says where
-//! it came from.
+//! Split out of [`super`] on [`super::inkling`]'s argument: the dispatch lives in `serve/mod.rs`, a
+//! model's framing does not. The encoder itself is `rivoli_artifact::v4_encoding`, gated
+//! byte-for-byte on the checkpoint's own vectors; what lives HERE is only what an OpenAI body needs
+//! that `encoding.py` does not define — each decision below says where it came from.
 //!
 //! Until this landed V4.1 was framed with GLM's template, and a live request answered
 //! `<｜end▁of▁sentence｜>` as its first token and never stopped (2026-12-09): outside its own turn
@@ -15,7 +14,7 @@
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::v4_encoding::{
-    Dialect, EOS, EffortBudget, EncodeOpts, IMAGE, Prompt, ThinkingMode, encode_messages,
+    EOS, EffortBudget, EncodeOpts, IMAGE, Prompt, ThinkingMode, encode_messages,
     messages_from_openai_v41, parse_v41_completion_text,
 };
 use serde_json::{Value, json};
@@ -55,7 +54,7 @@ pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Prompt> {
         ThinkingMode::Chat
     };
     let opts = EncodeOpts {
-        dialect: Dialect::V41(budget(args.effort)?),
+        effort: budget(args.effort)?,
         ..EncodeOpts::new(thinking)
     };
     let prompt = encode_messages(messages_from_openai_v41(messages)?, &opts)?;

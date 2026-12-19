@@ -46,7 +46,6 @@ use rivoli_artifact::inkling_config::{Inkling2Config, Inkling2LoopConfig};
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::k3_config::K3Config;
 use rivoli_artifact::qwen_config::QwenConfig;
-use rivoli_artifact::v4_config::V4Config;
 use rivoli_artifact::v41_config::V41Config;
 use rivoli_core::cache::TwoQSplit;
 use rivoli_core::legality::Arch;
@@ -211,7 +210,7 @@ pub struct OpenSpec {
 /// one of its artifacts (Mini's `.mxfp8` container has a pool; its bf16 one does not).
 ///
 /// **The routed FORMAT is deliberately not here**, and its absence is what makes this one type
-/// rather than two. GLM chooses between `.vq3` and `.i4` with `--mode`; V4's experts are `.f4`
+/// rather than two. GLM chooses between `.vq3` and `.i4` with `--mode`; V4.1's experts are FP4
 /// because that is what the checkpoint stores, so it has nothing to choose and a field it
 /// always filled the same way would be exactly the "recorded command line carrying a knob
 /// nothing spent" `rivoli_core::legality` exists to stop. GLM carries its format as its own
@@ -300,8 +299,7 @@ pub enum ArchCfg<'a> {
     /// refuses it rather than resolving it to one of the two real formats.
     Glm(&'a ModelConfig, RoutedFmt, PoolKnobs<'a>),
     Glimmer(&'a GlimmerConfig),
-    V4(&'a V4Config, PoolKnobs<'a>),
-    /// Routed like V4 — a pool, no format choice (the checkpoint ships MXFP4) — so the
+    /// Routed like V4.1 — a pool, no format choice (the checkpoint ships MXFP4) — so the
     /// same `PoolKnobs` and the same absence of a `RoutedFmt`.
     K3(&'a K3Config, PoolKnobs<'a>),
     /// Inkling 2 Mini — the LOOPED member, and **the container is the artifact's fact, not a
@@ -321,8 +319,8 @@ pub enum ArchCfg<'a> {
     /// Qwen3.8-Flash-Next (`qwen4_exp`): 36 GDN + 12 QSA layers, FP8 block-128 MoE every layer,
     /// 4-wide Gated Residual, hashed n-gram PLE at layer 1.
     Qwen(&'a QwenConfig, PoolKnobs<'a>),
-    /// DeepSeek-V4.1-Flash-1017 — routed like V4 (a `.f4` pool and no format choice), so the
-    /// same [`PoolKnobs`], and the text config is the borrowed authority: its Engram tables
+    /// DeepSeek-V4.1-Flash — a `.f4`-shaped pool and no format choice, so the same
+    /// [`PoolKnobs`], and the text config is the borrowed authority: its Engram tables
     /// and shared-attention schedule are read by the engine, never re-derived here.
     V41(&'a V41Config, PoolKnobs<'a>),
 }
@@ -348,7 +346,6 @@ impl ArchCfg<'_> {
         match self {
             Self::Glm(..) => Arch::GlmMoeDsa,
             Self::Glimmer(..) => Arch::MuseGlimmer,
-            Self::V4(..) => Arch::DeepseekV4,
             Self::K3(..) => Arch::KimiK3,
             Self::InklingLoop(..) => Arch::Inkling2Loop,
             Self::Inkling(..) => Arch::Inkling2,
@@ -388,12 +385,12 @@ impl V41Arm<'_> {
 
 /// The decode engines, one variant per architecture that has a loop.
 ///
-/// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers),
-/// DeepSeek-V4-Flash, Kimi-K3, and BOTH Inkling 2 members behind ONE variant: a 24-layer looped
-/// stack (bf16 slabs or `.mxfp8` slots) and a 48-layer `.mxfp8` pool differ in the pin, not in
-/// the input, the decode loop or the output. `rivoli_core::legality::decide` is what tells a
-/// user of the one artifact with no arm (Qwen) that there is none, in the same breath as it
-/// tells them why.
+/// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers), Kimi-K3,
+/// Qwen3.8-Flash-Next, DeepSeek-V4.1, and BOTH Inkling 2 members behind ONE variant: a 24-layer
+/// looped stack (bf16 slabs or `.mxfp8` slots) and a 48-layer `.mxfp8` pool differ in the pin, not
+/// in the input, the decode loop or the output. Every `rivoli_core::legality::Arch` has an arm
+/// here; `rivoli_core::legality::decide` is what tells a user which of its flags that arm honours,
+/// and why.
 ///
 /// **`large_enum_variant` is allowed, and boxing would be the wrong fix here.** The arms are
 /// 1792 and 632 bytes (clippy, 2026-08-16), so the enum is the larger of the two — and that
@@ -410,12 +407,11 @@ impl V41Arm<'_> {
 pub enum Engine<'a> {
     Glm(crate::glm::engine::GlmEngine<'a>),
     Glimmer(crate::glimmer::engine::GlimmerEngine<'a>),
-    V4(crate::v4::engine::V4Engine<'a>),
     K3(crate::k3::engine::K3Engine<'a>),
     Inkling(crate::inkling::engine::InklingEngine<'a>),
     Qwen(crate::qwen::engine::QwenEngine<'a>),
     /// Boxed although the enum already allows large variants: this arm's state is the largest
-    /// of the seven (forty window caches plus four shared compressed regions), and the box
+    /// of the six (forty window caches plus four shared compressed regions), and the box
     /// costs one allocation at startup against a per-request-sized value on `main`'s stack.
     V41(Box<V41Arm<'a>>),
 }
@@ -471,16 +467,8 @@ impl<'a> Engine<'a> {
                 let e = crate::glimmer::engine::GlimmerEngine::open_cfg(dir, &cfg.text, pin)?;
                 Ok(Engine::Glimmer(e))
             }
-            ArchCfg::V4(cfg, knobs) => {
-                // No context door since M15: the scored selection lifted the positional
-                // ceiling, and what remains (`max_ctx >= 2`) is `V4Engine::new`'s to say.
-                let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
-                let pin = crate::v4::pin::V4Pin::build(dir, cfg, pin)?;
-                let e = crate::v4::engine::V4Engine::new(pin, cfg, spec.max_ctx)?;
-                Ok(Engine::V4(e))
-            }
             ArchCfg::K3(cfg, knobs) => {
-                // Same door discipline as V4's, different ceiling: K3's is the attend
+                // A context door before the pin, and its ceiling is the attend
                 // kernel's staging bound, and the pin behind it reads a terabyte-class
                 // artifact — the most expensive load in the tree to refuse late.
                 crate::k3::geometry::check_context(spec.max_ctx)?;
@@ -562,8 +550,6 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "rocm")]
             Engine::Glimmer(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
-            Engine::V4(e) => e.max_ctx(),
-            #[cfg(feature = "rocm")]
             Engine::K3(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
             Engine::Inkling(e) => e.max_ctx(),
@@ -605,7 +591,6 @@ impl<'a> Engine<'a> {
                 // duplication gate.
                 Engine::Glm(e) => e.generate(req, sink),
                 Engine::Glimmer(e) => e.decode(req, sink),
-                Engine::V4(e) => e.decode(req, sink),
                 Engine::K3(e) => e.decode(req, sink),
                 Engine::Inkling(e) => e.decode(req, sink),
                 Engine::Qwen(e) => e.decode(req, sink),
@@ -668,7 +653,6 @@ impl<'a> Engine<'a> {
             match self {
                 Engine::Glm(e) => e.score(ids),
                 Engine::Glimmer(e) => e.score(ids),
-                Engine::V4(e) => e.score(ids),
                 Engine::K3(e) => e.score(ids),
                 Engine::Inkling(e) => e.score(ids),
                 Engine::Qwen(e) => e.score(ids),

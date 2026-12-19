@@ -275,7 +275,8 @@ impl F4Expert<'_> {
     /// the repack was bit-exact**; anything else names where it was not.
     ///
     /// Returns the offsets rather than a bool so a caller can say WHICH bytes moved —
-    /// which is what lets `convert_v4 --verify` name where a 3.4 GB layer file went wrong.
+    /// which is what lets a converter's `--verify` (`RoutedRepack`) name where a multi-GB
+    /// layer file went wrong.
     /// Note that `diff` shares `spans()` with [`Self::pack`], so against a block derived
     /// from `pack` it is a tautology; its value is against a block read back from DISK,
     /// which is the only way `--verify` uses it.
@@ -283,10 +284,8 @@ impl F4Expert<'_> {
     /// **Sharing `spans()` also means `diff` inherits its e8m0 `0xff` refusal, so on a source
     /// carrying one it returns `Err` instead of a byte list.** Deliberate: a source with an
     /// e8m0 NaN is unusable whether or not the bytes round-tripped, and "your source has a
-    /// NaN scale at w3[7][2]" is the more actionable of the two reports. `convert_v4
-    /// --verify` propagates it and never reaches its "N bytes differ" summary. Nothing
-    /// observable changes on the shipped artifact — measured zero `0xff` across all
-    /// 9,261,023,232 of its scale bytes.
+    /// NaN scale at w3[7][2]" is the more actionable of the two reports. `RoutedRepack`'s
+    /// verify propagates it and never reaches its "N bytes differ" summary.
     pub fn diff(&self, block: &[u8]) -> Result<Vec<usize>> {
         let mut bad = Vec::new();
         for (off, want) in self.spans()? {
@@ -440,8 +439,8 @@ mod tests {
         assert_eq!(got, want, "the repack is not a straight concatenation");
 
         // `diff` agrees with the same independently-built block, and reports the exact
-        // offset of a single changed byte — which is what makes `convert_v4 --verify`
-        // able to name where a 3.4 GB layer file went wrong.
+        // offset of a single changed byte — which is what makes a converter's `--verify`
+        // able to name where a multi-GB layer file went wrong.
         let e = fx.expert(&st);
         assert_eq!(e.diff(&want).unwrap(), Vec::<usize>::new());
         for k in [0, want.len() / 3, want.len() - 1] {

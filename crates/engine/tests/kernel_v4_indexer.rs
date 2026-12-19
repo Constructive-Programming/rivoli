@@ -55,9 +55,8 @@
 //!   [`fp4_block_scale_covers_sixty_binades_not_two`] must go red too, and if it is the ONLY one
 //!   that reddens, the 9-row fixture has stopped reaching a value the store moves.
 //! * In `rivoli_index_score_blocks`, remove `#pragma clang fp contract(off)` (or fold the head sum
-//!   in bf16). [`indexer_score_is_bit_identical_on_the_checkpoints_compressed_kv`] and
-//!   [`the_score_comparison_rejects_perturbed_inputs_and_only_the_right_ones`] must go RED, and
-//!   [`host_score_accumulates_in_f32_not_bf16`] must stay GREEN — it is a CPU test of the
+//!   in bf16). [`the_score_comparison_rejects_perturbed_inputs_and_only_the_right_ones`] must go
+//!   RED, and [`host_score_accumulates_in_f32_not_bf16`] must stay GREEN — it is a CPU test of the
 //!   reference, and a red there means the host side drifted, which is a different repair. That
 //!   pragma is load-bearing and was missing until review: without it `dot += q*kv` fuses to
 //!   `v_fmac_f32`, one rounding per term where the host does two, and every comparison here fails
@@ -69,41 +68,25 @@ use rivoli_backend::abi::ScoreDims;
 use rivoli_backend::hip::{
     ScoreBufs, device_sync, launch_act_quant_f4_rotated, launch_index_score_blocks,
 };
-use rivoli_engine::device::DeviceBuf;
-use rivoli_engine::v4::geometry::{Geom, LayerKind, Quantize};
-use rivoli_oracles::v4oracle::forward::{
-    CompSinks, CompressIn, Counters, Defect, IndexerW, Oracle,
-};
 use rivoli_oracles::v4oracle::numerics::{
     bf16_decode, bf16_encode, fp4_act_quant_inplace, hadamard_rotate,
 };
-use rivoli_oracles::v4oracle::weights::{Checkpoint, fixed_bf16};
 
 mod common;
-use common::{
-    CompSpec, Configs, assert_bits, assert_guard, back, checkpoint, compressor_w, dev, f32b, f32v,
-};
+use common::{DeviceBuf, assert_bits, assert_guard, back, dev, f32b, f32v, fixed_bf16};
 
 /// The indexer's head width — a POWER OF TWO, because the indexer Hadamard-rotates rows of it,
 /// and a multiple of the fp4 block of 32.
 ///
-/// **The value is the shipped `index_head_dim`, and it is pinned to
-/// `rivoli_artifact::v4_config::V4Config` by [`the_indexer_widths_are_the_shipped_ones`]** — not
-/// to `v4oracle::weights::V4Config`, whose hard-coded copy of the same number is the
-/// transliteration's independence and must not become this file's source. It is a local constant
-/// rather than a config read at each site so that the SHAPE tests below — the spread, the binade
-/// sweep, the launcher guards — run on a machine with a GPU and no checkpoint; the claim that
-/// this is the model's number is made once, where a checkpoint is available to make it against.
+/// **The value is V4-Flash's shipped `index_head_dim`**, which V4.1 keeps (`v41_config` pins 128).
+/// A local constant, not a config read, so the SHAPE tests below — the spread, the binade sweep,
+/// the launcher guards — need no checkpoint.
 const INDEX_HEAD_DIM: usize = 128;
 
-/// The indexer's own head count — NOT the attention's, which coincides at 64 on this checkpoint,
-/// which is exactly why `ScoreDims` names them separately. Pinned with [`INDEX_HEAD_DIM`].
+/// The indexer's own head count — NOT the attention's, which is why `ScoreDims` names them
+/// separately. V4-Flash's 64; V4.1 ships 32 (`v41_config`), and the score kernel takes the count
+/// as an extent, so these tests score the same code at the wider shape.
 const INDEX_N_HEADS: usize = 64;
-
-/// A probe long enough that `end_pos / 4` gives many compressed blocks, so the score matrix has
-/// columns whose ranking could be wrong: 16 of them, against the 3 that the 13-token emit prompt
-/// the shipped goldens use would give.
-const SCORE_PROBE_LEN: usize = 64;
 
 // =======================================================================================
 // device plumbing
@@ -213,7 +196,6 @@ fn assert_spread_matches(host_in: &[f32], g: Spread, label: &str) {
 ///
 /// Synthetic rows rather than checkpoint ones, and deliberately: what this kernel must get right
 /// is the *arithmetic*, and the fixture is built to reach the corners real activations may not.
-/// The checkpoint's own tensors drive the scoring test.
 #[test]
 fn indexer_spread_is_bit_identical_to_the_oracle() {
     let g = Spread {
@@ -316,77 +298,9 @@ fn the_spread_launcher_refuses_widths_the_hadamard_cannot_transform() {
     }
 }
 
-/// **The trap made unrepresentable.** A geometry built for the indexer carries the fp4 finish; one
-/// built for the attention compressor carries the partial fp8 one; and the two are otherwise
-/// identical in every dimension a guard could check.
-///
-/// The point is the last clause. At `head_dim` this is trivially distinguishable, but the
-/// indexer's compressor is built at `index_head_dim` with the same `ratio`, `coff` and
-/// `rope_head_dim`, so `Geom::attention` and `Geom::indexer` at those arguments agree on all six
-/// integers the kernel sees. Only the [`Quantize`] separates them, which is why it is a field and
-/// not an argument to the launch.
-#[test]
-fn geom_indexer_and_geom_attention_do_not_finish_the_same_way() {
-    let (hd, rd, eps) = (INDEX_HEAD_DIM, 64usize, 1e-6f32);
-    let a = Geom::attention(LayerKind::Overlap, hd, rd, eps).unwrap();
-    let i = Geom::indexer(LayerKind::Overlap, hd, rd, eps).unwrap();
-    assert_eq!(a.quantize(), Quantize::PartialFp8);
-    assert_eq!(i.quantize(), Quantize::HadamardFp4);
-    // Identical to the kernel, different to the finish. This IS entailed — `Geom::indexer` builds
-    // its abi as `..Self::attention(..)?`, a functional update overriding only `quant`, so the two
-    // halves cannot differ. Kept anyway as the executable statement of the HAZARD rather than as a
-    // test of that code: it is the reason no dimension guard can catch the confusion, and if it
-    // ever fails the argument for the `Quantize` field has weakened, which is a thing to know.
-    assert_eq!(a.abi(), i.abi(), "the ABI halves must be indistinguishable");
-
-    // An `Indexer` exists ONLY at ratio 4 (model.py:474), so the other two classes cannot produce
-    // one — stricter than `Geom::attention`, which accepts every compressor.
-    assert!(
-        Geom::indexer(LayerKind::NonOverlap(128), hd, rd, eps).is_none(),
-        "ratio 128"
-    );
-    assert!(
-        Geom::indexer(LayerKind::Plain, hd, rd, eps).is_none(),
-        "ratio 0"
-    );
-    assert!(
-        Geom::attention(LayerKind::NonOverlap(128), 512, rd, eps).is_some(),
-        "...while the attention compressor does exist at ratio 128, so the line above is a real \
-         restriction and not a broken constructor"
-    );
-}
-
 // =======================================================================================
 // the scoring chain
 // =======================================================================================
-
-/// One layer's `attn.indexer.*`.
-///
-/// The comment that matters: `wq_b` is fp8 on disk (it ships a `.scale`), unlike `weights_proj`,
-/// which is bare bf16 — and V4's `Indexer` has **no `wk` and no `k_norm`**. Guessing GLM's names
-/// here is what broke the first convert.
-///
-/// `rotate = true` on the nested compressor: the indexer's own Hadamard-and-fp4 finish where the
-/// attention compressor partially fp8-quantizes. Same class, different arithmetic.
-fn indexer_w(ck: &Checkpoint, layer: usize, c: &Configs) -> IndexerW {
-    IndexerW {
-        wq_b: ck
-            .fp8(&format!("layers.{layer}.attn.indexer.wq_b.weight"))
-            .unwrap(),
-        weights_proj: ck
-            .dense(&format!("layers.{layer}.attn.indexer.weights_proj.weight"))
-            .unwrap(),
-        compressor: compressor_w(
-            ck,
-            &format!("layers.{layer}.attn.indexer.compressor"),
-            CompSpec {
-                ratio: 4,
-                d: c.engine.index_head_dim,
-                rotate: true,
-            },
-        ),
-    }
-}
 
 /// One score comparison's three operands and the extents they are contracted over.
 ///
@@ -471,99 +385,6 @@ fn score_dims(s: usize, n_comp: usize) -> ScoreDims {
         heads: INDEX_N_HEADS,
         hd: INDEX_HEAD_DIM,
     }
-}
-
-/// `index_score_blocks` is bit-identical to the reference chain, on the CHECKPOINT's own
-/// compressed KV.
-///
-/// The `kv` side is REAL: it is the indexer's compressor cache after layer 2's indexer has run on
-/// a `SCORE_PROBE_LEN` prompt, so the rows are the genuine output of the pooling plus the
-/// Hadamard-and-fp4 finish — the fp4 codebook's eight magnitudes and its zeros as the model
-/// actually produces them, not as a fixture imagines them. `q` and `w` are synthetic because the
-/// oracle does not expose its own.
-#[test]
-fn indexer_score_is_bit_identical_on_the_checkpoints_compressed_kv() {
-    let Some(c) = Configs::new() else { return };
-    let Some(ck) = checkpoint() else { return };
-    let n = SCORE_PROBE_LEN;
-    let iw = indexer_w(&ck, 2, &c);
-    let o = Oracle::new(c.oracle.clone(), Defect::None);
-    let mut cs = o.fresh_state(2).idx_comp.expect("layer 2 has an indexer");
-    let mut ctr = Counters::default();
-    let x = fixed_bf16("l2-x", n * c.engine.hidden, 1.0);
-    let inp = CompressIn {
-        x: &x,
-        s: n,
-        start_pos: 0,
-        freqs: o.freqs(2),
-    };
-    let counters = &mut ctr;
-    o.compressor(
-        &iw.compressor,
-        inp,
-        CompSinks {
-            st: &mut cs,
-            counters,
-        },
-    );
-    assert_eq!(
-        ctr.compressed_blocks,
-        n / 4,
-        "the probe must fill the compressed cache"
-    );
-
-    let d = score_dims(3, n / 4);
-    let kv = cs.cache[..d.n_comp * d.hd].to_vec();
-    assert!(
-        kv.iter().any(|v| *v != 0.0),
-        "the cache must not be all zeros"
-    );
-
-    // `q` through the same spread the real path applies, so both sides of the dot are fp4-quantized
-    // values — the regime the score chain actually runs in.
-    let mut q = fixed_bf16("l2-q", d.s * d.heads * d.hd, 1.0);
-    host_spread(&mut q, d.hd);
-    let w = fixed_bf16("l2-w", d.s * d.heads, 1.0);
-
-    // A closure and not a literal, for the reason the break matrix next door gives: the four-field
-    // spelling exploded across five lines is what `build.rs`'s duplication gate reports when two
-    // tests build one, and a one-line binding of the shared operands says the same thing.
-    let case = |q, w| ScoreCase { q, kv: &kv, w, d };
-    let got = device_score(case(&q, &w));
-    assert_bits(&host_score(case(&q, &w)), &got, "indexer_score");
-
-    // Anti-vacuity. A kernel that wrote zeros everywhere would match a host reference that also
-    // produced zeros, and `relu_()` makes an all-zero result entirely plausible here — it is what
-    // a sign error upstream would give. So the matrix must have real content, and this is checked
-    // on the DEVICE's output rather than the host's.
-    let nz = got.iter().filter(|v| **v != 0.0).count();
-    assert!(
-        nz * 4 > got.len(),
-        "the score matrix must not be mostly zero: {nz}/{}",
-        got.len()
-    );
-}
-
-/// The two indexer widths this file states as constants ARE the shipped ones, read from the
-/// checkpoint's own `config.json` through the engine's schema.
-///
-/// Separated from the comparisons deliberately: it is the ONE place the numbers are claimed to be
-/// the model's, so the shape tests above can run without a checkpoint while the claim still has
-/// somewhere to fail. Read from `rivoli_artifact::v4_config` and never from the oracle's
-/// hard-coded transliteration, whose independence is what makes it a reference at all —
-/// `common::Configs` holds the two against each other for the same reason.
-#[test]
-fn the_indexer_widths_are_the_shipped_ones() {
-    let Some(c) = Configs::new() else { return };
-    assert_eq!(
-        (INDEX_HEAD_DIM, INDEX_N_HEADS),
-        (c.engine.index_head_dim, c.engine.index_n_heads),
-        "this file's indexer geometry has drifted from the checkpoint's config.json"
-    );
-    assert!(
-        INDEX_HEAD_DIM.is_power_of_two() && INDEX_HEAD_DIM.is_multiple_of(32),
-        "the Hadamard needs a power of two and the fp4 block needs a multiple of 32"
-    );
 }
 
 /// **The deliberate breaks.** Each perturbs one input the way a real defect would and is required

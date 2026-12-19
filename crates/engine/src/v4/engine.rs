@@ -1,39 +1,17 @@
-//! The V4 decode engine: the two device-resident rotary tables, each layer's persistent KV
-//! and pooling state, and the per-token scratch — everything `forward.rs`, `attn.rs`,
-//! `kvcompress.rs`, `moe.rs` and `decode.rs` drive.
+//! The V4-family helpers the DeepSeek-V4.1 arm decodes with: the two device-resident rotary
+//! tables, the KV ceiling and its startup refusals, the per-step bounds, and the fp8 GEMV every
+//! projection goes through.
 //!
-//! Ported from `old:src/f4gpu.rs`'s `F4Engine` under the same narrowings the other arms took:
-//! no per-phase `Profile`, no probe API, no teacher-forcing hook. What remains is the decode
-//! loop's minimum state, and each deferred field returns with the feature that reads it rather
-//! than as dead weight now. The reference's `Profile` was 250 lines of doc over fourteen
-//! accumulators and six HIP events; it measured a decomposition of a wall this tree has not
-//! measured once, and a bucket that reads zero because nothing filled it is this repo's named
-//! telemetry trap.
-//!
-//! **Every device buffer is allocated once, here.** A decode allocates nothing on the hot
-//! path, which is `crate::glm::engine`'s rule and the reason both engines' `new` are long.
+//! > **CORRECTED 2026-12-19.** This file was V4-Flash-0731's decode engine (`V4Engine`, ported
+//! > from `old:src/f4gpu.rs`'s `F4Engine`) and the helpers its sibling arm borrowed. V4-0731 was
+//! > dropped (`docs/investigations/standard-formats.md`); its engine, per-layer state and
+//! > admission went with it, and what is left is the shared half `crate::v41` uses.
 
-use super::ROWS;
-use super::blocksel::IndexerBank;
-use super::geometry::{Dims, LayerKind, tightest_ratio};
-use super::kvcompress::LayerCompressor;
+use super::geometry::LayerKind;
 use super::rope::{self, Params};
 use crate::device::{DeviceBuf, as_le_bytes};
-use crate::moe_shared::{MoeDims, MoeState};
 use crate::resident::Fp8Weight;
-use crate::v4::pin::{CompressorWeights, V4Pin};
-use anyhow::{Context, Result, ensure};
-use rivoli_artifact::v4_config::V4Config;
-use rivoli_backend::fill_u32;
-use rivoli_backend::gpustream::HipStream;
-
-/// `-inf` as f32 bits, for [`fill_u32`].
-///
-/// **`score_state` must be `-inf`-initialised and NOT zeroed.** A never-written pooling slot
-/// has to weigh `exp(-inf - m) == 0`; a zero weighs `exp(0 - m)` — a plausible number and a
-/// wrong pooling window. Named rather than spelled at its call site because `fill_u32` takes a
-/// `u32` and the defect is a `0` there.
-pub(crate) const NEG_INF_BITS: u32 = f32::NEG_INFINITY.to_bits();
+use anyhow::{Result, ensure};
 
 /// Both rotary tables, device-resident, with the per-layer selection happening at exactly ONE
 /// site.
@@ -64,20 +42,11 @@ pub(crate) struct RopeTables {
 }
 
 impl RopeTables {
-    /// `max_pos` is the context this decode was sized for; it enters no weight and only sizes
-    /// the tables.
-    fn new(cfg: &V4Config, max_pos: usize) -> Self {
-        // Built ONCE, from the config's own rotary fields. `Params` the type is what keeps
-        // `compress_rope_theta` and `original_seq_len` travelling together.
-        Self::from_params(Params::compressed(cfg), cfg.rope_theta as f32, max_pos)
-    }
-
-    /// The same table set from an already-resolved parameter pair — the V4.1 arm's entry.
+    /// The table set from an already-resolved parameter pair (`max_pos` is the context the
+    /// decode was sized for; it enters no weight and only sizes the tables).
     ///
     /// `Params` is the type that keeps `theta` and `original_seq_len` travelling together,
-    /// and it is config-agnostic; only its CONSTRUCTION reads a checkpoint's fields. A
-    /// second table implementation for the sibling arm would be a second place for the
-    /// per-layer selection to be wrong.
+    /// and it is config-agnostic; only its CONSTRUCTION reads a checkpoint's fields.
     pub(crate) fn from_params(compressed: Params, rope_theta: f32, max_pos: usize) -> Self {
         Self {
             compressed,
@@ -110,352 +79,10 @@ impl RopeTables {
     }
 }
 
-/// One layer's persistent decode state.
-pub(super) struct DeviceLayer {
-    pub(super) kind: LayerKind,
-    /// `[window + max_ctx/ratio, head_dim]` f32 — the ring FIRST, then the compressed region,
-    /// contiguous and in that order.
-    ///
-    /// That order is what makes the reference's `compressor.kv_cache = self.kv_cache[:, win:]`
-    /// a VIEW rather than a second buffer: decode attends the whole thing and the selection's
-    /// compressed columns are `window + block`. `super::select`'s two coordinate systems are
-    /// the reader's half of the same fact.
-    pub(super) cache: DeviceBuf,
-    /// Rows in [`Self::cache`]. Carried because `DeviceBuf` has no length and the placement
-    /// indexes it by ROW, so the bound check at the write has nothing else to compare against.
-    pub(super) cache_rows: usize,
-    pub(super) comp: Option<LayerCompressor>,
-}
-
-impl DeviceLayer {
-    fn new(
-        cfg: &V4Config,
-        kind: LayerKind,
-        ceil: Ceiling,
-        cw: Option<&CompressorWeights>,
-    ) -> Result<Self> {
-        let (max_ctx, max_m) = (ceil.max_ctx(), ceil.max_m());
-        // `max_ctx / ratio` is the reference's own sizing of `kv_cache[:, window_size:]`, and
-        // 0 on a ratio-0 layer. `div_ceil` and not `/`: at `max_ctx = 13, ratio = 4` the block
-        // completed at position 11 is real and `13 / 4 == 3` sizes the region exactly, but at
-        // `max_ctx = 14` a plain divide is one row short of the slot `compress_dst` computes.
-        let blocks = kind.compressor_ratio().map_or(0, |r| max_ctx.div_ceil(r));
-        let rows = cfg.sliding_window + blocks;
-        let mut s = Self {
-            kind,
-            cache: DeviceBuf::new(rows * cfg.head_dim * size_of::<f32>())?,
-            cache_rows: rows,
-            comp: LayerCompressor::new(cfg, kind, max_m, cw)?,
-        };
-        s.reset(cfg)?;
-        Ok(s)
-    }
-
-    /// Clear everything a new sequence must not inherit.
-    ///
-    /// **The compressed region specifically**, which the reference asserted nowhere. It
-    /// matters twice. A stale compressed row is attended BY POSITION on every later step,
-    /// because this arm's compressed selection is the positional full prefix: leftover blocks
-    /// from a previous prompt are weighted `exp(l - max)` and silently mixed in. And it is a
-    /// premise of the measurement that made the decode placement rule invisible to attention
-    /// output — a region reused across sequences holds stale rows rather than zeros, so the
-    /// two placement rules would read different values.
-    ///
-    /// The ring half needs it for the same reason with a shorter tail: `super::select`'s
-    /// window fill masks slots the sequence has not reached with `-1`, so unwritten ring slots
-    /// are unread — but only while that mask is right, and a zeroed ring costs one `fill_u32`
-    /// per layer per sequence.
-    fn reset(&mut self, cfg: &V4Config) -> Result<()> {
-        // SAFETY: `cache` was allocated at exactly this size; `reset` runs at construction and
-        // between sequences, with no kernel in flight.
-        unsafe {
-            let bytes = self.cache_rows * cfg.head_dim * size_of::<f32>();
-            fill_u32(self.cache.ptr_mut(), 0, bytes)?;
-        }
-        if let Some(c) = &mut self.comp {
-            c.reset()?;
-        }
-        Ok(())
-    }
-}
-
-/// Everything one V4 decode needs that does not vary between tokens.
-pub struct V4Engine<'a> {
-    pub(super) pin: V4Pin,
-    pub(super) cfg: &'a V4Config,
-    pub(super) dims: Dims,
-    pub(super) rope: RopeTables,
-    pub(super) layers: Vec<DeviceLayer>,
-    /// Which layers this pin holds. `0..n_layers` for a whole-model decode; a shorter prefix
-    /// is a golden comparison and [`V4Engine::new`] says so at startup.
-    pub(super) range: std::ops::Range<usize>,
-    pub(super) max_ctx: usize,
-    /// Query rows every `[m, ..]` buffer is sized for — **`max_ctx - 1`**, the largest prompt
-    /// this engine can be handed.
-    ///
-    /// V4's prefill attends the whole prompt in ONE `attention` call: both the ring seeding
-    /// and the compressor's block pooling are whole-prompt by construction, so there is no
-    /// `MAXROW`-shaped scratch here and no layer-major schedule to test. The reference sized
-    /// this from the RUN's prompt because it had no server path; this tree's seam opens an
-    /// engine before any request exists, so the ceiling is the only honest bound.
-    ///
-    /// **That makes the activation scratch O(`max_ctx`) and it is this arm's largest
-    /// unbudgeted allocation** — `h` alone is `2 · max_m · hc_mult · hidden` f32 and the two
-    /// `n_heads · head_dim` buffers are the same order. It is NOT charged to the partition;
-    /// `crate::resident::weights_only_floor` carries what that omission means and why it is a
-    /// change to what `--max-mem` MEANS rather than a line inside a port.
-    pub(super) max_m: usize,
-    /// The token ids of the step in flight. Held because a hash layer's `tid2eid` is indexed
-    /// by TOKEN ID, and the MoE block does not otherwise see them — a caller that passed row
-    /// counts alone would route every hash layer by the previous step's tokens, and the
-    /// difference looks like ordinary routing variation.
-    pub(super) step_ids: Vec<u32>,
-
-    /// `h` and its double buffer. **Two and not one:** `launch_hc_post`'s contract is that `y`
-    /// must not alias `residual` — both are `__restrict__`, and thread `i` writes `y[i]` while
-    /// other threads still read every source copy of `residual`, with no barrier between them.
-    /// So `hc_post` reads `h[cur]` and writes `h[1 - cur]`. An in-place residual expansion is
-    /// the obvious thing to want and it is wrong twice over.
-    pub(super) h: [DeviceBuf; 2],
-    pub(super) cur: usize,
-
-    /// `hc_pre`'s `y` — the `[m, dim]` tensor the norms and the sublayer see. NOT the
-    /// residual, which is why the two sublayer norms may be in-place `launch_rmsnorm_batch`.
-    pub(super) xw: DeviceBuf,
-    /// The fp8-quantized copy of [`Self::xw`]. Separate because the ROUTER must see the
-    /// UNQUANTIZED activation — `Gate.forward` is `linear(x.float(), weight.float())`, with no
-    /// activation quantization anywhere — while every expert projection must see the quantized
-    /// one. Quantizing first would feed the router e4m3 values and the error would look like
-    /// ordinary routing variation.
-    pub(super) xq: DeviceBuf,
-    pub(super) post: DeviceBuf,
-    pub(super) comb: DeviceBuf,
-    /// `launch_hc_head_collapse`'s `[s, hc]` scratch gate vector.
-    pub(super) head_pre: DeviceBuf,
-    /// The sublayer output `hc_post` consumes — attention's output, then the MoE's.
-    pub(super) sub: DeviceBuf,
-
-    pub(super) a_qr: DeviceBuf,
-    pub(super) a_qrq: DeviceBuf,
-    pub(super) a_q: DeviceBuf,
-    /// `[m + m/ratio, head_dim] + q_lora_rank` f32 — **not** `[m, head_dim]`.
-    ///
-    /// At prefill the attend kernel reads `cat([kv, kv_compress])` and the selection indexes
-    /// that concatenation as ONE space, so the compressor's blocks live in this buffer's tail;
-    /// it is sized at the TIGHTEST ratio because one buffer serves every layer class. The
-    /// `+ q_lora_rank` is the fused decode GEMV's one output row (`head_dim + q_lora_rank`
-    /// floats at the base) — decode touches no other row, and the compressed-tail sizing
-    /// happens to cover the spill for `max_m >= 2` but not at `max_m == 1`, so the slack is
-    /// explicit rather than counted out of rows.
-    pub(super) a_kv: DeviceBuf,
-    /// How many `head_dim` rows [`Self::a_kv`] was ALLOCATED with — carried for the reason
-    /// `DeviceLayer` carries `cache_rows`: `DeviceBuf` has no length, and the selection-space
-    /// bound in `kvcompress::check_block_room` must compare against what was actually
-    /// allocated, not against a second copy of the sizing arithmetic (review 2026-08-16).
-    pub(super) a_kv_rows: usize,
-    pub(super) a_o: DeviceBuf,
-    pub(super) a_y: DeviceBuf,
-    pub(super) idx_host: Vec<i32>,
-    pub(super) idx_dev: DeviceBuf,
-    /// The scored-selection bank — `None` exactly when `max_ctx` sits below
-    /// `positional_context_limit`, where the positional fill is the same bytes for less
-    /// work and the engine is the pre-M15 arm bit for bit. `super::blocksel` owns the
-    /// pipeline; this engine owns only the lifetime and the reset.
-    pub(super) indexer: Option<IndexerBank>,
-
-    /// The routed path's whole state — router scratch, pool result, streams. Shared with
-    /// the V4.1 arm, so a fix to the ticket protocol cannot land in one arm only.
-    pub(super) moe: MoeState,
-
-    pub(super) head_x: DeviceBuf,
-    /// The logit row and one [`crate::greedy::Pick`]: V4 decodes one row ([`super::ROWS`]), so
-    /// unlike GLM's there is no per-row array here — and no non-finite tag either. GLM's tag
-    /// localises a NaN to a `(pos, layer)` by riding a D2H the tail already pays; V4's equivalent
-    /// would need a `launch_flag_nonfinite` per layer, which is a diagnostic this arm has not
-    /// needed yet and would be a one-line addition beside the end-of-layer join if it ever does.
-    pub(super) head: crate::greedy::HeadOut,
-
-    /// Resident experts' partials run here, concurrently with the fetch stream's loads.
-    #[allow(dead_code)]
-    // streams now owned by MoeState; kept while V4Engine struct layout stabilizes
-    pub(super) compute_stream: HipStream,
-    #[allow(dead_code)]
-    pub(super) miss_stream: HipStream,
-    #[allow(dead_code)]
-    pub(super) shared_stream: HipStream,
-    /// Pool counters at the last [`V4Engine::reset`], so a second `generate` on one engine
-    /// reports ITS lookups and not the first run's folded in. Captured once in the
-    /// constructor and left there, a cumulative hit rate reads as a residency change.
-    pub(super) hits0: u64,
-    pub(super) misses0: u64,
-    /// Decode-thread phase spans — `forward.rs`/`decode.rs` stamp them around
-    /// this arm's existing joins (the gate D2H, the per-layer `device_sync`s, the argmax
-    /// join). See `telemetry::ProfileSummary` for what each bucket covers on V4.
-    pub(super) prof: crate::telemetry::Phases,
-}
-
-/// What [`V4Engine::new`] derives from the pin before a single buffer is allocated: the
-/// admitted ceiling's arithmetic, every layer's persistent state and its classification, and
-/// the indexer bank built from that same classification.
-struct Admitted {
-    range: std::ops::Range<usize>,
-    max_m: usize,
-    idx_cols: usize,
-    a_kv_rows: usize,
-    dims: Dims,
-    dim: usize,
-    hc: usize,
-    nhd: usize,
-    n_desc: usize,
-    layers: Vec<DeviceLayer>,
-    indexer: Option<IndexerBank>,
-}
-
-impl Admitted {
-    fn of(pin: &V4Pin, cfg: &V4Config, max_ctx: usize) -> Result<Self> {
-        let range = pin.range();
-        let ceil = admit(&range, cfg.n_layers, max_ctx)?;
-        let (max_m, idx_cols, a_kv_rows) = (ceil.max_m(), ceil.idx_cols(cfg), ceil.a_kv_rows());
-        let dims = Dims::from_config(cfg).context("v4 attention dims from the artifact")?;
-        let (dim, hc, hd) = (cfg.hidden, cfg.hc_mult, cfg.head_dim);
-        let (nhd, n_desc) = (cfg.n_heads * hd, cfg.n_experts);
-        let (layers, kinds) = layer_states(pin, cfg, ceil)?;
-        // The scored-selection bank, built from the same classification the layers were —
-        // `None` below the boundary, where its absence IS the below-cap byte-identity.
-        let indexer = IndexerBank::new(pin, cfg, &kinds, ceil)?;
-        Ok(Self {
-            range,
-            max_m,
-            idx_cols,
-            a_kv_rows,
-            dims,
-            dim,
-            hc,
-            nhd,
-            n_desc,
-            layers,
-            indexer,
-        })
-    }
-}
-
-impl<'a> V4Engine<'a> {
-    /// Build the engine over `pin`: allocate every per-token buffer and every layer's
-    /// persistent state ONCE, so the decode loop allocates nothing.
-    ///
-    /// `max_ctx` is the run's hard ceiling AND what the whole-prompt pass is sized for — see
-    /// [`V4Engine::max_m`] for why this arm has no smaller number to use.
-    pub fn new(pin: V4Pin, cfg: &'a V4Config, max_ctx: usize) -> Result<Self> {
-        let admitted = Admitted::of(&pin, cfg, max_ctx)?;
-        let mut e = Self::assemble(admitted, pin, cfg, max_ctx)?;
-        e.ensure_f4_dispatch()?;
-        e.reset()?;
-        Ok(e)
-    }
-
-    /// The allocation half of [`Self::new`]: every device buffer and host vector, in one
-    /// literal so the field list stays the census of what a decode allocates.
-    fn assemble(a: Admitted, pin: V4Pin, cfg: &'a V4Config, max_ctx: usize) -> Result<Self> {
-        let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
-        Ok(Self {
-            dims: a.dims,
-            rope: RopeTables::new(cfg, max_ctx),
-            layers: a.layers,
-            range: a.range,
-            max_ctx,
-            max_m: a.max_m,
-            step_ids: Vec::with_capacity(a.max_m),
-            h: [f32s(a.max_m * a.hc * a.dim)?, f32s(a.max_m * a.hc * a.dim)?],
-            cur: 0,
-            xw: f32s(a.max_m * a.dim)?,
-            xq: f32s(a.max_m * a.dim)?,
-            post: f32s(a.max_m * a.hc)?,
-            comb: f32s(a.max_m * a.hc * a.hc)?,
-            head_pre: f32s(a.hc)?,
-            sub: f32s(a.max_m * a.dim)?,
-            a_qr: f32s(a.max_m * cfg.q_lora_rank)?,
-            a_qrq: f32s(a.max_m * cfg.q_lora_rank)?,
-            a_q: f32s(a.max_m * a.nhd)?,
-            a_kv: f32s(a.a_kv_rows * cfg.head_dim + cfg.q_lora_rank)?,
-            a_kv_rows: a.a_kv_rows,
-            a_o: f32s(a.max_m * a.nhd)?,
-            a_y: f32s(a.max_m * cfg.o_groups * cfg.o_lora_rank)?,
-            idx_host: Vec::with_capacity(a.max_m * a.idx_cols),
-            idx_dev: DeviceBuf::new(a.max_m * a.idx_cols * size_of::<i32>())?,
-            indexer: a.indexer,
-            moe: MoeState::new(MoeDims {
-                dim: a.dim,
-                inter: cfg.moe_inter,
-                n_experts: a.n_desc,
-                top_k: cfg.top_k,
-                limit: cfg.swiglu_limit as f32,
-                route_scale: rivoli_core::routing::RouteScale(cfg.routed_scale as f32),
-                max_m: a.max_m,
-                rows: ROWS,
-                fp8_block: super::geometry::FP8_BLOCK,
-            })?,
-            head_x: f32s(a.dim)?,
-            head: crate::greedy::HeadOut::new(cfg.vocab)?,
-            compute_stream: HipStream::compute()?,
-            miss_stream: HipStream::miss()?,
-            shared_stream: HipStream::shared()?,
-            hits0: pin.routed.hits(),
-            misses0: pin.routed.misses(),
-            prof: crate::telemetry::Phases::default(),
-            pin,
-            cfg,
-        })
-    }
-
-    /// The pool is single-format and this arm builds `ExpertDescF4` unconditionally, so a
-    /// `.vq3` or `.i4` slot reaching the dispatch would be found at exactly the right
-    /// addresses and decoded with the wrong arithmetic: `.f4` and `.i4` tile IDENTICALLY
-    /// for a quarter of all `i_dim`, this model's included, so no length, offset or
-    /// descriptor check downstream could see it. `V4Pin::build` opens the set as `F4`, so
-    /// this cannot fire today — it is here because the consequence if a second FP4
-    /// container is ever paired with `.f4` is not a fault.
-    fn ensure_f4_dispatch(&self) -> Result<()> {
-        ensure!(
-            self.pin.routed.fmt() == rivoli_artifact::format::RoutedFmt::F4,
-            "the V4 pool resolved a {:?} set and this arm dispatches ExpertDescF4",
-            self.pin.routed.fmt()
-        );
-        Ok(())
-    }
-
-    /// Clear every layer's persistent state and the accumulator. **Between sequences, not
-    /// between tokens.**
-    pub(super) fn reset(&mut self) -> Result<()> {
-        for st in &mut self.layers {
-            st.reset(self.cfg)?;
-        }
-        // The indexer's pooling state and cache are per-sequence exactly like the layers'.
-        if let Some(bank) = &mut self.indexer {
-            bank.reset()?;
-        }
-        let f = self.fetched();
-        reset_tail(f, &mut self.cur, &mut self.hits0, &mut self.misses0);
-        // `launch_moe_acc_drain` resets `acc` to zero as it converts, so this is only the
-        // FIRST use's initialisation — but `hipMalloc` does not zero, and an accumulator that
-        // starts at garbage adds a fixed-point garbage vector to layer 0's first token and
-        // nothing else. One `fill_u32` per sequence; GLM pays the same one for the same
-        // reason.
-        self.moe.reset(self.cfg.hidden)?;
-        Ok(())
-    }
-
-    /// The KV ceiling this engine allocated for, in tokens — see `Engine::max_ctx`, whose only
-    /// job is to hand this number to a caller that must refuse an over-long request before
-    /// decoding it.
-    pub fn max_ctx(&self) -> usize {
-        self.max_ctx
-    }
-}
-
-/// The run's KV ceiling and the whole-prompt row bound it implies — what `DeviceLayer::new`
-/// and `IndexerBank::new` are sized by. `max_m` is derived, never chosen: [`Ceiling::new`] is
-/// the one place that happens, so neither constructor can be handed a `max_m` the ceiling does
-/// not imply.
+/// The run's KV ceiling and the whole-prompt row bound it implies — what the V4.1 engine's
+/// per-layer state is sized by. `max_m` is derived, never chosen: [`Ceiling::new`] is
+/// the one place that happens, so the engine cannot be handed a `max_m` the ceiling does not
+/// imply.
 #[derive(Clone, Copy)]
 pub(crate) struct Ceiling {
     max_ctx: usize,
@@ -478,77 +105,24 @@ impl Ceiling {
         })
     }
 
-    /// The KV ceiling, in tokens — [`V4Engine::max_ctx`].
+    /// The KV ceiling, in tokens.
     pub(crate) fn max_ctx(self) -> usize {
         self.max_ctx
     }
 
-    /// Query rows every `[m, ..]` buffer is sized for — [`V4Engine::max_m`].
+    /// Query rows every `[m, ..]` buffer is sized for — `max_ctx - 1`, the largest prompt.
     pub(crate) fn max_m(self) -> usize {
         self.max_m
     }
-
-    /// Columns of the selection-index buffer: the widest selection any step can ask for.
-    /// Prefill is `m` rows of `min(m, win) + m/ratio`, decode is one row of
-    /// `win + max_ctx/ratio`. Taken as the bound of BOTH rather than assumed to be one of
-    /// them, and at the tightest ratio because one buffer serves every layer class.
-    fn idx_cols(self, cfg: &V4Config) -> usize {
-        cfg.sliding_window + self.max_ctx.div_ceil(tightest_ratio())
-    }
-
-    /// `head_dim` rows of [`V4Engine::a_kv`] before its decode slack: `max_m` prompt rows plus
-    /// their compressed tail, at the tightest ratio for the same one-buffer reason.
-    fn a_kv_rows(self) -> usize {
-        self.max_m + self.max_m.div_ceil(tightest_ratio())
-    }
-}
-
-/// Both V4-family engines' startup refusals, in V4's order (V4.1 adopted it when the two
-/// shared): the layer range, then the ceiling, then the partial-artifact warning — so a run
-/// that fails two of them reports the same one it always did, and the warning never precedes
-/// a refusal.
-pub(crate) fn admit(
-    range: &std::ops::Range<usize>,
-    n_layers: usize,
-    max_ctx: usize,
-) -> Result<Ceiling> {
-    // **A decode has to start at layer 0.** The pin (`F4Pin::assemble`) deliberately does not
-    // enforce this — which layers a file holds is a property of the LOADER, and refusing a partial
-    // artifact there made every one but the first unloadable — but a forward pass has no
-    // residual stream to enter at layer 3. `F4Pin::layer` takes ABSOLUTE ids, so a pin
-    // over 3..6 answers every lookup correctly and the arithmetic is a different model's,
-    // with nothing anywhere to notice.
-    ensure!(
-        range.start == 0,
-        "this artifact holds layers [{}, {}) and a decode must start at layer 0 — there is \
-         no residual stream to enter the model at layer {}. Convert from layer 0.",
-        range.start,
-        range.end,
-        range.start
-    );
-    let ceil = Ceiling::new(max_ctx)?;
-    if range.end < n_layers {
-        // Not refused: a short prefix IS what a per-layer golden comparison is for. But
-        // three layers of a 43-layer model is not a decode, and calling it one is a
-        // reading the reference had to retract twice — so it says so, loudly, once.
-        tracing::warn!(
-            "PARTIAL ARTIFACT: layers [0, {}) of {}. This is NOT the model — the logits \
-             are a {}-layer prefix's, and any text decoded from them is meaningless.",
-            range.end,
-            n_layers,
-            range.end
-        );
-    }
-    Ok(ceil)
 }
 
 /// Bound a step's rows and its starting position against the engine's ceiling; returns the row
 /// count.
 ///
-/// One function for both V4 arms because they refuse the SAME two overruns and a second copy
-/// is where one of them stops refusing: `m` rows into buffers sized for `max_m`, and a position
-/// the rotary tables were not sized for. The pair travels as a tuple so neither can be handed
-/// the other's number.
+/// One function because a step refuses the SAME two overruns wherever it is bound, and a
+/// second copy is where one of them stops refusing: `m` rows into buffers sized for `max_m`,
+/// and a position the rotary tables were not sized for. The pair travels as a tuple so neither
+/// can be handed the other's number.
 pub(crate) fn bind_step(
     ids: &[u32],
     start_pos: usize,
@@ -582,40 +156,9 @@ pub(crate) fn reset_tail(
     f.rebase(hits, misses);
 }
 
-/// Each layer's ABSOLUTE id and class, in engine order — the shape [`IndexerBank::new`] reads.
-type Classified = Vec<(usize, LayerKind)>;
-
-/// Every layer's persistent state, allocated in layer order, and the classification it was
-/// built from — which [`IndexerBank::new`] is handed next so the bank and the layers cannot
-/// classify a layer two ways.
-fn layer_states(
-    pin: &V4Pin,
-    cfg: &V4Config,
-    ceil: Ceiling,
-) -> Result<(Vec<DeviceLayer>, Classified)> {
-    let range = pin.range();
-    let mut layers = Vec::with_capacity(range.len());
-    let mut kinds = Vec::with_capacity(range.len());
-    for l in range {
-        let kind =
-            LayerKind::from_config(cfg, l).with_context(|| format!("classifying layer {l}"))?;
-        // The pin's compressor for this layer, so `LayerCompressor` can narrow its
-        // weights. Read through `V4Pin::layer`, which applies the artifact-order offset
-        // exactly once, and passed rather than looked up again inside — the two answers
-        // (`Geom::attention` and the pin's `Option`) are ASSERTED to agree there.
-        let cw = pin.layer(l)?.compressor;
-        layers.push(DeviceLayer::new(cfg, kind, ceil, cw.as_ref())?);
-        kinds.push((l, kind));
-    }
-    Ok((layers, kinds))
-}
-
-// `check_context` — the startup refusal of any `--ctx` at or past
-// `positional_context_limit` — was DELETED with M15's scored selection, which is the
-// "the ceiling goes away when the indexer does" its own doc promised. The boundary itself
-// did not go anywhere: `IndexerBank::new` plans around it (below it the bank is `None` and
-// the arm is the pre-M15 one bit for bit), and `Sel::shape` still refuses a POSITIONAL
-// fill past it, because that fill is as wrong as it ever was.
+/// The fewest rows [`Fp8Bf16Gemv`] sends to the matrix cores: one 16-row WMMA tile. Below it
+/// the tile would read padding, and every row count that low is decode or verify.
+pub(crate) const W16_MIN_ROWS: usize = 16;
 
 /// A `groups = 1` fp8-e4m3 GEMV with a bf16-rounded output (`launch_gemv_fp8_bf16`, NOT the
 /// f32-output `launch_gemv_fp8`) — every projection on this arm except the grouped output one.
@@ -623,17 +166,13 @@ fn layer_states(
 /// One helper for every attention, indexer and shared-expert projection, because they differ
 /// ONLY in `(activation, weight, extents, destination)` and spelling the rest at every site is
 /// how `m`/`k`/`n_out` get transposed in one copy and not the others. The block size is the
-/// config's, checked equal to [`super::geometry::FP8_BLOCK`] at pin build, so it is spelled
-/// once here rather than read off each weight.
+/// config's `QUANT_BLOCK` (32, [`crate::v41::geometry::FP8_BLOCK`]), carried in `block` rather
+/// than read off each weight.
 ///
 /// The activation side `(x, m, k, stream)` is bound once by NAME and each projection is one
 /// [`Fp8Bf16Gemv::proj`]: one quantized activation feeds several weights, and the one extent
 /// `proj` takes positionally is the only `usize` among its arguments, so no two extents can
 /// trade places silently.
-/// The fewest rows [`Fp8Bf16Gemv`] sends to the matrix cores: one 16-row WMMA tile. Below it
-/// the tile would read padding, and every row count that low is decode or verify.
-pub(crate) const W16_MIN_ROWS: usize = 16;
-
 #[derive(Clone, Copy)]
 pub(crate) struct Fp8Bf16Gemv {
     /// `[m, k]` f32, **already fp8-quantized**.

@@ -338,9 +338,8 @@ pub fn load_codebooks(dir: &str) -> Result<[Vec<f32>; 3]> {
     ])
 }
 
-/// The `f4_source` provenance block, written by every `.f4` converter (`convert_v4`,
-/// `convert_k3` and — since 2026-11-25 — `convert_inkling`/`convert_inkling_small`) and read
-/// by [`f4_layer_range`].
+/// The `f4_source` provenance block, written by every `.f4` converter (`convert_k3`,
+/// `convert_inkling` and `convert_inkling_small`) and read by [`f4_layer_range`].
 ///
 /// **Deliberately adjacent to its only reader.** `layers` is not decoration — `f4_layer_range` is
 /// the loader's sole source for which layers an artifact holds, and treats the block's absence as
@@ -464,15 +463,13 @@ fn source_block(
 /// The layer range an `.f4` artifact actually HOLDS, from `manifest.json`'s `f4_source`,
 /// confronted with the model's own layer count.
 ///
-/// **Read, never inferred from `num_hidden_layers`.** `convert_v4` deliberately does not
-/// rewrite that field — its comment says why: every per-layer table in a V4 config
-/// (`compress_ratios`, `num_hash_layers`) is indexed by the REAL layer id, so a 3-layer
-/// artifact that renumbered itself as a 3-layer MODEL would mis-key all of them. A partial
-/// artifact of a 43-layer model is therefore normal, and `/var/db/rivoli/v4-f4-l0-2` is
-/// exactly that. Without this the loader walks to layer 3 and dies with
-/// "tensor layers.3.attn_norm.weight not found", which reads like a corrupt checkpoint
-/// rather than a partial artifact — the failure `convert_v4`'s own resident-set comment
-/// predicts.
+/// **Read, never inferred from `num_hidden_layers`.** The live producer, `convert_k3`, never
+/// writes a routed set that starts at 0: K3's layers below `first_k_dense_replace` are dense
+/// and have no expert file, and a `--from`/`--to` run writes a PARTIAL artifact of a model
+/// whose config still counts every layer (its per-layer tables are keyed by the REAL layer
+/// id, so renumbering would mis-key them). Inferring `0..n_layers` would send the loader to a
+/// layer with no file, dying with "tensor … not found" — which reads like a corrupt
+/// checkpoint rather than a partial artifact.
 ///
 /// Absent or malformed is an ERROR, unlike [`I4Source::load`]'s `Ok(None)`: `.i4`
 /// provenance diagnoses an artifact that loads either way, while this is the loader's only
@@ -492,7 +489,7 @@ pub fn f4_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usiz
         std::path::Path::new(dir),
         (
             "f4_source",
-            "convert_v4, convert_v41, convert_k3, convert_inkling, or convert_inkling_small",
+            "convert_k3, convert_inkling, or convert_inkling_small",
         ),
         n_layers,
     )

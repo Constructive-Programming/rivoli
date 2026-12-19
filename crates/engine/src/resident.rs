@@ -385,8 +385,8 @@ pub fn safetensors_bytes(dir: &str, skip: Option<&str>) -> Result<usize> {
 ///
 /// What the omission costs, per arm, so a reader can size the lie. GLM allocates its KV slabs
 /// outside this (~51 KB/token) and its activation scratch is `MAXROW`-shaped, i.e. constant.
-/// **V4's is the larger one and it is NOT constant**: its prefill is one whole-prompt pass, so
-/// every `[m, ..]` buffer is sized for `--ctx` — `crate::v4::engine::V4Engine::max_m` states
+/// **V4.1's is the larger one and it is NOT constant**: its prefill is one whole-prompt pass,
+/// so every `[m, ..]` buffer is sized for `--ctx` — `crate::v4::engine::Ceiling::max_m` states
 /// the shape — and the per-layer `[ring ‖ compressed]` cache adds
 /// `(window + max_ctx/ratio) · head_dim · 4` bytes per layer on top. Both grow with `--ctx`
 /// while this floor does not, which is the direction that matters: raising `--ctx` shrinks the

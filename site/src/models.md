@@ -10,7 +10,6 @@ table, not something encoded in code names.
 | model | params[^aa] | experts[^exp] | attention | formats | tok/s[^box] | Intelligence Index[^aa] |
 |---|---|---|---|---|---|---|
 | GLM-5.2 | 753B / 40B | 256 (8) | MLA[^mla] | VQ3, INT4[^vq] | 3.0[^glm-tps] | [N/A](https://artificialanalysis.ai/models/glm-5-2)[^na] |
-| DeepSeek-V4-flash | 284B / 13B | 256+1 (6) | MQA, SWA + blocks[^v4] | FP4 | 4.5[^v4-tps] | [N/A](https://artificialanalysis.ai/models/deepseek-v4-flash)[^na] |
 | DeepSeek-V4.1-Flash | 763B / 16B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 6.4 / 11.7[^v41-tps] | — |
 | Kimi-K3 | 2.8T / 104B | 896+2 (16) | KDA + MLA[^k3] | MXFP4[^mx] | —[^none] | [17](https://artificialanalysis.ai/models/kimi-k3)[^k3-ii] |
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
@@ -23,7 +22,6 @@ table, not something encoded in code names.
 | model | convert | decode | serve | PPL[^ppl] | vs. reference | smoke | open |
 |---|---|---|---|---|---|---|---|
 | GLM-5.2 | ✓ | ✓ | ✓ | ✓ | 32/32 ids | 12/12 | stale-read defect[^det] |
-| DeepSeek-V4-flash | ✓ | ✓ | ✓[^v4-serve] | — | 30/32 ids[^tie] | 3/3 | gates retired[^v4-ret] |
 | DeepSeek-V4.1-Flash | ✓ | ✓[^dspark] | ✓[^v41-serve] | — | Engram 12/12 | 5/5 | first-party parity, PPL |
 | Kimi-K3 | ✓ | ✓[^k3-dec] | ✗[^k3-serve] | — | KDA 2.3e-7[^k3-ref] | — | context alloc. vs. floor[^k3-ctx] |
 | Muse Glimmer | ✓ | ✓[^dflash] | ✓ | ✓ | goldens 3/3 | halves[^halves] | — |
@@ -58,13 +56,10 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 [^glm-tps]: 3.03 tok/s, mean of three arms, 512 tokens, `--max-mem 115`, 3-bit VQ,
     2026-11-20. About 2.1 GB of expert slots streamed per token.
 
-[^v4-tps]: 4.54 tok/s with secondary-GPU offload (4.19 on the primary alone), 32 tokens,
-    `--max-mem 100 --ctx 2048`, 2026-12-05. An earlier 9.17 tok/s arm (512 tokens,
-    2026-08-16) recorded no prompt and has not been reproduced.
 [^v41-p]: Total and decode-active parameters as recorded in the repository's frontier plan
     from the model card, not from Artificial Analysis. 40 text layers plus 3 DSpark draft
-    layers; the converted artifact is 9.37 GiB resident + 268.95 GiB routed FP4 + 188.8 GiB
-    Engram tables on NVMe, and the DSpark drafter is a separate 7.4 GiB artifact.
+    layers. The engine reads the Hugging Face snapshot in place, routed experts and Engram
+    tables included, and DSpark drafts from the same snapshot's `mtp.*` layers.
 
 [^v41-tps]: Greedy: 6.44 tok/s on a code prompt and 6.29 on the default prompt, 64 tokens,
     2026-12-08. With `--dspark` (drafter on the secondary GPU, `--dspark-min-conf 0.85`):
@@ -75,7 +70,6 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     the device-side HC blend and the secondary-GPU expert tier.
 
 [^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two 188.8 GiB Engram n-gram tables streamed from NVMe via `pread`.
-
 
 [^none]: No witnessed decode speed yet.
 
@@ -90,9 +84,6 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 [^small-tps]: At 100 GiB budget (`2q` cache policy): 6.39 tok/s (64 tok cold) / 7.54 tok/s (128 tok warmed, 89.6% hit) with FP8 dense trunk + MXFP4 experts (5,722 / 18,432 experts pinned = 31.0%); 3.31 tok/s with FP8 dense trunk + native MXFP8 experts (paired-dNLL PASS @ 803 tok: −0.034% PPL); 3.05 tok/s lossless BF16 + MXFP8. 2026-11-26.
 
 [^mla]: Multi-head latent attention.
-
-[^v4]: Multi-query attention with a shared K=V head; a 128-token sliding window plus
-    compressed blocks chosen by an indexer.
 
 [^k3]: Hybrid: 69 Kimi Delta Attention (linear) layers and 24 gated MLA layers.
 
@@ -122,12 +113,6 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     is a validated fix candidate; `--arena-refresh` is a lighter mitigation. On 2026-11-27
     the investigation was retired as an accepted operational limit, not resolved.
 
-[^v4-serve]: Uses GLM's chat framing, a known gap.
-
-[^v4-ret]: The two owed gates (NLL by position across the 2,052-token boundary, and a
-    CodeScene score for the block selector) were retired unpaid on 2026-11-27, when the
-    frontier plan took DeepSeek-V4.1 as the new intake.
-
 [^v41-serve]: Its own chat encoding (byte-identical to the checkpoint's five reference
     vectors), tool calls, and end-of-sequence handling. Under `--dspark`, a request whose
     prompt extends the previous one resumes from its saved state instead of prefilling
@@ -148,8 +133,6 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 [^qw-par]: The first-party parity gate pools four 256-token windows and requires the paired
     dNLL 95% interval to lie inside ±ln(1.01). It is red: mean +0.0111, interval
     [+0.0001, +0.0222]. Parity is not claimed.
-
-[^tie]: Both differing positions are near-ties between the top two tokens.
 
 [^k3-dec]: Correctness only so far: a first 16-token decode, coherent.
 

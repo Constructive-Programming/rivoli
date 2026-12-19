@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # S6/S7 exit gate: Qwen3.8-Flash-Next (`qwen4_exp`) end to end, on the SAME contract shape as
-# tests/smoke-glm.sh, tests/smoke-v4.sh, and tests/smoke-inkling.sh — every legality refusal fires
-# with the table's own wording, the bench decode matches `tests/qwen-bench32.ids`, `--attn` is
-# inert ON THE SPARSE QSA PATH (a >2051-token A/B pair: warn + identical ids), a prompt crossing
-# the layer-1 n-gram injection matches `tests/qwen-ngram.ids` exactly, and the server answers
-# /health, /v1/models, non-stream, and ordered SSE frames (content + terminal finish_reason +
-# [DONE] last) with clean shutdown.
+# tests/smoke-glm.sh and tests/smoke-inkling.sh — every legality refusal fires with the table's own
+# wording, the bench decode matches `tests/qwen-bench32.ids`, `--attn` is inert ON THE SPARSE QSA
+# PATH (a >2051-token A/B pair: warn + identical ids), a prompt crossing the layer-1 n-gram
+# injection matches `tests/qwen-ngram.ids` exactly, and the server answers /health, /v1/models,
+# non-stream, and ordered SSE frames (content + terminal finish_reason + [DONE] last) with clean
+# shutdown.
 #
 #   tests/smoke-qwen.sh [--expect-red[=FRAGMENT]] <artifact-dir> [max-mem-GiB]
 #

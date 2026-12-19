@@ -47,7 +47,7 @@ hc_arm!(
 impl V41Engine<'_> {
     /// One block: attention, then the FFN, each between its hyper-connection halves.
     fn layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        if layer == self.range.start {
+        if layer == 0 {
             self.init_pre_mix(at.seqlen)?;
         }
         self.sublayer(layer, at, false)?;
@@ -165,7 +165,7 @@ impl V41Engine<'_> {
     /// reads overlap with layers 0..13. When DSpark hidden capture is enabled, captures
     /// `h.mean(dim=2)` at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) in ONE contiguous D2H.
     fn pre_layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        if layer == self.range.start {
+        if layer == 0 {
             self.start_engram_prefetch(at, 0)?;
             self.start_engram_prefetch(at, 1)?;
         }
@@ -314,7 +314,7 @@ impl V41Engine<'_> {
         F: FnMut(&[f32]) -> Result<()>,
     {
         let last_capture = self.cfg.dspark_target_layer_ids.iter().copied().max();
-        for l in self.range.clone() {
+        for l in 0..self.pin.n_layers() {
             self.pre_layer(l, at)?;
             if self.dspark_capture && last_capture == Some(l) {
                 on_hiddens(&self.dspark_hidden)?;

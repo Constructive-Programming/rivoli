@@ -72,8 +72,8 @@ fn gate_cell(n: usize, seed: u64) -> (Vec<Vec<f32>>, Vec<Out>) {
 enum GateLayout {
     /// `g`, `u`, `h` three buffers; the sweep is timed at shape `hot`.
     Separate { hot: usize },
-    /// `h == g`: one buffer starts as `g` on both sides and is passed as both — the in-place
-    /// form production uses (`glm/mlp.rs`'s `launch_swiglu(gp, up, .., gp, ..)`, `v4/moe.rs`'s
+    /// `h == g`: one buffer starts as `g` on both sides and is passed as both — the in-place form
+    /// production uses (`glm/mlp.rs`'s `launch_swiglu(gp, up, .., gp, ..)`, `moe_shared/dense.rs`'s
     /// `launch_swiglu_clamped_bf16(g, u, .., g, ..)`, `k3/forward.rs`'s SiTU-GLU). Untimed.
     Aliased,
 }

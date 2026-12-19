@@ -48,15 +48,7 @@ pub(crate) struct Bench<'a> {
 /// > is its own commit and why no fp8 A/B may straddle it.
 fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
     use rivoli_artifact::glimmer_encoding;
-    use rivoli_artifact::v4_encoding::{EncodeOpts, Message, ThinkingMode};
     match arch {
-        // `ThinkingMode::Chat` — the same default `ChatOpts::thinking` takes and for the same
-        // measured reason: at a few tok/s a reasoning block is tens of seconds of silence
-        // before the first word, and a `--bench` run is timing the decode, not the reasoning.
-        Arch::DeepseekV4 => tok.encode_dsv4(
-            vec![Message::user(text)],
-            &EncodeOpts::new(ThinkingMode::Chat),
-        ),
         // **A STRING then tokenized, unlike GLM's id list** — Glimmer's template is a hand-port
         // that emits `<|start|>`/`<|message|>`/`<|eot|>` as literal text, and that those become
         // single ids is the shipped tokenizer's doing rather than this crate's. That dependency
@@ -76,8 +68,7 @@ fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
         // **`think == false`, so the effort rendered is `"none"`, not the template's default
         // `"high"`.** Glimmer's Jinja has no thinking boolean — it always renders `Reasoning
         // strength: <s>.` — so a bench that said nothing would opt INTO maximal reasoning, and
-        // `--bench N` would spend its whole budget in the `to=self` channel: exactly what
-        // `ThinkingMode::Chat` above exists to avoid (review 2026-08-17).
+        // `--bench N` would spend its whole budget in the `to=self` channel (review 2026-08-17).
         Arch::MuseGlimmer => {
             let date = glimmer_encoding::utc_date(std::time::SystemTime::now());
             tracing::info!("glimmer framing: own chat template, current_date {date}");

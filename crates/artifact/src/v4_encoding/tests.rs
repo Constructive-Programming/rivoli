@@ -1,26 +1,25 @@
-//! Every expectation under this module was produced by RUNNING the checkpoint's
-//! `encoding/encoding_dsv4.py`, never by reading its README. To regenerate one:
+//! Every byte expectation under this module was produced by RUNNING the checkpoint's
+//! `encoding/encoding.py` (DeepSeek-V4.1-Flash-1214, sha256 `bd194ea0…c5487f`) on the same
+//! OpenAI-shaped input the test feeds rivoli, never by reading its README. Rivoli's side goes
+//! through [`messages_from_openai_v41`], the boundary `serve` calls, so the image pre-pass the
+//! reference runs inside `encode_messages` is on both sides. To regenerate one, from a scratch
+//! directory (not the checkpoint's, so `-I` holds):
 //!
 //! ```text
-//! cd /var/db/rivoli/deepseek-v4-flash-0731/encoding
-//! python3 -c 'from encoding_dsv4 import encode_messages as e; print(repr(e([...], thinking_mode="thinking")))'
+//! python3 -I -c 'import sys
+//! sys.path.insert(0, "/var/db/rivoli/deepseek-v4.1-flash-1214/encoding")
+//! from encoding import encode_messages as e; print(repr(e([...], thinking_mode="thinking")))'
 //! ```
 //!
-//! Inputs go in as OpenAI-shaped JSON so they can be transcribed from a Python call
-//! literally — which also puts [`messages_from_openai`] on every one of these paths.
+//! **INSIDE `src/`, not in `crates/artifact/tests/`.** These tests need items the crate does not
+//! export: `DSML` is a private const of [`super`] (the header explains why it is the *bare*
+//! token), and `python_json` is `pub(crate)` in [`crate::tokenizer`].
+//! `crates/artifact/tests/v41_encoding_gold.rs` holds what needs only the public surface — the
+//! five gold vectors and the tokenizer gate — and needs the checkpoint on disk, where these are
+//! hermetic.
 //!
-//! **INSIDE `src/`, not in `crates/artifact/tests/`, unlike its Glimmer twin.** Two of these
-//! tests need items the crate does not export: `DSML` is a private const of [`super`] (the
-//! header explains why it is the *bare* token, and making it `pub` to test it would widen the
-//! API for a test's convenience), and `python_json` is `pub(crate)` in
-//! [`crate::tokenizer`]. `crates/artifact/tests/v4_encoding_gold.rs` holds everything that
-//! needs only the public surface — the four gold vectors and the tokenizer gate — and needs
-//! the checkpoint on disk, where these are hermetic.
-//!
-//! Three files under 800 lines rather than one of 1200, split by what they interrogate: the
-//! ENCODER's bytes, the BOUNDARY's accept/reject edge, and the PARSER. The helpers below are
-//! shared by all three, which is what makes this a module with submodules rather than three
-//! sibling files — jscpd reports a copied `ok`/`refuses` pair on sight.
+//! Split by what they interrogate: the ENCODER's framing, the BOUNDARY's accept/reject edge, the
+//! PARSER, and the V4.1 differences [`super::v41`] numbers.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -33,20 +32,40 @@ use super::*;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-/// `messages` in, prompt out. Mirrors `encode_messages(messages, thinking_mode=…)`.
+/// `messages` through the production boundary, then `encode_messages(messages, thinking_mode=…)`.
+fn prompt(messages: &Value, opts: &EncodeOpts) -> Result<Prompt> {
+    encode_messages(
+        messages_from_openai_v41(messages.as_array().unwrap().clone())?,
+        opts,
+    )
+}
+
 fn enc(messages: &Value, opts: &EncodeOpts) -> Result<String> {
-    encode_messages(messages_from_openai(messages.as_array().unwrap())?, opts)
-        .map(Prompt::into_string)
+    prompt(messages, opts).map(Prompt::into_string)
 }
 
 fn ok(messages: &Value, opts: &EncodeOpts) -> String {
     enc(messages, opts).unwrap()
 }
 
-/// Shared by the refusal assertions below.
+fn thinking_opts() -> EncodeOpts {
+    EncodeOpts::new(ThinkingMode::Thinking)
+}
+
+fn chat_opts() -> EncodeOpts {
+    EncodeOpts::new(ThinkingMode::Chat)
+}
+
+/// One message through the production boundary, alone.
+fn boundary(msg: &Value) -> Result<Vec<Message>> {
+    messages_from_openai_v41(vec![msg.clone()])
+}
+
+/// Shared by the refusal assertions below. `{:#}`: the boundary's refusals arrive under a
+/// `message {i}` context.
 #[track_caller]
 fn assert_refused(e: &anyhow::Error, needle: &str) {
-    let e = e.to_string();
+    let e = format!("{e:#}");
     assert!(
         e.contains(needle),
         "expected {needle:?} in the refusal, got {e:?}"
@@ -57,45 +76,86 @@ fn assert_refused(e: &anyhow::Error, needle: &str) {
 /// `#[track_caller]` so the failure points at the case, not at this line.
 #[track_caller]
 fn refuses(msg: &Value, needle: &str) {
-    assert_refused(&message_from_openai(msg).unwrap_err(), needle);
+    assert_refused(&boundary(msg).unwrap_err(), needle);
 }
 
-const HELPFUL: &str = "You are a helpful assistant.";
+/// The effort line `encoding.py` writes at index 0 of every thinking-mode prompt, at its default
+/// budget.
+const EFFORT_75: &str = "Reasoning Effort: 75 (range 1-100, the higher the value, the more \
+                         thorough the reasoning)\n\n";
 
-fn helpful_2plus2() -> Value {
-    json!([{"role": "system", "content": HELPFUL}, {"role": "user", "content": "What is 2+2?"}])
+/// A thinking-mode prompt at the default budget: BOS, `<｜System｜>`, the effort line, then
+/// `rest`.
+fn thinking(rest: &str) -> String {
+    format!("{BOS}{SYSTEM}{EFFORT_75}{rest}")
 }
 
-/// `system, <the turn under test>, assistant(A/R), user(U2)` — the shape for asking what
-/// happens to a turn that sits BEFORE the last user message, which is the only place
-/// `drop_thinking` does anything. Callers vary the first two turns and nothing else.
-fn before_last_user(system: Value, second: Value) -> Value {
-    json!([
-        system,
-        second,
-        {"role": "assistant", "content": "A", "reasoning_content": "R"},
-        {"role": "user", "content": "U2"},
-    ])
+/// A chat-mode prompt: BOS, then `rest`.
+fn chat(rest: &str) -> String {
+    format!("{BOS}{rest}")
 }
 
-/// `system, user, assistant-calling-two-tools` — the head both the DSML render test and
-/// the tool-result ordering test build on. `f` is asked for first, `g` second, and the
-/// ids are what a later tool result sorts against.
-fn two_call_conversation() -> Value {
-    json!([
-        {"role": "system", "content": "S"},
-        {"role": "user", "content": "go"},
-        {"role": "assistant", "content": "", "reasoning_content": "R", "tool_calls": [
-            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": \"1\"}"}},
-            {"id": "c2", "type": "function", "function": {"name": "g", "arguments": "{\"y\": \"2\"}"}}]},
-    ])
+/// One OpenAI `tool_calls` entry; `id: None` omits the key.
+fn tool_call(id: Option<&str>, name: &str, arguments: impl Into<Value>) -> Value {
+    let mut call =
+        json!({"type": "function", "function": {"name": name, "arguments": arguments.into()}});
+    if let Some(id) = id {
+        call["id"] = json!(id);
+    }
+    call
 }
 
-fn parsed(text: &str, mode: ThinkingMode) -> ParsedMessage {
-    parse_message_from_completion_text(text, mode).unwrap()
+/// A DSML parameter's value, as written: `Str` is `string="true"` and the text verbatim, `Json`
+/// is `string="false"` and the value's JSON text.
+#[derive(Clone, Copy)]
+enum DsmlValue<'a> {
+    Str(&'a str),
+    Json(&'a str),
 }
 
-// `dsml` and `param` — the two DSML block builders — live in `tests/parse.rs` rather than here,
-// even though `encode.rs` is where the round-trip case uses `parsed`. They have exactly one
-// consumer, and moving them there is what keeps THIS module under the code-health gate's
-// string-argument ratio (five of its arguments were theirs).
+use DsmlValue::{Json, Str};
+
+/// One DSML parameter as the encoder writes it and the model emits it.
+fn dsml_param(name: &str, value: DsmlValue<'_>) -> String {
+    let (is_str, text) = match value {
+        Str(t) => (true, t),
+        Json(t) => (false, t),
+    };
+    format!("<{DSML} parameter name=\"{name}\" string=\"{is_str}\">{text}</{DSML} parameter>")
+}
+
+/// A DSML calls block, from its leading blank line to `</｜DSML｜ calls>`: one invoke per
+/// `(name, params)`, its parameters `\n`-joined.
+fn dsml_calls(calls: &[(&str, Vec<String>)]) -> String {
+    let invokes: String = calls
+        .iter()
+        .map(|(name, params)| {
+            format!(
+                "<{DSML} invoke name=\"{name}\">\n{}\n</{DSML} invoke>\n",
+                params.join("\n")
+            )
+        })
+        .collect();
+    format!("\n\n<{DSML} calls>\n{invokes}</{DSML} calls>")
+}
+
+/// `system "S"`, `user "go"`, then an assistant turn with reasoning `reasoning` making `calls`
+/// (OpenAI `tool_calls` entries) — the head the tool-result cases build on. The ids in `calls`
+/// are what a later tool result sorts against.
+fn calls_conversation(reasoning: &str, calls: Vec<Value>) -> Vec<Value> {
+    vec![
+        json!({"role": "system", "content": "S"}),
+        json!({"role": "user", "content": "go"}),
+        json!({"role": "assistant", "content": "", "reasoning_content": reasoning,
+               "tool_calls": calls}),
+    ]
+}
+
+/// A user turn holding `user`, then the assistant turn answering it: opened by `think`, then the
+/// DSML block of `calls` (see [`dsml_calls`]), EOS included.
+fn calls_prompt(user: &str, think: &str, calls: &[(&str, Vec<String>)]) -> String {
+    format!(
+        "<｜User｜>{user}<｜Assistant｜>{think}{}{EOS}",
+        dsml_calls(calls)
+    )
+}

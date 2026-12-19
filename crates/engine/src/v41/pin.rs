@@ -1,7 +1,7 @@
 //! The V4.1 resident set (attention core, hyper-connections, the fp8 shared expert, the
-//! layered KV/index producers and the two Engram blocks) plus the `.f4` routed pool.
+//! layered KV/index producers and the two Engram blocks) plus the routed pool.
 //!
-//! Same ONE re-architecture as [`crate::v4::pin`] and [`crate::glm::pin`], and the same code:
+//! Same ONE re-architecture as [`crate::glm::pin`]:
 //! the shared skeleton ([`crate::v4::f4_pin`]) enumerates the streamable units (the routed
 //! experts, layer-major), states the [`Floor`](rivoli_core::residency::Floor) through
 //! [`PoolPlan`](crate::resident::PoolPlan), and EXECUTES the
@@ -38,16 +38,17 @@
 
 use crate::device::DeviceTier;
 use crate::resident::{Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, place_f32, place_fp8};
-use crate::v4::f4_pin::{F4Dims, F4Layout, F4Pin, place_hc, place_shared, read_bias};
+use crate::v4::f4_pin::{F4Dims, F4Pin, place_hc, place_shared, read_bias};
 use anyhow::{Context, Result};
 use rivoli_artifact::format::Safetensors;
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
 use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES, LayerId, compress_ratio, engram_slot};
 
-/// One shared-KV compressor's tensors, all f32 in the artifact.
+/// One shared-KV compressor's tensors, all placed as f32.
 ///
-/// The converter widens them from bf16 because the reference's compressor runs in fp32
-/// ("compression need fp32"), so this pin reads what the artifact holds rather than choosing.
+/// They are widened from the snapshot's bf16 at load (`Safetensors::f32_bytes`) because the
+/// reference's compressor runs in fp32 ("compression need fp32"), so this pin reads one
+/// precision rather than choosing.
 /// `wgate` is `Option` because ratio 1 (layers 20–39) is a plain `norm(wkv(x))` with no gate;
 /// the ratio that decides it comes from the schedule, never from a `st.has(..)` probe.
 #[derive(Clone, Copy)]
@@ -71,8 +72,8 @@ pub struct IndexKeyWeights {
 /// (on the KV sources) the key it owns.
 ///
 /// `wq_b` is the one fp8 tensor on this path and ships a `.weight_scale_inv` at the same
-/// block-32 grid as every attention projection; `weights_proj` is f32 because the converter
-/// widened the checkpoint's bf16. The indexer's K path is the SHARED index cache, not a
+/// block-32 grid as every attention projection; `weights_proj` is f32 because the load widens
+/// the checkpoint's bf16. The indexer's K path is the SHARED index cache, not a
 /// nested compressor — V4.1 deleted that — so the only extra tensors are [`IndexKeyWeights`].
 pub struct IndexerWeights {
     pub wq_b: Fp8Weight,
@@ -126,7 +127,7 @@ pub struct V41LayerPin {
     /// experts only. [`V4_PROJ`](rivoli_artifact::quant::V4_PROJ)'s `[w1, w3, w2]` order is
     /// gate/up/down.
     pub shared: Fp8Mlp,
-    /// `ffn.gate.weight`, `[n_routed_experts, hidden]` f32 (`convert_v41` widens the bf16
+    /// `ffn.gate.weight`, `[n_routed_experts, hidden]` f32 (the load widens the bf16
     /// source to f32, matching V4's router projection `linear(x.float(), weight.float())`).
     pub gate_w: *const f32,
     pub bias: RouterBias,
@@ -240,29 +241,27 @@ fn place_layer(from: Fp8Source<'_>, cfg: &V41TextConfig, l: usize) -> Result<V41
     })
 }
 
-/// Place every layer the artifact holds, in artifact order.
+/// Place every layer of the model, layer 0 first.
 fn place_layers(
     from: Fp8Source<'_>,
     cfg: &V41TextConfig,
-    range: &std::ops::Range<usize>,
+    n_layers: usize,
 ) -> Result<Vec<V41LayerPin>> {
     let Fp8Source { tier, st, block } = from;
-    let mut layers = Vec::with_capacity(range.len());
-    for l in range.clone() {
+    let mut layers = Vec::with_capacity(n_layers);
+    for l in 0..n_layers {
         layers.push(place_layer(Fp8Source::new(tier, st, block), cfg, l)?);
     }
     Ok(layers)
 }
 
-/// The V4.1 resident weight set: the [`F4Pin`] skeleton over V4.1's layers. Its model level is
-/// `embed`/`head`/`norm` and nothing else, hence `()`.
-pub type V41Pin = F4Pin<V41LayerPin, ()>;
+/// The V4.1 resident weight set: the [`F4Pin`] skeleton over V4.1's layers.
+pub type V41Pin = F4Pin<V41LayerPin>;
 
 impl V41Pin {
     /// Build the V4.1 resident set and its routed streaming pool from the snapshot at `dir`.
     pub fn build(dir: &str, cfg: &V41TextConfig, pin: PinCfg<'_>) -> Result<Self> {
         let dims = F4Dims {
-            layout: F4Layout::Snapshot,
             label: "V4.1",
             n_layers: cfg.num_hidden_layers,
             n_experts: cfg.n_routed_experts,
@@ -274,8 +273,8 @@ impl V41Pin {
             rows: crate::moe_shared::MOE_BATCH_ROWS,
             fp8_block: QUANT_BLOCK,
         };
-        F4Pin::assemble(dir, dims, pin, |from, range| {
-            Ok(((), place_layers(from, cfg, range)?))
+        F4Pin::assemble(dir, dims, pin, |from, n_layers| {
+            place_layers(from, cfg, n_layers)
         })
     }
 }

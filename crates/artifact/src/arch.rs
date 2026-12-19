@@ -18,8 +18,8 @@ pub use rivoli_core::legality::Arch;
 /// Recognise an architecture from a manifest `architectures[0]` or `model_type` string.
 /// Both spellings are accepted because the two checkpoints disagree about which field
 /// carries the answer: GLM's manifest ships `architectures: ["GlmMoeDsaForCausalLM"]`,
-/// DeepSeek-V4 ships both `architectures: ["DeepseekV4ForCausalLM"]` and
-/// `model_type: "deepseek_v4"`.
+/// DeepSeek-V4.1 ships both `architectures: ["DeepseekV41ForCausalLM"]` and
+/// `model_type: "deepseek_v41"`.
 ///
 /// **Kimi-K3 is recognised on the TOP level only, and that is the whole subtlety.** Its
 /// `config.json` is a `KimiK3ForConditionalGeneration` multimodal wrapper whose nested
@@ -69,7 +69,6 @@ pub use rivoli_core::legality::Arch;
 pub fn from_manifest_str(s: &str) -> Option<Arch> {
     match s {
         "GlmMoeDsaForCausalLM" | "glm_moe_dsa" => Some(Arch::GlmMoeDsa),
-        "DeepseekV4ForCausalLM" | "deepseek_v4" => Some(Arch::DeepseekV4),
         // V4.1 is a NEW architecture, not a V4 revision, and only the ROOT pair names the
         // whole model: `text_config` declares `deepseek_v41_text` and `vision_config`
         // declares `deepseek_v41_vision`, neither of which is accepted here — admitting a
@@ -130,7 +129,13 @@ mod tests {
         for s in ["DeepseekV41ForCausalLM", "deepseek_v41"] {
             assert_eq!(from_manifest_str(s), Some(Arch::V41), "{s:?}");
         }
-        for s in ["deepseek_v41_text", "deepseek_v41_vision"] {
+        // The dropped V4-0731 pair is a near-miss too: its checkpoint has no arm any more.
+        for s in [
+            "deepseek_v41_text",
+            "deepseek_v41_vision",
+            "deepseek_v4",
+            "DeepseekV4ForCausalLM",
+        ] {
             assert_eq!(
                 from_manifest_str(s),
                 None,

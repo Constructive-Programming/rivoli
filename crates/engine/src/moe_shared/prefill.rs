@@ -135,7 +135,7 @@ impl GroupBufs {
 
 impl MoeState {
     /// `MoE.forward` over a prompt-sized `io.m`, grouped by expert (module header).
-    pub(super) fn forward_grouped(&mut self, pool: &mut RoutedPool, io: &MoeIo<'_>) -> Result<()> {
+    pub(super) fn forward_grouped(&mut self, pool: &mut RoutedPool, io: &MoeIo) -> Result<()> {
         let d = self.dims;
         self.gate(&d, io)?;
         let mut g = match self.group.take() {
@@ -150,7 +150,7 @@ impl MoeState {
     fn grouped_layer(
         &mut self,
         pool: &mut RoutedPool,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
         g: &mut GroupBufs,
     ) -> Result<()> {
         let d = self.dims;
@@ -195,7 +195,7 @@ impl MoeState {
         &mut self,
         picks: &mut [Vec<(u32, f32)>],
         pool: &mut RoutedPool,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
     ) -> Result<()> {
         let d = self.dims;
         picks.iter_mut().for_each(Vec::clear);
@@ -213,7 +213,7 @@ impl MoeState {
     /// The fetched batch's tiles over prompt rows `[c0, c1)`, then their drain into `sub`.
     fn run_chunk(
         &mut self,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
         g: &mut GroupBufs,
         (batch, (c0, c1)): (&[usize], (usize, usize)),
     ) -> Result<()> {

@@ -1,7 +1,5 @@
 //! The device-free half of the kernel-oracle scaffolding — the GENERIC slice of the old
-//! tree's tests/common/mod.rs (lines 1-737 there). The V4-checkpoint helpers that shared
-//! the file (Checkpoint/Oracle wiring, `/var/db/rivoli/...` paths) arrive with M8, their
-//! first consumer in this tree.
+//! tree's tests/common/mod.rs (lines 1-737 there). The V4 toy-model helpers are `v4.rs`.
 //!
 //! Originally shared by ten test binaries:
 //! `docs`, `invariants`, `kernel`, `f4_attn`, `kvcompress_kernel`, `kvcompress_probe`,
@@ -89,17 +87,6 @@ pub mod moe;
 // copy; the kernel-oracle scaffolding here never walks the tree.)
 
 // ---------------------------------------------------------------------------------------
-// V4-Flash checkpoint scaffolding — `v4.rs`, ARRIVED 2026-08-16 with M8's four oracle suites
+// V4 toy-model scaffolding — `v4.rs`: the toy fixture and the one-layer prefill driver the
+// checkpoint-free V4 oracle suites share.
 // ---------------------------------------------------------------------------------------
-//
-// The old tree kept this in `common/mod.rs` because two suites drove the SAME two compressors
-// (layer 2 at ratio 4, layer 3 at ratio 128), one against the oracle alone and one against the
-// GPU, and a second copy of `compressor_w` would be a second set of shape assertions that could
-// drift apart while both stayed green. Three suites need it here.
-//
-// **The split note this replaces predicted exactly this**: "when that loader arrives it lands
-// in its own submodule beside the six above, not in this file — the umbrella holds module
-// declarations and re-exports only." It did, and `v4.rs` carries one thing the old copy could
-// not: the CONFIG PAIR, `Configs`, which holds the checkpoint's parsed `config.json` against
-// the oracle's hard-coded transliteration of it. Every dimension a launcher is handed comes
-// from the former; the latter builds the `Oracle` and nothing else.

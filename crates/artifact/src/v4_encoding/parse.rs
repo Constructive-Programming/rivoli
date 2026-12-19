@@ -238,7 +238,10 @@ impl Tags {
     }
 }
 
-/// Parse one assistant completion into reasoning, content and tool calls.
+/// Parse one DeepSeek-V4.1 assistant completion into reasoning, content and tool calls.
+/// `encoding.py`'s parser is V4-0731's with the spaced tag names (`<｜DSML｜ calls>` …), so the
+/// unspaced spelling is refused here exactly as the reference's
+/// `test_v41_parse_rejects_unspaced_v4_dsml` requires.
 ///
 /// > **The reference's own caveat, which applies verbatim to this port:** it "is designed to
 /// > handle well-formatted model output only. It does not attempt to correct or recover from
@@ -247,16 +250,6 @@ impl Tags {
 /// Every `assert` in the reference is an `Err` here rather than a panic — the model is an
 /// untrusted producer of this string, and a decode loop must be able to say "that came back
 /// malformed" without taking the process down.
-pub fn parse_message_from_completion_text(
-    text: &str,
-    thinking: ThinkingMode,
-) -> Result<ParsedMessage> {
-    parse_completion(text, thinking, &DsmlTags::V4)
-}
-
-/// [`parse_message_from_completion_text`] for DeepSeek-V4.1: `encoding.py`'s parser is V4's with
-/// the spaced tag names (`<｜DSML｜ calls>` …), so V4's spelling is refused here exactly as the
-/// reference's `test_v41_parse_rejects_unspaced_v4_dsml` requires.
 ///
 /// Tool names come back whole: the reference would split a `ns::name` into `namespace` and
 /// `name`, and namespaces are not ported (see [`super::v41`]).

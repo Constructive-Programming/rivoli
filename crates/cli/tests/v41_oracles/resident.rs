@@ -1,13 +1,11 @@
-//! The resident set: every non-routed, non-Engram-table tensor, copied or widened.
+//! FROZEN ORACLE: the trunk resident set of `convert_v41` (deleted 2026-12-19) — every
+//! non-routed, non-Engram-table tensor, copied or widened — as the in-memory writer that
+//! converter filled before writing `resident.safetensors`. `v41_snapshot_equiv.rs` scores
+//! the snapshot loader's views against it; the file write itself went with the converter.
 //!
 //! The work list comes from [`super::census`] — this module owns only WHAT to do with each
-//! [`rivoli_artifact::format::Emit`], never WHICH tensors there are. That split is what keeps the census a gate: a
-//! tensor cannot be written without first having been counted and shape-checked against the
-//! config, and the writer cannot grow a name the census does not expect.
-//!
-//! **Always rewritten, never reused.** `resident.safetensors` is one file spanning all 40
-//! layers, so a resume that trusted an existing one after a killed run would have no way to
-//! tell a complete file from a short one; it is ~9 GB and cheap against the 92,160 experts.
+//! [`rivoli_artifact::format::Emit`], never WHICH tensors there are, so no tensor reaches the
+//! writer without first having been counted and shape-checked against the config.
 
 use anyhow::{Context, Result};
 use rivoli_artifact::format::{SafeWriter, Safetensors};
@@ -25,15 +23,4 @@ pub fn build<'a>(src: &'a Safetensors, tensors: &[ResidentTensor]) -> Result<Saf
             .with_context(|| format!("resident {}", tensor.name))?;
     }
     Ok(writer)
-}
-
-/// Write `<out_dir>/resident.safetensors` from the census's work list.
-pub fn write(src: &Safetensors, tensors: &[ResidentTensor], out_dir: &str) -> Result<()> {
-    let path = format!("{out_dir}/resident.safetensors");
-    build(src, tensors)?.write(&path)?;
-    eprintln!(
-        "convert_v41: wrote {path} ({} source tensors)",
-        tensors.len()
-    );
-    Ok(())
 }

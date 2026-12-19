@@ -1,10 +1,9 @@
-//! The V4 forward pass: the hyper-connection sandwich around each sublayer, the layer loop,
-//! and the head tail.
+//! The V4.1 forward pass's shared half: the hyper-connection sandwich around each sublayer, the
+//! layer loop, and the head tail, instantiated on the engine through [`hc_arm!`].
 //!
 //! Ported from `old:src/f4gpu.rs`'s `pre_norm` / `layer` / `begin_step` / `forward` /
-//! `head_tail`. The sublayers live in their own modules (`attn.rs`, `moe.rs`); this file owns
-//! the ORDER — embed → layers → tail — and the residual discipline the hyper-connections
-//! impose on it.
+//! `head_tail`. The sublayers live in the engine's own modules; this file owns the ORDER —
+//! embed → layers → tail — and the residual discipline the hyper-connections impose on it.
 //!
 //! # The residual is `[m, hc_mult, dim]`, and the SECOND `residual = h` is the trap
 //!
@@ -17,31 +16,24 @@
 //! # There is ONE pass over the prompt, and it is not a schedule
 //!
 //! GLM prefills layer-major because its attention is per row and its experts are re-fetched
-//! per token; V4 prefills in a single whole-prompt call because both the ring seeding and the
-//! compressor's block pooling are whole-prompt BY CONSTRUCTION — attention is the only
+//! per token; this path prefills in a single whole-prompt call because both the ring seeding and
+//! the compressor's block pooling are whole-prompt BY CONSTRUCTION — attention is the only
 //! operation here with a cross-token dependency, and it takes every row at once. That is why
 //! every `[m, ..]` buffer is sized for the prompt rather than for a row budget, and why this
 //! file has no schedule to test.
 //!
-//! # The sandwich and the head tail are SHARED with the V4.1 arm
+//! # The sandwich is shared with DSpark's drafter
 //!
-//! V4.1 holds the same buffers under the same field names and runs the same kernel sequence
-//! over them, so [`Hc`], [`HcGeom`], [`HcMix`], [`HcExpand`] and [`sub_norm`] below ARE that
-//! sequence and [`hc_arm!`] instantiates the methods that reach into an engine's fields.
-//! What stays per-arm is what the arms genuinely do differently: V4's `hc_head` collapse
-//! against V4.1's `hc_pre` one, and V4.1's Engram pre-hook. A second spelling of `hc_pre`'s
-//! argument order (`scale` then `base`) or of `hc_post`'s no-alias rule is a second chance to
-//! get either wrong, which is the whole reason the two arms share one copy.
+//! [`Hc`], [`HcGeom`], [`HcMix`], [`HcExpand`] and [`sub_norm`] below ARE the kernel sequence,
+//! and DSpark's drafter calls them too. A second spelling of `hc_pre`'s argument order (`scale`
+//! then `base`) or of `hc_post`'s no-alias rule is a second chance to get either wrong.
 
-use super::engine::V4Engine;
-use super::select::Extent;
 use crate::device::DeviceBuf;
 use crate::resident::HyperConn;
 use crate::telemetry::{Phase, Phases};
 use anyhow::{Result, ensure};
 use rivoli_backend::{
-    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_hc_head_collapse, launch_hc_post,
-    launch_hc_pre, launch_rmsnorm_batch,
+    NULL_STREAM, device_sync, launch_embed_bf16_row_bcast, launch_hc_post, launch_hc_pre,
 };
 
 /// The five numbers a hyper-connection sandwich runs at: the residual's copy count, the hidden
@@ -133,7 +125,6 @@ pub(crate) fn sub_norm(
 /// Every device buffer is allocated once, at construction, so the pointers outlive the engine.
 #[derive(Clone, Copy)]
 pub(crate) struct Hc {
-    pub(crate) xw: *mut f32,
     pub(crate) post: *mut f32,
     pub(crate) comb: *mut f32,
     pub(crate) sub: *mut f32,
@@ -141,24 +132,6 @@ pub(crate) struct Hc {
 }
 
 impl Hc {
-    /// `hc_pre` then the sublayer's RMSNorm — the pre-mix half, over `m` rows of `h`.
-    ///
-    /// `launch_rmsnorm_batch` rounds to bf16, which is the reference's `RMSNorm(...).to(dtype)`.
-    /// NOT the single-row `launch_rmsnorm_single` GLM uses: that one is out-of-place, does not
-    /// round, and takes ONE mean over its whole `n`, so handing it `m * dim` would compute a
-    /// joint statistic over every token and read the norm weight past its allocation.
-    pub(crate) fn pre_norm(&self, h: &DeviceBuf, sn: SubNorm, m: usize) -> Result<()> {
-        let g = self.geom;
-        let out = HcOut::of(self.xw, self.post, self.comb);
-        // SAFETY: `h` is `m * hc * dim`; `xw` is `m * dim`, `post` is `m * hc` and `comb` is
-        // `m * hc * hc`, none aliasing `h` — `launch_hc_pre`'s `__restrict__` contract.
-        unsafe {
-            hc_pre(g.mix(h.ptr().cast(), sn.w, (m, out)))?;
-            launch_rmsnorm_batch(out.y, sn.norm, m, g.dim, g.eps, NULL_STREAM)?;
-        }
-        Ok(())
-    }
-
     /// `hc_post`: expand the sublayer output back to `hc` copies and flip the residual buffer.
     ///
     /// Returns the buffer the next sublayer reads. `y` must not alias `residual` — both are
@@ -190,13 +163,9 @@ impl Hc {
 }
 
 /// The sandwich and head-tail steps, the argmax, and the [`crate::greedy::GreedyArm`], as
-/// methods on each V4 engine.
-///
-/// The two arms hold these buffers under the same field names (`xw`, `post`, `comb`, `sub`,
-/// `head_pre`, `head_x`, `head`, `prof`, `pin`, `cfg`,
-/// `misses0`) and run the SAME kernel sequence over them, so the sequence is written once and
-/// instantiated twice. The per-arm inputs are the three geometry expressions (the two configs
-/// spell the same numbers under different names) and the vocabulary field.
+/// methods on the engine type `$t`, reading its fields by name (`xw`, `post`, `comb`, `sub`,
+/// `head_pre`, `head_x`, `head`, `prof`, `pin`, `cfg`, `misses0`). The inputs are the three
+/// geometry expressions and the vocabulary field.
 ///
 /// **The prefill is ONE call over the whole prompt**, and not a choice: the attention block's
 /// prefill arm seeds the ring from the prompt's last `window` positions and the compressor's
@@ -208,11 +177,10 @@ impl Hc {
 /// at `pos == 0` after the prefill consumed position 0, so the decode arm is unreachable with a
 /// prefill's index space and vice versa.
 ///
-/// **Speculative decode is not available on this path and cannot be.**
-/// `crates/kernels/src/moe_f4.rs` instantiates the FP4 expert range at `R = 1` only, so there
-/// is no `--mtp` argument here to switch off; `rivoli_core::legality` refuses it at startup as
-/// a missing KERNEL rather than a missing head, because that is which would have to arrive
-/// first.
+/// **This greedy path has no `--mtp` speculation.** `crates/kernels/src/moe_f4.rs`
+/// instantiates the FP4 expert range at `R = 1` only, so `rivoli_core::legality` refuses `--mtp`
+/// at startup as a missing KERNEL. Speculative decode on V4.1 is DSpark (`--dspark`), which
+/// drafts with the snapshot's `mtp.*` layers and verifies through its own path.
 macro_rules! hc_arm {
     ($t:ty, $s:ident, $vocab:ident, $dim:expr, $hc:expr, $eps:expr) => {
         impl $t {
@@ -227,7 +195,6 @@ macro_rules! hc_arm {
             /// The sandwich's device scratch, bound at this arm's geometry.
             fn hc(&mut self) -> $crate::v4::forward::Hc {
                 $crate::v4::forward::Hc {
-                    xw: self.xw.ptr_mut().cast(),
                     post: self.post.ptr_mut().cast(),
                     comb: self.comb.ptr_mut().cast(),
                     sub: self.sub.ptr_mut().cast(),
@@ -253,7 +220,7 @@ macro_rules! hc_arm {
                     seqlen: m,
                     start_pos,
                 };
-                for l in self.range.clone() {
+                for l in 0..self.pin.n_layers() {
                     self.pre_layer(l, at)?;
                     self.layer(l, at)?;
                 }
@@ -372,102 +339,6 @@ macro_rules! hc_arm {
     };
 }
 pub(crate) use hc_arm;
-
-impl V4Engine<'_> {
-    /// Bind this step's token ids and bound its position; returns the row count.
-    ///
-    /// **`ids` and not just `m`**, because a hash layer's gate indexes `tid2eid` by TOKEN ID: a
-    /// caller that passed row counts alone would route every hash layer by the previous step's
-    /// tokens, and the difference looks like ordinary routing variation.
-    fn begin_step(&mut self, ids: &[u32], start_pos: usize) -> Result<usize> {
-        let m = super::engine::bind_step(ids, start_pos, (self.max_m, self.max_ctx))?;
-        self.step_ids.clear();
-        self.step_ids.extend_from_slice(ids);
-        Ok(m)
-    }
-
-    /// One `Block.forward` over `m` rows at `start_pos`.
-    fn layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        let m = at.query_rows();
-        for ffn in [false, true] {
-            // Phase stamp per sublayer half — COARSE on this arm, deliberately: the
-            // gate D2H (this arm's one host join besides the layer sync) sits inside
-            // the ffn half and its span lands there, so `attend` is launch time only.
-            // `telemetry::ProfileSummary` carries the table; sharpening it the way GLM
-            // does is deferred until a V4 phase number is actually needed — V4 decodes
-            // at the old tree's speed (9.17 vs 9.10–9.17), so nothing is being
-            // attributed here yet.
-            let t = std::time::Instant::now();
-            let lp = self.pin.layer(layer)?;
-            let sn = sub_norm((lp.hc_attn, lp.attn_norm), (lp.hc_ffn, lp.ffn_norm), ffn);
-            self.hc().pre_norm(&self.h[self.cur], sn, m)?;
-            if ffn {
-                self.moe_sublayer(layer, m)?;
-            } else {
-                self.attention_block(layer, at)?;
-            }
-            self.cur = self.hc().expand(&mut self.h, self.cur, m)?;
-            self.prof.lap_sublayer(ffn, t);
-            self.prof.shift_to_fetch_wait(&mut self.moe.fetch_wait);
-        }
-        join_layer(&mut self.prof)
-    }
-
-    /// V4 has no per-layer pre-hook. The shared loop calls this for both arms so the ORDER —
-    /// hook, then the block — has one spelling; V4.1's Engram blocks are what fills it.
-    fn pre_layer(&mut self, _layer: usize, _at: Extent) -> Result<()> {
-        Ok(())
-    }
-
-    /// `hc_head`, the final `RMSNorm`, and the head projection — the last three operations of
-    /// `Transformer.forward`, over the LAST of `m` rows.
-    ///
-    /// The head slices `x[:, -1]` AFTER the norm, but RMSNorm is per row, so norming one row
-    /// and norming all `m` then keeping the last are the same arithmetic. A norm whose
-    /// statistic was taken over ALL tokens is a real defect and it is a defect precisely
-    /// because the statistic is per row.
-    fn head_tail(&mut self, m: usize) -> Result<()> {
-        // Launch time only; the head's execution drains inside `argmax`'s
-        // `device_sync`, which `decode.rs` stamps into the same Head bucket.
-        let t = std::time::Instant::now();
-        let g = self.hc_geom();
-        let last = m - 1;
-        let h_last = self.h[self.cur].ptr();
-        // SAFETY: `h[cur]` row `last` is `hc * dim` f32 within an `m * hc * dim` allocation;
-        // `head_pre` is `hc` writable and `head_x` is `dim`. None aliases another, which every
-        // parameter of this launcher requires.
-        unsafe {
-            launch_hc_head_collapse(
-                h_last.cast::<f32>().add(last * g.hc * g.dim),
-                self.pin.hc_head.func,
-                // `base` THEN `scale` — the OPPOSITE order from `launch_hc_pre` below. Both are
-                // `*const f32`, and the head's scale is `[1]` where a block's is `[3]`, so a
-                // swap reads one of three floats as the scalar and three floats of `base` as
-                // the `[3]`: finite, plausible, wrong.
-                self.pin.hc_head.base,
-                self.pin.hc_head.scale,
-                self.head_pre.ptr_mut().cast(),
-                self.head_x.ptr_mut().cast(),
-                1,
-                g.hc,
-                g.dim,
-                g.eps,
-                g.hc_eps,
-                NULL_STREAM,
-            )?;
-        }
-        self.head_finish(t)
-    }
-}
-
-hc_arm!(
-    V4Engine<'_>,
-    this,
-    vocab,
-    this.cfg.hidden,
-    this.cfg.hc_mult,
-    this.dims.norm_eps
-);
 
 /// The pre-mix half of one hyper-connection sandwich, bundled.
 ///

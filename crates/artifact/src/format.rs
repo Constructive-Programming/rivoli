@@ -9,9 +9,10 @@
 //!                        #   block = gate‖up‖down; block n_experts = the shared expert
 //! L{03..NN}.i4           # optional int4 twin of the .vq3 (bin/fp8_to_i4): headerless,
 //!                        #   (n_experts + 1) blocks from offset 0. Streamed under --i4.
-//! L{00..NN}.f4           # DeepSeek-V4-Flash (bin/convert_v4): header + exactly n_experts
-//!                        #   FP4 blocks and NO shared block — V4's shared expert is fp8
-//!                        #   e4m3 and rides `resident.safetensors`. See [`RoutedFmt`].
+//! L{00..NN}.f4           # Kimi-K3 (bin/convert_k3) and Inkling 2 (bin/convert_inkling[_small]
+//!                        #   --f4): header + exactly n_experts FP4 blocks and NO shared
+//!                        #   block — the shared expert rides `resident.safetensors`. See
+//!                        #   [`RoutedFmt`].
 //! L{00..47}.mxfp8        # Inkling-2-Small (bin/convert_inkling_small): header + exactly
 //!                        #   n_experts MXFP8 blocks (one e4m3 byte per weight, one ue8m0
 //!                        #   byte per 32 along the input dim), NO shared block — Small ships

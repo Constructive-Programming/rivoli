@@ -2,19 +2,17 @@
 //! checkpoint ships in `encoding/tests/`, byte-for-byte, and against the token ids its own
 //! `tokenize_prompt` produces (`v41-tokenize-cases.json`, vendored with its driver).
 //!
-//! The V4 suite's argument (`v4_encoding_gold.rs`) carries over verbatim: a wrongly-framed
-//! prompt still produces fluent text, so nothing downstream can catch one, and the checkpoint's
-//! own `encoding/test_encoding.py` is the executable specification this file runs against the
-//! Rust port. The five text vectors are read from the checkpoint, never vendored, so a failing
-//! port cannot be made to pass by editing them. The token ids ARE vendored (the reference needs
-//! Python to produce them); the gate checks the live `tokenizer.json`, `encoding.py` and the five
-//! vendored inputs against the fixture's recorded hashes, so they cannot drift unnoticed.
+//! The argument: a wrongly-framed prompt still produces fluent text, so nothing downstream can
+//! catch one, and the checkpoint's own `encoding/test_encoding.py` is the executable
+//! specification this file runs against the Rust port. The five text vectors are read from the
+//! checkpoint, never vendored, so a failing port cannot be made to pass by editing them. The
+//! token ids ARE vendored (the reference needs Python to produce them); the gate checks the live
+//! `tokenizer.json`, `encoding.py` and the five vendored inputs against the fixture's recorded
+//! hashes, so they cannot drift unnoticed.
 //!
-//! **Why a second suite rather than a second checkpoint in the first.** V4.1's `encoding.py`
-//! is "fully self-contained … no dependency on encoding_dsv4" — a different script with a
-//! different probe file (`encoding/encoding.py`), five vectors where V4 shipped four, and a
-//! different default thinking mode in its own harness (`encode_case(case, thinking_mode="chat")`
-//! — a case without `thinking_mode` is CHAT there, where V4's harness passed the mode per test).
+//! **The default thinking mode is the reference harness's.** `encoding/test_encoding.py` runs
+//! `encode_case(case, thinking_mode="chat")`, so a vector without `thinking_mode` is CHAT, and
+//! `encode` below defaults the same way.
 //!
 //! **Red proof (P7), observed 2026-12-09** before the dialect existed: this suite, with
 //! `encode` below calling the V4 rendering (`messages_from_openai` + `EncodeOpts::new`), ran
@@ -31,8 +29,8 @@
 use rivoli_artifact::{
     tokenizer::Tokenizer,
     v4_encoding::{
-        Dialect, EffortBudget, EncodeOpts, Prompt, ThinkingMode, encode_messages,
-        messages_from_openai_v41, parse_v41_completion_text,
+        EffortBudget, EncodeOpts, Prompt, ThinkingMode, encode_messages, messages_from_openai_v41,
+        parse_v41_completion_text,
     },
 };
 use serde_json::Value;
@@ -79,7 +77,7 @@ fn encode(case: Value) -> Prompt {
         Some(n) => EffortBudget::new(u8::try_from(n.as_u64().unwrap()).unwrap()).unwrap(),
     };
     let opts = EncodeOpts {
-        dialect: Dialect::V41(budget),
+        effort: budget,
         ..EncodeOpts::new(thinking)
     };
     encode_messages(messages_from_openai_v41(messages).unwrap(), &opts).unwrap()
