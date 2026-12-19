@@ -8,8 +8,8 @@
 #
 #   tests/smoke-v41.sh [--expect-red[=FRAGMENT]] [artifact-dir] [max-mem-GiB]
 #
-# The snapshot defaults to the cold copy (hot NVMe has no room for its 425 GB, 2026-12-18);
-# `RIVOLI_V41_ART` overrides without editing the file.
+# The snapshot defaults to tests/v41-snapshot.sh's; `RIVOLI_V41_ART` overrides without editing
+# the file.
 # GPU cells run through tests/gpu-witness.sh (flock + KFD contention witness, never builds).
 # Exit 0 all cells green; first red exits 1 with the cell named.
 #
@@ -17,7 +17,9 @@
 set -euo pipefail
 
 source "$(dirname "$0")/smoke-lib.sh"
-ARTIFACT_DEFAULT=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214}
+# shellcheck source=tests/v41-snapshot.sh
+source "$(dirname "$0")/v41-snapshot.sh"
+ARTIFACT_DEFAULT=$V41_SNAPSHOT
 # 18176, not 18175: smoke-inkling-small.sh owns 18175 (they defaulted alike until 2026-12-10).
 smoke_setup smoke-v41 18176 "$@"
 [ -f "$ARTIFACT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $ARTIFACT/model.safetensors.index.json — set RIVOLI_V41_ART" >&2; exit 66; }

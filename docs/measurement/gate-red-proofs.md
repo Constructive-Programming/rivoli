@@ -3059,8 +3059,10 @@ their own tests. Deviceless plants, each `cmp`-restored:
 Device halves, PAID 2026-12-19 in window 4 on binaries built from `40e8771` (flocked; logs in
 `/var/cache/rivoli/scratch/park-2026-12-19/w4/`). Before every arm both GPUs read 17/13 MiB
 GTT with KFD empty. After some arms the arm's own KFD pid was still listed, and the timed-out
-prompt-store arm left its server orphaned holding 86 GiB GTT (`serve`'s `RETURN` trap does not
-run when `timeout` kills the parent shell). The kernel log held 8311 `init_user_pages: Failed
+prompt-store arm ended with its server still listed and 86 GiB GTT held; *corrected
+2026-12-19:* that server was exiting, not orphaned — the next arm started one second later at
+17 MiB with KFD empty, because a plain `timeout` signals the whole process group, server
+included. The orphan is real on other paths (below). The kernel log held 8311 `init_user_pages: Failed
 to get user pages` lines and 0 OOM, hung or fault lines. These arms took before/after
 snapshots only, with no in-arm contention witness (the two `run_arm` scripts below had one).
 
@@ -3082,6 +3084,29 @@ its last line (14:22:28 CET) precedes arm c's prefill by 2 s, so it does not cov
 because the database host did not resolve from the host shell; the rerun went through a
 port-forward (the script's header). Window 4's attempt was INCONCLUSIVE: `RIVOLI_V41_ART` was
 unset, it read the cold NFS snapshot, and it hit the window driver's 1500 s timeout.
+
+`tests/prompt-store.sh`'s server cleanup, red-proofed deviceless 2026-12-19 in the
+planted-and-reverted form: red on the pre-fix script (byte-identical to `447b0ad`'s), green on
+the fix, with the proof recorded rather than kept as a standing fixture
+(`/var/cache/rivoli/scratch/stdfmt-loader/orphan/prove.sh`, results `before3.txt` and
+`after3.txt`). The proof copies the script with two lines changed, both because its stub
+server never touches the device: the GPU lock path becomes a scratch lock file, and `gtt_used`
+reports 0 (a Vulkan tenant on card1 would otherwise hold every arm). The stub is `exec sleep
+3141`, seen alive before each kill; a run is VACUOUS if it never was (the proof's first two
+attempts were, once on a missing `TOUR.md`, once on the GTT wait). After each kill it checks
+three things: the stub is gone, no flock, serve shell or witness loop of the run is left
+(matched by command line; their short-lived children such as a 5 s `sleep` are not checked),
+and the scratch lock is free.
+
+| run ended by | before the fix (`serve`'s `RETURN` trap only) | after (`setpriv --pdeathsig TERM` on serve's shell and the server; `pkill -P $$` on exit) |
+|---|---|---|
+| `timeout 6` (signals the process group) | stub gone, nothing left, lock free | stub gone, nothing left, lock free |
+| `timeout --foreground 6` (signals the script only) | STUB SURVIVED, run processes left, LOCK HELD | stub gone, nothing left, lock free |
+| `kill -TERM` of the script's pid | STUB SURVIVED, run processes left, LOCK HELD | stub gone, nothing left, lock free |
+
+Two paths are not covered. A SIGKILL of the script runs no trap, and flock has no death signal.
+And `setpriv` sets the death signal after its fork, so a parent that dies in that window of a
+few milliseconds, at an arm's or a server's start, leaves the child unsignalled.
 
 **The DSpark drafter's load hang is NOT red-proofed, and nothing here proves a fix.** On
 2026-12-19 at 07:38Z, `tests/dspark-lossless.sh` at its default `--max-mem 108` hung inside the

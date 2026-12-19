@@ -155,11 +155,15 @@ projection. Only then does the converter go.
 1214's gate is `crates/cli/tests/v41_snapshot_equiv.rs`, on demand and deviceless:
 
 ```text
-RIVOLI_V41_ART=/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214 \
+RIVOLI_V41_ART=/var/db/rivoli/deepseek-v4.1-flash-1214 \
   CARGO_TARGET_DIR=/var/cache/rivoli/target/<checkout> \
   cargo test -p rivoli --no-default-features --test v41_snapshot_equiv \
   -- --ignored --test-threads=1 --nocapture
 ```
+
+*Corrected 2026-12-19:* the command named the cold copy, from when the hot NVMe had no room
+for the snapshot. 1214 is back on hot storage, and the device gates now default to it through
+`tests/v41-snapshot.sh`; the cold copy still works here, only slower.
 
 1. **Shared loader** (§3.1–3.3): snapshot open, multi-region expert reads, load-time
    transforms. Deviceless unit tests on the region math, including a straddling read and a

@@ -32,8 +32,9 @@ CONFS=("$@")
 [ ${#CONFS[@]} -gt 0 ] || CONFS=(0.85 0.7)
 
 BIN=${DSPARK_BIN:-${CARGO_TARGET_DIR:-}/release/rivoli}
-# The cold copy: hot NVMe has no room for the snapshot's 425 GB (2026-12-18).
-ART=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214}
+# shellcheck source=tests/v41-snapshot.sh
+source "$(dirname "$0")/v41-snapshot.sh"
+ART=$V41_SNAPSHOT
 # The drafter is the snapshot's own `mtp.*` layers.
 DRAFT=${RIVOLI_DSPARK_ART:-$ART}
 TOKENS=${DSPARK_TOKENS:-256}

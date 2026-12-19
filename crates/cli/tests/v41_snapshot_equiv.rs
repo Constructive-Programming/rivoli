@@ -12,7 +12,7 @@
 //! On demand and deviceless — it reads ~45 GB of the snapshot and needs no GPU:
 //!
 //! ```text
-//! RIVOLI_V41_ART=/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214 \
+//! RIVOLI_V41_ART=/var/db/rivoli/deepseek-v4.1-flash-1214 \
 //!   CARGO_TARGET_DIR=/var/cache/rivoli/target/<checkout> \
 //!   cargo test -p rivoli --no-default-features --test v41_snapshot_equiv \
 //!   -- --ignored --test-threads=1 --nocapture

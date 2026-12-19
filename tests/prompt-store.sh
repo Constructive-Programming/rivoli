@@ -22,7 +22,8 @@
 # runs. From rh-anine's host shell the cluster name does not, every store operation fails, and
 # the gate ends VACUOUS after all four arms; port-forward instead (e.g. `kubectl -n ai
 # port-forward svc/db 15432:5432`) and point a 0600 copy of the URL file at 127.0.0.1:15432.
-# (2) RIVOLI_V41_ART names the hot snapshot: the cold default below is too slow to finish.
+# (2) RIVOLI_V41_ART, if set, names a hot copy: from NFS one 774-token prefill took 849 s
+# (2026-12-19), past any window's timeout.
 set -uo pipefail
 bin=${1:?usage: prompt-store.sh <bin> <url-file> <scratch> [--expect-red]}
 url=${2:?url file} SCRATCH=${3:?scratch dir} red=${4:-}
@@ -32,8 +33,9 @@ cp "$bin" "$SCRATCH/rivoli" && head -c 16 /dev/urandom >>"$SCRATCH/rivoli" || ex
 bin=$SCRATCH/rivoli
 # shellcheck source=tests/gpu-witness.sh
 source "$(dirname "$0")/gpu-witness.sh"
-# Cold by default; a 774-token prefill from NFS took 849 s (2026-12-19), so set RIVOLI_V41_ART.
-model=${RIVOLI_V41_ART:-/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214} port=18931
+# shellcheck source=tests/v41-snapshot.sh
+source "$(dirname "$0")/v41-snapshot.sh"
+model=$V41_SNAPSHOT port=18931
 drafter=$model
 
 python3 - "$SCRATCH" "$(dirname "$0")/../docs/00-orientation/TOUR.md" <<'PY'
@@ -47,13 +49,23 @@ json.dump({"messages": [s, q], "max_tokens": 32}, open(f"{d}/r1.json", "w"))
 json.dump({"messages": [s, q, a, q2], "max_tokens": 32}, open(f"{d}/r4.json", "w"))
 PY
 
+# A server must never outlive the run: one holds ~86 GiB of GTT. serve's RETURN trap stops it on
+# any return, but a TERM or INT sent to this script alone (a kill of its pid, a driver's
+# `timeout --foreground`) never reaches serve's shell. So serve's shell (under flock) and the
+# server (under serve) each die with their parent (`setpriv --pdeathsig`), and on exit this
+# script kills its own children (flock and the witness loop), never the driver's process group.
+# The server is still exiting when the script returns; it holds the lock until it is gone, so a
+# driver should wait on the lock, not the script. Red-proofed deviceless 2026-12-19
+# (gate-red-proofs.md §36).
+trap 'pkill -P $$' EXIT
+
 # serve <out-prefix> <url-file|none> <puts> <req>... : one server lifetime; waits for <puts>
 # store writes (the writer is a background thread) before stopping the server.
 serve() {
     local out=$1 u=$2 puts=$3 store=() srv i=0 r
     shift 3
     [ "$u" = none ] || store=(--prompt-store "$u")
-    "$bin" "$model" --dspark "$drafter" --ctx 4096 --max-mem 84 --port $port "${store[@]}" \
+    setpriv --pdeathsig TERM "$bin" "$model" --dspark "$drafter" --ctx 4096 --max-mem 84 --port $port "${store[@]}" \
         >"$out.server.log" 2>&1 &
     srv=$!
     trap 'kill $srv 2>/dev/null; wait $srv 2>/dev/null' RETURN
@@ -82,7 +94,7 @@ arm() {
     shift
     for _ in $(seq 120); do [ "$(gtt_used)" -lt $((1 << 30)) ] && break; sleep 1; done
     echo "== arm $name"
-    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" bash -c 'serve "$@"' _ "$SCRATCH/$name" "$@" ||
+    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" setpriv --pdeathsig TERM bash -c 'serve "$@"' _ "$SCRATCH/$name" "$@" ||
         { echo "arm $name failed"; cat "$SCRATCH/$name.out"; exit 1; }
 }
 msg() { python3 -c 'import json,sys; m=json.load(open(sys.argv[1]))["choices"][0]["message"]; print(json.dumps([m.get("reasoning_content"), m.get("content")]))' "$1"; }

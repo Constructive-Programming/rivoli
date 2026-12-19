@@ -1,7 +1,7 @@
 //! GPU smoke test for DeepSeek-V4.1-Flash's 3-layer DSpark drafter resident on RX 5700 (`gfx1010`).
 //!
-//! Reads the 1214 snapshot at `RIVOLI_V41_ART`, default the cold copy (hot NVMe has no room for
-//! it, 2026-12-18). Skips cleanly only when no secondary GPU is present; a missing snapshot
+//! Reads the 1214 snapshot at `RIVOLI_V41_ART`, default the one the shell gates use
+//! (`tests/v41-snapshot.path`). Skips cleanly only when no secondary GPU is present; a missing snapshot
 //! fails. Run flocked: `flock /var/run/sys-gpu.lock -c 'CARGO_TARGET_DIR=... cargo test -p
 //! rivoli-engine --test v41_dspark -- --test-threads=1 --nocapture'`
 
@@ -13,9 +13,10 @@ use rivoli_engine::secondary::probe_secondary;
 use rivoli_engine::v41::dspark::{DsparkDrafter, DsparkPin};
 use std::path::Path;
 
+/// `RIVOLI_V41_ART`, else the shell gates' default (`tests/v41-snapshot.path`, embedded here).
 fn snapshot_dir() -> String {
     std::env::var("RIVOLI_V41_ART")
-        .unwrap_or_else(|_| "/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214".to_string())
+        .unwrap_or_else(|_| include_str!("../../../tests/v41-snapshot.path").trim().to_string())
 }
 
 /// The loaded pin, its config, the card it sits on, and the load's wall time — or `None` with
