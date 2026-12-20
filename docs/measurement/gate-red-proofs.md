@@ -3176,3 +3176,120 @@ combinations of which wave lands last go red, with 17,554 to 17,617 differing an
 1,062,789 or 1,062,912. The red does not depend on the race: the zero tail cannot match, because
 the probe asserts that no source byte is 0x00. So the first mismatch's position depends on the
 race, and the red itself is deterministic.
+
+## 38. D6 window 8 on `9d28fb1`: arms B and C lossless, both plants red, and the sole-tenant self-refusal (added 2026-12-20, device)
+
+The coordinator ran these arms with `run_arm`. The binaries were built from `9d28fb1` (clean
+worktree, `kryptt/d6-step3`) outside the lock. Every witness file is empty, and every arm started
+at 31 MiB GTT. The commit, the binary sha256s (`rivoli` `64dbfbc66023c219`, plant-b
+`45e3bc10fa4ecb42`, plant-c `8bd91c991a5081e3`), the rc values (read unpiped) and the log index
+are in `/var/cache/rivoli/scratch/d6-step3/w8/coordinator.log`. The logs beside it are `ab.log`,
+`plant-b.log`, `plant-c.log` and `smoke-v41.log`. Window 7 (aborted, `bdcf9c4`) is in `../w7/`.
+
+**Outcome: D6's arms B and C were measured. Both are lossless, and neither gives a tok/s win at
+128 tokens on this prompt.** This is a well-evidenced negative.
+
+### 38.1 `tests/d6-ab.sh`: every expert source decodes a1's ids
+
+Run on `/var/db/rivoli/deepseek-v4.1-flash-1214-c`, with 29 prompt and 128 generated tokens in
+each arm. rc 0, GREEN: 640 ids compared (five arms × 128) and all identical to a1. Every arm had
+the same 27,495 hits and 2,985 misses in the bench line, and 31,122 hits and 5,557 misses in the
+pool totals. The pool counts are the fetch-ring charge at work (D6 step 3, `bdcf9c4`): each
+arm's pool shrinks by its own ring and RAM bytes.
+
+| arm | source | tok/s | B/miss from disk (reads) | B/miss from RAM | ring | charged | pool slots |
+|---|---|---|---|---|---|---|---|
+| a1 | raw snapshot | 8.06 | 18,808,832 (2) | 0 | 64 | 1080.2 MiB | 5642 |
+| b | `--scales-in-ram` | 8.32 | 17,698,816 (1) | 137,855 | 32 | 2571.8 MiB | 5558 |
+| a2 | raw snapshot | 8.20 | 18,808,832 (2) | 0 | 64 | 1080.2 MiB | 5642 |
+| c | `--expert-copy` | 7.97 | 17,834,626 (1) | 0 | 32 | 547.2 MiB | 5671 |
+| b64 | `--scales-in-ram --fetch-ring 64` | 8.20 | 17,698,816 (1) | 137,855 | 64 | 3111.9 MiB | 5528 |
+| c64 | `--expert-copy --fetch-ring 64` | 8.08 | 17,834,626 (1) | 0 | 64 | 1094.5 MiB | 5641 |
+
+Notes on the table:
+- The B/miss figures are measured pool totals divided by misses. The engine's "expert source
+  applied" line gives per-expert figures (B 138,569 B from RAM; C 17,835,319 B from disk).
+- **B's charge** is its 32 × 17,698,816 B bounce ring plus the 2,130,345,724 B packed head region
+  (15,360 heads, the 40 decoder layers × 384; the snapshot's other 384 experts are the three MTP
+  blocks' 128 each, which only the DSpark drafter reads).
+
+**Speed:**
+- The A-vs-A floor is 0.14 tok/s (a1 8.06, a2 8.20), and every arm is DROP against the better A.
+- The two plant runs (§38.2) add two more A-vs-A pairs: 8.02/8.19 (floor 0.17) and 8.18/8.24
+  (floor 0.06).
+- Their unplanted arms were c 8.04 and c64 8.15 in plant-b's run, and b64 7.91 in plant-c's.
+- Across the three runs A spans 8.02 to 8.24 tok/s. Every B and C figure lies inside that spread
+  except b at 8.32, one arm 0.08 above it with no repeat.
+- So cutting about 1.1 MB (6%) from each miss's disk read buys nothing measurable at this
+  length.
+
+### 38.2 The two plants: each reddens exactly its own arms
+
+Both plants are `git apply`'d patches in `/var/cache/rivoli/scratch/d6-step3/plants/`, built
+and then reverted with `git apply -R`. A clean rebuild afterwards was `cmp`-identical to the
+shipped binary, which shows the plant changed the tree and that the revert restored it.
+
+| plant | what it breaks | result |
+|---|---|---|
+| `gpu-b-neighbour-head.patch` | `ram_decode` (`routed/geom.rs`) decodes row `(row + 1) % len`'s head, so every B miss gets its neighbour's scales | `--expect-red=b`: rc 0, EXPECT-RED OK; b and b64 RED at id 1; a2, c and c64 GREEN |
+| `gpu-c-skip-head-decode.patch` | `transfer.rs` skips `rans_decode_record` for the head, so every C miss keeps the record's undecoded bytes where the scales go | `--expect-red=c`: rc 0, EXPECT-RED OK; c and c64 RED at id 0; a2, b and b64 GREEN |
+
+Each plant leaves the other source's arms green, so the two plants also prove the gate can tell
+B from C, in both directions.
+
+Plant b's first differing id is 1, not 0. Why the first id (from prefill) survived the plant has
+not been established; the arm is red either way.
+
+### 38.3 The sole-tenant self-refusal: red in window 7, green in window 8
+
+- **Red:** window 7 on `bdcf9c4`, arm b, aborted (`../w7/ab.log`, `../w7/run1/b.log`). The
+  arm logged the packed head region (2,130,345,724 B in 4.1 s), then its partition, then
+  `refusing to start: 2.0 GiB GPU memory already in use by another tenant (sole-tenant rule; free
+  the GPU and retry)`. GTT was 31 MiB before the arm. The 2.0 GiB was the arm's own head region:
+  `mem_info_gtt_used` counts GTT for the whole device, and the guard ran only in
+  `DeviceTier::new`, after the F4 pin had allocated that region.
+- **Fix** (`45dba39`): `Engine::open` asks the guard first, and the three allocators in
+  `device.rs` each ask it before allocating. The first answer holds for the process.
+- **Green:** window 8, arms b and b64 (§38.1) start and decode with the same head region.
+- **Not exercised:** the guard's refusal half, i.e. a real foreign tenant above 1 GiB still
+  refused under the latched guard. No arm in window 8 planted one. The guard is in the rocm-only
+  `tier` module, so there is no deviceless proof of either half.
+
+### 38.4 `tests/smoke-v41.sh`: the expert-read refusals
+
+rc 0, SMOKE GREEN, 9 cells (`smoke-v41.log`). Four cells are new in D6 step 3 (`bdcf9c4`). Each
+asserts the refusal against the message fragment the code itself defines:
+
+| cell | flags | fragment | how run |
+|---|---|---|---|
+| scales-vs-copy | `--scales-in-ram --expert-copy DIR` | "cannot be used with" | unlocked; refused at parse |
+| ring-not-pow2 | `--fetch-ring 48` | "is not a power of two" | unlocked; refused at parse |
+| ring-below-batch | `--max-mem … --fetch-ring 32` (A needs 64) | "at or above the reads one layer" | `run_arm`, witnessed |
+| copy-revision | `--expert-copy` naming a copy of another `REVISION` | "streams another model's experts" | `run_arm`, witnessed |
+
+`smoke-glm.sh`'s three new arch cells ("streams no V4.1 snapshot" ×2, "wired into the
+DeepSeek V4.1 pin only") were **not run**, because the GLM artifact has been deleted. Their
+deviceless counterparts are the legality test `expert_read_knobs_are_v41s_alone`, red-proofed
+in D6 step 3 by planting V4.1-refuses and GLM-accepts. For the same reason (artifacts deleted or
+only in cold storage), `k3_anchor_decode`, `compressed_pool_rans` and `inkling_*_mxfp8` were not
+run: the fetch-ring charge reaches those engines unwitnessed.
+
+### 38.5 The deferred timing check: d4d1260's whole-record rANS decode costs nothing
+
+`d4d1260` (cherry-picked here as `cf2abcf`) routes every rANS decode through one whole-record
+`rans_decode_record`. The coordinator ran its before/after check in this window. The binaries
+were `kernel_rans_decode` and `kernel_moe_mxfp8_rans`, built in release by
+`/var/cache/rivoli/scratch/deferred-fix/bins.sh`. "Before" is the parent tree (its checkout under
+`deferred-fix/base` has since been removed); "after" is the stdfmt-loader worktree at `d4d1260`.
+They ran ABAB, all 8 arms rc 0 with empty witnesses. Logs:
+`/var/cache/rivoli/scratch/deferred-fix/w8/`.
+
+| probe | before | after |
+|---|---|---|
+| rANS decode, mini L00 e0, warm | 0.077, 0.075 ms | 0.076, 0.076 ms |
+| rANS decode, small L00 e0, warm (cold) | 0.337, 0.335 ms (0.342, 0.339) | 0.337, 0.337 ms (0.342, 0.340) |
+| `fused_v4` Small-8exp | 1221.6, 1233.8 µs | 1240.4, 1221.7 µs |
+
+The decode figures move by at most 0.002 ms. The `fused_v4` after pair (18.7 µs apart) is no
+wider than run-to-run noise, given that the before pair is itself 12.2 µs apart. Every decode is
+BIT-EXACT. No change beyond noise.
