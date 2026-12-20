@@ -77,7 +77,7 @@ against the upstream fp8's 735 GB (9.2 vs 22.65 GB of cold expert bytes per toke
      The ring's entry count must cover K × top-k per layer (6 × 6 = 36 for V4.1).
    **CORRECTED 2026-12-18** (step 1 as built, `kryptt/stdfmt-loader`), four ways:
    - *K is 2 on 1214, and the ring is 64, not 36.* Over the snapshot's whole index
-     (15,744 routed experts, `/var/cache/rivoli/scratch/stdfmt-loader/regions.py`) every
+     (15,744 experts: 15,360 routed + 384 MTP, `/var/cache/rivoli/scratch/stdfmt-loader/regions.py`) every
      expert is exactly two contiguous runs — its three e8m0 scale grids (1,105,920 B), then
      its three e2m1 matrices (17,694,720 B), w1/w2/w3 in that order in both — no expert spans
      two shards, 0 of 31,488 runs start on a 4 KiB boundary, and 43 end inside their shard's
@@ -233,6 +233,8 @@ ids must not change.
   of the pinned upstream checkpoint. It must carry the checkpoint revision it was made from and
   pass `compress_routed --verify` before it is used. A requantization is never admitted.
   Inkling is where the gain is measured (16–24% fewer NVMe bytes, +15–25% tok/s).
+- **D6 OUTCOME 2026-12-20: arms B and C measured lossless, DROP under the step-3 rule (B
+  borderline, see the worklog); Engram scales not tried, so that half of D6 stays open.**
 - **D6 — V4.1: hold the expert and Engram scales compressed in RAM. MEASURE FIRST** (owner,
   2026-12-19). A census of the 1214 hot copy (every 9th shard, 282 MB of expert bytes,
   order-0, `/var/cache/rivoli/scratch/v41-entropy/ent.py`) puts the fp4 weights at 97.1% of
@@ -268,7 +270,7 @@ ids must not change.
 - **2026-12-19** — D5 and D6 decided by the owner, D4 absorbed into D6. The 1214 scale
   census was taken (D6). The merged compression work (`41a4248`..`a1edfa1`) and the loader
   branch both rewrite `fetch/stream.rs`, `routed.rs`, `routed/geom.rs` and
-  `routed/preload.rs`. Integrating `origin/main` precedes D6 step 2.
+  `routed/preload.rs`. Integrating `origin/main` precedes D6 step 2 (done: `3a6939b`).
 - **2026-12-19** — D6 step 1 measured (deviceless). The probe calls the merged
   `rans::encode_block` / `decode_block_into` (`origin/main` @ `a1edfa1`) on a scratch copy:
   `/var/cache/rivoli/scratch/d6-probe/` (`main-src/crates/artifact/examples/d6.rs`, `run.log`).
@@ -303,7 +305,7 @@ ids must not change.
   compressed. Next is step 3, the witnessed A/B of arms A, B and C.
 - **2026-12-20** — **D6 step 3: B and C are lossless and give no tok/s win; both DROP.**
   Window 8, `kryptt/d6-step3` @ `9d28fb1`, release, hot NVMe, `--max-mem 108`, 29-token
-  prompt + 128 generated, one binary for every arm (`tests/d6-ab.sh`; evidence and rc values
+  prompt + 128 generated, one binary for every arm (`tests/d6-ab.sh`; `docs/measurement/gate-red-proofs.md` §38; evidence and rc values
   in `/var/cache/rivoli/scratch/d6-step3/w8/coordinator.log`, every contention witness empty).
   Arm B is `--scales-in-ram` (15,360 scale heads, 2,130,345,724 B packed in 4.1 s at load and
   charged to the budget); arm C is `--expert-copy`, a 273,950,822,400 B on-disk copy written by
@@ -326,12 +328,26 @@ ids must not change.
   7.91–8.32: b's 8.32 is 0.08 above A's highest in one unrepeated arm, while b64 in the same
   run and b64 in the C plant run read 8.20 and 7.91, so no arm shows a repeatable gain. The red proofs went red only where planted: a B plant
   that decodes the neighbouring expert's scales reddens b and b64 at id 1, and a C plant that
-  skips the scale decode reddens c and c64 at id 0. The measured misses read 5–6% fewer disk
-  bytes and one read instead of two, and the A/B cannot see that at this scale: at ~2,985
-  misses per 128 tokens the fetch is not the term these arms move (window 1's wall split was
-  attend 21 + ffn 60 + fetch-wait 37 ms per token, on a cold-start prompt). B's 2.1 GB pin also
-  costs 84 resident slots. Neither path is wired in by default. Re-measure only if a longer
-  decode or a fetch-bound regime makes misses dominate. The branch keeps the legality rows,
+  skips the scale decode reddens c and c64 at id 0. Per-token wall splits from each arm's
+  own log (`w8/ab-run/<arm>.log`, ms): fetch-wait is a quarter of the wall and B does move it.
+
+  | arm | wall | attend | ffn | fetch-wait |
+  |---|---|---|---|---|
+  | a1 | 124.0 | 20.7 | 61.4 | 33.7 |
+  | b | 120.2 | 20.6 | 63.0 | 28.3 |
+  | a2 | 122.0 | 20.4 | 61.5 | 31.8 |
+  | c | 125.5 | 20.5 | 61.3 | 34.8 |
+  | b64 | 122.0 | 20.5 | 62.7 | 31.0 |
+  | c64 | 123.8 | 20.4 | 61.0 | 34.6 |
+
+  B's fetch-wait is 3.5–5.4 ms under the two A arms, and A's own varies by 1.9 ms between
+  runs; ~1.5 ms of the saving reappears in ffn (the scale decode runs on the GPU before the
+  GEMV). C reads 5% fewer bytes in one read yet waits as long as A or longer, so a single
+  larger read buys nothing here. B's 2.1 GB pin also costs 84 resident slots. **The verdict
+  under the pre-registered rule is DROP for both, but B is not a clean negative:** a ~3% wall
+  gain from fetch-wait is plausible and sits at the edge of this run's floor. Settling it
+  needs repeated B/A pairs or a longer decode, not this one 128-token run. Neither path is
+  wired in by default. The branch keeps the legality rows,
   the fetch-ring budget charge and the sole-tenant fix (`45dba39`; window 7 had refused arm B
   on its own 2.0 GiB of GTT), which stand on their own.
 
