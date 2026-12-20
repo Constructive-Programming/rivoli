@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. Lossless compression is exempt from the standard-formats rule, and compressed copies live on disk (§5 D5). Holding V4.1's expert and Engram scales compressed in RAM, which makes each expert one read, is the next measurement (§5 D6, which absorbs D4).
+verdict: PLAN, NOT STARTED (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way. Lossless compression is exempt from the standard-formats rule, and compressed copies live on disk (§5 D5). §5 D6 measured 2026-12-20: V4.1 scales held compressed in RAM (arm B) and an on-disk compressed copy (arm C) both decode identical ids and give no tok/s win beyond the A-vs-A floor at 128 tokens, so both are DROPPED; Engram scales were not tried.
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -252,6 +252,38 @@ ids must not change.
   17,567 of 1,105,920 bytes, first at 1,062,912, and no guard fired. The Engram per-lookup
   tile decode was NOT priced here and is still owed before Engram scales can be held
   compressed. Next is step 3, the witnessed A/B of arms A, B and C.
+- **2026-12-20** — **D6 step 3: B and C are lossless and give no tok/s win; both DROP.**
+  Window 8, `kryptt/d6-step3` @ `9d28fb1`, release, hot NVMe, `--max-mem 108`, 29-token
+  prompt + 128 generated, one binary for every arm (`tests/d6-ab.sh`; evidence and rc values
+  in `/var/cache/rivoli/scratch/d6-step3/w8/coordinator.log`, every contention witness empty).
+  Arm B is `--scales-in-ram` (15,360 scale heads, 2,130,345,724 B packed in 4.1 s at load and
+  charged to the budget); arm C is `--expert-copy`, a 273,950,822,400 B on-disk copy written by
+  `pack_snapshot --verify` (rANS-coded scales + raw fp4 per expert, one record). The 15,744
+  experts of step 1 include the 3 MTP blocks' 384, which the DSpark drafter holds resident;
+  the routed set is 15,360. Every arm decoded 128 ids identical to A's (640 compared), with
+  27,495 hits / 2,985 misses in each:
+
+  | arm | ring | pool slots | disk B/miss (reads) | tok/s |
+  |---|---|---|---|---|
+  | a1 | 64 | 5642 | 18,808,832 (2) | 8.06 |
+  | b | 32 | 5558 | 17,698,816 (1) + 137,855 from RAM | 8.32 |
+  | a2 | 64 | 5642 | 18,808,832 (2) | 8.20 |
+  | c | 32 | 5671 | 17,834,626 (1) | 7.97 |
+  | b64 | 64 | 5528 | as b | 8.20 |
+  | c64 | 64 | 5641 | as c | 8.08 |
+
+  This run's A-vs-A floor is 0.14 tok/s, and no arm clears it. The two red-proof runs added A
+  pairs of 8.02/8.19 and 8.18/8.24, so A spans 8.02–8.24 over three runs, and every B and C
+  figure (7.91–8.32) falls inside it. The red proofs went red only where planted: a B plant
+  that decodes the neighbouring expert's scales reddens b and b64 at id 1, and a C plant that
+  skips the scale decode reddens c and c64 at id 0. The measured misses read 5–6% fewer disk
+  bytes and one read instead of two, and the A/B cannot see that at this scale: at ~2,985
+  misses per 128 tokens the fetch is not the term these arms move (window 1's wall split was
+  attend 21 + ffn 60 + fetch-wait 37 ms per token, on a cold-start prompt). B's 2.1 GB pin also
+  costs 84 resident slots. Neither path is wired in by default. Re-measure only if a longer
+  decode or a fetch-bound regime makes misses dominate. The branch keeps the legality rows,
+  the fetch-ring budget charge and the sole-tenant fix (`45dba39`; window 7 had refused arm B
+  on its own 2.0 GiB of GTT), which stand on their own.
 
 - **2026-12-14** — D1–D3 decided by the owner; deletion of GLM, rivoli-quantized and 1017
   artifacts started (`/var/cache/rivoli/scratch/delete.log`).
