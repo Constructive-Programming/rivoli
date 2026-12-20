@@ -273,8 +273,9 @@ ids must not change.
   | c64 | 64 | 5641 | as c | 8.08 |
 
   This run's A-vs-A floor is 0.14 tok/s, and no arm clears it. The two red-proof runs added A
-  pairs of 8.02/8.19 and 8.18/8.24, so A spans 8.02–8.24 over three runs, and every B and C
-  figure (7.91–8.32) falls inside it. The red proofs went red only where planted: a B plant
+  pairs of 8.02/8.19 and 8.18/8.24, so A spans 8.02–8.24 over three runs. B and C span
+  7.91–8.32: b's 8.32 is 0.08 above A's highest in one unrepeated arm, while b64 in the same
+  run and b64 in the C plant run read 8.20 and 7.91, so no arm shows a repeatable gain. The red proofs went red only where planted: a B plant
   that decodes the neighbouring expert's scales reddens b and b64 at id 1, and a C plant that
   skips the scale decode reddens c and c64 at id 0. The measured misses read 5–6% fewer disk
   bytes and one read instead of two, and the A/B cannot see that at this scale: at ~2,985
