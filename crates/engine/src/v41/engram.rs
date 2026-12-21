@@ -18,8 +18,8 @@
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::engram::{
-    ENGRAM_LAYERS, EngramRows, HASH_COLS, HEAD_DIM, HashLayout, LAYER_IDS, NUM_EMBEDDINGS,
-    PAD_TOKEN_ID, ROW_BYTES, build_compressed_token_map,
+    ENGRAM_LAYERS, EngramRows, HASH_COLS, HEAD_DIM, HashLayout, LAYER_IDS, MAX_NGRAM_SIZE,
+    NUM_EMBEDDINGS, PAD_TOKEN_ID, ROW_BYTES, build_compressed_token_map,
 };
 use rivoli_artifact::format::Safetensors;
 use rivoli_artifact::quant::f4::e8m0;
@@ -66,7 +66,7 @@ impl EngramTables {
     }
 
     /// Map a raw token id through the S5 compressed vocabulary (falls back to `pad_id`).
-    pub fn compress_id(&self, raw: u32) -> u64 {
+    fn compress_id(&self, raw: u32) -> u64 {
         u64::from(
             self.token_map
                 .get(raw as usize)
@@ -75,15 +75,27 @@ impl EngramTables {
         )
     }
 
-    /// Compressed pad id (`token_map[PAD_TOKEN_ID]`).
-    pub fn compressed_pad_id(&self) -> u64 {
-        u64::from(self.pad_id)
+    /// The 24 hash ids of each of `positions` on `slot`: the position's own token and up to three
+    /// back from `history`, through the compressed map, the pad id where the sequence has none.
+    pub fn hash_ids(
+        &self,
+        slot: usize,
+        history: &[u32],
+        positions: std::ops::Range<usize>,
+    ) -> Vec<[u64; HASH_COLS]> {
+        positions
+            .map(|pos| {
+                let mut toks = [u64::from(self.pad_id); MAX_NGRAM_SIZE];
+                for (back, tok) in toks.iter_mut().enumerate() {
+                    if pos >= back {
+                        *tok = self.compress_id(history[pos - back]);
+                    }
+                }
+                self.layout.hash_position(slot, &toks)
+            })
+            .collect()
     }
 
-    /// The derived bucket tables every id in this run is addressed through.
-    pub fn layout(&self) -> &HashLayout {
-        &self.layout
-    }
     /// Fetch and dequantize the 24 rows one position hashed to, one column per hash id.
     ///
     /// `out_f32` is `HASH_COLS · HEAD_DIM = 6,144` f32 (24 KiB), column-major by hash column —

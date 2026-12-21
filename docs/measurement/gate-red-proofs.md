@@ -3146,6 +3146,11 @@ unaffected.
 | `rans_decode_v41_scales`, clean | rc 0, 1 passed; figures below |
 | `rans_decode_v41_scales`, plant (`launch` passes `raw_len - 512`) | rc 101 at `rans_decode_v41_scales.rs:99`: `GPU decode differs from the source scales: 17567 of 1105920 bytes, first at 1062912`; no launch guard fired |
 
+> **Note 2026-12-21:** the probe's `launch` and byte check moved to
+> `crates/engine/tests/common/rans.rs` (shared with `engram_tile_decode.rs`), and the panic now
+> reads `GPU decode differs from the source bytes`. The plant above is now an edit to `launch`
+> there. The check's logic is unchanged; the Engram probe's own device plant re-reddens it.
+
 The probe's sample: 64 experts, one per (layer `i % 40`, expert `(i * 97) % 384`), each record
 the expert's w1, w2 and w3 `.scale` tensors concatenated (1,105,920 B raw); 70,778,880 B raw in
 all, encoded with `rans::encode_block` to 8,807,008 B (12.44%). Event and wall times are

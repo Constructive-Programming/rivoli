@@ -27,7 +27,7 @@ use crate::device::{DeviceBuf, as_le_bytes};
 use crate::v4::forward::{HcOut, hc_arm, hc_pre, join_layer, sub_norm};
 use crate::v4::select::Extent;
 use anyhow::{Context, Result};
-use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
+use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f8_prefix, launch_engram_gate_f32, launch_gemv_bf16_r4,
@@ -186,18 +186,8 @@ impl V41Engine<'_> {
 
     /// Compute the `at.seqlen` Engram hash id arrays for `slot`.
     fn engram_hash_ids(&self, at: Extent, slot: usize) -> Vec<[u64; HASH_COLS]> {
-        (0..at.seqlen)
-            .map(|t| {
-                let pos = at.start_pos + t;
-                let mut toks = [self.engram.tables.compressed_pad_id(); MAX_NGRAM_SIZE];
-                for (back, slot_tok) in toks.iter_mut().enumerate() {
-                    if pos >= back {
-                        *slot_tok = self.engram.tables.compress_id(self.history[pos - back]);
-                    }
-                }
-                self.engram.tables.layout().hash_position(slot, &toks)
-            })
-            .collect()
+        let positions = at.start_pos..at.start_pos + at.seqlen;
+        self.engram.tables.hash_ids(slot, &self.history, positions)
     }
 
     /// Launch background prefetch of `slot`'s Engram rows (`0` = layer 1, `1` = layer 14) at layer 0.

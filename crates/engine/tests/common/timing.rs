@@ -29,3 +29,9 @@ pub fn time_on(stream: *mut std::ffi::c_void, body: impl FnOnce()) -> Timing {
         wall_us,
     }
 }
+
+/// The middle of `v` once sorted (the upper middle for an even count).
+pub fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}

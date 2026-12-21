@@ -84,6 +84,9 @@ pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, timing::*, 
 #[cfg(feature = "rocm")]
 pub mod moe;
 
+#[cfg(feature = "rocm")]
+pub mod rans;
+
 /// The DeepSeek-V4.1-1214 snapshot: `RIVOLI_V41_ART`, else the shell gates' default
 /// (`tests/v41-snapshot.path`, embedded here so the two cannot drift).
 pub fn v41_snapshot_dir() -> String {
@@ -92,6 +95,13 @@ pub fn v41_snapshot_dir() -> String {
             .trim()
             .to_string()
     })
+}
+
+/// The V4.1-1214 snapshot's directory and its shards, opened in place.
+pub fn open_v41_snapshot() -> (String, rivoli_artifact::format::Safetensors) {
+    let dir = v41_snapshot_dir();
+    let st = rivoli_artifact::format::Safetensors::open_dir(&dir).expect("open snapshot");
+    (dir, st)
 }
 
 // (`walk` stayed with its consumers — the cli crate's registry meta-gates own the one
