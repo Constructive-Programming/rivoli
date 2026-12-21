@@ -403,18 +403,7 @@ impl MoeState {
             // primary, so the secondary's row 2 is inside it.
             unsafe { sec.merge_into(self.moe_acc.ptr_mut().cast::<u64>())? };
         }
-        // SAFETY: `sub` row `t` is `dim` f32; `moe_acc` holds at least `MOE_ACC_ROWS * dim`
-        // u64 and every contributing stream drained in `launch_ranges`.
-        unsafe {
-            launch_moe_acc_drain(
-                io.sub.add(t * d.dim),
-                self.moe_acc.ptr_mut().cast::<u64>(),
-                d.dim,
-                MOE_ACC_ROWS,
-                1.0,
-                NULL_STREAM,
-            )
-        }
+        self.drain_rows(io, (t, 1), MOE_ACC_ROWS)
     }
 
     /// One batched chunk of rows: route them all, then dispatch their deduplicated union in
@@ -452,7 +441,7 @@ impl MoeState {
     }
 
     /// One chunk's expert dispatch: zero both producer blocks, join the router's
-    /// quantization, launch the union's ranges at `nrow = r`, then drain each row.
+    /// quantization, launch the union's ranges at `nrow = r`, then drain the chunk.
     fn batch_launch(
         &mut self,
         scope: &mut RowScope<'_, '_>,
@@ -477,27 +466,34 @@ impl MoeState {
             nrow: chunk.r,
         };
         self.launch_ranges(scope, args)?;
-        self.drain_rows(io, chunk)
+        // Both producer blocks: the chunk path has no second-device row.
+        self.drain_rows(io, (chunk.t0, chunk.r), 2)
     }
 
-    /// Drain each row's compute and miss blocks onto `io.sub`'s row — two `nrow = 1` drains
-    /// per row, because the blocks are `r` rows apart rather than `MOE_ACC_ROWS` lanes.
-    fn drain_rows(&mut self, io: &MoeIo, chunk: BatchChunk) -> Result<()> {
-        let d = self.dims;
-        let acc = self.moe_acc.ptr_mut().cast::<u64>();
-        // SAFETY: the miss block starts `r` rows into `moe_acc`, which holds
-        // `MOE_ACC_ROWS * MOE_BATCH_ROWS` of them.
-        let acc_miss = unsafe { acc.add(chunk.r * d.dim) };
-        for t in 0..chunk.r {
-            // SAFETY: `sub` row `t0 + t` is `dim` f32; both blocks hold `r * dim` u64 and
-            // every contributing stream drained in `launch_ranges`.
-            unsafe {
-                let out = io.sub.add((chunk.t0 + t) * d.dim);
-                launch_moe_acc_drain(out, acc.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
-                launch_moe_acc_drain(out, acc_miss.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
-            }
+    /// Drain `blocks` producer blocks onto `io.sub` rows `[t0, t0 + rows)` in ONE integer sum.
+    /// Producer `b`'s block starts `b * rows * dim` words into `moe_acc` (`launch_ranges` puts
+    /// the miss block `nrow * dim` in, the secondary merges at row 2 of a one-row call), which
+    /// is exactly the drain's block stride at `n = rows * dim`.
+    ///
+    /// One sum is what makes a row's bits independent of which experts were resident, and so
+    /// of `--max-mem` (P4): draining each block with its own f32 add made a chunk row
+    /// `(sub + resident) + missed`, which moves with the split.
+    fn drain_rows(&mut self, io: &MoeIo, (t0, rows): (usize, usize), blocks: usize) -> Result<()> {
+        let dim = self.dims.dim;
+        // SAFETY: `sub` rows `[t0, t0 + rows)` are `rows * dim` f32. `moe_acc` holds
+        // `MOE_ACC_ROWS * MOE_BATCH_ROWS * dim` u64, and both callers stay inside it: a one-row
+        // call drains `MOE_ACC_ROWS` blocks of `dim`, a chunk 2 blocks of `r * dim` with
+        // `r <= MOE_BATCH_ROWS`. Every contributing stream drained in `launch_ranges`.
+        unsafe {
+            launch_moe_acc_drain(
+                io.sub.add(t0 * dim),
+                self.moe_acc.ptr_mut().cast::<u64>(),
+                rows * dim,
+                blocks,
+                1.0,
+                NULL_STREAM,
+            )
         }
-        Ok(())
     }
 
     /// Hand the second device's experts to its tier and keep the rest for the pool.

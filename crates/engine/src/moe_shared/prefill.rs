@@ -19,9 +19,9 @@
 //! sublayer output and zeroes it for the next chunk. The adds are integer atomics, so a row's
 //! sum over the experts of one batch is independent of tile order.
 //!
-//! **Not bit-identical to the chunk path, and neither path is to itself across pools.** The
-//! chunk path drains residents and misses as two partial sums, so its bits already depend on
-//! which experts happened to be resident; here one batch's experts drain together. Each row's
+//! **Not bit-identical to the chunk path.** The chunk path drains a row's residents and misses
+//! as one integer sum; here each pool batch (a fixed run of expert ids, whatever the budget)
+//! drains with its own f32 add. Each row's
 //! between-pass quantize and fixed-point add are the batch kernel's; its dots are the matrix
 //! cores', exact products in another summation order (`moe_wmma.rs`).
 
