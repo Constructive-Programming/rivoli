@@ -3298,3 +3298,35 @@ They ran ABAB, all 8 arms rc 0 with empty witnesses. Logs:
 The decode figures move by at most 0.002 ms. The `fused_v4` after pair (18.7 µs apart) is no
 wider than run-to-run noise, given that the before pair is itself 12.2 µs apart. Every decode is
 BIT-EXACT. No change beyond noise.
+
+## 39. Window 10 on `f8a355d`: the Engram tile-decode probe, clean and plant (added 2026-12-21, device)
+
+The coordinator ran two arms with `run_arm` on release binaries built outside the lock: clean
+from `f8a355d` (clean worktree, sha256 `a4f0b5c4efdbd129`), and plant from `git archive f8a355d`
+plus `/var/cache/rivoli/scratch/engram-probe/plant-neighbour.patch` (sha256 `a741b49e4b0e79a7`),
+each run as `engram_tile_decode --ignored --test-threads=1 --nocapture --exact
+engram_tile_decode_vs_row_gather` with `RIVOLI_V41_ART=/var/db/rivoli/deepseek-v4.1-flash-1214`.
+Both witnesses are empty, GTT was 17 MiB before the clean arm, and the host load average was
+3.8–4.1. The commit, sha256s, rc values (read unpiped) and load averages are in
+`/var/cache/rivoli/scratch/engram-probe/w/coordinator.log`; the arm logs are `clean.out` and
+`plant.out`/`plant.err` beside it. The deviceless half ran before the window from the same clean
+binary (`../cpu-release.log`): 48 distinct tiles for every one of 127 tokens, all 48 of token 0's
+rows found in their decoded tiles, and the CPU plant red at 94,227 of 262,144 bytes, first at 0.
+
+| arm | observed |
+|---|---|
+| clean | rc 0, 1 passed; figures below; `VERDICT BORDERLINE: (b) median wall 2683.9 µs against 1000 / 3300 µs` |
+| plant (each one-tile record encodes the neighbouring tile) | rc 101 at `crates/engine/tests/common/rans.rs:50:9`: `GPU decode differs from the source bytes: 94227 of 262144 bytes, first at 0`, in (a)'s first run |
+
+| figure (127 tokens; medians over the 126 after the first) | first (event / wall) | median event | median wall |
+|---|---|---|---|
+| (a) one cold one-tile record, 262,144 B | 11820.7 / 11840.5 µs | 59.7 µs | 68.4 µs |
+| (b) one token's 48 one-tile records back to back | 2650.1 / 2659.2 µs | 2669.0 µs | 2683.9 µs |
+| (c) today's gather (`prefetch_batch`, both tables), host wall | — | — | 5565.4 µs |
+
+(a)'s first run includes the process's module load. **The plant went red exactly where the CPU
+plant predicted**: the same tile, the same 94,227 differing bytes, the same first offset. So the
+device decoder matches the CPU reference byte for byte on the planted record too, and the shared
+`check` (moved from `rans_decode_v41_scales.rs`, §37) is re-reddened. The plant arm's own (c),
+run second over the same rows, read 3852.1 µs: (c) depends on the page cache, as the probe's
+header says, and it does not enter the verdict.

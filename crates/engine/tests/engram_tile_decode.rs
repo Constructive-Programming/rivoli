@@ -48,6 +48,11 @@
 //! - BORDERLINE between: cheaper than the unpinned reads, not paid for by the freed slots; only
 //!   an engine A/B settles it.
 //!
+//! **Result 2026-12-21 (window 10, `gate-red-proofs.md` §39,
+//! `/var/cache/rivoli/scratch/engram-probe/w/coordinator.log`): BORDERLINE at 2,683.9 µs.** (b) is
+//! about 48 × (a) (59.7 µs event per tile), so launch serialization is the cost; the plant went red
+//! at 94,227 of 262,144 bytes, first at 0, as the CPU plant predicted.
+//!
 //! What (b) leaves out, on both sides. Charged too much: only slot 0's 24 tiles are needed by
 //! layer 1, while slot 1's could hide behind layers 1..13. Not charged: pulling the 8 B rows out
 //! of the decoded tiles, the host thread that dequantizes today waiting on the device, and

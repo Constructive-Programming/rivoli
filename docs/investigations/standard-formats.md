@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); step 2's deletions landed 2026-12-19 (the V4-0731 arm, convert_v4, convert_v41, convert_v41_dspark, v4_config, the V4-0731 prompt dialect); first GPU arms paid 2026-12-19 (gate-red-proofs.md §36), tests/prompt-store.sh green on hot storage, and the rest of the converter teardown is next. Lossless compression is exempt from the standard-formats rule, and compressed copies live on disk (§5 D5). §5 D6 measured 2026-12-20: V4.1 scales held compressed in RAM (arm B) and an on-disk compressed copy (arm C) both decode identical ids and give no tok/s win beyond the A-vs-A floor at 128 tokens, so both are DROPPED; Engram scales were not tried. PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way.
+verdict: IN PROGRESS (2026-12-18) — step 1's shared loader and 1214's layout-equivalence gate landed deviceless and green (crates/cli/tests/v41_snapshot_equiv.rs); step 2's deletions landed 2026-12-19 (the V4-0731 arm, convert_v4, convert_v41, convert_v41_dspark, v4_config, the V4-0731 prompt dialect); first GPU arms paid 2026-12-19 (gate-red-proofs.md §36), tests/prompt-store.sh green on hot storage, and the rest of the converter teardown is next. Lossless compression is exempt from the standard-formats rule, and compressed copies live on disk (§5 D5). §5 D6 measured 2026-12-20: V4.1 scales held compressed in RAM (arm B) and an on-disk compressed copy (arm C) both decode identical ids and give no tok/s win beyond the A-vs-A floor at 128 tokens, so both are DROPPED; Engram scales measured 2026-12-21: not worth it with today's rANS launcher, 2.7 ms of decode per token against at most ~1.0 ms saved (gate-red-proofs.md §39). PLAN (2026-12-14). Owner direction — the engine reads upstream HuggingFace safetensors checkpoints directly and every rivoli on-disk format (.f4, .mxfp8, .nvfp4 containers, .vq3, .i4, .engram, resident.safetensors repacks, manifest.json) is deleted with its converter. DeepSeek-V4-0731, V4.1-1017 and GLM-5.2 are dropped, every rivoli-quantized variant (Inkling f4/fp8-trunk/re-quantized mxfp8, Glimmer fp8, DFlash2 fp8) is deleted, and V4.1-1214 is the first model loaded the new way.
 ---
 
 # Standard formats only: read upstream checkpoints, delete the converters
@@ -235,6 +235,9 @@ ids must not change.
   Inkling is where the gain is measured (16–24% fewer NVMe bytes, +15–25% tok/s).
 - **D6 OUTCOME 2026-12-20: arms B and C measured lossless, DROP under the step-3 rule (B
   borderline, see the worklog); Engram scales not tried, so that half of D6 stays open.**
+  **Corrected 2026-12-21:** the Engram half is measured (worklog, 2026-12-21): with today's
+  launcher a token's 48 tile decodes cost 2.7 ms against an estimated saving of at most ~1.0 ms, so
+  it is not worth doing. Only a multi-record grid launcher, which is not built, could change that.
 - **D6 — V4.1: hold the expert and Engram scales compressed in RAM. MEASURE FIRST** (owner,
   2026-12-19). A census of the 1214 hot copy (every 9th shard, 282 MB of expert bytes,
   order-0, `/var/cache/rivoli/scratch/v41-entropy/ent.py`) puts the fp4 weights at 97.1% of
@@ -350,6 +353,44 @@ ids must not change.
   wired in by default. The branch keeps the legality rows,
   the fetch-ring budget charge and the sole-tenant fix (`45dba39`; window 7 had refused arm B
   on its own 2.0 GiB of GTT), which stand on their own.
+
+- **2026-12-21** — **D6's Engram half measured: NOT worth doing with today's launcher.**
+  Window 10, `kryptt/d6-step3` @ `f8a355d`, release, `crates/engine/tests/engram_tile_decode.rs`
+  (verdict rule pre-registered in its header before the run; `docs/measurement/gate-red-proofs.md`
+  §39; evidence in `/var/cache/rivoli/scratch/engram-probe/w/coordinator.log`, witnesses empty).
+  The shipped launcher decodes whole `RAN4` records only, so a coded table that serves single
+  lookups must hold every 256 KiB tile (32,768 rows of scales) as its own record. That layout
+  codes at 12.43% on token 0's tiles (~0.76 GB for both tables). The lookups are the real hash
+  ids of window 8's 127 decode steps: every token touches 48 distinct tiles, and only 16.4% of
+  the run's 6,096 lookups land on a tile an earlier token touched. Every decode was byte-exact;
+  the plant (each record encodes the neighbouring tile) went red at 94,227 of 262,144 bytes,
+  first at 0, as the CPU plant had predicted.
+
+  | per token | median event | median wall |
+  |---|---|---|
+  | (a) one cold tile | 59.7 µs | 68.4 µs |
+  | (b) 48 tiles back to back | 2669.0 µs | 2683.9 µs |
+  | (c) today's host gather, both tables | — | 5565.4 µs |
+
+  (b) is about 48 × (a) (2,669 against 2,866 µs of event time), about 56 µs per launch, which is
+  step 2's per-launch figure again. So the cost is per-launch serialization in the shipped
+  launcher, not the decode itself. The verdict under the pre-registered rule is BORDERLINE (1,000 /
+  3,300 µs), but read against its own arithmetic it is a negative. Holding the scales coded
+  instead of raw frees ~5.4 GB, ~287 slots, worth at most ~1.0 ms/token of fetch-wait under
+  uniform routing, and that is an upper bound because the pool already holds the hot experts. The
+  decode costs 2.7 ms, and part of it sits before layer 1's join. Against today's unpinned path
+  coded scales also charge ~0.76 GB. A multi-record grid launcher would cost about one tile's
+  latency, near (a)'s ~60 µs per token, and is the only route that could change this; it is not
+  built and nothing here credits it. A host decode is no route either: 464 µs per tile in release,
+  22 ms per token on one thread.
+
+  (c) is **not comparable** to §3.4's 1.85–3.62 ms per 24-row batch, and it is not today's
+  exposed cost. The probe runs both tables' prefetch threads concurrently, as the engine does, but
+  spawns, dequantizes and joins them with nothing to overlap, one token after another. The engine
+  hides table 1's reads behind layers 0..13 and table 0's behind layer 0. §3.4 timed one 24-row
+  batch at a time without the dequant. The page cache also differs between runs: the plant arm,
+  run second over the same rows, read 3,852.1 µs. So 5.6 ms is the latency of one token's gather in
+  this process, and no claim about the engine's per-token Engram cost follows from it.
 
 - **2026-12-19** — origin/main `a1edfa1` merged (`3a6939b`) and the first device halves
   paid (`gate-red-proofs.md` §36). Hot 1214 greedy A-vs-A on the pre-merge `89c8beb` binary,
