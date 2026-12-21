@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# The V4.1 id-identity gates' shared half (dspark-lossless.sh, d6-ab.sh): the setup, knobs and
+# The V4.1 id-identity gates' shared half (every tests/*.sh that sources it): the setup, knobs and
 # refusals, one greedy bench arm under the GPU lock, and the id comparison arms are judged by.
 # Sourced, never executed, before the gate reads its own arguments:
 #
@@ -41,16 +41,25 @@ arm() { # $1 = name, rest = extra args; leaves $SCRATCH/$1.ids (ids only, no hea
     grep -v '^#' "$SCRATCH/$name.raw" > "$SCRATCH/$name.ids"
 }
 
+require_full() { # $1 = arm; refuses setup (exit 2) when it emitted fewer than TOKENS ids
+    local n
+    n=$(wc -l < "$SCRATCH/$1.ids")
+    [ "$n" -ge "$TOKENS" ] || { echo "FAIL: $1 emitted $n ids, want >= $TOKENS" >&2; exit 2; }
+}
+
 first_diff() { # $1 $2 = id files → first differing 0-based position, or "none"
     paste -d' ' "$1" "$2" | awk '$1 != $2 { print NR - 1; found = 1; exit } END { if (!found) print "none" }'
 }
 
 
 judge_ids() { # $1 = reference arm, $2 = arm; adds to `checked`, fails when the ids differ
-    local n d
-    n=$(wc -l < "$SCRATCH/$2.ids")
+    local n m d
+    n=$(wc -l < "$SCRATCH/$2.ids") m=$(wc -l < "$SCRATCH/$1.ids")
     d=$(first_diff "$SCRATCH/$1.ids" "$SCRATCH/$2.ids")
-    [ "$n" -eq "$(wc -l < "$SCRATCH/$1.ids")" ] || d="the count ($n ids)"
+    # `first_diff` reads a missing id as a difference, so a stream that is a prefix of the other
+    # reports the shorter length: only then is the count the finding, and a real divergence
+    # earlier in a stream that also stopped early keeps its position.
+    [ "$n" -eq "$m" ] || [ "$d" != $((n < m ? n : m)) ] || d="the count ($n ids against $m)"
     checked=$((checked + n))
     if [ "$d" = none ]; then
         echo "GREEN $2: $n ids identical to $1"

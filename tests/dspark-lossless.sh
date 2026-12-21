@@ -40,8 +40,7 @@ for prompt in prose code; do
     pargs=(--prompt "$PROSE")
     [ "$prompt" = code ] && pargs=(--prompt "$CODE")
     arm "greedy-$prompt" "${pargs[@]}"
-    n=$(wc -l < "$SCRATCH/greedy-$prompt.ids")
-    [ "$n" -ge "$TOKENS" ] || { echo "FAIL: greedy-$prompt emitted $n ids, want >= $TOKENS" >&2; exit 2; }
+    require_full "greedy-$prompt"
     for c in "${CONFS[@]}"; do
         name="dspark-$prompt-$c"
         arm "$name" "${pargs[@]}" --dspark "$DRAFT" --dspark-min-conf "$c"

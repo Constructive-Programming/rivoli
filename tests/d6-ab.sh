@@ -50,8 +50,7 @@ for row in "${ARMS[@]}"; do
     # shellcheck disable=SC2086  # flags is a word list by construction
     arm "$name" --prompt "$PROSE" $flags
     log=$SCRATCH/$name.log
-    n=$(wc -l < "$SCRATCH/$name.ids")
-    [ "$n" -ge "$TOKENS" ] || { echo "FAIL: $name emitted $n ids, want >= $TOKENS" >&2; exit 2; }
+    require_full "$name"
     bench=$(grep -o 'BENCH .*' "$log" | tail -1)
     TOKS[$name]=$(awk '{print $2}' <<<"$bench")
     echo "   $name: ${bench:-NO BENCH LINE}"
