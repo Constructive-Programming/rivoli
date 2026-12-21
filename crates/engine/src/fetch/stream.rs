@@ -184,11 +184,9 @@ pub struct Streamer {
     /// `--copy-via-cpu`: the bounce→slot hop as a host memcpy on the reaper thread — see
     /// [`FetchKnobs::cpu_copy`].
     cpu_copy: bool,
-    /// One-shot: has the first arm application been LOGGED yet. Positive evidence that the
-    /// intervention ran, not that it was asked for — two rounds of the nondeterminism
-    /// investigation were lost to arms that never applied, and an arm that did not apply reds
-    /// exactly like one that does not work.
-    logged_refresh: bool,
+    /// The applied-line kinds already logged ([`Self::log_applied_once`]): one line per KIND,
+    /// so every path an arm took is positively evidenced in its log (the gates grep for them).
+    logged: Vec<String>,
     /// Device word the refresh kernel stores to only on an impossible value — it exists to stop
     /// the loads being optimised away, is never read, and needs no synchronisation.
     refresh_sink: *mut u64,
@@ -284,7 +282,7 @@ impl Streamer {
             cpu_copy,
             cpu_bounce,
             arena_bytes,
-            logged_refresh: false,
+            logged: Vec::new(),
             arena,
             queued: vec![
                 (
@@ -339,13 +337,19 @@ fn alloc_arena(entries: u32, span: usize, cpu_bounce: bool) -> Result<(*mut u8, 
     Ok((arena, arena_bytes))
 }
 
+/// An applied line's kind: its text before ` applied`.
+fn applied_kind(text: &str) -> &str {
+    text.split_once(" applied").map_or(text, |(kind, _)| kind)
+}
+
 impl Streamer {
-    /// Log an arm's first APPLICATION, once — positive evidence the intervention ran, as
+    /// Log each kind of arm APPLICATION once — positive evidence the intervention ran, as
     /// against the flag that asked for it. Two rounds of the nondeterminism investigation
     /// were lost to arms that never applied; every arm's acceptance line comes through here.
     fn log_applied_once(&mut self, text: String) {
-        if !self.logged_refresh {
-            self.logged_refresh = true;
+        let kind = applied_kind(&text);
+        if !self.logged.iter().any(|k| k == kind) {
+            self.logged.push(kind.to_owned());
             tracing::info!("{text}");
         }
     }

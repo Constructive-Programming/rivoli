@@ -1,36 +1,31 @@
-//! The diagnostic probes' seam entry points: `--divergence-log` (GLM, `corruption-probe`) and
-//! `--route-probe` (V4.1, `pred-probe`). Each is armed before the decode and written after it,
-//! and each refuses every arm it was not built for.
+//! The diagnostic probes' seam entry points: `--divergence-log` (GLM and V4.1,
+//! `corruption-probe`) and `--route-probe` (V4.1, `pred-probe`). Each is armed before the decode
+//! and written after it, and each refuses every arm it was not built for.
 
 use super::Engine;
 use anyhow::Result;
 
 impl<'a> Engine<'a> {
-    /// The GLM arm, or the refusal `--divergence-log` gives everywhere else.
+    /// The arm carrying the divergence probe, or the refusal `--divergence-log` gives
+    /// everywhere else.
     ///
-    /// **A refusal, not a silent no-op.** GLM is the arm that does not reproduce itself, so
-    /// it is the only arm the folds are placed for; an arm that accepted the flag and wrote
-    /// an empty log would be a recorded command line carrying a knob nothing spent, which is
-    /// what [`rivoli_core::legality`] exists to stop. Delegated here rather than plumbed
-    /// through [`super::OpenSpec`] for the same reason — a shared startup struct would gain a field
-    /// three arms fill and never read.
+    /// **A refusal, not a silent no-op.** GLM and V4.1 are the two arms shown not to reproduce
+    /// themselves (`tests/determinism-v41.sh`), so they are the arms the folds are placed for;
+    /// an arm that accepted the flag and wrote an empty log would be a recorded command line
+    /// carrying a knob nothing spent, which is what [`rivoli_core::legality`] exists to stop.
+    /// Delegated here rather than plumbed through [`super::OpenSpec`] for the same reason — a
+    /// shared startup struct would gain a field most arms fill and never read.
     ///
-    /// One accessor rather than the same `#[cfg]`-split match in both callers below, because
-    /// that is exactly the pair `build.rs`'s duplication gate reported when they were two
-    /// (2026-08-17). It also removes the fudge the split version needed: the writer used to
-    /// return `Ok(())` on a non-GLM arm on the grounds that the door had already refused,
-    /// which is a second, weaker copy of the same decision.
+    /// One accessor for both callers below, so the arm-or-refuse decision is made once.
     ///
-    /// Gated on `rocm` (by this module) as well as its own feature, unlike the seam's other
-    /// methods: the probe IS part of the device path, so a deviceless build has no arm to
-    /// point it at and [`Engine::open`] has already refused to decode. That also keeps the
-    /// two callers below
-    /// single-bodied — a `#[cfg]`-split body in each is the shape the duplication gate
-    /// rejected in the first place.
+    /// Gated on `rocm` (by this module) as well as its own feature: the probe IS part of the
+    /// device path, so a deviceless build has no arm to point it at and [`Engine::open`] has
+    /// already refused to decode.
     #[cfg(feature = "corruption-probe")]
-    fn glm_for_probe(&mut self) -> Result<&mut crate::glm::engine::GlmEngine<'a>> {
+    fn probe_host(&mut self) -> Result<&mut dyn crate::probe::DivergenceHost> {
         match self {
             Engine::Glm(e) => Ok(e),
+            Engine::V41(arm) => Ok(&mut arm.eng),
             // A bare `bail!` rather than a `rivoli_core::legality` row, unlike `--trace`'s
             // `DENSE_HAS_NO_EXPERT_TRACE`, and the reason is the DAG: the legality table lives in
             // `rivoli-core`, which cannot name a feature this crate declares — a row for a flag
@@ -38,26 +33,28 @@ impl<'a> Engine<'a> {
             // table would advertise a flag `--help` does not show. If `corruption-probe` ever
             // becomes unconditional, this belongs in the table, where the smoke gate would
             // assert its message (nothing asserts this one).
-            _ => anyhow::bail!(
-                "--divergence-log is implemented for GLM only: it folds the routed-MoE \
-                 quantities that split GLM's own run-to-run divergence, and no other arm has \
-                 been shown not to reproduce itself"
-            ),
+            Engine::Glimmer(_) | Engine::K3(_) | Engine::Inkling(_) | Engine::Qwen(_) => {
+                anyhow::bail!(
+                    "--divergence-log is implemented for GLM and V4.1 only: it folds the routed-MoE \
+                 quantities that split a run-to-run divergence, and no other arm has been shown \
+                 not to reproduce itself"
+                )
+            }
         }
     }
 
-    /// Arm `--divergence-log`: fold three per-layer quantities on the device so two runs of
-    /// one input can be diffed to a (position, layer, quantity) coordinate.
+    /// Arm `--divergence-log`: fold per-layer quantities on the device so two runs of one
+    /// input can be diffed to a (position, layer, quantity) coordinate.
     #[cfg(feature = "corruption-probe")]
     pub fn arm_divergence_log(&mut self, folds: crate::probe::Folds) -> Result<()> {
-        self.glm_for_probe()?.arm_divergence_log(folds)
+        self.probe_host()?.arm_divergence_log(folds)
     }
 
     /// Write the `--divergence-log`. After the run, never during it — the records are held in
     /// memory precisely so the measurement is not perturbed by its own instrument.
     #[cfg(feature = "corruption-probe")]
     pub fn write_divergence_log(&mut self, path: &str) -> Result<()> {
-        self.glm_for_probe()?.write_divergence_log(path)
+        self.probe_host()?.write_divergence_log(path)
     }
 
     #[cfg(feature = "pred-probe")]

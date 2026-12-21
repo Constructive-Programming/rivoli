@@ -51,10 +51,15 @@ impl V41Engine<'_> {
             self.init_pre_mix(at.seqlen)?;
         }
         self.sublayer(layer, at, false)?;
+        #[cfg(feature = "corruption-probe")]
+        self.probe_fold(super::divergence::Residual::Xa, layer, at.seqlen)?;
         self.sublayer(layer, at, true)?;
         // ONE join per layer, so layer `L+1`'s first atomic into the accumulator cannot race
         // `L`'s drain.
-        join_layer(&mut self.prof)
+        join_layer(&mut self.prof)?;
+        #[cfg(feature = "corruption-probe")]
+        self.probe_layer_end(layer, at)?;
+        Ok(())
     }
 
     /// `make_identity_pre_mix`: `[1.0, 0.0, ..., 0.0]` per token for layer 0's attention.

@@ -10,7 +10,7 @@ use crate::fetch::asyncfetch::Ticket;
 use crate::glm::pin::{Fp8Mlp, Fp8Weight, LayerMlp};
 use crate::routed::{ExpertSlot, Selection};
 use anyhow::Result;
-// Only the divergence probe's two `.context()` calls need this, and an unconditional import is
+// Only the divergence probe's `.context()` call needs this, and an unconditional import is
 // an `unused_imports` error under this workspace's deny-level warnings.
 #[cfg(feature = "corruption-probe")]
 use anyhow::Context;
@@ -88,34 +88,13 @@ impl GlmEngine<'_> {
         // DELTA, because the question is whether a divergence coordinate coincides with this
         // layer's misses and relocations, not with the run's totals.
         #[cfg(feature = "corruption-probe")]
-        let before = (self.pin.routed.misses(), self.pin.routed.relocs());
+        let base = crate::probe::PoolCounters::of(&self.pin.routed);
         let joined = self.route_layer(l, rows)?;
         self.moe_layer(l, rows, joined).await?;
+        // Between the lanes' awaits inside `moe_layer` and the drain below, which resets the
+        // accumulator: the only instant at which `h` and `ac` hold the layer's complete result.
         #[cfg(feature = "corruption-probe")]
-        self.probe_moe(l, rows, before)?;
-        // `ac`: the fixed-point accumulator BEFORE the drain resets it — the consumer-output
-        // witness for pass 2, exactly as `h` is for pass 1. Both MoE lanes were awaited inside
-        // `moe_layer`, so every writer has retired; the drain below is the next reader.
-        //
-        // It has to be here and not in `probe_moe`, because `probe_moe` runs before this point in
-        // the call order and the drain runs immediately after — this is the only instant at which
-        // the accumulator holds the layer's complete result.
-        #[cfg(feature = "corruption-probe")]
-        {
-            let n = MOE_ACC_ROWS * rows.nrow * self.cfg.hidden * 2; // u64 slots as f32 words
-            let acc = self.moe_acc.ptr() as *const f32;
-            if let Some(p) = self.probe.as_mut().filter(|p| p.folds().ac) {
-                // SAFETY: `moe_acc` holds MOE_ACC_ROWS*MAXROW*hidden u64 and `nrow <= MAXROW`, so
-                // `n` f32 words are in bounds; both lanes' atomics retired at `launch_moe`'s awaits.
-                unsafe {
-                    p.fold(
-                        crate::probe::Q::Ac,
-                        l,
-                        crate::probe::FoldBuf { ptr: acc, n },
-                    )?
-                };
-            }
-        }
+        self.probe_moe(l, rows, base)?;
         // SAFETY: xp nrow rows live; moe_acc's writers completed.
         unsafe {
             launch_moe_acc_drain(
@@ -129,7 +108,8 @@ impl GlmEngine<'_> {
         }
     }
 
-    /// `--divergence-log`'s MoE-layer record: the `h` fold plus the host columns.
+    /// `--divergence-log`'s MoE-layer record: the `h`, `ac` and `se` folds plus the host
+    /// columns ([`crate::probe::Probe::record_moe`]).
     ///
     /// **This is the middle of a three-way cut and the other two ends are in `forward.rs`.**
     /// `xn` (the MLP's input, folded there for every layer including the dense ones) differing
@@ -140,95 +120,52 @@ impl GlmEngine<'_> {
     /// coordinate AND a mechanism.
     ///
     /// Runs AFTER `moe_layer`, which is what makes it legal: that call host-awaits both MoE
-    /// streams, so `h`'s writers have retired and a fold on the null stream reads settled
+    /// streams, so the writers have retired and a fold on the null stream reads settled
     /// bytes. It also means the record can carry the slot placement, which does
     /// not exist until `submit` has run.
     #[cfg(feature = "corruption-probe")]
-    fn probe_moe(&mut self, l: usize, rows: Rows, before: (u64, u64)) -> Result<()> {
-        if self.probe.is_none() {
+    fn probe_moe(&mut self, l: usize, rows: Rows, base: crate::probe::PoolCounters) -> Result<()> {
+        let Some(p) = self.probe.as_mut() else {
             return Ok(());
-        }
-        // EVERY ROW OF THE PASS, not just row 0 — `nrow * ne` bytes.
-        //
-        // Row 0 alone was the first version, on the argument that `gate_logits_host` is the whole
-        // `MAXROW`-wide D2H and its tail is uninitialised at `nrow == 1`. True, but the bound
-        // that fixes it is `nrow * ne`, not `ne`: MAXROW is 2, so EVERY layer-major prefill pass
-        // runs nrow=2, and a row-0 fold left a divergence entering row 1's logits invisible in
-        // `gl` and `pk` while `xn` and `sl` moved — which is `pk`'s documented reading
-        // ("equal `gl` and unequal `pk` means routing consulted something outside its inputs")
-        // silently narrowed to a claim about one row. Found by review, 2026-08-17.
-        let ne = self.cfg.n_experts * 4;
-        let glen = rows.nrow * ne;
-        let cols = crate::probe::Cols {
-            gl: rivoli_core::hash::fnv1a(
-                self.gate_logits_host
-                    .get(..glen)
-                    .context("divergence probe: gate-logits staging shorter than the pass")?,
-            ),
+        };
+        // EVERY ROW of the pass, `nrow * ne` bytes, not row 0's: MAXROW is 2, so every
+        // layer-major prefill pass runs nrow=2, and a row-0 fold would leave a divergence
+        // entering row 1's logits invisible in `gl` and `pk` while `xn` and `sl` moved.
+        let glen = rows.nrow * self.cfg.n_experts * 4;
+        let (inter, hidden) = (self.cfg.moe_inter, self.cfg.hidden);
+        let record = crate::probe::MoeRecord {
+            logits: self
+                .gate_logits_host
+                .get(..glen)
+                .context("divergence probe: gate-logits staging shorter than the pass")?,
             pk: rivoli_core::hash::fnv1a_u64s(
                 self.sel_row[..rows.nrow]
                     .iter()
                     .flat_map(|r| r.iter().map(|&e| e as u64)),
             ),
-            sl: self.pin.routed.slot_fold(l, &self.union),
-            miss: self.pin.routed.misses() - before.0,
-            reloc: self.pin.routed.relocs() - before.1,
+            union: &self.union,
+            base,
+            // EXACTLY the written extent: the kernel writes `h[(e·R + t)·inter + j]` for
+            // `e < descs.len()` and `R == nrow`.
+            h: crate::probe::FoldBuf {
+                ptr: self.moe_hidden.ptr() as *const f32,
+                n: self.descs.len() * rows.nrow * inter,
+            },
+            // u64 accumulator slots as f32 words.
+            acc: crate::probe::FoldBuf {
+                ptr: self.moe_acc.ptr() as *const f32,
+                n: MOE_ACC_ROWS * rows.nrow * hidden * 2,
+            },
+            // One launch per layer pass: nothing folds these slots a second time.
+            at_rest: true,
         };
-        // `se`: the WHOLE union's pool slots, folded now that the layer's compute has been
-        // awaited — see `fold_slots` for why the union and not just the misses, and what it costs.
-        //
-        // UNCONDITIONAL on a MoE layer, including one that missed nothing. A layer of pure hits
-        // can still read corrupt bytes: the corruption would have arrived on whatever earlier
-        // token loaded them. Guarding this on `misses > 0` (as an earlier draft did) would have
-        // made the instrument blind to exactly the case `bh`/`sc` cannot see, which is the reason
-        // this column exists.
-        //
-        // The `se` pointer is taken in its own scope so the `&mut self.probe` borrow ends before
-        // `fold_slots` needs `&self.pin`, and before the `p` binding below takes the probe again.
-        if self.probe.as_ref().is_some_and(|p| p.folds().se) {
-            // Its own scope: the `&mut self.probe` borrow ends before `fold_slots` needs
-            // `&self.pin`, and before the `p` binding below takes the probe again.
-            let se = {
-                let p = self
-                    .probe
-                    .as_mut()
-                    .context("unreachable: probe checked present above")?;
-                p.fold_slot(l, crate::probe::Q::Se)?
-            };
-            // SAFETY: `se` is one live device u64 in the slab; every writer of these slots retired
-            // at `launch_moe`'s awaits.
-            unsafe { self.pin.routed.fold_slots(l, &self.union, se)? };
-        }
-        let inter = self.cfg.moe_inter;
-        // EXACTLY the written extent, and the bound is load-bearing: the kernel writes
-        // `h[(e·R + t)·inter + j]` for `e < descs.len()` and `R == nrow`, so anything past
-        // `descs.len() · nrow · inter` is untouched `hipMalloc` memory whose bits differ per
-        // run. Folding one word of it would manufacture a divergence on every line.
-        let h = (
-            self.moe_hidden.ptr() as *const f32,
-            self.descs.len() * rows.nrow * inter,
-        );
-        // Re-taken rather than held across the reads above: `cols` needs `&self.pin` and
-        // `&self.cfg`, which a live `&mut self.probe` borrow would forbid. The `is_none`
-        // guard at the top is what keeps the folds free when the flag is off; this `else` is
-        // the borrow checker's copy of it and cannot be reached.
-        let Some(p) = self.probe.as_mut() else {
-            return Ok(());
-        };
-        // SAFETY: `h` is live device f32 written by launches this layer already host-awaited
-        // (`launch_moe` awaits both lanes), bounded to exactly the written region. What keeps it
-        // readable on the NULL stream is that `run_layer`'s trailing `device_sync` is what stands
-        // between this and the NEXT layer's overwrite of the same buffer — the two MoE lanes are
-        // `hipStreamNonBlocking`, so the host await orders the WRITE and the device_sync orders
-        // the reuse.
-        unsafe {
-            p.fold(
-                crate::probe::Q::H,
-                l,
-                crate::probe::FoldBuf { ptr: h.0, n: h.1 },
-            )?
-        };
-        p.set_cols(l, cols)
+        // SAFETY: `h` and `acc` lie inside `moe_hidden` and `moe_acc` (`nrow <= MAXROW`), and
+        // their writers, like every writer of the union's slots, retired at `launch_moe`'s
+        // awaits. What keeps `h` readable on the NULL stream is `run_layer`'s trailing
+        // `device_sync`, which stands between this and the NEXT layer's overwrite — the two MoE
+        // lanes are `hipStreamNonBlocking`, so the host await orders the WRITE and the
+        // device_sync orders the reuse.
+        unsafe { p.record_moe(l, &self.pin.routed, record) }
     }
 
     /// Host routing for a MoE layer: gate GEMV, the blocking logits D2H, per-row

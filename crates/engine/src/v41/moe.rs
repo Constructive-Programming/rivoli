@@ -21,6 +21,8 @@ impl V41Engine<'_> {
         };
         let bufs = MoeBufs::of(&self.xw, &mut self.xq, &mut self.sub);
         let io = MoeIo::new(layer, m, bufs, arm);
+        #[cfg(feature = "corruption-probe")]
+        self.probe_fold(super::divergence::Residual::Xn, layer, m)?;
         self.moe
             .forward(&mut self.pin.routed, &io, self.pin.secondary_moe.as_mut())
     }

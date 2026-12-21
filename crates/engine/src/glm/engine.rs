@@ -294,29 +294,6 @@ impl<'a> GlmEngine<'a> {
         })
     }
 
-    /// Arm `--divergence-log` with `folds` enabled. Allocates the fold slab; every later layer
-    /// folds into it and every pass drains it.
-    #[cfg(feature = "corruption-probe")]
-    pub fn arm_divergence_log(&mut self, folds: crate::probe::Folds) -> Result<()> {
-        let slot_bytes = self.pin.routed.slot_bytes();
-        self.probe = Some(crate::probe::Probe::new(
-            self.cfg.n_layers,
-            folds,
-            slot_bytes,
-        )?);
-        Ok(())
-    }
-
-    /// Write the `--divergence-log`. AFTER the run, never during it — the records are held
-    /// in memory precisely so the measurement is not perturbed by its own instrument.
-    #[cfg(feature = "corruption-probe")]
-    pub fn write_divergence_log(&self, path: &str) -> Result<()> {
-        match &self.probe {
-            Some(p) => p.write(path),
-            None => Ok(()),
-        }
-    }
-
     /// The KV ceiling this engine allocated for, in tokens — see `Engine::max_ctx`, whose
     /// only job is to hand this number to a caller that must refuse an over-long request
     /// before decoding it.
@@ -365,5 +342,24 @@ impl<'a> GlmEngine<'a> {
     /// is ~30 minutes of sole-tenant GPU time).
     pub fn flush_trace(&mut self) -> Result<()> {
         self.pin.routed.flush_trace()
+    }
+}
+
+#[cfg(feature = "corruption-probe")]
+impl crate::probe::DivergenceHost for GlmEngine<'_> {
+    /// Arm `--divergence-log` with `folds` enabled. Allocates the fold slab; every later layer
+    /// folds into it and every pass drains it.
+    fn arm_divergence_log(&mut self, folds: crate::probe::Folds) -> Result<()> {
+        let slot_bytes = self.pin.routed.slot_bytes();
+        self.probe = Some(crate::probe::Probe::new(
+            self.cfg.n_layers,
+            folds,
+            slot_bytes,
+        )?);
+        Ok(())
+    }
+
+    fn divergence_probe(&self) -> Option<&crate::probe::Probe> {
+        self.probe.as_ref()
     }
 }

@@ -179,6 +179,8 @@ fn cols(miss: u64) -> Option<Cols> {
         sl: 0xC,
         miss,
         reloc: 0,
+        h_taken: true,
+        se_taken: true,
     })
 }
 
@@ -234,6 +236,20 @@ fn a_missless_layer_has_no_copy_to_bracket() {
         "-",
         "se is folded on every MoE layer, misses or not"
     );
+}
+
+/// A fold the layer SKIPPED although the run enabled it (`se` on a multi-launch layer, `h` on a
+/// launch a second device took whole) is unmeasured: the slab's zero must not print as a hash.
+#[test]
+fn a_skipped_fold_is_unmeasured_even_when_enabled() {
+    let skipped = cols(0).map(|c| Cols {
+        h_taken: false,
+        se_taken: false,
+        ..c
+    });
+    let r = row(4, skipped, all_folds());
+    assert_eq!(field(&r, SE), "-", "se skipped at this launch");
+    assert_eq!(field(&r, H), "-", "h skipped at this launch");
 }
 
 /// Folds DISABLED by the flag, with a miss present: still `-`, for a different reason.

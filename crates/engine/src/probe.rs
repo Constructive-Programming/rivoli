@@ -59,6 +59,9 @@ use crate::fetch::asyncfetch::FoldProbe;
 use anyhow::{Context, Result, ensure};
 use rivoli_backend::{fill_u32, launch_hash_rows};
 
+mod moe;
+pub use moe::{DivergenceHost, MoeRecord, PoolCounters};
+
 /// The device-folded quantities. The ORDER is the cut described in this module's header —
 /// "before the MLP", "after gate/up", "after down + drain" — so a reader of a log line sees
 /// the layer's causal order left to right.
@@ -362,12 +365,12 @@ pub fn format_row(at: RowCoord, w: &[u64], cols: Option<Cols>, folds: Folds) -> 
     let x = hex(true, Q::X);
     let xa = hex(folds.xa, Q::Xa);
     let ac = hex(cols.is_some() && folds.ac, Q::Ac);
-    let h = hex(cols.is_some(), Q::H);
+    let h = hex(cols.is_some_and(|c| c.h_taken), Q::H);
     let trio = format!(
         "{} {} {}",
         ladder(folds.bh, Q::Bh),
         ladder(folds.sc, Q::Sc),
-        hex(cols.is_some() && folds.se, Q::Se),
+        hex(cols.is_some_and(|c| c.se_taken) && folds.se, Q::Se),
     );
     let host = match cols {
         None => "- - - - -".to_string(),
@@ -436,6 +439,11 @@ pub struct Cols {
     /// finding was exactly "identical (misses, relocs), different answer", which this column
     /// is what made sayable.
     pub reloc: u64,
+    /// Whether `h` was folded: a launch whose whole union went to a second device wrote none.
+    pub h_taken: bool,
+    /// Whether `se` could be folded here (see [`MoeRecord::at_rest`]); with `se` enabled and
+    /// this false the column prints `-`, never the slab's untouched zero.
+    pub se_taken: bool,
 }
 
 /// The `--divergence-log` state: the device fold slab, and the records so far.

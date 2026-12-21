@@ -25,6 +25,10 @@ use rivoli_core::routing::{
 };
 
 mod prefill;
+#[cfg(feature = "corruption-probe")]
+mod probe;
+#[cfg(feature = "corruption-probe")]
+pub(crate) use probe::MoeProbe;
 
 /// The routed-expert accumulator's rows: one per producer stream (compute, miss) plus the
 /// optional second device's.
@@ -171,6 +175,15 @@ struct BatchChunk {
     shared_rows: Option<usize>,
 }
 
+/// What one drain covers: `sub` rows `[t0, t0 + rows)` from `blocks` producer blocks of
+/// `rows * dim` u64 each.
+#[derive(Clone, Copy)]
+struct DrainSpan {
+    t0: usize,
+    rows: usize,
+    blocks: usize,
+}
+
 /// Everything the routed path owns between tokens.
 pub(crate) struct MoeState {
     /// The arm's numbers, resolved once at construction.
@@ -204,6 +217,9 @@ pub(crate) struct MoeState {
     pub fetch_wait: std::time::Duration,
     /// The grouped prefill path's scratch, built the first time a layer takes it.
     group: Option<prefill::GroupBufs>,
+    /// `--divergence-log`'s state while armed ([`probe`]).
+    #[cfg(feature = "corruption-probe")]
+    pub(crate) probe: Option<MoeProbe>,
 }
 
 impl MoeState {
@@ -234,6 +250,8 @@ impl MoeState {
             shared_stream: HipStream::shared()?,
             fetch_wait: std::time::Duration::ZERO,
             group: None,
+            #[cfg(feature = "corruption-probe")]
+            probe: None,
         })
     }
 
@@ -264,6 +282,8 @@ impl MoeState {
         io: &MoeIo,
         sec: Option<&mut SecondaryMoETier>,
     ) -> Result<()> {
+        #[cfg(feature = "corruption-probe")]
+        self.probe_begin(pool);
         if io.m >= prefill::GROUPED_MIN_ROWS && sec.is_none() {
             return self.forward_grouped(pool, io);
         }
@@ -403,7 +423,12 @@ impl MoeState {
             // primary, so the secondary's row 2 is inside it.
             unsafe { sec.merge_into(self.moe_acc.ptr_mut().cast::<u64>())? };
         }
-        self.drain_rows(io, (t, 1), MOE_ACC_ROWS)
+        let span = DrainSpan {
+            t0: t,
+            rows: 1,
+            blocks: MOE_ACC_ROWS,
+        };
+        self.drain_rows(scope, span)
     }
 
     /// One batched chunk of rows: route them all, then dispatch their deduplicated union in
@@ -467,7 +492,12 @@ impl MoeState {
         };
         self.launch_ranges(scope, args)?;
         // Both producer blocks: the chunk path has no second-device row.
-        self.drain_rows(io, (chunk.t0, chunk.r), 2)
+        let span = DrainSpan {
+            t0: chunk.t0,
+            rows: chunk.r,
+            blocks: 2,
+        };
+        self.drain_rows(scope, span)
     }
 
     /// Drain `blocks` producer blocks onto `io.sub` rows `[t0, t0 + rows)` in ONE integer sum.
@@ -478,7 +508,10 @@ impl MoeState {
     /// One sum is what makes a row's bits independent of which experts were resident, and so
     /// of `--max-mem` (P4): draining each block with its own f32 add made a chunk row
     /// `(sub + resident) + missed`, which moves with the split.
-    fn drain_rows(&mut self, io: &MoeIo, (t0, rows): (usize, usize), blocks: usize) -> Result<()> {
+    fn drain_rows(&mut self, scope: &RowScope<'_, '_>, span: DrainSpan) -> Result<()> {
+        #[cfg(feature = "corruption-probe")]
+        self.probe_rows(scope, span)?;
+        let DrainSpan { t0, rows, blocks } = span;
         let dim = self.dims.dim;
         // SAFETY: `sub` rows `[t0, t0 + rows)` are `rows * dim` f32. `moe_acc` holds
         // `MOE_ACC_ROWS * MOE_BATCH_ROWS * dim` u64, and both callers stay inside it: a one-row
@@ -486,7 +519,7 @@ impl MoeState {
         // `r <= MOE_BATCH_ROWS`. Every contributing stream drained in `launch_ranges`.
         unsafe {
             launch_moe_acc_drain(
-                io.sub.add(t0 * dim),
+                scope.io.sub.add(t0 * dim),
                 self.moe_acc.ptr_mut().cast::<u64>(),
                 rows * dim,
                 blocks,

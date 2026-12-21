@@ -38,6 +38,8 @@
 pub mod attn;
 pub mod compress;
 pub mod decode;
+#[cfg(feature = "corruption-probe")]
+mod divergence;
 pub mod dspark;
 pub mod engine;
 pub mod engram;

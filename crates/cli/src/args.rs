@@ -324,7 +324,7 @@ pub(crate) struct Args {
     ///
     /// `--dump-ids` says THAT two runs diverged; this says WHERE and in WHICH quantity.
     /// Diff two logs: the first differing line is the (position, layer) coordinate, the
-    /// first differing column names the mechanism. GLM only, and refused elsewhere.
+    /// first differing column names the mechanism. GLM and V4.1 only, refused elsewhere.
     ///
     /// Costs no device traffic and no I/O during the run, deliberately: the predecessor
     /// copied the residual to the host every layer and MASKED the fault it was built to
