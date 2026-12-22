@@ -1,173 +1,130 @@
-//! The PARSER: model output back into reasoning, content and tool calls — and the refusals
-//! that keep a malformed completion from being silently repaired.
-//!
-//! See [`super`] for how the expectations were produced and why this module lives in `src/`.
+//! The PARSER: malformed output is REFUSED, not repaired — the reference's own note says it "is
+//! designed to handle well-formatted model output only." Every input in
+//! [`parse_refuses_malformed_output`] and [`parse_refuses_malformed_tool_calls`] RAISES in 1214's
+//! `parse_message_from_completion_text` (run 2026-12-19; the reference's message is beside each
+//! case); the one input it ACCEPTS, a truncated block, is [`a_truncated_block_yields_its_calls`].
+//! See [`super`] for why this module lives in `src/`.
 
 use super::*;
 
-/// A DSML tool-call block, assembled the way the model emits it.
-///
-/// Here rather than in [`super`] because this is its only consumer — see the note there.
-fn dsml(params: &str, name: &str) -> String {
-    format!(
-        "\n\n<{DSML}tool_calls>\n<{DSML}invoke name=\"{name}\">\n{params}</{DSML}invoke>\n</{DSML}tool_calls>"
-    )
+/// A V4.1 DSML tool-call block calling `f` with `params`, as the model emits it.
+fn calls(params: Vec<String>) -> String {
+    dsml_calls(&[("f", params)])
 }
 
-fn param(name: &str, is_str: bool, value: &str) -> String {
-    format!("<{DSML}parameter name=\"{name}\" string=\"{is_str}\">{value}</{DSML}parameter>\n")
+#[track_caller]
+fn refused(text: &str, mode: ThinkingMode, needle: &str) {
+    assert_refused(&parse_v41_completion_text(text, mode).unwrap_err(), needle);
 }
 
-fn refused(text: &str, mode: ThinkingMode) -> String {
-    parse_message_from_completion_text(text, mode)
-        .unwrap_err()
-        .to_string()
-}
-
-#[test]
-fn parse_reasoning_and_content() {
-    // The README's own round-trip example.
-    let p = parsed(
-        &format!("Simple arithmetic.</think>2 + 2 = 4.{EOS}"),
-        ThinkingMode::Thinking,
-    );
-    assert_eq!(p.reasoning_content, "Simple arithmetic.");
-    assert_eq!(p.content, "2 + 2 = 4.");
-    assert!(p.tool_calls.is_empty());
-
-    // Chat mode reads no reasoning block at all.
-    let c = parsed(&format!("2 + 2 = 4.{EOS}"), ThinkingMode::Chat);
-    assert_eq!(c.reasoning_content, "");
-    assert_eq!(c.content, "2 + 2 = 4.");
-
-    assert_eq!(
-        parsed(EOS, ThinkingMode::Chat),
-        ParsedMessage {
-            content: String::new(),
-            reasoning_content: String::new(),
-            tool_calls: vec![]
-        }
-    );
-}
-
-#[test]
-fn parse_tool_calls_inverts_the_encoder() {
-    let call = |body: &str| {
-        parsed(
-            &format!("R</think>{}{EOS}", dsml(body, "f")),
-            ThinkingMode::Thinking,
-        )
-    };
-
-    // `string="true"` is JSON-quoted back; `string="false"` is spliced in verbatim, so
-    // whatever JSON the model wrote survives byte-for-byte.
-    assert_eq!(
-        call(&param("k", true, "v")).tool_calls,
-        vec![ParsedToolCall {
-            name: "f".into(),
-            arguments: r#"{"k": "v"}"#.into()
-        }]
-    );
-    let mixed = format!("{}{}", param("n", false, "5"), param("a", false, "[1, 2]"));
-    assert_eq!(
-        call(&mixed).tool_calls[0].arguments,
-        r#"{"n": 5, "a": [1, 2]}"#
-    );
-    assert_eq!(call("").tool_calls[0].arguments, "{}");
-
-    // A value that contains `<`, a `"`, a `\` or a newline still round-trips: the
-    // reference's regex is anchored at the end, so the value runs to the LAST `<`.
-    assert_eq!(
-        call(&param("k", true, "a<b")).tool_calls[0].arguments,
-        r#"{"k": "a<b"}"#
-    );
-    assert_eq!(
-        call(&param("k", true, "a\"b\\c")).tool_calls[0].arguments,
-        r#"{"k": "a\"b\\c"}"#
-    );
-    assert_eq!(
-        call(&param("k", true, "line1\nline2")).tool_calls[0].arguments,
-        r#"{"k": "line1\nline2"}"#
-    );
-    // Python's `$` also matches before ONE trailing newline, so a value ending in `\n`
-    // parses rather than erroring.
-    assert_eq!(
-        call(&param("k", true, "v\n")).tool_calls[0].arguments,
-        r#"{"k": "v\n"}"#
-    );
-
-    // Prose before the block is content; the `\n\n` that opens the block is not.
-    let with_prose = parsed(
-        &format!("R</think>Let me look.{}{EOS}", dsml("", "f")),
-        ThinkingMode::Thinking,
-    );
-    assert_eq!(with_prose.content, "Let me look.");
-
-    let two = format!(
-        "\n\n<{DSML}tool_calls>\n<{DSML}invoke name=\"f\">\n{}</{DSML}invoke>\n<{DSML}invoke name=\"g\">\n</{DSML}invoke>\n</{DSML}tool_calls>",
-        param("k", true, "v")
-    );
-    let both = parsed(&format!("R</think>{two}{EOS}"), ThinkingMode::Thinking);
-    let names: Vec<&str> = both.tool_calls.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, ["f", "g"]);
-
-    // A truncated block yields what it parsed rather than an error — the reference's
-    // loop condition is `index < len(text)`, so it just runs out.
-    let cut = parsed(
-        &format!("R</think>\n\n<{DSML}tool_calls>\n<{DSML}invoke name=\"f\">\n"),
-        ThinkingMode::Thinking,
-    );
-    assert_eq!(cut.tool_calls[0].arguments, "{}");
-
-    assert_eq!(
-        parsed(&format!("prose{}{EOS}", dsml("", "f")), ThinkingMode::Chat).content,
-        "prose"
-    );
-}
-
-/// Malformed output is REFUSED, not repaired. The reference's own note: it "is designed
-/// to handle well-formatted model output only."
 #[test]
 fn parse_refuses_malformed_output() {
-    assert!(refused("R</think>hello", ThinkingMode::Thinking).contains("missing EOS"));
-    assert!(refused("", ThinkingMode::Chat).contains("missing EOS"));
-    assert!(refused(&format!("hello{EOS}"), ThinkingMode::Thinking).contains("missing </think>"));
-    // Tool calls before `</think>` in thinking mode: the reasoning read stops on the
-    // block and reports the missing close rather than silently treating it as reasoning.
-    assert!(
-        refused(&format!("{}{EOS}", dsml("", "f")), ThinkingMode::Thinking)
-            .contains("missing </think>")
+    let think = ThinkingMode::Thinking;
+    // "Invalid format: missing EOS token"
+    refused("R</think>hello", think, "missing EOS");
+    refused("", ThinkingMode::Chat, "missing EOS");
+    // "Invalid thinking format: missing </think>" — and tool calls before `</think>` stop the
+    // reasoning read on the block and report the missing close rather than being swallowed.
+    refused(&format!("hello{EOS}"), think, "missing </think>");
+    refused(
+        &format!("{}{EOS}", calls(vec![])),
+        think,
+        "missing </think>",
     );
-    assert!(
-        refused(&format!("R</think>a{EOS}b{EOS}"), ThinkingMode::Thinking)
-            .contains("unexpected content at end")
+    // "Unexpected content at end"
+    refused(
+        &format!("R</think>a{EOS}b{EOS}"),
+        think,
+        "unexpected content at end",
     );
-    assert!(
-        refused(
-            &format!("R</think>{}tail{EOS}", dsml("", "f")),
-            ThinkingMode::Thinking
-        )
-        .contains("after tool calls")
+    // "Unexpected content after tool calls"
+    refused(
+        &format!("R</think>{}tail{EOS}", calls(vec![])),
+        think,
+        "after tool calls",
     );
-    let dup = format!("{}{}", param("k", true, "1"), param("k", true, "2"));
-    assert!(
-        refused(
-            &format!("R</think>{}{EOS}", dsml(&dup, "f")),
-            ThinkingMode::Thinking
-        )
-        .contains("duplicate parameter")
+    // "Duplicate parameter name: 'k'"
+    let dup = vec![dsml_param("k", Str("1")), dsml_param("k", Str("2"))];
+    refused(
+        &format!("R</think>{}{EOS}", calls(dup)),
+        think,
+        "duplicate parameter",
     );
+    // "Unexpected special token '<think>' in content": a control token inside prose means the
+    // framing of everything after it is a guess.
+    refused(
+        &format!("R</think>he<think>llo{EOS}"),
+        think,
+        "special token '<think>'",
+    );
+    refused(
+        &format!("R</think>a{DSML}b{EOS}"),
+        think,
+        "special token '｜DSML｜'",
+    );
+}
 
-    // A control token inside prose means the framing of everything after it is a guess.
-    assert!(
-        refused(
-            &format!("R</think>he<think>llo{EOS}"),
-            ThinkingMode::Thinking
-        )
-        .contains("special token '<think>'")
+/// The block's own framing, each defect planted into an otherwise well-formed one-call block.
+#[test]
+fn parse_refuses_malformed_tool_calls() {
+    let think = ThinkingMode::Thinking;
+    let block = calls(vec![dsml_param("k", Str("v"))]);
+    let planted = |from: &str, to: &str| {
+        assert!(block.contains(from), "{from:?} is not in {block:?}");
+        format!("R</think>{}{EOS}", block.replacen(from, to, 1))
+    };
+    // "Tool name format error: ' nam=\"f\">\n'"
+    refused(
+        &planted("invoke name=", "invoke nam="),
+        think,
+        "tool name format error",
     );
-    assert!(
-        refused(&format!("R</think>a{DSML}b{EOS}"), ThinkingMode::Thinking)
-            .contains("special token '｜DSML｜'")
+    // "Parameter format error: ' name=\"k\" string=\"maybe\">v<'"
+    refused(
+        &planted("string=\"true\"", "string=\"maybe\""),
+        think,
+        "parameter format error: ' name",
     );
+    // "Tool call format error: expected '>\n' but got '>X\n'"
+    refused(
+        &planted("calls>\n", "calls>X\n"),
+        think,
+        "tool call format error",
+    );
+    // "Parameter format error: expected '>\n' but got '>X\n'"
+    refused(
+        &planted("parameter>\n", "parameter>X\n"),
+        think,
+        "parameter format error: expected",
+    );
+    // "Missing special token in tool calls": the text ends just inside the opening tag.
+    refused(
+        &format!("R</think>\n\n<{DSML} calls>\n"),
+        think,
+        "missing special token in tool calls",
+    );
+}
+
+/// The reference's loop runs `while index < len(text)`, so a block cut off after its first
+/// invoke's name, or at that invoke's close, yields the call with no parameters rather than an
+/// error: `tool_calls=[{"name": "f", "arguments": "{}"}]` for both (1214, run 2026-12-19).
+#[test]
+fn a_truncated_block_yields_its_calls() {
+    let open = format!("R</think>\n\n<{DSML} calls>\n<{DSML} invoke name=\"f\">\n");
+    for text in [open.clone(), format!("{open}</{DSML} invoke")] {
+        let p = parse_v41_completion_text(&text, ThinkingMode::Thinking).unwrap();
+        assert_eq!(
+            (p.reasoning_content.as_str(), p.content.as_str()),
+            ("R", ""),
+            "{text:?}"
+        );
+        assert_eq!(
+            p.tool_calls,
+            vec![ParsedToolCall {
+                name: "f".into(),
+                arguments: "{}".into()
+            }],
+            "{text:?}"
+        );
+    }
 }

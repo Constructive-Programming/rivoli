@@ -752,16 +752,7 @@ impl DsparkDrafter {
                 g.block,
                 NULL_STREAM,
             )?;
-            for row in 0..g.block {
-                launch_moe_acc_drain(
-                    sub.add(row * g.dim),
-                    acc.add(row * g.dim),
-                    g.dim,
-                    1,
-                    1.0,
-                    NULL_STREAM,
-                )?;
-            }
+            launch_moe_acc_drain(sub, acc, g.block * g.dim, 1, 1.0, NULL_STREAM)?;
         }
         Ok(())
     }

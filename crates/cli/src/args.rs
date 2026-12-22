@@ -23,7 +23,7 @@
 //! imports" still holds.
 
 use anyhow::Result;
-use rivoli_core::legality::{ATTNS, AttnKind, Flag, MODES, Mode};
+use rivoli_core::legality::{ATTNS, AttnKind, ExpertRead, Flag, MODES, Mode};
 use std::collections::HashSet;
 
 /// `--version`: the crate version plus the GPU architectures whose kernels this binary
@@ -218,7 +218,8 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) mtp: bool,
 
-    /// Path to a converted DSpark drafter artifact (e.g. `/var/db/rivoli/v41-dspark-f4`).
+    /// Path to the snapshot holding the DSpark drafter's `mtp.*` layers — V4.1's own snapshot
+    /// (e.g. `/var/db/rivoli/deepseek-v4.1-flash-1214`).
     ///
     /// When set on a V4.1 run, decode is lossless speculative: the 3-layer drafter drafts a
     /// block on the secondary GPU and the target verifies it, so the emitted ids are the
@@ -298,13 +299,32 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) copy_via_cpu: bool,
 
+    /// V4.1 only: rANS-pack every routed expert's scale run into host RAM at load, charged to
+    /// the device budget, so a miss reads only the expert's weight run from disk and the GPU
+    /// decodes its scales from RAM beside the read.
+    ///
+    /// The log line `expert source applied: scales-in-ram: ...` confirms it took effect.
+    #[arg(long, conflicts_with = "expert_copy")]
+    pub(crate) scales_in_ram: bool,
+
+    /// V4.1 only: stream routed experts from this rANS-head copy of the snapshot (written by
+    /// `pack_snapshot`), one contiguous read per miss. Refused unless the copy was written from
+    /// this snapshot's revision.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) expert_copy: Option<String>,
+
+    /// V4.1 only: the routed pool's fetch ring, exactly — otherwise sized from one layer's
+    /// worst-case reads. A power of two, and refused below that size.
+    #[arg(long, value_name = "N", value_parser = power_of_two)]
+    pub(crate) fetch_ring: Option<usize>,
+
     /// DIAGNOSTIC: write a per-layer divergence log here — three device-folded quantities
     /// (the MoE's input, its SwiGLU intermediate, the exit residual) plus what the router
     /// saw, picked and where the pool put it.
     ///
     /// `--dump-ids` says THAT two runs diverged; this says WHERE and in WHICH quantity.
     /// Diff two logs: the first differing line is the (position, layer) coordinate, the
-    /// first differing column names the mechanism. GLM only, and refused elsewhere.
+    /// first differing column names the mechanism. GLM and V4.1 only, refused elsewhere.
     ///
     /// Costs no device traffic and no I/O during the run, deliberately: the predecessor
     /// copied the residual to the host every layer and MASKED the fault it was built to
@@ -344,6 +364,10 @@ pub(crate) struct Args {
     /// genuinely constrains what the kernel consumed. `bh`/`sc`/`se` are BYTES-AT-AN-INSTANT folds
     /// on the fetch path; a null on those cannot exonerate a hop, because a corruption landing
     /// between the fold and the consumer's read is invisible to them.
+    ///
+    /// `ex` (V4.1 only) hashes each used expert's slot alone and, when one changes between two
+    /// uses, checks it on the CPU against disk, written to `<log>.ex`. It drains every MoE layer,
+    /// so it perturbs timing more than any other fold.
     ///
     /// The `sc` forms are alternatives at one pipeline position, not additions, and each removes
     /// one ingredient of the known suppressor: `sc` reads the whole slot; `sc-nop` is the same
@@ -456,12 +480,15 @@ pub(crate) fn parse_args() -> (Args, Explicit) {
 /// The presence flags, paired with the clap id that reports them typed.
 /// `presence_flag_ids_name_real_arguments` pins each string to a real argument, so renaming
 /// a field cannot silently stop a flag from ever being checked.
-pub(crate) const PRESENCE: [(&str, Flag); 5] = [
+pub(crate) const PRESENCE: [(&str, Flag); 8] = [
     ("cache_policy", Flag::CachePolicy),
     ("max_mem", Flag::MaxMem),
     ("ctx", Flag::Ctx),
     ("trace", Flag::Trace),
     ("mtp", Flag::Mtp),
+    ("scales_in_ram", Flag::ExpertRead(ExpertRead::ScalesInRam)),
+    ("expert_copy", Flag::ExpertRead(ExpertRead::ExpertCopy)),
+    ("fetch_ring", Flag::ExpertRead(ExpertRead::FetchRing)),
 ];
 
 /// Everything this run asks for, in the legality table's vocabulary.
@@ -477,4 +504,14 @@ pub(crate) fn requested_flags(a: &Args, explicit: &Explicit) -> Vec<Flag> {
             .map(|(_, f)| *f),
     );
     flags
+}
+
+/// `--fetch-ring`'s value: the ring is a power of two, so anything else is refused at parse time.
+fn power_of_two(raw: &str) -> Result<usize, String> {
+    let n: usize = raw.parse().map_err(|e| format!("{e}"))?;
+    if n.is_power_of_two() {
+        Ok(n)
+    } else {
+        Err(format!("{n} is not a power of two"))
+    }
 }

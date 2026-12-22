@@ -417,6 +417,19 @@ pub fn decode_mxfp8_expert_into(record: &[u8], dst: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// A synthetic MXFP8 expert block for the codec tests: LCG bytes masked to the low six bits,
+/// so the rANS stage has something to compress.
+#[cfg(test)]
+pub(crate) fn test_expert(expert_in: usize, moe_inter: usize) -> Vec<u8> {
+    let mut s = 0x1234_5678_9abc_def0u64;
+    (0..mxfp8_expert_bytes(expert_in, moe_inter))
+        .map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((s >> 56) as u8) & 0x3F
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -425,13 +438,8 @@ mod tests {
     #[test]
     fn fmx8_round_trips_small_expert_bit_exact() {
         let (expert_in, moe_inter) = (1024, 512);
-        let raw_len = mxfp8_expert_bytes(expert_in, moe_inter);
-        let mut raw = vec![0u8; raw_len];
-        let mut s = 0x1234_5678_9abc_def0u64;
-        for b in &mut raw {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-            *b = ((s >> 56) as u8) & 0x3F;
-        }
+        let raw = test_expert(expert_in, moe_inter);
+        let raw_len = raw.len();
         let enc = encode_mxfp8_expert(&raw, expert_in, moe_inter).unwrap();
         assert!(
             enc.len() < raw.len(),

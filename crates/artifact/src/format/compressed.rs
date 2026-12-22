@@ -1,6 +1,6 @@
-//! ExpertHeader v2/v3: an indexed block container where every routed or shared expert block is
-//! stored raw (`FLAG_RAW`) or compressed — chunked zstd (`FLAG_ZSTD`) in v2, Wave32 rANS
-//! (`FLAG_RANS`) in v3.
+//! ExpertHeader v2/v3/v4: an indexed block container where every routed or shared expert block
+//! is stored raw (`FLAG_RAW`) or compressed — chunked zstd (`FLAG_ZSTD`) in v2, Wave32 rANS
+//! (`FLAG_RANS`) in v3, fused MXFP8 rANS (`FLAG_RANS_MXFP8`) in v4.
 //!
 //! The index table starts at byte 40 — right after the fixed 40-byte [`ExpertHeader`] — and
 //! holds one 16-byte [`IndexEntry`] per block (`0..total_blocks`). Data begins at
@@ -8,10 +8,9 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader};
-use super::set::ExpertReadSpec;
+use super::regions::DiskSpan;
 use crate::quant::{ExpertBlocks, VQ_ALIGN};
 use crate::rans::{self, RANS_RECORD_HEADER_BYTES};
 use crate::rans_mxfp8::{self, FMX8_HEADER_BYTES};
@@ -27,16 +26,44 @@ pub const FLAG_ZSTD: u32 = 1;
 pub const FLAG_RANS: u32 = 2;
 /// Block is a fused MXFP8 Wave32 rANS record (`FMX8`, `disk_len >= 32 && disk_len < expert_bytes`).
 pub const FLAG_RANS_MXFP8: u32 = 3;
+/// Block is a rANS-head record (v5): a `RAN4` record of the block's first `head` raw bytes, then
+/// the remaining raw bytes stored verbatim — see [`BlockCodec::RansHead`].
+pub const FLAG_RANS_HEAD: u32 = 4;
 
 /// Compression codec a layer file's compressed blocks use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerCodec {
     /// Chunked zstd (v2), with the layer's chunks-per-block count.
     Zstd(u8),
-    /// Wave32 12-bit tiled rANS (v3).
+    /// Wave32 11-bit 4×-ILP tiled rANS (`RAN4`, v3).
     Rans,
     /// Fused MXFP8 Wave32 11-bit 4-state rANS (v4, zero-scratch GPU GEMV).
     RansMxfp8,
+    /// rANS head + raw tail (v5): the first `head` raw bytes of every block as one `RAN4` record,
+    /// the rest verbatim after it.
+    RansHead(u32),
+}
+
+impl LayerCodec {
+    /// The index flag a block compressed with this codec carries.
+    fn flag(self) -> u32 {
+        match self {
+            Self::Zstd(_) => FLAG_ZSTD,
+            Self::Rans => FLAG_RANS,
+            Self::RansMxfp8 => FLAG_RANS_MXFP8,
+            Self::RansHead(_) => FLAG_RANS_HEAD,
+        }
+    }
+
+    /// The decode of a block compressed with this codec.
+    fn block(self) -> BlockCodec {
+        match self {
+            Self::Zstd(k) => BlockCodec::Zstd(k),
+            Self::Rans => BlockCodec::Rans,
+            Self::RansMxfp8 => BlockCodec::RansMxfp8,
+            Self::RansHead(h) => BlockCodec::RansHead(h),
+        }
+    }
 }
 
 /// How one block's on-disk bytes decode.
@@ -46,6 +73,12 @@ pub enum BlockCodec {
     Zstd(u8),
     Rans,
     RansMxfp8,
+    /// The block's first `head` raw bytes as one `RAN4` record, then its remaining
+    /// `raw_len - head` bytes verbatim — so the record's length is `disk_len` minus that tail, and
+    /// nothing else needs storing. A V4.1 expert's e8m0 scale run is its head (12.6% under rANS)
+    /// and its e2m1 weights the tail (97% of raw under any order-0 coder, so kept as they are):
+    /// one contiguous read per expert, decoded on the GPU from the bounce arena.
+    RansHead(u32),
 }
 
 impl BlockCodec {
@@ -65,13 +98,60 @@ impl BlockCodec {
         matches!(self, Self::RansMxfp8)
     }
 
+    /// Whether a block's decode runs on the GPU straight out of the read's bounce window, which
+    /// must then be HIP-pinned.
+    pub fn gpu_decodes_from_bounce(self) -> bool {
+        matches!(self, Self::Rans | Self::RansHead(_))
+    }
+
+    /// Decode one block's on-disk `record` into `dst`, which is the block's raw length. A raw
+    /// record lands as it is.
+    pub fn decode_into(self, record: &[u8], dst: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Raw => {
+                let src = record.get(..dst.len()).with_context(|| {
+                    format!("raw block of {} bytes has only {}", dst.len(), record.len())
+                })?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+            Self::Zstd(chunks) => zstd::decompress_chunks_into(record, chunks, dst),
+            Self::Rans => rans::decode_block_into(record, dst),
+            Self::RansMxfp8 => rans_mxfp8::decode_mxfp8_expert_into(record, dst),
+            Self::RansHead(head) => {
+                let (rec, tail) =
+                    record.split_at(rans_head_record_len(record.len(), dst.len(), head)?);
+                let (head_dst, tail_dst) = dst.split_at_mut(head as usize);
+                rans::decode_block_into(rec, head_dst)?;
+                tail_dst.copy_from_slice(tail);
+                Ok(())
+            }
+        }
+    }
+
     /// Chunks per block for [`Self::Zstd`], `0` for every other codec.
     pub fn zstd_chunks(self) -> u8 {
         match self {
             Self::Zstd(k) => k,
-            Self::Raw | Self::Rans | Self::RansMxfp8 => 0,
+            Self::Raw | Self::Rans | Self::RansMxfp8 | Self::RansHead(_) => 0,
         }
     }
+}
+
+/// The `RAN4` record's length inside a rANS-head block of `disk_len` bytes that decodes to
+/// `raw_len`, whose first `head` raw bytes are the record's: what the verbatim tail leaves. The
+/// one statement of that cut, so the CPU decode, the GPU transfer and the index check cannot
+/// make it at different places.
+pub fn rans_head_record_len(disk_len: usize, raw_len: usize, head: u32) -> Result<usize> {
+    let tail = raw_len.checked_sub(head as usize);
+    tail.and_then(|t| disk_len.checked_sub(t))
+        .filter(|&r| r >= RANS_RECORD_HEADER_BYTES && r.is_multiple_of(4))
+        .with_context(|| {
+            format!(
+                "a rANS-head block of {disk_len} bytes cannot hold a record of head {head} and \
+                 the tail of a {raw_len}-byte block"
+            )
+        })
 }
 
 /// One block's location and encoding in a v2 layer file.
@@ -90,6 +170,19 @@ impl IndexEntry {
             flags,
         }
     }
+
+    /// How this block decodes in a layer whose compressed blocks use `layer`: the one map
+    /// from index flags to codecs, refusing a flag that is unknown or illegal under `layer`.
+    pub fn codec(self, layer: LayerCodec) -> Result<BlockCodec> {
+        match self.flags {
+            FLAG_RAW => Ok(BlockCodec::Raw),
+            f if f == layer.flag() => Ok(layer.block()),
+            FLAG_ZSTD | FLAG_RANS | FLAG_RANS_MXFP8 => {
+                bail!("flag {} is illegal under {layer:?} codec", self.flags)
+            }
+            other => bail!("unknown flags {other}"),
+        }
+    }
 }
 
 /// A validated index table plus the codec shared by every compressed block.
@@ -97,6 +190,24 @@ impl IndexEntry {
 pub struct LayerIndex {
     pub codec: LayerCodec,
     pub entries: Vec<IndexEntry>,
+}
+
+impl LayerIndex {
+    /// Block `block`'s on-disk span: its record, decoding to `raw_len` bytes by its codec.
+    pub fn span(&self, block: usize, raw_len: usize) -> Result<DiskSpan> {
+        let e = *self
+            .entries
+            .get(block)
+            .with_context(|| format!("block {block} not in index"))?;
+        Ok(DiskSpan {
+            begin: usize::try_from(e.offset).context("block offset exceeds usize")?,
+            len: e.disk_len as usize,
+            raw_len,
+            codec: e
+                .codec(self.codec)
+                .with_context(|| format!("block {block}"))?,
+        })
+    }
 }
 
 /// The dimensions an index table is validated against.
@@ -129,46 +240,40 @@ pub fn data_start(total_blocks: usize) -> Result<usize> {
     usize::try_from(aligned).context("data_start exceeds usize")
 }
 
-/// Validate one 16-byte raw index row against `dims` and `prev_end`, returning the entry and
-/// its aligned end offset.
-fn check_entry_flags(i: usize, flags: u32, disk_len: usize, dims: IndexDims) -> Result<()> {
-    match (flags, dims.codec) {
-        (FLAG_RAW, _) => ensure!(
-            disk_len == dims.expert_bytes,
-            "block {i}: raw disk_len {disk_len} != expert bytes {}",
-            dims.expert_bytes
+/// Validate one block's `disk_len` against its codec's legal range under `dims`.
+fn check_entry_len(i: usize, e: IndexEntry, dims: IndexDims) -> Result<()> {
+    let disk_len = e.disk_len as usize;
+    let bytes = dims.expert_bytes;
+    match e.codec(dims.codec).with_context(|| format!("block {i}"))? {
+        BlockCodec::Raw => ensure!(
+            disk_len == bytes,
+            "block {i}: raw disk_len {disk_len} != expert bytes {bytes}"
         ),
-        (FLAG_ZSTD, LayerCodec::Zstd(chunks)) => {
+        BlockCodec::Zstd(chunks) => {
             let k = usize::from(chunks);
             ensure!(
-                disk_len >= k * 4 && disk_len < dims.expert_bytes,
-                "block {i}: zstd disk_len {disk_len} outside {}..{}",
-                k * 4,
-                dims.expert_bytes
+                disk_len >= k * 4 && disk_len < bytes,
+                "block {i}: zstd disk_len {disk_len} outside {}..{bytes}",
+                k * 4
             );
         }
-        (FLAG_RANS, LayerCodec::Rans) => {
+        BlockCodec::RansHead(head) => {
+            rans_head_record_len(disk_len, bytes, head).with_context(|| format!("block {i}"))?;
             ensure!(
-                disk_len >= RANS_RECORD_HEADER_BYTES
-                    && disk_len < dims.expert_bytes
-                    && disk_len.is_multiple_of(4),
-                "block {i}: invalid rANS disk_len {disk_len} (expert bytes {})",
-                dims.expert_bytes
+                disk_len < bytes,
+                "block {i}: rANS-head disk_len {disk_len} does not shrink {bytes}"
             );
         }
-        (FLAG_RANS_MXFP8, LayerCodec::RansMxfp8) => {
+        c @ (BlockCodec::Rans | BlockCodec::RansMxfp8) => {
+            let floor = match c {
+                BlockCodec::RansMxfp8 => FMX8_HEADER_BYTES,
+                _ => RANS_RECORD_HEADER_BYTES,
+            };
             ensure!(
-                disk_len >= FMX8_HEADER_BYTES
-                    && disk_len < dims.expert_bytes
-                    && disk_len.is_multiple_of(4),
-                "block {i}: invalid FMX8 disk_len {disk_len} (expert bytes {})",
-                dims.expert_bytes
+                disk_len >= floor && disk_len < bytes && disk_len.is_multiple_of(4),
+                "block {i}: invalid {c:?} disk_len {disk_len} (expert bytes {bytes})"
             );
         }
-        (FLAG_ZSTD | FLAG_RANS | FLAG_RANS_MXFP8, other) => {
-            anyhow::bail!("block {i}: flag {flags} is illegal under {other:?} codec")
-        }
-        (other, _) => anyhow::bail!("block {i}: unknown flags {other}"),
     }
     Ok(())
 }
@@ -196,7 +301,8 @@ fn parse_and_check_entry(
         "block {i}: disk_len {disk_len_usize} outside 1..={}",
         dims.stride
     );
-    check_entry_flags(i, flags, disk_len_usize, dims)?;
+    let entry = IndexEntry::new(offset, disk_len, flags);
+    check_entry_len(i, entry, dims)?;
     let aligned_end = offset
         .checked_add(align_up(disk_len as u64)?)
         .context("block aligned end overflow")?;
@@ -205,7 +311,7 @@ fn parse_and_check_entry(
         "block {i}: aligned end {aligned_end} exceeds file length {}",
         dims.file_len
     );
-    Ok((IndexEntry::new(offset, disk_len, flags), aligned_end))
+    Ok((entry, aligned_end))
 }
 
 /// Read the index table from `file` (seeking to offset 40) and validate every entry with
@@ -268,6 +374,20 @@ pub struct CompressedLayerStats {
     pub raw_blocks: usize,
 }
 
+impl std::fmt::Display for CompressedLayerStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pct = match self.raw_bytes {
+            0 => 0.0,
+            raw => 100.0 * self.disk_bytes as f64 / raw as f64,
+        };
+        write!(
+            f,
+            "raw {} bytes, disk {} bytes ({pct:.1}%), {} compressed / {} raw blocks",
+            self.raw_bytes, self.disk_bytes, self.compressed_blocks, self.raw_blocks
+        )
+    }
+}
+
 /// Parameters for [`write_compressed_expert_layer`], bundled so the destination, header,
 /// block geometry, and zstd level stay one unit.
 #[derive(Clone, Copy)]
@@ -310,12 +430,12 @@ fn write_header_and_index(
     Ok(())
 }
 
-/// Write one v2 (chunked-zstd) or v3 (Wave32 rANS) layer file from `spec`, atomically via
-/// `<path>.<pid>.part` + rename.
+/// Write one v2 (chunked-zstd), v3 (Wave32 rANS) or v4 (fused MXFP8 rANS) layer file from
+/// `spec`, atomically via `<path>.<pid>.part` + rename.
 ///
 /// `fill` receives each block index and a buffer of `geometry.bytes` bytes that it MUST fill
 /// completely. Each block is compressed on its own with [`zstd::compress_chunks`] (v2) or
-/// [`rans::encode_block`] (v3); if the compressed record is not smaller than raw or does not
+/// [`rans::encode_block`] (v3) or [`rans_mxfp8::encode_mxfp8_expert`] (v4); if the compressed record is not smaller than raw or does not
 /// fit `stride`, the block is stored raw (`FLAG_RAW`) instead. Only one block's raw +
 /// compressed buffers are live at a time.
 pub fn write_compressed_expert_layer(
@@ -328,42 +448,32 @@ pub fn write_compressed_expert_layer(
         geometry,
         level: _,
     } = spec;
-    let codec = match header.version {
-        ExpertHeader::VERSION_V2 => {
-            let chunks = header.chunks_per_block()?;
-            ensure!(
-                usize::from(chunks) <= geometry.bytes && geometry.bytes <= geometry.stride,
-                "invalid v2 geometry: chunks={chunks}, bytes={}, stride={}",
-                geometry.bytes,
-                geometry.stride
-            );
-            LayerCodec::Zstd(chunks)
-        }
-        ExpertHeader::VERSION_V3 | ExpertHeader::VERSION_V4 => {
-            ensure!(
-                header.reserved == 0,
-                "v{} header reserved {:#x} must be zero",
-                header.version,
-                header.reserved
-            );
-            ensure!(
-                geometry.bytes <= geometry.stride,
-                "expert bytes {} > stride {}",
-                geometry.bytes,
-                geometry.stride
-            );
-            if header.version == ExpertHeader::VERSION_V3 {
-                LayerCodec::Rans
-            } else {
-                LayerCodec::RansMxfp8
-            }
-        }
-        other => {
-            bail!(
-                "write_compressed_expert_layer requires a v2, v3, or v4 header, got version {other}"
-            )
-        }
-    };
+    let codec = header.layer_codec()?.with_context(|| {
+        format!(
+            "write_compressed_expert_layer requires a v2, v3, or v4 header, got version {}",
+            header.version
+        )
+    })?;
+    match codec {
+        LayerCodec::Zstd(chunks) => ensure!(
+            usize::from(chunks) <= geometry.bytes,
+            "invalid v2 geometry: chunks={chunks}, bytes={}",
+            geometry.bytes
+        ),
+        LayerCodec::RansHead(_) => {}
+        LayerCodec::Rans | LayerCodec::RansMxfp8 => ensure!(
+            header.reserved == 0,
+            "v{} header reserved {:#x} must be zero",
+            header.version,
+            header.reserved
+        ),
+    }
+    ensure!(
+        geometry.bytes <= geometry.stride,
+        "expert bytes {} > stride {}",
+        geometry.bytes,
+        geometry.stride
+    );
     ensure!(geometry.stride > 0, "expert stride is 0");
     let start = data_start(geometry.count)?;
     let part = format!("{path}.{}.part", std::process::id());
@@ -417,14 +527,12 @@ fn compress_block(
             header.expert_in as usize,
             header.moe_inter as usize,
         )?)),
-    }
-}
-
-fn codec_flag(codec: LayerCodec) -> u32 {
-    match codec {
-        LayerCodec::Zstd(_) => FLAG_ZSTD,
-        LayerCodec::Rans => FLAG_RANS,
-        LayerCodec::RansMxfp8 => FLAG_RANS_MXFP8,
+        LayerCodec::RansHead(head) => {
+            let (head, tail) = raw.split_at(head as usize);
+            let mut record = rans::encode_block(head)?;
+            record.extend_from_slice(tail);
+            Ok(Some(record))
+        }
     }
 }
 
@@ -458,7 +566,7 @@ impl BlockWriter<'_> {
             let (flags, payload): (u32, &[u8]) = match &compressed {
                 Some(c) if c.len() < geometry.bytes && c.len() <= geometry.stride => {
                     stats.compressed_blocks += 1;
-                    (codec_flag(self.codec), c.as_slice())
+                    (self.codec.flag(), c.as_slice())
                 }
                 _ => {
                     stats.raw_blocks += 1;
@@ -485,352 +593,5 @@ impl BlockWriter<'_> {
     }
 }
 
-/// Buffered aligned read of one block through an O_DIRECT file handle, decoding zstd or rANS
-/// records into `dst`. `spec.raw_len` must equal `dst.len()`.
-pub(crate) fn read_block_into(
-    file: &std::fs::File,
-    spec: ExpertReadSpec,
-    dst: &mut [u8],
-) -> Result<()> {
-    ensure!(
-        spec.raw_len == dst.len(),
-        "destination {} bytes != block raw length {}",
-        dst.len(),
-        spec.raw_len
-    );
-    ensure!(spec.disk_len >= 1, "block disk_len is 0");
-    let on_disk = align_up(spec.disk_len as u64)?;
-    let on_disk_usize = usize::try_from(on_disk).context("aligned block read exceeds usize")?;
-    let total = on_disk_usize
-        .checked_add(VQ_ALIGN)
-        .context("aligned read buffer overflow")?;
-    let mut raw = vec![0u8; total];
-    let off = raw.as_ptr().align_offset(VQ_ALIGN);
-    ensure!(off != usize::MAX, "cannot align read buffer to {VQ_ALIGN}");
-    let buf = &mut raw[off..off + on_disk_usize];
-    file.read_exact_at(buf, spec.begin as u64)
-        .with_context(|| format!("read block at offset {}", spec.begin))?;
-    match spec.codec {
-        BlockCodec::Raw => {
-            ensure!(
-                spec.raw_len <= spec.disk_len,
-                "raw block useful length {} > disk_len {}",
-                spec.raw_len,
-                spec.disk_len
-            );
-            dst.copy_from_slice(&buf[..spec.raw_len]);
-            Ok(())
-        }
-        BlockCodec::Zstd(chunks) => {
-            zstd::decompress_chunks_into(&buf[..spec.disk_len], chunks, dst)
-        }
-        BlockCodec::Rans => rans::decode_block_into(&buf[..spec.disk_len], dst),
-        BlockCodec::RansMxfp8 => rans_mxfp8::decode_mxfp8_expert_into(&buf[..spec.disk_len], dst),
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    // The subject is the on-disk v2 container: writer, index validation and tamper refusals.
-    // Fixtures are tiny synthetic blocks on disk. A firing unwrap/expect here IS the report.
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::super::fixtures::tmpdir;
-    use super::super::header::{F4_MAGIC, LayerDims};
-    use super::*;
-
-    const BYTES: usize = 400;
-    const STRIDE: usize = VQ_ALIGN;
-    const CHUNKS: u8 = 4;
-
-    fn test_dims(count: usize) -> LayerDims {
-        LayerDims {
-            layer: 0,
-            n_experts: count,
-            expert_in: 16,
-            moe_inter: 16,
-            stride: STRIDE,
-        }
-    }
-
-    fn header_v2(count: usize) -> ExpertHeader {
-        ExpertHeader::new_v2(F4_MAGIC, test_dims(count), CHUNKS).unwrap()
-    }
-
-    fn geometry(count: usize) -> ExpertBlocks {
-        ExpertBlocks {
-            stride: STRIDE,
-            bytes: BYTES,
-            count,
-        }
-    }
-
-    /// Block 0 and 2 are compressible repeats; block 1 is a pseudo-random sequence that zstd
-    /// cannot shrink below `BYTES`, so the writer must fall back to raw.
-    fn fill(e: usize, slot: &mut [u8]) -> Result<()> {
-        match e {
-            1 => {
-                let mut x = 0x9E37_79B9u32;
-                for b in slot.iter_mut() {
-                    x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    *b = (x >> 24) as u8;
-                }
-            }
-            _ => {
-                for (i, b) in slot.iter_mut().enumerate() {
-                    *b = (i % 37 + e * 11) as u8;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_entry(bytes: &[u8], i: usize) -> IndexEntry {
-        let b = &bytes[40 + i * INDEX_ENTRY_BYTES..40 + (i + 1) * INDEX_ENTRY_BYTES];
-        IndexEntry {
-            offset: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            disk_len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            flags: u32::from_le_bytes(b[12..16].try_into().unwrap()),
-        }
-    }
-
-    fn dims(total: usize, file_len: u64) -> IndexDims {
-        IndexDims {
-            total_blocks: total,
-            expert_bytes: BYTES,
-            stride: STRIDE,
-            codec: LayerCodec::Zstd(CHUNKS),
-            file_len,
-        }
-    }
-
-    #[test]
-    fn data_start_matches_the_frozen_examples() {
-        for (blocks, want) in [(128, 4096), (256, 8192), (384, 8192), (896, 16384)] {
-            assert_eq!(data_start(blocks).unwrap(), want, "blocks {blocks}");
-        }
-    }
-
-    fn write_test_layer(
-        path: &str,
-        header: ExpertHeader,
-        geom: ExpertBlocks,
-    ) -> Result<CompressedLayerStats> {
-        write_compressed_expert_layer(
-            CompressedLayerSpec {
-                path,
-                header,
-                geometry: geom,
-                level: zstd::DEFAULT_LEVEL,
-            },
-            fill,
-        )
-    }
-
-    #[test]
-    fn the_writer_round_trips_and_falls_back_to_raw_for_incompressible_blocks() {
-        let dir = tmpdir("compressed_roundtrip");
-        let path = format!("{dir}/L00.f4");
-        let stats = write_test_layer(&path, header_v2(3), geometry(3)).unwrap();
-        assert_eq!(stats.compressed_blocks, 2);
-        assert_eq!(stats.raw_blocks, 1);
-        assert_eq!(stats.raw_bytes, (3 * BYTES) as u64);
-        assert!(stats.disk_bytes < stats.raw_bytes);
-
-        let bytes = std::fs::read(&path).unwrap();
-        let mut f = std::fs::File::open(&path).unwrap();
-        let idx = read_and_validate_index(&mut f, dims(3, bytes.len() as u64)).unwrap();
-        assert_eq!(idx.codec, LayerCodec::Zstd(CHUNKS));
-        let flags: Vec<u32> = idx.entries.iter().map(|e| e.flags).collect();
-        assert_eq!(flags, vec![FLAG_ZSTD, FLAG_RAW, FLAG_ZSTD]);
-        assert_eq!(idx.entries[1].disk_len as usize, BYTES);
-        assert!(
-            idx.entries
-                .iter()
-                .all(|e| (e.offset as usize).is_multiple_of(VQ_ALIGN))
-        );
-
-        for (e, entry) in idx.entries.iter().enumerate() {
-            let mut want = vec![0u8; BYTES];
-            fill(e, &mut want).unwrap();
-            let spec = ExpertReadSpec {
-                fd: 0,
-                begin: entry.offset as usize,
-                disk_len: entry.disk_len as usize,
-                raw_len: BYTES,
-                codec: if entry.flags == FLAG_ZSTD {
-                    BlockCodec::Zstd(CHUNKS)
-                } else {
-                    BlockCodec::Raw
-                },
-            };
-            let mut got = vec![0u8; BYTES];
-            let reader = std::fs::File::open(&path).unwrap();
-            read_block_into(&reader, spec, &mut got).unwrap();
-            assert_eq!(got, want, "block {e}");
-        }
-    }
-
-    type Mutation = Box<dyn Fn(&mut Vec<u8>)>;
-
-    fn index_mutations() -> Vec<(&'static str, Mutation)> {
-        let e1 = 40 + INDEX_ENTRY_BYTES;
-        let put_u64 =
-            |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
-        let put_u32 =
-            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        vec![
-            (
-                "duplicate-offset",
-                Box::new(move |b| put_u64(b, e1, parse_entry(b, 0).offset)),
-            ),
-            (
-                "overlap",
-                Box::new(move |b| put_u64(b, e1, parse_entry(b, 0).offset + 8)),
-            ),
-            (
-                "unaligned",
-                Box::new(move |b| put_u64(b, e1, parse_entry(b, 1).offset + 1)),
-            ),
-            (
-                "disk_len-gt-stride",
-                Box::new(move |b| put_u32(b, e1 + 8, (STRIDE + 1) as u32)),
-            ),
-            ("unknown-flags", Box::new(move |b| put_u32(b, e1 + 12, 7))),
-            (
-                "rans-under-zstd",
-                Box::new(move |b| put_u32(b, e1 + 12, FLAG_RANS)),
-            ),
-            (
-                "raw-short",
-                Box::new(move |b| put_u32(b, e1 + 8, (BYTES - 1) as u32)),
-            ),
-            (
-                "zstd-not-smaller",
-                Box::new(move |b| put_u32(b, 48, BYTES as u32)),
-            ),
-            ("zstd-short-table", Box::new(move |b| put_u32(b, 48, 3))),
-        ]
-    }
-
-    #[test]
-    fn malformed_indices_are_all_refused() {
-        let dir = tmpdir("compressed_index_bad");
-        let path = format!("{dir}/L00.f4");
-        write_test_layer(&path, header_v2(3), geometry(3)).unwrap();
-        let good = std::fs::read(&path).unwrap();
-        let check = |name: &str, bytes: &[u8]| check_index_bytes(&dir, name, bytes, dims);
-        assert!(check("good", &good).is_ok());
-        for (name, mutate) in index_mutations() {
-            let mut b = good.clone();
-            mutate(&mut b);
-            assert!(
-                check(name, &b).is_err(),
-                "{name} accepted a malformed index"
-            );
-        }
-        let bad_dims = [
-            dims(3, (good.len() - VQ_ALIGN) as u64),
-            IndexDims {
-                expert_bytes: 100,
-                codec: LayerCodec::Zstd(255),
-                ..dims(3, good.len() as u64)
-            },
-            dims(3, 40),
-        ];
-        for bad in bad_dims {
-            let mut f = std::fs::File::open(&path).unwrap();
-            assert!(read_and_validate_index(&mut f, bad).is_err());
-        }
-    }
-
-    #[test]
-    fn the_writer_refuses_bad_headers_and_geometry() {
-        let dir = tmpdir("compressed_writer_bad");
-        let path = format!("{dir}/L00.f4");
-        let v1 = ExpertHeader::new(F4_MAGIC, test_dims(1));
-        let too_many_chunks = ExpertHeader::new_v2(F4_MAGIC, test_dims(1), 0xFF).unwrap();
-        let small = ExpertBlocks {
-            stride: STRIDE,
-            bytes: 100,
-            count: 1,
-        };
-        for (hdr, geom) in [(v1, geometry(1)), (too_many_chunks, small)] {
-            assert!(write_test_layer(&path, hdr, geom).is_err());
-        }
-        assert!(!std::path::Path::new(&path).exists());
-    }
-
-    const V3_BYTES: usize = 64 * 1024;
-
-    fn v3_header(count: usize) -> ExpertHeader {
-        ExpertHeader::new_v3(
-            F4_MAGIC,
-            LayerDims {
-                stride: V3_BYTES,
-                ..test_dims(count)
-            },
-        )
-    }
-
-    fn check_index_bytes(
-        dir: &str,
-        name: &str,
-        bytes: &[u8],
-        mk: fn(usize, u64) -> IndexDims,
-    ) -> Result<LayerIndex> {
-        let p = format!("{dir}/{name}");
-        std::fs::write(&p, bytes).unwrap();
-        let mut f = std::fs::File::open(&p).unwrap();
-        read_and_validate_index(&mut f, mk(3, bytes.len() as u64))
-    }
-
-    fn v3_dims(total: usize, file_len: u64) -> IndexDims {
-        IndexDims {
-            total_blocks: total,
-            expert_bytes: V3_BYTES,
-            stride: V3_BYTES,
-            codec: LayerCodec::Rans,
-            file_len,
-        }
-    }
-
-    #[test]
-    fn v3_writer_and_index_round_trip_and_refuse_bad_entries() {
-        let dir = tmpdir("compressed_v3");
-        let path = format!("{dir}/L00.f4");
-        let geometry = ExpertBlocks {
-            stride: V3_BYTES,
-            bytes: V3_BYTES,
-            count: 3,
-        };
-        let stats = write_rans_expert_layer(
-            CompressedLayerSpec::default_level(&path, v3_header(3), geometry),
-            fill,
-        )
-        .unwrap();
-        assert_eq!((stats.compressed_blocks, stats.raw_blocks), (2, 1));
-        let good = std::fs::read(&path).unwrap();
-        let mut f = std::fs::File::open(&path).unwrap();
-        let idx = read_and_validate_index(&mut f, v3_dims(3, good.len() as u64)).unwrap();
-        assert_eq!(idx.codec, LayerCodec::Rans);
-        let flags: Vec<u32> = idx.entries.iter().map(|e| e.flags).collect();
-        assert_eq!(flags, vec![FLAG_RANS, FLAG_RAW, FLAG_RANS]);
-        assert!(idx.entries[0].disk_len.is_multiple_of(4));
-        let check = |name: &str, bytes: &[u8]| check_index_bytes(&dir, name, bytes, v3_dims);
-        let mut wrong = good.clone();
-        wrong[52..56].copy_from_slice(&FLAG_ZSTD.to_le_bytes());
-        assert!(check("wrong-flag", &wrong).is_err());
-        let mut odd = good.clone();
-        let old = u32::from_le_bytes(odd[48..52].try_into().unwrap());
-        odd[48..52].copy_from_slice(&(old + 1).to_le_bytes());
-        assert!(check("odd-len", &odd).is_err());
-        let v2 = ExpertHeader::new_v2(F4_MAGIC, test_dims(3), CHUNKS).unwrap();
-        let bad = CompressedLayerSpec {
-            path: &path,
-            header: v2,
-            geometry,
-            level: zstd::DEFAULT_LEVEL,
-        };
-        assert!(write_rans_expert_layer(bad, fill).is_err());
-    }
-}
+mod tests;

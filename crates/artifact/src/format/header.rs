@@ -7,8 +7,9 @@
 //! transposed `(expert_in, moe_inter)`, which keeps the byte count and so passes every
 //! length check ever written.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
+use super::compressed::LayerCodec;
 use super::meta::FormatMeta;
 use crate::quant::{
     f4_expert_bytes, f4_expert_stride, i4_expert_bytes, i4_expert_stride, mxfp8_expert_bytes,
@@ -67,6 +68,11 @@ impl ExpertHeader {
     /// Version 4: indexed MXFP8 blocks, each raw or fused Wave32 rANS (`FLAG_RANS_MXFP8`),
     /// `reserved == 0`.
     pub const VERSION_V4: u32 = 4;
+    /// Version 5: indexed `.f4` blocks in an upstream SNAPSHOT's slot layout (scale run first),
+    /// each raw or a rANS-head record (`FLAG_RANS_HEAD`); `reserved` is the head's raw length, a
+    /// nonzero multiple of the O_DIRECT block inside the stride. Opened only beside the snapshot
+    /// it was made from (`ExpertSet::open_copy`), which supplies the slot layout.
+    pub const VERSION_V5: u32 = 5;
 
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
@@ -112,11 +118,19 @@ impl ExpertHeader {
         h
     }
 
-    /// Chunks per expert block: `0` for versions 1, 3, and 4; for version 2 validates the reserved
+    /// A version-5 header for a rANS-head copy whose first `head` raw bytes are rANS-coded.
+    pub fn new_v5(magic: [u8; 4], d: LayerDims, head: u32) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V5;
+        h.reserved = u64::from(head);
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1, 3, 4 and 5; for version 2 validates the reserved
     /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
     pub fn chunks_per_block(&self) -> Result<u8> {
         match self.version {
-            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 => Ok(0),
+            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 | Self::VERSION_V5 => Ok(0),
             Self::VERSION_V2 => {
                 ensure!(
                     self.reserved >> 8 == 0,
@@ -129,6 +143,21 @@ impl ExpertHeader {
             }
             other => bail!("unsupported expert header version {other}"),
         }
+    }
+
+    /// The codec an indexed (v2/v3/v4) layer file's compressed blocks use; `None` for a v1
+    /// file, whose blocks sit at a fixed stride.
+    pub fn layer_codec(&self) -> Result<Option<LayerCodec>> {
+        Ok(match self.version {
+            Self::VERSION_V1 => None,
+            Self::VERSION_V2 => Some(LayerCodec::Zstd(self.chunks_per_block()?)),
+            Self::VERSION_V3 => Some(LayerCodec::Rans),
+            Self::VERSION_V4 => Some(LayerCodec::RansMxfp8),
+            Self::VERSION_V5 => Some(LayerCodec::RansHead(
+                u32::try_from(self.reserved).context("v5 head exceeds u32")?,
+            )),
+            other => bail!("unsupported expert header version {other}"),
+        })
     }
 
     /// Serialize to the 40-byte on-disk header.
@@ -159,7 +188,7 @@ impl ExpertHeader {
     /// compile-time truth once both callers switched to `[u8; EXPERT_HEADER_BYTES]` (the
     /// 40-byte read below, and `to_bytes()` in the tests). A guard that cannot fire is
     /// worse than none, so the type carries the length instead.
-    pub(super) fn from_bytes(b: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<Self> {
+    pub fn from_bytes(b: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<Self> {
         let h = Self {
             magic: b[0..4].try_into()?,
             version: u32::from_le_bytes(b[4..8].try_into()?),
@@ -178,14 +207,21 @@ impl ExpertHeader {
                 h.magic
             );
         }
-        match h.version {
+        h.check_version(fmt)?;
+        Ok(h)
+    }
+
+    /// The version-specific half of [`Self::from_bytes`]: a known version, its `reserved` encoding,
+    /// and the formats that may carry it.
+    fn check_version(&self, fmt: RoutedFmt) -> Result<()> {
+        match self.version {
             Self::VERSION_V1 => {}
             Self::VERSION_V2 => {
                 ensure!(
                     fmt.magic().is_some(),
                     ".i4 is headerless and cannot carry a v2 header"
                 );
-                h.chunks_per_block()?;
+                self.chunks_per_block()?;
             }
             Self::VERSION_V3 => {
                 ensure!(
@@ -193,9 +229,9 @@ impl ExpertHeader {
                     ".i4 is headerless and cannot carry a v3 header"
                 );
                 ensure!(
-                    h.reserved == 0,
+                    self.reserved == 0,
                     "v3 header reserved {:#x} must be zero",
-                    h.reserved
+                    self.reserved
                 );
             }
             Self::VERSION_V4 => {
@@ -205,21 +241,32 @@ impl ExpertHeader {
                     fmt.ext()
                 );
                 ensure!(
-                    h.reserved == 0,
+                    self.reserved == 0,
                     "v4 header reserved {:#x} must be zero",
-                    h.reserved
+                    self.reserved
+                );
+            }
+            Self::VERSION_V5 => {
+                let head = self.reserved;
+                ensure!(
+                    fmt == RoutedFmt::F4
+                        && head > 0
+                        && head.is_multiple_of(crate::quant::VQ_ALIGN as u64)
+                        && head < self.stride,
+                    "v5 rANS-head header needs an .f4 file and a nonzero block-aligned head inside \
+                     the {}-byte stride; got .{} with head {head}",
+                    self.stride,
+                    fmt.ext()
                 );
             }
             other => bail!(
-                ".{} version {other} is not one of {}, {}, {}, {}",
+                ".{} version {other} is not one of {}..={}",
                 fmt.ext(),
                 Self::VERSION_V1,
-                Self::VERSION_V2,
-                Self::VERSION_V3,
-                Self::VERSION_V4
+                Self::VERSION_V5
             ),
         }
-        Ok(h)
+        Ok(())
     }
 }
 
@@ -321,6 +368,12 @@ impl RoutedFmt {
             // fp8 e4m3 at full width, and Small ships `n_shared_experts 0` outright.
             RoutedFmt::F4 | RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 => false,
         }
+    }
+
+    /// Blocks in one layer file: the routed experts, plus the shared one where the format
+    /// has one.
+    pub fn total_blocks(self, n_experts: usize) -> usize {
+        n_experts + usize::from(self.has_shared())
     }
 
     /// The six byte offsets of this format's projections inside one expert block, in

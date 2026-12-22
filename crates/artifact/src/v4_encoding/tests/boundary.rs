@@ -7,56 +7,54 @@
 use super::*;
 use crate::tokenizer::python_json;
 
-/// OpenAI's array-of-parts `content`, which real clients send constantly.
-///
-/// **The one shape whose bytes the (unported) differential structurally cannot pin** — a seed
-/// carrying them would turn it red, correctly, because on `user` the reference raises and
-/// on `system`/`assistant` it emits a Python list repr this deliberately contradicts.
-/// `message::text_content` carries the argument; these are the only tests guarding those bytes.
+/// OpenAI's array-of-parts `content`, which real clients send constantly. Through the V4.1
+/// pre-pass the reference renders these too, and these are its bytes (1214, run 2026-12-19).
+/// `message::text_content` carries the argument for the shapes the pre-pass leaves alone.
 #[test]
 fn openai_array_form_content_is_flattened() {
-    let chat = EncodeOpts::new(ThinkingMode::Chat);
     let parts = json!([{"type": "text", "text": "hi"}, {"type": "text", "text": "there"}]);
     assert_eq!(
-        ok(&json!([{"role": "user", "content": parts}]), &chat),
-        "<｜begin▁of▁sentence｜><｜User｜>hi\n\nthere<｜Assistant｜></think>"
+        ok(&json!([{"role": "user", "content": parts}]), &chat_opts()),
+        chat("<｜User｜>hi\n\nthere<｜Assistant｜></think>")
     );
     // A single part is the overwhelmingly common form and must be indistinguishable from
     // the plain string — a client that switches spelling must not switch prompts.
     let one = json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}]);
     assert_eq!(
-        ok(&one, &chat),
-        ok(&json!([{"role": "user", "content": "hi"}]), &chat)
+        ok(&one, &chat_opts()),
+        ok(&json!([{"role": "user", "content": "hi"}]), &chat_opts())
     );
     // A `tool_result` part keeps its PAYLOAD — this is the arm that separates the outer
     // walker from the inner one, and routing it through the inner one silently deleted a
-    // tool's entire output while leaving a well-formed-looking prompt. Byte-verified
-    // against the reference's `content_blocks` branch, nested list included, 2026-08-06.
+    // tool's entire output while leaving a well-formed-looking prompt.
     let tr = json!([{"role": "user", "content": [
         {"type": "text", "text": "q"},
         {"type": "tool_result", "content": "x"},
-        {"type": "tool_result", "content": [{"type": "text", "text": "r"}, {"type": "img"}]},
-        {"type": "image_url"}]}]);
+        {"type": "tool_result", "content": [{"type": "text", "text": "r"}, {"type": "img"}]}]}]);
     assert_eq!(
-        ok(&tr, &chat),
-        "<｜begin▁of▁sentence｜><｜User｜>q\n\n<tool_result>x</tool_result>\n\n<tool_result>r\n\n[Unsupported img]</tool_result>\n\n[Unsupported image_url]<｜Assistant｜></think>"
+        ok(&tr, &chat_opts()),
+        chat(
+            "<｜User｜>q\n\n<tool_result>x</tool_result>\n\n<tool_result>r\n\n[Unsupported img]\
+             </tool_result><｜Assistant｜></think>"
+        )
     );
-    // An image part is NAMED, not dropped: the model should see something was there.
+    // An image part becomes the placeholder; one with no source is refused, as the reference's
+    // `_extract_image` raises.
     let img = json!([{"role": "user", "content": [
         {"type": "text", "text": "what is this"},
         {"type": "image_url", "image_url": {"url": "http://x"}}]}]);
-    assert!(ok(&img, &chat).contains("what is this\n\n[Unsupported image_url]"));
-    // The same on `system`, where the reference emits a Python list repr instead.
-    let sys = json!([{"role": "system", "content": [{"type": "text", "text": "S"}]},
-                     {"role": "user", "content": "U"}]);
     assert_eq!(
-        ok(&sys, &chat),
-        "<｜begin▁of▁sentence｜>S<｜User｜>U<｜Assistant｜></think>"
+        ok(&img, &chat_opts()),
+        chat("<｜User｜>what is this\n\n<｜deepseek_image｜><｜Assistant｜></think>")
+    );
+    refuses(
+        &json!({"role": "user", "content": [{"type": "image_url"}]}),
+        "no valid source",
     );
     // An empty array is an empty turn, not an error.
     assert_eq!(
-        ok(&json!([{"role": "user", "content": []}]), &chat),
-        "<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜></think>"
+        ok(&json!([{"role": "user", "content": []}]), &chat_opts()),
+        chat("<｜User｜><｜Assistant｜></think>")
     );
 }
 
@@ -78,14 +76,15 @@ fn openai_array_form_content_is_flattened() {
 fn content_refusal_rows() -> Vec<(Value, &'static str)> {
     vec![
         // `content` a non-array scalar, and the falsy family the reference maps to "".
-        // (An ARRAY is accepted — `openai_array_form_content_is_flattened` — but one
-        // whose entries are not objects still fails, inside the block walker.)
+        // (An ARRAY is accepted — `openai_array_form_content_is_flattened` — but on a `user`
+        // turn, the role the pre-pass leaves its blocks on, one whose entries are not objects
+        // still fails inside the block walker, as the reference raises AttributeError.)
         (
             json!({"role": "system", "content": 5}),
             "`content` must be a string",
         ),
         (
-            json!({"role": "assistant", "content": [1, 2]}),
+            json!({"role": "user", "content": [1, 2]}),
             "content block must be an object",
         ),
         (
@@ -170,11 +169,11 @@ fn structure_refusal_rows() -> Vec<(Value, &'static str)> {
         // `tools` on a role that renders nothing for them but still flips drop_thinking.
         (
             json!({"role": "assistant", "content": "A", "tools": a_tool}),
-            "only `system` and `developer` render a tools block",
+            "only `system` renders a tools block",
         ),
         (
             json!({"role": "latest_reminder", "content": "LR", "tools": a_tool}),
-            "only `system` and `developer` render a tools block",
+            "only `system` renders a tools block",
         ),
         // The row the table calls position-dependent: an invalid task is INERT in the
         // reference when `render_message` returns before its assert, and refused here.
@@ -245,27 +244,27 @@ fn numeric_rendering_diverges_from_python() {
              "properties": {"x": {"type": "number", "minimum": 1e-5}}}}}]},
         {"role": "user", "content": "U"},
     ]);
-    assert!(ok(&m, &EncodeOpts::new(ThinkingMode::Chat)).contains(r#""minimum": 0.00001"#));
+    assert!(ok(&m, &chat_opts()).contains(r#""minimum": 0.00001"#));
 }
 
 /// `tools` on a role that cannot render it: refused where the reference would honour it
-/// invisibly, ACCEPTED where the reference provably ignores it.
+/// invisibly, ACCEPTED where the reference ignores it.
 ///
-/// The split is measured, not reasoned: `merge_tool_messages` rebuilds `user` and `tool`
-/// dicts, so the key is gone before `any(m.get("tools") ...)` runs and the encoded output
-/// is byte-identical with and without it. `assistant` and `latest_reminder` pass through
-/// untouched and do disable `drop_thinking` for the whole conversation. A round-1 version
-/// of this check refused all four; review caught it as a disagreement in the REJECT
-/// direction, which is the one a strict port is most likely to get wrong.
+/// Measured, not reasoned (1214, run 2026-12-19): `merge_tool_messages` rebuilds a `tool`
+/// message into a user turn, so its key is gone before `any(m.get("tools") ...)` runs and the
+/// encoded output is byte-identical with and without it. `assistant` and `latest_reminder`
+/// keep the key and do disable `drop_thinking` for the whole conversation. A `user` turn
+/// loses the key when it folds into a previous user turn and keeps it when it stands alone;
+/// this port ignores it in both, so the standalone case is a known divergence: there the
+/// reference stops dropping thinking and this port does not.
 #[test]
 fn tools_on_a_role_that_cannot_render_them() {
     let a_tool = json!([{"type": "function", "function": {"name": "f"}}]);
     for role in ["assistant", "latest_reminder"] {
         let msg = json!({"role": role, "content": "x", "tools": a_tool});
-        refuses(&msg, "only `system` and `developer` render a tools block");
+        refuses(&msg, "only `system` renders a tools block");
     }
-    // Inert on these two, so accepted — and the encoded bytes must be unchanged by it.
-    let thinking = EncodeOpts::new(ThinkingMode::Thinking);
+    // Ignored on these two, so accepted — and our encoded bytes must be unchanged by it.
     for role in ["user", "tool"] {
         let plain = json!([
             {"role": "system", "content": "S"},
@@ -273,18 +272,16 @@ fn tools_on_a_role_that_cannot_render_them() {
             {"role": "assistant", "content": "A", "reasoning_content": "R"},
             {"role": role, "content": "x", "tool_call_id": "c"},
         ]);
-        let mut with_tools = plain.as_array().unwrap().clone();
+        let mut with_tools = plain.clone();
         with_tools[3]["tools"] = a_tool.clone();
         assert_eq!(
-            ok(&Value::Array(with_tools), &thinking),
-            ok(&plain, &thinking),
+            ok(&with_tools, &thinking_opts()),
+            ok(&plain, &thinking_opts()),
             "{role}"
         );
     }
     // An empty list is falsy and must not trip it — the same rule as everywhere else.
-    assert!(
-        message_from_openai(&json!({"role": "assistant", "content": "x", "tools": []})).is_ok()
-    );
+    assert!(boundary(&json!({"role": "assistant", "content": "x", "tools": []})).is_ok());
 }
 
 /// Fields read through `as_str()` would turn a wrong TYPE into "absent", and for these
@@ -297,7 +294,7 @@ fn non_string_fields_are_refused_not_ignored() {
         "`task` must be a string",
     );
     // …but an explicit null task IS "no task" on both sides.
-    assert!(message_from_openai(&json!({"role": "user", "content": "P", "task": null})).is_ok());
+    assert!(boundary(&json!({"role": "user", "content": "P", "task": null})).is_ok());
 
     // A non-string id is a live sort key in Python; dropping it to "" would silently
     // reorder the `<tool_result>` blocks.
@@ -311,21 +308,12 @@ fn non_string_fields_are_refused_not_ignored() {
         json!([{"role": "user", "content": "U"},
                {"role": "assistant", "content": "A", "reasoning_content": v}])
     };
-    let thinking = EncodeOpts::new(ThinkingMode::Thinking);
-    let empty_block =
-        "<｜begin▁of▁sentence｜><｜User｜>U<｜Assistant｜><think></think>A<｜end▁of▁sentence｜>";
-    // Absent and null are `""` on both sides. NOTE these are two DIFFERENT inputs: an
-    // earlier version of this test looped over `json!(null)` and `Value::Null`, which
-    // are the same value, so it ran the null case twice and covered neither the absent
-    // case nor the falsy family below. Caught in review 2026-08-06.
-    assert_eq!(
-        ok(
-            &json!([{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}]),
-            &thinking
-        ),
-        empty_block
-    );
-    assert_eq!(ok(&rc(Value::Null), &thinking), empty_block);
+    // Absent and null are `""` on both sides — two DIFFERENT inputs, both rendering the empty
+    // block (bytes from 1214's `encoding.py`, 2026-12-19).
+    let empty_block = thinking("<｜User｜>U<｜Assistant｜><think></think>A<｜end▁of▁sentence｜>");
+    let absent = json!([{"role": "user", "content": "U"}, {"role": "assistant", "content": "A"}]);
+    assert_eq!(ok(&absent, &thinking_opts()), empty_block);
+    assert_eq!(ok(&rc(Value::Null), &thinking_opts()), empty_block);
     // Every other non-string is refused, truthy or not. The falsy ones are `""` in the
     // reference (`rc = reasoning_content or ""`), so those four are over-refusals —
     // deliberate, uniform with `content`, and carried as their own header table row.
@@ -352,20 +340,16 @@ fn non_string_fields_are_refused_not_ignored() {
     // On an assistant turn it is the ORDINARY OpenAI tool-call shape and must be accepted.
     let tool_call_turn = json!([
         {"role": "user", "content": "U"},
-        {"role": "assistant", "content": null, "tool_calls": [
-            {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "assistant", "content": null, "tool_calls": [tool_call(Some("c"), "f", "{}")]},
     ]);
-    assert!(
-        ok(&tool_call_turn, &EncodeOpts::new(ThinkingMode::Chat))
-            .contains("<｜DSML｜invoke name=\"f\">")
-    );
-    // And on a system turn it is simply empty.
     assert_eq!(
-        ok(
-            &json!([{"role": "system", "content": null}]),
-            &EncodeOpts::new(ThinkingMode::Chat)
-        ),
-        "<｜begin▁of▁sentence｜>"
+        ok(&tool_call_turn, &chat_opts()),
+        chat(&calls_prompt("U", "</think>", &[("f", vec![])]))
+    );
+    // And on a system turn it is simply empty: the token, no content.
+    assert_eq!(
+        ok(&json!([{"role": "system", "content": null}]), &chat_opts()),
+        chat("<｜System｜>")
     );
 }
 
@@ -373,7 +357,7 @@ fn non_string_fields_are_refused_not_ignored() {
 #[test]
 fn boundary_errors_carry_the_message_index() {
     let msgs = json!([{"role": "user", "content": "ok"}, {"role": "user", "content": 5}]);
-    let e = messages_from_openai(msgs.as_array().unwrap()).unwrap_err();
+    let e = messages_from_openai_v41(msgs.as_array().unwrap().clone()).unwrap_err();
     assert!(format!("{e:#}").contains("message 1"), "{e:#}");
 }
 
@@ -381,39 +365,42 @@ fn boundary_errors_carry_the_message_index() {
 ///
 /// The refusals are the interesting half. This role is the only one whose content list
 /// the reference genuinely walks, and it has NO `content or ""` guard anywhere on its
-/// path — so several shapes that look empty render the word `None`, or raise. Every
-/// expectation below was run against the reference on 2026-08-06.
+/// path — so several shapes that look empty render the word `None`, or raise. Every byte
+/// expectation below is 1214's (run 2026-12-19).
 #[test]
 fn tool_content_shapes() {
-    let chat = EncodeOpts::new(ThinkingMode::Chat);
     let with = |content: Value| json!([{"role": "tool", "tool_call_id": "c", "content": content}]);
     let framed = |body: &str| {
-        format!(
-            "<｜begin▁of▁sentence｜><｜User｜><tool_result>{body}</tool_result><｜Assistant｜></think>"
-        )
+        chat(&format!(
+            "<｜User｜><tool_result>{body}</tool_result><｜Assistant｜></think>"
+        ))
     };
-    assert_eq!(ok(&with(json!("R")), &chat), framed("R"));
+    assert_eq!(ok(&with(json!("R")), &chat_opts()), framed("R"));
     // Absent is `""` on both sides — `msg.get("content", "")` has a default.
     assert_eq!(
-        ok(&json!([{"role": "tool", "tool_call_id": "c"}]), &chat),
+        ok(
+            &json!([{"role": "tool", "tool_call_id": "c"}]),
+            &chat_opts()
+        ),
         framed("")
     );
     // An EMPTY block list joins to nothing, on both sides.
-    assert_eq!(ok(&with(json!([])), &chat), framed(""));
+    assert_eq!(ok(&with(json!([])), &chat_opts()), framed(""));
     // A block list joins with `\n\n`; a non-text block is named, not dropped, and both
-    // an absent and a null `type` spell the word `None`.
+    // an absent and a null `type` spell the word `None`. (An image block is the pre-pass's,
+    // `tests::v41::images_and_array_content`.)
     let blocks = with(json!([
         {"type": "text", "text": "a"}, {"type": "text"},
-        {"type": "image"}, {}, {"type": null}
+        {"type": "audio"}, {}, {"type": null}
     ]));
     assert_eq!(
-        ok(&blocks, &chat),
-        framed("a\n\n\n\n[Unsupported image]\n\n[Unsupported None]\n\n[Unsupported None]")
+        ok(&blocks, &chat_opts()),
+        framed("a\n\n\n\n[Unsupported audio]\n\n[Unsupported None]\n\n[Unsupported None]")
     );
 
     // NULL, unlike absent, reaches the template as Python's `None` and prints that
     // word — reproduced, per the header's refuse-vs-reproduce rule.
-    assert_eq!(ok(&with(json!(null)), &chat), framed("None"));
+    assert_eq!(ok(&with(json!(null)), &chat_opts()), framed("None"));
     // A bare scalar is the same call: `str(True)` is `True`, a word and not JSON.
     for bad in [json!(5), json!(true)] {
         refuses(
@@ -446,15 +433,11 @@ fn tool_content_shapes() {
 /// null both reach the template as Python's `None` and print that word.
 #[test]
 fn latest_reminder_content_shapes() {
-    let chat = EncodeOpts::new(ThinkingMode::Chat);
     for msg in [
         json!([{"role": "latest_reminder"}]),
         json!([{"role": "latest_reminder", "content": null}]),
     ] {
-        assert_eq!(
-            ok(&msg, &chat),
-            "<｜begin▁of▁sentence｜><｜latest_reminder｜>None"
-        );
+        assert_eq!(ok(&msg, &chat_opts()), chat("<｜latest_reminder｜>None"));
     }
     // A number interpolates as `5` and a dict as `{'a': 1}` — Python's repr, single
     // quotes and all. Not determined, so refused.

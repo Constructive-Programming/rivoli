@@ -1,16 +1,15 @@
-//! The DeepSeek-V4.1-Flash-1017 arm: its resident weight set, its streamed `.f4` routed
-//! experts, and the two row-addressed Engram tables.
+//! The DeepSeek-V4.1-Flash arm: its resident weight set, its streamed routed experts, and the
+//! two row-addressed Engram tables, all read in place from the snapshot.
 //!
-//! **A separate arm from [`crate::v4`], and the artifact crate already argued why at the
-//! schema:** `V41Config` is not `V4Config` with optional fields — 40 text layers against 43,
-//! fp8 at `[32, 32]` against `[128, 128]`, four shared KV producers instead of a compressor
-//! per layer, an index-producer set that is a strict superset of the KV one, `rms_norm_eps
-//! 1e-20` against `1e-6`, two 189 GiB Engram tables, and NO hash-routed layers. A pin
-//! parameterised by an arch flag would be one `if` away from placing a V4 layer out of a V4.1
-//! artifact, and every one of those differences is silent when it happens.
+//! **Built on [`crate::v4`]'s shared half.** `crate::v4` holds what the family shares — the
+//! layer classes, the compressor geometry, the hyper-connection sandwich, the expert block —
+//! and this arm instantiates it with its own `V41Config`, which the artifact crate parses as a
+//! type of its own rather than as a parameterised family config: forty text layers, fp8 at
+//! `[32, 32]`, four shared KV producers, an index-producer set that is a strict superset of the
+//! KV one, `rms_norm_eps 1e-20`, two 189 GiB Engram tables, and NO hash-routed layers.
 //!
 //! **What is here.** [`pin`] resolves the resident set and the routed pool; [`engram`] owns
-//! the two side files' row fetch; [`engine`] allocates the per-token state (forty window
+//! the two tables' row fetch; [`engine`] allocates the per-token state (forty window
 //! caches, four shared compressed regions, the indexer's key caches and every scratch
 //! buffer); [`forward`] is the layer loop with the Engram blocks and the hyper-connection
 //! sandwich; [`attn`] is the shared-KV attention and the two-level scored selection;
@@ -23,23 +22,24 @@
 //! reads is ungated in `rivoli_core::v41_schedule`, so the state-machine rows are compiled and
 //! scored on the deviceless CI arm whether or not this one builds.
 //!
-//! # The facts the two modules are built on
+//! # The facts the arm is built on
 //!
-//! | | V4-0731 | V4.1 |
-//! |---|---|---|
-//! | layers | 43 | 40 text + 3 DSpark (excluded by name) |
-//! | routed | 256 FP4 experts, top-8 | 384 FP4 experts, top-6 |
-//! | fp8 block | `[128, 128]` | `[32, 32]` |
-//! | shared KV | one compressor per ratio-4 layer | 4 producers, 36 consumers |
-//! | index keys | per layer | 8 producers, 4 of which own the key |
-//! | Engram | none | layers 1 and 14, 188.98 GiB of side files |
+//! | | V4.1 |
+//! |---|---|
+//! | layers | 40 text + 3 DSpark (excluded by name) |
+//! | routed | 384 FP4 experts, top-6 |
+//! | fp8 block | `[32, 32]` |
+//! | shared KV | 4 producers, 36 consumers |
+//! | index keys | 8 producers, 4 of which own the key |
+//! | Engram | layers 1 and 14, 188.98 GiB, read in place |
 //!
-//! Nothing in that table is a parameter of [`crate::v4`]'s loop, and the port doc
-//! (`docs/investigations/v41-port.md` §3) carries the full diff.
+//! The port doc (`docs/investigations/v41-port.md` §3) carries the full derivation.
 
 pub mod attn;
 pub mod compress;
 pub mod decode;
+#[cfg(feature = "corruption-probe")]
+mod divergence;
 pub mod dspark;
 pub mod engine;
 pub mod engram;

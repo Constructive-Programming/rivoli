@@ -3,7 +3,7 @@
 //! are `deny`; a firing one IS the report. Each scratch dir is cleared by `tmpdir` on the way
 //! in, not on the way out, so a failing test leaves its files to be read.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::super::fixtures::tmpdir;
+use super::super::fixtures::{tmpdir, write_open};
 use super::super::meta::ArtifactDirs;
 use super::*;
 
@@ -21,9 +21,7 @@ fn safewriter_roundtrips_through_reader() {
     let b: Vec<u8> = (100..108u8).collect(); // I8 [2,4]
     w.add("a", Dtype::F32, TensorData::new(vec![2, 6], a.clone()));
     w.add("b", Dtype::I8, TensorData::new(vec![2, 4], b.clone()));
-    w.write(&path).unwrap();
-
-    let st = Safetensors::open_file(&path).unwrap();
+    let st = write_open(&w, &path);
     assert_eq!(st.shape("a").unwrap(), &[2, 6]);
     st.expect_shape("a", &[2, 6]).unwrap();
     let err = refusal(st.expect_shape("a", &[6, 2]), "transposed shape");
@@ -143,8 +141,7 @@ fn dequant_fp8_tiles_scales_and_rejects_bad_shapes() {
                 .collect::<Vec<u8>>(),
         ),
     );
-    w.write(&path).unwrap();
-    let st = Safetensors::open_file(&path).unwrap();
+    let st = write_open(&w, &path);
 
     let got = st.dequant_fp8("t", [2, 4], 2).unwrap();
     assert_eq!(

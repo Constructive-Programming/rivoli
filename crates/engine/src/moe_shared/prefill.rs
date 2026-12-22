@@ -19,9 +19,9 @@
 //! sublayer output and zeroes it for the next chunk. The adds are integer atomics, so a row's
 //! sum over the experts of one batch is independent of tile order.
 //!
-//! **Not bit-identical to the chunk path, and neither path is to itself across pools.** The
-//! chunk path drains residents and misses as two partial sums, so its bits already depend on
-//! which experts happened to be resident; here one batch's experts drain together. Each row's
+//! **Not bit-identical to the chunk path.** The chunk path drains a row's residents and misses
+//! as one integer sum; here each pool batch (a fixed run of expert ids, whatever the budget)
+//! drains with its own f32 add. Each row's
 //! between-pass quantize and fixed-point add are the batch kernel's; its dots are the matrix
 //! cores', exact products in another summation order (`moe_wmma.rs`).
 
@@ -135,7 +135,7 @@ impl GroupBufs {
 
 impl MoeState {
     /// `MoE.forward` over a prompt-sized `io.m`, grouped by expert (module header).
-    pub(super) fn forward_grouped(&mut self, pool: &mut RoutedPool, io: &MoeIo<'_>) -> Result<()> {
+    pub(super) fn forward_grouped(&mut self, pool: &mut RoutedPool, io: &MoeIo) -> Result<()> {
         let d = self.dims;
         self.gate(&d, io)?;
         let mut g = match self.group.take() {
@@ -150,7 +150,7 @@ impl MoeState {
     fn grouped_layer(
         &mut self,
         pool: &mut RoutedPool,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
         g: &mut GroupBufs,
     ) -> Result<()> {
         let d = self.dims;
@@ -195,7 +195,7 @@ impl MoeState {
         &mut self,
         picks: &mut [Vec<(u32, f32)>],
         pool: &mut RoutedPool,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
     ) -> Result<()> {
         let d = self.dims;
         picks.iter_mut().for_each(Vec::clear);
@@ -213,7 +213,7 @@ impl MoeState {
     /// The fetched batch's tiles over prompt rows `[c0, c1)`, then their drain into `sub`.
     fn run_chunk(
         &mut self,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
         g: &mut GroupBufs,
         (batch, (c0, c1)): (&[usize], (usize, usize)),
     ) -> Result<()> {

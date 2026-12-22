@@ -6,8 +6,9 @@
 //! **One table, shared by every model.** A row is the state after exactly `n_tokens` tokens
 //! whose sha256 is `prefix_hash`, under `model_key`. The key hashes everything that decides
 //! the state's bits: this binary (kernels change bits between builds, and P4 forbids a stored
-//! state from changing text), the model's and the drafter's `manifest.json`, and the
-//! layout version. So two models, or two builds of one, never read each other's rows.
+//! state from changing text), the model's and the drafter's weights identity
+//! ([`weights_identity`]), and the layout version. So two models, or two builds of one, never
+//! read each other's rows.
 //! Eviction is least-recently-used per `model_name` (the artifact directory's name), which
 //! also clears an old build's rows once its successor has stored `keep` of its own.
 //!
@@ -63,8 +64,7 @@ impl Model {
         let exe = std::env::current_exe().context("locating this binary")?;
         h.update(std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?);
         for dir in std::iter::once(model_dir).chain(drafter_dir) {
-            let m = std::path::Path::new(dir).join("manifest.json");
-            h.update(std::fs::read(&m).with_context(|| format!("reading {}", m.display()))?);
+            h.update(weights_identity(dir)?);
         }
         let name = std::path::Path::new(model_dir)
             .file_name()
@@ -75,6 +75,28 @@ impl Model {
             keep,
         })
     }
+}
+
+/// What names a directory's weights: a converted artifact's `manifest.json`, or an upstream
+/// snapshot's `REVISION` (the commit it was downloaded at). Not the snapshot's `config.json`:
+/// 1017's and 1214's are byte-identical, and so are their indexes' names and sizes, so a key
+/// built from either would hand one revision's stored states to the other. Only a MISSING
+/// file falls through to the next; any other read error is refused, not skipped.
+fn weights_identity(dir: &str) -> Result<Vec<u8>> {
+    let dir = std::path::Path::new(dir);
+    for name in ["manifest.json", "REVISION"] {
+        let path = dir.join(name);
+        match std::fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    anyhow::bail!(
+        "{}: neither manifest.json nor REVISION names these weights, and the prompt store keys \
+         stored states by them",
+        dir.display()
+    )
 }
 
 /// The Postgres-backed store.
@@ -272,7 +294,30 @@ fn longest_stored(prompt: &[u32], cands: &[(usize, Vec<u8>)]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{longest_stored, prefix_hash};
+    #![allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
+    use super::{longest_stored, prefix_hash, weights_identity};
+
+    /// A manifest names an artifact, a REVISION a snapshot, neither is refused — and a
+    /// manifest that exists but cannot be read is refused rather than skipped to REVISION.
+    #[test]
+    fn weights_are_named_by_manifest_else_revision_else_refused() {
+        let d = std::env::temp_dir().join(format!("rivoli-ws-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let at = d.to_str().unwrap();
+        assert!(weights_identity(at).is_err(), "an unnamed directory passed");
+        std::fs::write(d.join("REVISION"), "1589ebaa").unwrap();
+        assert_eq!(weights_identity(at).unwrap(), b"1589ebaa");
+        std::fs::create_dir(d.join("manifest.json")).unwrap();
+        assert!(
+            weights_identity(at).is_err(),
+            "an unreadable manifest fell through"
+        );
+        std::fs::remove_dir(d.join("manifest.json")).unwrap();
+        std::fs::write(d.join("manifest.json"), "{}").unwrap();
+        assert_eq!(weights_identity(at).unwrap(), b"{}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_longest_matching_prefix_wins() {

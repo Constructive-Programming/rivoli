@@ -1,4 +1,4 @@
-//! Wave32 12-bit tiled rANS (`RAN3`) decode on the device, scored byte-for-byte against the
+//! Wave32 11-bit tiled rANS (`RAN4`) decode on the device, scored byte-for-byte against the
 //! CPU codec and the uncompressed input.
 //!
 //! `rans_decode` has no C twin — it is new in the rewrite — so `kernel_coverage.rs`'s
@@ -10,12 +10,13 @@
 
 use rivoli_artifact::rans::{
     RANS_RECORD_HEADER_BYTES, RANS_TILE_BYTES, RANS_TILE_META_BYTES, decode_block_into,
-    encode_block,
+    encode_block, rans_tile_count,
 };
 use rivoli_backend::hip::launch_rans_decode;
+use rivoli_engine::fetch::stream::rans_decode_record;
 
 mod common;
-use common::{assert_guards, back, dev, stream, zeros};
+use common::{assert_guards, back, dev, stream, time_on, zeros};
 
 /// Byte offset of the `stream_u16s` section: the fixed header plus one metadata table per tile.
 fn stream_offset(record: &[u8]) -> usize {
@@ -23,23 +24,15 @@ fn stream_offset(record: &[u8]) -> usize {
     RANS_RECORD_HEADER_BYTES + n_tiles * RANS_TILE_META_BYTES
 }
 
-fn run_rans(
-    src: &rivoli_engine::device::DeviceBuf,
-    dst: &mut rivoli_engine::device::DeviceBuf,
-    (raw_len, n_tiles): (usize, usize),
-    s: &rivoli_backend::Stream,
-) -> anyhow::Result<()> {
-    // SAFETY: caller ensures `src`/`dst` extents and non-overlap until `s` retires.
-    unsafe { launch_rans_decode(src.ptr(), dst.ptr_mut(), raw_len, n_tiles, s.raw()) }
-}
-
 /// One GPU decode of a record produced by the CPU encoder.
 fn gpu_decode(record: &[u8], raw_len: usize) -> Vec<u8> {
-    let n_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
     let src = dev(record);
     let mut dst = zeros(raw_len);
     let s = stream();
-    run_rans(&src, &mut dst, (raw_len, n_tiles), &s).expect("rans_decode launch");
+    // SAFETY: `src` holds the whole record, `dst` is `raw_len` bytes apart from it, and `back`
+    // reads `dst` only after the device has finished.
+    unsafe { rans_decode_record(src.ptr(), dst.ptr_mut(), raw_len, s.raw()) }
+        .expect("rans_decode launch");
     back(&dst)
 }
 
@@ -107,8 +100,9 @@ fn skewed_mxfp8_distribution_matches() {
     assert_roundtrip(&raw, "4 MiB MXFP8-like skew");
 }
 
-/// A single-symbol tile has `freq == 4096`, which fills the 12-bit LUT frequency field with
-/// zero; decode must restore 4096 rather than treating it as an empty symbol.
+/// A single-symbol tile has `freq == RANS_M` (2048, the whole 11-bit scale): the one frequency
+/// that needs the decode table's 12-bit field to hold one more than 11 bits can, so decode must
+/// take it as the full range rather than as an empty or truncated symbol.
 #[test]
 fn single_symbol_tiles_use_full_frequency() {
     for (what, sym) in [("zero", 0u8), ("nonzero", 0xA5)] {
@@ -123,7 +117,13 @@ fn launcher_guards_reject_malformed_geometry() {
     let src = dev(&[0u8; 16]);
     let mut dst = zeros(1024);
     let s = stream();
-    let mut fire = |raw_len, n_tiles| run_rans(&src, &mut dst, (raw_len, n_tiles), &s);
+    // SAFETY: NOT unconditional. These rows are malformed on purpose (`src` is 16 bytes, `dst`
+    // 1024), and they are safe only because the host-side guards this test exists to check refuse
+    // every one before any launch. If a guard regresses, its row launches and the kernel reads
+    // `src` and writes `dst` out of bounds.
+    let mut fire = |raw_len, n_tiles| unsafe {
+        launch_rans_decode(src.ptr(), dst.ptr_mut(), raw_len, n_tiles, s.raw())
+    };
     assert_guards([
         (1001, "raw_len 0", fire(0, 1)),
         (1001, "raw_len not a multiple of 128", fire(300, 3)),
@@ -155,19 +155,21 @@ fn flipping_a_stream_bit_changes_the_decode() {
 fn time_rans_iters(
     srcs: &[rivoli_engine::device::DeviceBuf],
     dst: &mut rivoli_engine::device::DeviceBuf,
-    (raw_len, n_tiles, iters): (usize, usize, usize),
+    iters: usize,
     s: &rivoli_backend::Stream,
 ) -> f64 {
-    use rivoli_backend::{Event, device_sync};
-    let ev0 = Event::new().expect("ev0");
-    let ev1 = Event::new().expect("ev1");
-    ev0.record(s.raw()).expect("record ev0");
-    for i in 0..iters {
-        run_rans(&srcs[i % srcs.len()], dst, (raw_len, n_tiles), s).expect("bench");
-    }
-    ev1.record(s.raw()).expect("record ev1");
-    device_sync().expect("sync bench");
-    Event::elapsed_ms(&ev0, &ev1).expect("elapsed") as f64 / iters as f64
+    let raw_len = dst.len();
+    let t = time_on(s.raw(), || {
+        for i in 0..iters {
+            // SAFETY: every `srcs` entry holds the whole record, `dst` is its `raw_len` bytes, and
+            // `time_on` syncs the device before returning.
+            unsafe {
+                rans_decode_record(srcs[i % srcs.len()].ptr(), dst.ptr_mut(), raw_len, s.raw())
+            }
+            .expect("bench");
+        }
+    });
+    t.event_us / 1e3 / iters as f64
 }
 
 fn bench_one_expert(label: &str, path: &str, n_experts: usize) {
@@ -179,16 +181,16 @@ fn bench_one_expert(label: &str, path: &str, n_experts: usize) {
     f.read_exact(&mut raw).expect("read expert");
 
     let record = encode_block(&raw).expect("encode");
-    let n_tiles = raw_len.div_ceil(RANS_TILE_BYTES);
+    let n_tiles = rans_tile_count(raw_len);
     let srcs: Vec<_> = (0..8).map(|_| dev(&record)).collect();
     let mut dst = zeros(raw_len);
     let s = stream();
 
-    let _ = time_rans_iters(&srcs[..1], &mut dst, (raw_len, n_tiles, 3), &s);
+    let _ = time_rans_iters(&srcs[..1], &mut dst, 3, &s);
     assert_eq!(back(&dst).as_slice(), raw.as_slice(), "{label}: mismatch");
 
-    let warm_ms = time_rans_iters(&srcs[..1], &mut dst, (raw_len, n_tiles, 32), &s);
-    let cold_ms = time_rans_iters(&srcs, &mut dst, (raw_len, n_tiles, 32), &s);
+    let warm_ms = time_rans_iters(&srcs[..1], &mut dst, 32, &s);
+    let cold_ms = time_rans_iters(&srcs, &mut dst, 32, &s);
     let ratio = record.len() as f64 / raw_len as f64 * 100.0;
     let warm_gbps = (raw_len as f64 / 1e9) / (warm_ms / 1e3);
     let cold_gbps = (raw_len as f64 / 1e9) / (cold_ms / 1e3);

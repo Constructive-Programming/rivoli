@@ -118,6 +118,8 @@ mod ffi {
 }
 
 #[cfg(feature = "rocm")]
+pub(crate) use tier::guard_sole_tenant;
+#[cfg(feature = "rocm")]
 pub use tier::{DeviceBuf, DeviceTier, NullStreamDrained, VmmBuf, mem_info};
 
 /// `&[T]` as little-endian bytes, for a device upload.
@@ -137,6 +139,7 @@ mod tier {
     use super::ffi::*;
     use anyhow::{Result, bail, ensure};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tracing::warn;
 
     /// Free device memory and total, in bytes.
@@ -146,6 +149,70 @@ mod tier {
         let e = unsafe { hipMemGetInfo(&mut free, &mut total) };
         ensure!(e == HIP_SUCCESS, "hipMemGetInfo failed ({e})");
         Ok((free, total))
+    }
+
+    /// Foreign GPU memory beyond this at startup ⇒ refuse to start (another
+    /// tenant; a 21 GB foreign GTT allocation landing mid-run was the wedge
+    /// aggravator behind most colibri device losses).
+    const SOLE_TENANT_MAX_GTT: u64 = 1 << 30; // 1 GiB slack for the compositor
+
+    /// Set by the first [`guard_sole_tenant`] that answers, for the rest of the process
+    /// (every test in one test binary included).
+    static SOLE_TENANT_CLEARED: AtomicBool = AtomicBool::new(false);
+
+    /// Refuse to start if another process already holds GPU memory. Reads the
+    /// amdgpu GTT counter directly (the HIP API reports our own view, not the
+    /// whole-device tenancy this guard needs).
+    ///
+    /// The counter cannot tell whose GTT it is, so the question means something only
+    /// before this process has allocated: [`crate::seam::Engine::open`] asks it first, each
+    /// of this module's three allocators asks it before allocating, and the first answer
+    /// holds for the process. Measured 2026-12-19 (D6 window 7, arm b): asked after the F4
+    /// pin's `--scales-in-ram` head region, its 2.13 GB read as "2.0 GiB in use by another
+    /// tenant" and the engine refused itself.
+    // ponytail: a tenant landing after the first answer (during the pin's load, or between
+    // tests of one binary) is not caught here; the per-arm contention witness catches it.
+    pub(crate) fn guard_sole_tenant() -> Result<()> {
+        if SOLE_TENANT_CLEARED.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // A fail-open answer is an answer too: asking again after this process allocates
+        // would read its own bytes as a tenant's. A refusal un-latches below.
+        SOLE_TENANT_CLEARED.store(true, Ordering::Relaxed);
+        // Scan card0 then card1 — this box has one amdgpu today, but a second
+        // GPU must not silently defeat the guard; the first readable node wins.
+        // The guard fails OPEN (no readable node → proceed) so a non-amdgpu or
+        // containerized box isn't blocked — but it says so LOUDLY, because a
+        // silently-inert safety guard is worse than none (the operator would
+        // believe they're protected). M5's clean-refusal gate depends on this.
+        let gtt: u64 = 'read: {
+            for card in ["card0", "card1"] {
+                let path = format!("/sys/class/drm/{card}/device/mem_info_gtt_used");
+                match std::fs::read_to_string(&path) {
+                    Ok(s) => match s.trim().parse() {
+                        Ok(v) => break 'read v,
+                        Err(e) => {
+                            warn!("sole-tenant guard DISABLED: {path} unparseable ({e})");
+                            return Ok(());
+                        }
+                    },
+                    Err(_) => continue, // absent card — try the next
+                }
+            }
+            warn!(
+                "sole-tenant guard DISABLED: no /sys/class/drm/card{{0,1}}/device/mem_info_gtt_used readable"
+            );
+            return Ok(());
+        };
+        if gtt > SOLE_TENANT_MAX_GTT {
+            SOLE_TENANT_CLEARED.store(false, Ordering::Relaxed);
+            bail!(
+                "refusing to start: {:.1} GiB GPU memory already in use by another \
+                 tenant (sole-tenant rule; free the GPU and retry)",
+                gtt as f64 / (1u64 << 30) as f64
+            );
+        }
+        Ok(())
     }
 
     /// A resident device slab with a bump cursor. Weights placed into it stay
@@ -158,15 +225,10 @@ mod tier {
     }
 
     impl DeviceTier {
-        /// Foreign GPU memory beyond this at startup ⇒ refuse to start (another
-        /// tenant; a 21 GB foreign GTT allocation landing mid-run was the wedge
-        /// aggravator behind most colibri device losses).
-        const SOLE_TENANT_MAX_GTT: u64 = 1 << 30; // 1 GiB slack for the compositor
-
         /// Allocate the resident tier once. Fails loudly if a foreign tenant is
         /// present or the request doesn't fit free device memory with headroom.
         pub fn new(capacity: usize) -> Result<Self> {
-            Self::guard_sole_tenant()?;
+            guard_sole_tenant()?;
             let (free, _total) = mem_info()?;
             super::guard_capacity(capacity, free)?;
             // Device-local (MTYPE_RW, full bandwidth) AND host-fillable, so weights
@@ -178,45 +240,6 @@ mod tier {
                 capacity,
                 used: 0,
             })
-        }
-
-        /// Refuse to start if another process already holds GPU memory. Reads the
-        /// amdgpu GTT counter directly (the HIP API reports our own view, not the
-        /// whole-device tenancy this guard needs).
-        fn guard_sole_tenant() -> Result<()> {
-            // Scan card0 then card1 — this box has one amdgpu today, but a second
-            // GPU must not silently defeat the guard; the first readable node wins.
-            // The guard fails OPEN (no readable node → proceed) so a non-amdgpu or
-            // containerized box isn't blocked — but it says so LOUDLY, because a
-            // silently-inert safety guard is worse than none (the operator would
-            // believe they're protected). M5's clean-refusal gate depends on this.
-            let gtt: u64 = 'read: {
-                for card in ["card0", "card1"] {
-                    let path = format!("/sys/class/drm/{card}/device/mem_info_gtt_used");
-                    match std::fs::read_to_string(&path) {
-                        Ok(s) => match s.trim().parse() {
-                            Ok(v) => break 'read v,
-                            Err(e) => {
-                                warn!("sole-tenant guard DISABLED: {path} unparseable ({e})");
-                                return Ok(());
-                            }
-                        },
-                        Err(_) => continue, // absent card — try the next
-                    }
-                }
-                warn!(
-                    "sole-tenant guard DISABLED: no /sys/class/drm/card{{0,1}}/device/mem_info_gtt_used readable"
-                );
-                return Ok(());
-            };
-            if gtt > Self::SOLE_TENANT_MAX_GTT {
-                bail!(
-                    "refusing to start: {:.1} GiB GPU memory already in use by another \
-                     tenant (sole-tenant rule; free the GPU and retry)",
-                    gtt as f64 / (1u64 << 30) as f64
-                );
-            }
-            Ok(())
         }
 
         /// Reserve `bytes.len()` device bytes (256-aligned), fill them, and return
@@ -313,6 +336,7 @@ mod tier {
         /// Allocate `len` uninitialized device bytes (e.g. a cold-expert slot
         /// filled later via [`DeviceBuf::copy_in_at`]).
         pub fn new(len: usize) -> Result<Self> {
+            guard_sole_tenant()?;
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: ptr is a valid out-pointer; owns `len` bytes freed in Drop.
             let e = unsafe { hipMalloc(&mut ptr, len) };
@@ -485,6 +509,7 @@ mod tier {
 
     impl VmmBuf {
         pub fn new(len: usize) -> Result<Self> {
+            guard_sole_tenant()?;
             let m = rivoli_vmm_alloc(len, 0)
                 .map_err(|e| anyhow::anyhow!("rivoli_vmm_alloc({len}) failed ({e})"))?;
             ensure!(!m.ptr.is_null(), "rivoli_vmm_alloc({len}) returned null");
@@ -559,6 +584,18 @@ mod tier {
         /// as a second read of `self.m.ptr`, so the coincidence is stated once.
         pub fn host_mut(&mut self) -> *mut u8 {
             self.ptr_mut()
+        }
+
+        /// The HOST base, for reading on the CPU: [`VmmBuf::host_mut`]'s read-only twin, with
+        /// the same coincidence stated there.
+        pub fn host(&self) -> *const u8 {
+            self.ptr()
+        }
+
+        /// Bytes the mapping holds: the length asked for, rounded up to the allocation
+        /// granularity — what a caller charging this buffer to a budget must count.
+        pub fn mapped(&self) -> usize {
+            self.m.mapped
         }
     }
 

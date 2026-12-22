@@ -309,9 +309,16 @@ pub(crate) fn rivoli_device_sync() -> i32 {
     neg(unsafe { hipDeviceSynchronize() })
 }
 
+/// Null-stream `hipMemcpy` device to device. V4.1 window 13 points to it RETURNING BEFORE THE
+/// COPY HAS RUN (inferred, `docs/investigations/v41-determinism.md`), so nothing in the engine
+/// calls it any more: the arena relocation uses `memcpy_dtod_async` and joins. Public only for
+/// `crates/engine/tests/dtod_ordering.rs`, whose red arm is the relocation as it was.
+///
 /// # Safety
-/// `dst`/`src` are `bytes`-sized, non-overlapping device regions.
-pub(crate) unsafe fn rivoli_memcpy_dtod(dst: *mut u8, src: *const u8, bytes: usize) -> i32 {
+/// `dst`/`src` are `bytes`-sized, non-overlapping device regions, unwritten by any stream or the
+/// host until the caller has joined the device.
+#[doc(hidden)]
+pub unsafe fn rivoli_memcpy_dtod(dst: *mut u8, src: *const u8, bytes: usize) -> i32 {
     neg(unsafe { hipMemcpy(dst.cast(), src.cast(), bytes, HIP_MEMCPY_DEVICE_TO_DEVICE) })
 }
 

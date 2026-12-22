@@ -48,11 +48,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::{
-    BlockCodec, EXPERT_HEADER_BYTES, ExpertHeader, FLAG_RANS, FLAG_ZSTD, IndexDims, LayerCodec,
-    RoutedFmt, read_and_validate_index,
+    DiskSpan, EXPERT_HEADER_BYTES, ExpertHeader, IndexDims, RoutedFmt, read_and_validate_index,
 };
 use rivoli_engine::device::{DeviceBuf, VmmBuf};
-use rivoli_engine::fetch::stream::{ALIGN, FetchKnobs, ReadDst, ReadSpan, Streamer, slot_span};
+use rivoli_engine::fetch::stream::{ALIGN, FetchKnobs, ReadDst, Streamer, slot_span};
 use std::io::Read;
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -99,12 +98,7 @@ fn run_v1(cfg: &Config) -> Result<()> {
     let (direct, buffered) = open_both_paths(&cfg.file)?;
     let want = reference_folds(&buffered, stride, stride)?;
     let spans = (0..EXPERTS)
-        .map(|e| ReadSpan {
-            begin: ALIGN + e * stride,
-            len: stride,
-            raw_len: stride,
-            codec: BlockCodec::Raw,
-        })
+        .map(|e| DiskSpan::raw(ALIGN + e * stride, stride))
         .collect();
     let plan = RunPlan::v1(direct.as_raw_fd(), spans, want, stride);
     let mut h = Harness::new(cfg, plan)?;
@@ -117,12 +111,15 @@ fn load_v2_spans(
     buffered: &mut std::fs::File,
     cfg: &Config,
     v2: &V2Args,
-) -> Result<(Vec<ReadSpan>, usize, usize)> {
+) -> Result<(Vec<DiskSpan>, usize, usize)> {
     let mut raw = [0u8; EXPERT_HEADER_BYTES];
     buffered
         .read_exact(&mut raw)
         .with_context(|| format!("read {} header", v2.file))?;
-    let header = parse_v2_header(&raw, v2.fmt)?;
+    let header = ExpertHeader::from_bytes(&raw, v2.fmt)?;
+    let codec = header
+        .layer_codec()?
+        .context("--v2 needs an indexed (v2/v3/v4) layer file")?;
     let stride = usize::try_from(header.stride).context("v2 stride exceeds usize")?;
     ensure!(
         stride.is_multiple_of(ALIGN),
@@ -143,33 +140,19 @@ fn load_v2_spans(
         raw_len <= stride && raw_len.is_multiple_of(4),
         "v2 expert bytes {raw_len} must be a multiple of 4 and <= stride {stride}"
     );
-    let total_blocks = n_experts + usize::from(matches!(v2.fmt, RoutedFmt::Vq3));
+    let total_blocks = v2.fmt.total_blocks(n_experts);
     let index = read_and_validate_index(
         buffered,
         IndexDims {
             total_blocks,
             expert_bytes: raw_len,
             stride,
-            codec: header.codec,
+            codec,
             file_len: buffered.metadata()?.len(),
         },
     )?;
-    let spans = index.entries[..EXPERTS]
-        .iter()
-        .map(|entry| {
-            let disk_len = entry.disk_len as usize;
-            let codec = match (entry.flags, index.codec) {
-                (FLAG_ZSTD, LayerCodec::Zstd(k)) => BlockCodec::Zstd(k),
-                (FLAG_RANS, LayerCodec::Rans) => BlockCodec::Rans,
-                _ => BlockCodec::Raw,
-            };
-            Ok(ReadSpan {
-                begin: usize::try_from(entry.offset).context("v2 block offset exceeds usize")?,
-                len: disk_len,
-                raw_len,
-                codec,
-            })
-        })
+    let spans = (0..EXPERTS)
+        .map(|e| index.span(e, raw_len))
         .collect::<Result<Vec<_>>>()?;
     Ok((spans, stride, raw_len))
 }
@@ -293,53 +276,6 @@ fn parse_fmt(s: &str) -> Result<RoutedFmt> {
     }
 }
 
-struct V2Header {
-    n_experts: u32,
-    expert_in: u32,
-    moe_inter: u32,
-    stride: u64,
-    codec: LayerCodec,
-}
-
-fn parse_v2_header(raw: &[u8; EXPERT_HEADER_BYTES], fmt: RoutedFmt) -> Result<V2Header> {
-    let magic: [u8; 4] = raw[0..4].try_into()?;
-    ensure!(
-        Some(magic) == fmt.magic(),
-        "expected .{} header magic {:?}, file has {magic:?}",
-        fmt.ext(),
-        fmt.magic()
-    );
-    let word = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
-    let ver = word(4);
-    let stride = u64::from_le_bytes([
-        raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
-    ]);
-    let reserved = u64::from_le_bytes([
-        raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-    ]);
-    let codec = match ver {
-        ExpertHeader::VERSION_V2 => {
-            ensure!(
-                reserved >> 8 == 0 && (reserved & 0xFF) >= 1,
-                "bad v2 reserved {reserved:#x}"
-            );
-            LayerCodec::Zstd((reserved & 0xFF) as u8)
-        }
-        ExpertHeader::VERSION_V3 => {
-            ensure!(reserved == 0, "v3 reserved {reserved:#x} must be 0");
-            LayerCodec::Rans
-        }
-        _ => bail!("expected v2 or v3 header, got version {ver}"),
-    };
-    Ok(V2Header {
-        n_experts: word(12),
-        expert_in: word(16),
-        moe_inter: word(20),
-        stride,
-        codec,
-    })
-}
-
 /// Two handles on purpose: O_DIRECT for the path under test, buffered for the reference. The
 /// reference must come from a DIFFERENT path, or a corruption common to both would cancel.
 /// O_DIRECT is 0o40000 on Linux; spelled here rather than pulling in a libc dependency for one
@@ -394,7 +330,7 @@ impl Dst {
 /// Everything needed to build a [`Harness`], grouped so the constructor takes one parameter.
 struct RunPlan {
     fd: RawFd,
-    spans: Vec<ReadSpan>,
+    spans: Vec<DiskSpan>,
     want: Vec<u64>,
     stride: usize,
     raw_len: usize,
@@ -403,13 +339,13 @@ struct RunPlan {
 }
 
 impl RunPlan {
-    fn v1(fd: RawFd, spans: Vec<ReadSpan>, want: Vec<u64>, stride: usize) -> Self {
+    fn v1(fd: RawFd, spans: Vec<DiskSpan>, want: Vec<u64>, stride: usize) -> Self {
         Self::new(fd, spans, want, (stride, stride, false))
     }
 
     fn v2(
         fd: RawFd,
-        spans: Vec<ReadSpan>,
+        spans: Vec<DiskSpan>,
         want: Vec<u64>,
         (stride, raw_len): (usize, usize),
     ) -> Self {
@@ -418,7 +354,7 @@ impl RunPlan {
 
     fn new(
         fd: RawFd,
-        spans: Vec<ReadSpan>,
+        spans: Vec<DiskSpan>,
         want: Vec<u64>,
         (stride, raw_len, vmm): (usize, usize, bool),
     ) -> Self {
@@ -442,7 +378,7 @@ struct Harness {
     got: Vec<u8>,
     /// The O_DIRECT fd the reads come from. The `File` stays open in `main` for the run.
     fd: RawFd,
-    spans: Vec<ReadSpan>,
+    spans: Vec<DiskSpan>,
     /// The buffered-path reference folds, indexed by cycled offset.
     want: Vec<u64>,
     raw_len: usize,

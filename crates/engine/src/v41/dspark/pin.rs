@@ -1,17 +1,19 @@
 //! Resident weight placement for DeepSeek-V4.1-Flash's 3-layer DSpark drafter (`mtp.0..2`).
 //!
-//! Loads `<dir>/resident.safetensors` (~686 MiB) and `<dir>/L00..L02.f4` (3 × 2.24 GiB =
-//! 6.72 GiB, 128 native MXFP4 routed experts per layer) 100% resident onto a single device
-//! (the RX 5700 `gfx1010` when present, leaving 100% of primary Strix Halo RAM for the target).
+//! Loads the snapshot's `mtp.*` tensors (~686 MiB as placed) and their routed experts (3 × 2.24
+//! GiB = 6.72 GiB, 128 native MXFP4 experts per layer) 100% resident onto a single device (the
+//! RX 5700 `gfx1010` when present, leaving 100% of primary Strix Halo RAM for the target).
 
 use crate::device::DeviceBuf;
 use crate::resident::{Bf16Weight, Fp8Mlp, Fp8Weight, HyperConn};
 use crate::secondary::{SecondaryBuf, SecondaryTier, probe_secondary};
-use crate::v4::f4_pin::hc_triple;
+use crate::secondary_moe::fill_slab;
+use crate::v4::f4_pin::{SLACK, hc_triple};
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{Dtype, ExpertSet, RoutedFmt, Safetensors, SetDims};
-use rivoli_artifact::quant::read_f32;
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors, SetDims};
+use rivoli_artifact::quant::{read_f32, v41_mtp_expert_base};
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
+use rivoli_artifact::v41_home::V41Home;
 use rivoli_backend::DeviceId;
 
 const V4_PROJ: [&str; 3] = ["w1", "w3", "w2"];
@@ -63,29 +65,19 @@ fn place_hc(tier: &mut SecondaryTier, st: &Safetensors, base: &str) -> Result<Hy
     hc_triple(base, |name| tier.place_f32(st, name))
 }
 
+/// Every expert of drafter layer `layer`, slot after slot, through [`fill_slab`] — so the slab's
+/// slot layout is the one `f4`'s offsets describe, and the host never holds more than one slot.
 fn load_expert_slab(dev: DeviceId, layer: usize, f4: &ExpertSet) -> Result<SecondaryBuf> {
-    let slot = f4.expert_slot();
-    let n = f4.n_experts();
-    let expert_bytes = f4.read_spec(layer, 0)?.raw_len;
-    ensure!(
-        expert_bytes <= slot,
-        "DSpark L{layer:02}: expert bytes {expert_bytes} exceed slot {slot}"
-    );
-    let mut host = vec![0u8; n * slot];
-    for e in 0..n {
-        let dst = &mut host[e * slot..e * slot + expert_bytes];
-        f4.read_expert_into(layer, e, dst)
-            .with_context(|| format!("read DSpark L{layer:02} expert {e}"))?;
-    }
-    let mut buf = SecondaryBuf::new(dev, n * slot)?;
-    buf.copy_in_at(0, &host)?;
+    let mut buf = SecondaryBuf::new(dev, f4.n_experts() * f4.expert_slot())?;
+    fill_slab(&mut buf, f4, (0..f4.n_experts()).map(|e| (layer, e)))?;
     Ok(buf)
 }
 
 fn place_layer(
     tier: &mut SecondaryTier,
     st: &Safetensors,
-    (f4, l): (&ExpertSet, usize),
+    f4: &ExpertSet,
+    l: usize,
 ) -> Result<DsparkLayerPin> {
     let base = format!("mtp.{l}");
     let a = format!("{base}.attn");
@@ -120,7 +112,7 @@ fn place_layer(
 }
 
 impl DsparkPin {
-    /// Load the 3-layer DSpark drafter artifact from `dir` onto the secondary GPU.
+    /// Load the 3-layer DSpark drafter from the snapshot at `dir` onto the secondary GPU.
     pub fn load(dir: &str, cfg: &V41TextConfig) -> Result<Self> {
         let dev = probe_secondary()
             .context("DSpark drafter requires a supported secondary GPU (e.g. RX 5700 gfx1010)")?
@@ -128,34 +120,24 @@ impl DsparkPin {
         Self::load_on(dir, cfg, dev)
     }
 
-    /// Load the 3-layer DSpark drafter artifact onto an explicit `dev`.
+    /// Load the 3-layer DSpark drafter onto an explicit `dev`.
     pub fn load_on(dir: &str, cfg: &V41TextConfig, dev: DeviceId) -> Result<Self> {
         let st = Safetensors::open_dir(dir)?;
-        let st_path = format!("{dir}/resident.safetensors");
-        let f4 = ExpertSet::open_routed(
-            dir,
-            RoutedFmt::F4,
-            SetDims {
-                first_layer: 0,
-                n_layers: cfg.num_nextn_predict_layers,
-                n_experts: cfg.dspark_n_routed_experts,
-                expert_in: cfg.hidden_size,
-                moe_inter: cfg.moe_intermediate_size,
-            },
-        )?;
-        ensure!(
-            f4.layers() == (0..cfg.num_nextn_predict_layers),
-            "DSpark .f4 range {:?} != 0..{}",
-            f4.layers(),
-            cfg.num_nextn_predict_layers
+        let dims = SetDims::new(
+            0..cfg.num_nextn_predict_layers,
+            cfg.dspark_n_routed_experts,
+            cfg.hidden_size,
+            cfg.moe_intermediate_size,
         );
-        let res_bytes = std::fs::metadata(&st_path)?.len() as usize + (16 << 20);
+        let f4 = ExpertSet::open_snapshot(&st, &v41_mtp_expert_base, dims)?;
+        // The markov head goes to the PRIMARY (`place_primary_bf16`), so it is not charged here.
+        let res_bytes = V41Home::Drafter.placed_bytes(&st)? + SLACK;
         let mut tier = SecondaryTier::new(dev, res_bytes)?;
         let main_proj = tier.place_fp8(&st, "mtp.0.main_proj", QUANT_BLOCK)?;
         let main_norm = tier.place_f32(&st, "mtp.0.main_norm.weight")?;
         let mut layers = Vec::with_capacity(cfg.num_nextn_predict_layers);
         for l in 0..cfg.num_nextn_predict_layers {
-            layers.push(place_layer(&mut tier, &st, (&f4, l))?);
+            layers.push(place_layer(&mut tier, &st, &f4, l)?);
         }
         let last = cfg.num_nextn_predict_layers - 1;
         let (markov_embed, embed_buf) =

@@ -1,11 +1,10 @@
 //! DeepSeek-V4.1's half of the OpenAI door: the request's prompt string, the reply's channels,
 //! and its DSML tool calls.
 //!
-//! Split out of [`super`] on [`super::inkling`]'s argument: the dispatch lives in `serve/mod.rs`,
-//! a model's framing does not. The encoder itself is `rivoli_artifact::v4_encoding` under
-//! `Dialect::V41`, gated byte-for-byte on the checkpoint's own vectors; what lives HERE is only
-//! what an OpenAI body needs that `encoding.py` does not define — each decision below says where
-//! it came from.
+//! Split out of [`super`] on [`super::inkling`]'s argument: the dispatch lives in `serve/mod.rs`, a
+//! model's framing does not. The encoder itself is `rivoli_artifact::v4_encoding`, gated
+//! byte-for-byte on the checkpoint's own vectors; what lives HERE is only what an OpenAI body needs
+//! that `encoding.py` does not define — each decision below says where it came from.
 //!
 //! Until this landed V4.1 was framed with GLM's template, and a live request answered
 //! `<｜end▁of▁sentence｜>` as its first token and never stopped (2026-12-09): outside its own turn
@@ -15,7 +14,7 @@
 
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::v4_encoding::{
-    Dialect, EOS, EffortBudget, EncodeOpts, IMAGE, ThinkingMode, encode_messages,
+    EOS, EffortBudget, EncodeOpts, IMAGE, Prompt, ThinkingMode, encode_messages,
     messages_from_openai_v41, parse_v41_completion_text,
 };
 use serde_json::{Value, json};
@@ -41,7 +40,7 @@ const CALLS_OPEN: Opener = Opener("\n\n<｜DSML｜ calls");
 /// request asks; `ChatOpts::thinking` argues why) holds here as on every arch. A prompt holding
 /// `<｜deepseek_image｜>` is refused: the boundary already refuses the token in text, so it can
 /// only have come from an image block, and this engine has no vision path to give it pixels.
-pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<String> {
+pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Prompt> {
     let mut messages: Vec<Value> = messages(body)?.iter().map(promote_developer).collect();
     if let Some(tools) = args
         .tools
@@ -55,12 +54,12 @@ pub fn v41_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<String> {
         ThinkingMode::Chat
     };
     let opts = EncodeOpts {
-        dialect: Dialect::V41(budget(args.effort)?),
+        effort: budget(args.effort)?,
         ..EncodeOpts::new(thinking)
     };
     let prompt = encode_messages(messages_from_openai_v41(messages)?, &opts)?;
     ensure!(
-        !prompt.contains(IMAGE),
+        !prompt.as_str().contains(IMAGE),
         "image content is not supported: this engine is text-only"
     );
     Ok(prompt)
@@ -196,7 +195,9 @@ mod tests {
             "messages": [{"role": "developer", "content": "S"}, {"role": "user", "content": "q"}],
             "tools": [{"type": "function", "function": {"name": "wx", "parameters": {}}}],
         });
-        let prompt = v41_prompt(&body, args(body.get("tools"), false, None)).unwrap();
+        let prompt = v41_prompt(&body, args(body.get("tools"), false, None))
+            .unwrap()
+            .into_string();
         assert!(
             prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>S\n\n## Tools")
                 && prompt.contains("<｜DSML｜ calls>")
@@ -222,7 +223,9 @@ mod tests {
     fn tools_without_a_system_and_effort_words() {
         let body = json!({"messages": [{"role": "user", "content": "q"}]});
         let tools = json!([{"type": "function", "function": {"name": "wx"}}]);
-        let p = v41_prompt(&body, args(Some(&tools), true, Some("minimal"))).unwrap();
+        let p = v41_prompt(&body, args(Some(&tools), true, Some("minimal")))
+            .unwrap()
+            .into_string();
         assert!(
             p.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 50 (")
                 && p.contains("\n\n\n\n## Tools")

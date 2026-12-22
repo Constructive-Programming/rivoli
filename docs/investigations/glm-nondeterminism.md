@@ -298,6 +298,13 @@ which suffices *because* nothing else is in flight — note it would NOT suffice
 rivoli's streams are `hipStreamNonBlocking` and the null stream carries no implicit ordering
 against them.
 
+> **Corrected 2026-12-22:** "a blocking `hipMemcpy`" is not established for a device-to-device
+> copy. V4.1 window 13 found moved experts whose bytes matched the slot's next tenant, which
+> an unfinished copy explains (inferred; `v41-determinism.md` §1). If so, the argument above
+> fails even on an idle device: the copy itself is the work in flight when `resolve` submits the
+> new tenant's reads. The relocation now joins with `device_sync`, and `memcpy_dtod` is deleted.
+> Whether this race touched the GLM runs is not measured.
+
 ## What three read-only audits found, so nobody repeats them
 
 Audits of (a) the sync and memory-visibility substrate, (b) the host residency path, (c) the

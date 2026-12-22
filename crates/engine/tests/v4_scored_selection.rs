@@ -22,12 +22,14 @@
 //! `--no-default-features` arm.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use rivoli_engine::v4::geometry::LayerKind;
-use rivoli_engine::v4::select::{Extent, Sel, SelRule, scored_rows};
-use rivoli_oracles::v4oracle::forward::{CompSinks, Counters, Defect, IndexerIn, LayerCtx, Oracle};
+use rivoli_engine::v4::select::{SelRule, scored_rows};
+use rivoli_oracles::v4oracle::forward::{CompSinks, Counters, IndexerIn};
 use rivoli_oracles::v4oracle::toy;
-use rivoli_oracles::v4oracle::weights::{V4Config, fixed_bf16};
+use rivoli_oracles::v4oracle::weights::V4Config;
 use std::collections::BTreeSet;
+
+mod common;
+use common::{Defect, Extent, LayerCtx, LayerKind, Oracle, Sel, fixed_bf16};
 
 /// The toy's one indexed layer, its ratio, and its `index_topk` — 2, so the cap
 /// (`4 * (2 + 1) = 12` tokens) is crossed by a 16-token prompt and by every decode step

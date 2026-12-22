@@ -38,18 +38,8 @@ import sys
 
 import tiktoken
 
-def fnv1a(data: bytes) -> int:
-    """FNV-1a/64, matching `rivoli_core::hash::fnv1a` exactly.
-
-    Emitted so the Rust gate can RECOMPUTE this from the `tiktoken.model` it is about to score
-    against, rather than trusting a number in a file beside it. `sha256` is kept too — it is
-    what a human compares against the upstream repo — but nothing in the tree can recompute it
-    without a `sha2` dependency, which is the wrong trade for pinning a fixture.
-    """
-    h = 0xCBF29CE484222325
-    for b in data:
-        h = ((h ^ b) * 0x00000100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from driver_lib import fnv1a  # noqa: E402
 
 # The checkpoint's own import (`from tiktoken.load import load_tiktoken_bpe`). Spelled as an
 # explicit submodule import because `import tiktoken` alone does not bind `tiktoken.load` in

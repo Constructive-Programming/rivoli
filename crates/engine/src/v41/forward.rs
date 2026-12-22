@@ -27,7 +27,7 @@ use crate::device::{DeviceBuf, as_le_bytes};
 use crate::v4::forward::{HcOut, hc_arm, hc_pre, join_layer, sub_norm};
 use crate::v4::select::Extent;
 use anyhow::{Context, Result};
-use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM, MAX_NGRAM_SIZE};
+use rivoli_artifact::engram::{HASH_COLS, HEAD_DIM};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::{
     NULL_STREAM, launch_act_quant_f8_prefix, launch_engram_gate_f32, launch_gemv_bf16_r4,
@@ -47,14 +47,19 @@ hc_arm!(
 impl V41Engine<'_> {
     /// One block: attention, then the FFN, each between its hyper-connection halves.
     fn layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        if layer == self.range.start {
+        if layer == 0 {
             self.init_pre_mix(at.seqlen)?;
         }
         self.sublayer(layer, at, false)?;
+        #[cfg(feature = "corruption-probe")]
+        self.probe_fold(super::divergence::Residual::Xa, layer, at.seqlen)?;
         self.sublayer(layer, at, true)?;
         // ONE join per layer, so layer `L+1`'s first atomic into the accumulator cannot race
         // `L`'s drain.
-        join_layer(&mut self.prof)
+        join_layer(&mut self.prof)?;
+        #[cfg(feature = "corruption-probe")]
+        self.probe_layer_end(layer, at)?;
+        Ok(())
     }
 
     /// `make_identity_pre_mix`: `[1.0, 0.0, ..., 0.0]` per token for layer 0's attention.
@@ -165,7 +170,7 @@ impl V41Engine<'_> {
     /// reads overlap with layers 0..13. When DSpark hidden capture is enabled, captures
     /// `h.mean(dim=2)` at `cfg.dspark_target_layer_ids` (`[37, 38, 39]`) in ONE contiguous D2H.
     fn pre_layer(&mut self, layer: usize, at: Extent) -> Result<()> {
-        if layer == self.range.start {
+        if layer == 0 {
             self.start_engram_prefetch(at, 0)?;
             self.start_engram_prefetch(at, 1)?;
         }
@@ -186,18 +191,8 @@ impl V41Engine<'_> {
 
     /// Compute the `at.seqlen` Engram hash id arrays for `slot`.
     fn engram_hash_ids(&self, at: Extent, slot: usize) -> Vec<[u64; HASH_COLS]> {
-        (0..at.seqlen)
-            .map(|t| {
-                let pos = at.start_pos + t;
-                let mut toks = [self.engram.tables.compressed_pad_id(); MAX_NGRAM_SIZE];
-                for (back, slot_tok) in toks.iter_mut().enumerate() {
-                    if pos >= back {
-                        *slot_tok = self.engram.tables.compress_id(self.history[pos - back]);
-                    }
-                }
-                self.engram.tables.layout().hash_position(slot, &toks)
-            })
-            .collect()
+        let positions = at.start_pos..at.start_pos + at.seqlen;
+        self.engram.tables.hash_ids(slot, &self.history, positions)
     }
 
     /// Launch background prefetch of `slot`'s Engram rows (`0` = layer 1, `1` = layer 14) at layer 0.
@@ -314,7 +309,7 @@ impl V41Engine<'_> {
         F: FnMut(&[f32]) -> Result<()>,
     {
         let last_capture = self.cfg.dspark_target_layer_ids.iter().copied().max();
-        for l in self.range.clone() {
+        for l in 0..self.pin.n_layers() {
             self.pre_layer(l, at)?;
             if self.dspark_capture && last_capture == Some(l) {
                 on_hiddens(&self.dspark_hidden)?;

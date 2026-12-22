@@ -9,9 +9,10 @@
 //!                        #   block = gate‖up‖down; block n_experts = the shared expert
 //! L{03..NN}.i4           # optional int4 twin of the .vq3 (bin/fp8_to_i4): headerless,
 //!                        #   (n_experts + 1) blocks from offset 0. Streamed under --i4.
-//! L{00..NN}.f4           # DeepSeek-V4-Flash (bin/convert_v4): header + exactly n_experts
-//!                        #   FP4 blocks and NO shared block — V4's shared expert is fp8
-//!                        #   e4m3 and rides `resident.safetensors`. See [`RoutedFmt`].
+//! L{00..NN}.f4           # Kimi-K3 (bin/convert_k3) and Inkling 2 (bin/convert_inkling[_small]
+//!                        #   --f4): header + exactly n_experts FP4 blocks and NO shared
+//!                        #   block — the shared expert rides `resident.safetensors`. See
+//!                        #   [`RoutedFmt`].
 //! L{00..47}.mxfp8        # Inkling-2-Small (bin/convert_inkling_small): header + exactly
 //!                        #   n_experts MXFP8 blocks (one e4m3 byte per weight, one ue8m0
 //!                        #   byte per 32 along the input dim), NO shared block — Small ships
@@ -48,18 +49,26 @@
 
 /// The indexed v2 container: per-block raw-or-chunked-zstd records and their validation.
 pub mod compressed;
+/// D6 arm C: a snapshot's experts as one rANS-head record each, on disk.
+pub mod copy;
 pub mod expert;
 pub mod header;
 pub mod layer;
+/// One routed layer file opened for the expert stream: fd, block layout, block regions.
+mod layer_file;
 pub mod meta;
 /// The `.mxfp8` per-layer repack — Inkling-2-Small's interleaved `w13` pair into one file.
 pub mod mxfp8_repack;
+/// Routed experts as byte regions: an upstream snapshot streamed in place.
+pub mod regions;
 pub mod repack;
+/// D6: an expert's scale head, held rANS-coded in RAM (arm B) or cut off a record (arm C).
+pub mod scale_head;
 pub mod set;
 pub mod tensors;
 
 #[cfg(test)]
-mod fixtures;
+pub(crate) mod fixtures;
 
 /// Every name the submodules own, re-exported at the path it has always had.
 ///
@@ -70,8 +79,8 @@ mod fixtures;
 /// API change, and this block is what keeps the two separate.
 pub use compressed::{
     CompressedLayerSpec, CompressedLayerStats, FLAG_RANS, FLAG_RAW, FLAG_ZSTD, INDEX_ENTRY_BYTES,
-    IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, read_and_validate_index,
-    write_compressed_expert_layer, write_rans_expert_layer,
+    IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, rans_head_record_len,
+    read_and_validate_index, write_compressed_expert_layer, write_rans_expert_layer,
 };
 pub use expert::{F4_NAMING_K3, F4_NAMING_V4, F4Expert, F4Naming};
 pub use header::{
@@ -81,14 +90,18 @@ pub use header::{
 pub use layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
 pub use meta::{ArtifactDirs, FormatMeta, I4Source, finish_artifact, require_aux};
 pub use mxfp8_repack::{LayerInputs, LayerShape, Mxfp8Expert, Mxfp8Layer, mxfp8_expert_prefix};
+pub use regions::{
+    ALIGN, AlignedBuf, DiskSpan, ReadRegion, ReadWindow, check_slot_fit, read_regions_into,
+};
 pub use repack::{ExpertShape, RoutedRepack};
 pub use set::{
-    BlockCodec, ExpertReadSpec, ExpertSet, SetDims, f4_layer_range, f4_source, has_f4_source,
-    has_mxfp8_source, has_nvfp4_source, load_codebooks, mxfp8_layer_range, mxfp8_source,
-    nvfp4_source, routed_layer_plan,
+    BlockCodec, ExpertSet, SetDims, f4_layer_range, f4_source, has_f4_source, has_mxfp8_source,
+    has_nvfp4_source, load_codebooks, mxfp8_layer_range, mxfp8_source, nvfp4_source,
+    routed_layer_plan,
 };
 pub use tensors::{
     Emit, EmitTally, SafeWriter, Safetensors, ShardIndex, TensorData, ensure_same_names,
+    widen_bf16, widen_e8m0,
 };
 
 /// A tensor's dtype in a safetensors header (only the ones this engine uses).

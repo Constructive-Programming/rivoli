@@ -19,8 +19,8 @@ use std::os::unix::fs::FileExt;
 
 use rivoli_artifact::format::{
     BlockCodec, CompressedLayerSpec, Dtype, EXPERT_HEADER_BYTES, ExpertFile, ExpertHeader,
-    ExpertSet, F4_MAGIC, LayerDims, LayerInputs, LayerShape, MXFP8_MAGIC, Mxfp8Layer, RoutedFmt,
-    SafeWriter, Safetensors, SetDims, TensorData, VQ3_MAGIC, mxfp8_expert_prefix,
+    ExpertSet, F4_MAGIC, LayerDims, LayerInputs, LayerShape, MXFP8_MAGIC, Mxfp8Layer, ReadRegion,
+    RoutedFmt, SafeWriter, Safetensors, SetDims, TensorData, VQ3_MAGIC, mxfp8_expert_prefix,
     mxfp8_layer_range, mxfp8_source, write_compressed_expert_layer, write_expert_layer,
 };
 use rivoli_artifact::quant::{
@@ -197,20 +197,19 @@ fn a_repacked_layer_opens_and_its_gate_and_up_slots_are_the_deinterleaved_source
     assert_eq!(head.len(), VQ_ALIGN + DIMS.experts * stride);
     assert_eq!(EXPERT_HEADER_BYTES, 40);
 
-    // The reader: geometry, slots and the aligned read spec the streamer consumes.
+    // The reader: geometry, slots and the aligned read region the streamer consumes.
     let set = ExpertSet::open_routed(&out, RoutedFmt::MxFp8, set_dims(DIMS)).unwrap();
     assert_eq!(set.fmt(), RoutedFmt::MxFp8);
     assert_eq!(set.slot_offsets(), mxfp8_slot_offsets(h, i));
     assert_eq!(set.n_experts(), DIMS.experts);
-    let spec = set.read_spec(0, 1).unwrap();
-    assert_eq!(spec.begin, VQ_ALIGN + stride);
-    assert_eq!(spec.disk_len, mxfp8_expert_bytes(h, i));
-    assert_eq!(spec.raw_len, mxfp8_expert_bytes(h, i));
-    assert_eq!(spec.codec, BlockCodec::Raw);
-    assert!(!spec.is_compressed());
-    assert!(!spec.is_rans());
-    assert!(spec.begin.is_multiple_of(VQ_ALIGN));
-    let mut via_set = vec![0u8; spec.raw_len];
+    let region = one_region(&set, 0, 1);
+    assert_eq!(region.span.begin, VQ_ALIGN + stride);
+    assert_eq!(region.span.len, mxfp8_expert_bytes(h, i));
+    assert_eq!(region.span.raw_len, mxfp8_expert_bytes(h, i));
+    assert_eq!(region.span.codec, BlockCodec::Raw);
+    assert_eq!(region.slot_off, 0);
+    assert!(region.span.begin.is_multiple_of(VQ_ALIGN));
+    let mut via_set = vec![0u8; region.span.raw_len];
     set.read_expert_into(0, 1, &mut via_set).unwrap();
     assert_eq!(via_set, read_block(&out, 1, DIMS));
 
@@ -323,7 +322,7 @@ fn v2_blocks(fmt: RoutedFmt) -> ExpertBlocks {
     ExpertBlocks {
         stride,
         bytes,
-        count: V2_EXPERTS + usize::from(fmt == RoutedFmt::Vq3),
+        count: fmt.total_blocks(V2_EXPERTS),
     }
 }
 
@@ -352,17 +351,36 @@ fn rans_payload(e: usize, len: usize) -> Vec<u8> {
     (0..len).map(|i| ((i % 17 + e * 5) % 256) as u8).collect()
 }
 
-fn write_compressed_test_layer(
-    dir: &str,
+/// One test layer file: where it goes, its format, and its layer id.
+#[derive(Clone, Copy)]
+struct TestLayer<'a> {
+    dir: &'a str,
     fmt: RoutedFmt,
     layer: usize,
+}
+
+impl TestLayer<'_> {
+    fn path(self) -> String {
+        format!("{}/L{:02}.{}", self.dir, self.layer, self.fmt.ext())
+    }
+
+    fn magic(self) -> [u8; 4] {
+        self.fmt.magic().unwrap()
+    }
+
+    fn dims(self) -> LayerDims {
+        layer_dims(self.fmt, self.layer)
+    }
+}
+
+fn write_compressed_test_layer(
+    at: TestLayer<'_>,
     header: ExpertHeader,
     fill: fn(usize, &mut [u8]) -> anyhow::Result<()>,
 ) -> usize {
-    let blocks = v2_blocks(fmt);
-    let path = format!("{dir}/L{layer:02}.{}", fmt.ext());
+    let blocks = v2_blocks(at.fmt);
     write_compressed_expert_layer(
-        CompressedLayerSpec::default_level(&path, header, blocks),
+        CompressedLayerSpec::default_level(&at.path(), header, blocks),
         fill,
     )
     .unwrap();
@@ -370,22 +388,23 @@ fn write_compressed_test_layer(
 }
 
 fn write_v3_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
-    let header = ExpertHeader::new_v3(fmt.magic().unwrap(), layer_dims(fmt, layer));
-    write_compressed_test_layer(dir, fmt, layer, header, fill_rans_payload)
+    let at = TestLayer { dir, fmt, layer };
+    let header = ExpertHeader::new_v3(at.magic(), at.dims());
+    write_compressed_test_layer(at, header, fill_rans_payload)
 }
 
 fn write_v2_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
-    let header =
-        ExpertHeader::new_v2(fmt.magic().unwrap(), layer_dims(fmt, layer), V2_CHUNKS).unwrap();
-    write_compressed_test_layer(dir, fmt, layer, header, fill_payload)
+    let at = TestLayer { dir, fmt, layer };
+    let header = ExpertHeader::new_v2(at.magic(), at.dims(), V2_CHUNKS).unwrap();
+    write_compressed_test_layer(at, header, fill_payload)
 }
 
 fn write_v1_layer(dir: &str, fmt: RoutedFmt, layer: usize) -> usize {
+    let at = TestLayer { dir, fmt, layer };
     let blocks = v2_blocks(fmt);
-    let header = ExpertHeader::new(fmt.magic().unwrap(), layer_dims(fmt, layer)).to_bytes();
-    let path = format!("{dir}/L{layer:02}.{}", fmt.ext());
+    let header = ExpertHeader::new(at.magic(), at.dims()).to_bytes();
     write_expert_layer(
-        ExpertFile::new(&path, &header),
+        ExpertFile::new(&at.path(), &header),
         blocks,
         blocks.stride * blocks.count,
         fill_payload,
@@ -402,23 +421,28 @@ struct LayerExpect {
     codec: BlockCodec,
 }
 
-fn check_spec(spec: rivoli_artifact::format::ExpertReadSpec, expect: LayerExpect) {
-    assert_eq!((spec.raw_len, spec.codec), (expect.bytes, expect.codec));
-    assert_eq!(spec.is_compressed(), expect.codec.is_compressed());
-    assert_eq!(spec.is_rans(), expect.codec.is_rans());
-    assert_eq!(spec.is_zstd(), expect.codec.is_zstd());
-    assert_eq!(spec.codec.zstd_chunks(), expect.codec.zstd_chunks());
-    assert!(spec.begin.is_multiple_of(VQ_ALIGN));
+/// A layer file's expert is exactly one region, at slot offset 0.
+fn one_region(set: &ExpertSet, layer: usize, expert: usize) -> ReadRegion {
+    let regions = set.read_regions(layer, expert).unwrap();
+    assert_eq!(regions.len(), 1, "a layered block is one region");
+    assert_eq!(regions[0].slot_off, 0);
+    regions[0]
+}
+
+fn check_region(r: ReadRegion, expect: LayerExpect) {
+    assert_eq!((r.span.raw_len, r.span.codec), (expect.bytes, expect.codec));
+    assert_eq!(r.span.codec.zstd_chunks(), expect.codec.zstd_chunks());
+    assert!(r.span.begin.is_multiple_of(VQ_ALIGN));
     if expect.codec.is_compressed() {
-        assert!(spec.disk_len < expect.bytes);
+        assert!(r.span.len < expect.bytes);
     } else {
-        assert_eq!(spec.disk_len, expect.bytes);
+        assert_eq!(r.span.len, expect.bytes);
     }
 }
 
 fn check_layer(set: &ExpertSet, expect: LayerExpect) {
     for e in 0..V2_EXPERTS {
-        check_spec(set.read_spec(expect.layer, e).unwrap(), expect);
+        check_region(one_region(set, expect.layer, e), expect);
         let mut got = vec![0u8; expect.bytes];
         set.read_expert_into(expect.layer, e, &mut got).unwrap();
         assert_eq!(got, payload(e, expect.bytes), "L{} e{e}", expect.layer);
@@ -486,9 +510,9 @@ fn v3_rans_layers_round_trip_for_mxfp8_and_f4() {
         let set = ExpertSet::open_routed(&sub, fmt, set_dims_range(1)).unwrap();
         assert!(set.any_compressed(), "{fmt:?}");
         for e in 0..V2_EXPERTS {
-            let spec = set.read_spec(0, e).unwrap();
-            assert_eq!(spec.codec, BlockCodec::Rans, "{fmt:?} e{e}");
-            assert_eq!((spec.raw_len, spec.is_rans()), (bytes, true));
+            let r = one_region(&set, 0, e);
+            assert_eq!(r.span.codec, BlockCodec::Rans, "{fmt:?} e{e}");
+            assert_eq!(r.span.raw_len, bytes);
             let mut got = vec![0u8; bytes];
             set.read_expert_into(0, e, &mut got).unwrap();
             assert_eq!(got, rans_payload(e, bytes), "{fmt:?} e{e}");

@@ -4,15 +4,60 @@
 //! once — folding the old mmap-warm + memcpy-fetch into one overlapped stream.
 //!
 //! The ring is the `io-uring` crate (talks to the io_uring syscalls directly — no
-//! liburing system lib). This module owns the O_DIRECT alignment math (block-aligned
-//! offset/length/buffer), the fds, and the VMM destination pointers; the two BACKEND ops
+//! liburing system lib). This module owns the fds and the VMM destination pointers, and
+//! takes its O_DIRECT alignment arithmetic from the artifact crate's [`DiskSpan::window`] — the
+//! one the host reader uses too; the two BACKEND ops
 //! (host staging arena, async H2D copy) are `rivoli_*` wrappers in `rivoli_backend::hiprt` (once `kernels/async.hip`) under
 //! `rocm` — see [`stage`], which was the whole of the per-backend difference until the
 //! Vulkan half was deleted with that backend on 2026-08-06.
 //!
-//! There is ONE destination path: every read lands in a pinned HOST staging arena (the
-//! kernel cannot pin device-local VMM pages for DMA), then either the GPU copies it into
-//! the VMM slot or, for chunked-zstd blocks, the CPU decodes it straight into the slot.
+//! There is ONE destination path and no flag to change it: every read lands in a HOST
+//! staging arena, and from there the GPU copies it into the VMM slot (`queue`'s `dst` is the
+//! VMM slot; the arena is the hop in between) or decodes it there (rANS), the CPU decodes it
+//! there (chunked zstd), or a compressed record is copied whole for a pool that keeps it so.
+//! Two independent things forbid the obvious alternative of DMA-ing the read straight into
+//! VMM, and a future reader needs both —
+//! the first says WHERE the arena may live, the second says why the hop is not a cost.
+//!
+//! 1. **amdgpu could not `get_user_pages` device memory.** io_uring/O_DIRECT DMA into VMM
+//!    device pages EFAULTed when this was found (6.18.38-gentoo, 2026-07-17; a regression
+//!    vs ≤6.18.35-r1) and the staging hop began as the workaround. It no longer reproduces
+//!    on 6.18.38, so that part is history — but it is the history that constrains the
+//!    arena: it must be host memory the kernel can pin, NEVER device-local, or the read
+//!    into it reintroduces the original fault. Under HIP the arena is `hipHostMalloc`'d and
+//!    is host memory by construction; the retired Vulkan half had to exclude `DEVICE_LOCAL`
+//!    explicitly for the same reason, which is the clearest statement of the constraint a
+//!    future backend inherits.
+//! 2. **DMA into VMM device pages runs at half the bandwidth.** 5.66 GB/s vs 12.4 GB/s
+//!    into the pinned arena, so writing the read straight into VMM more than DOUBLES the
+//!    cost of a miss. Measured 2026-07-30, int3-vq/dense/lru @512: marginal cost per
+//!    missed expert 1239 us staged -> 2709 us direct, 2.59 -> 1.19 tok/s. The READ side is
+//!    unchanged either way — the pool is device-local VMM regardless of how it was
+//!    filled — so a zero-miss layer costs 1563 us vs 1525 us, equal within noise. Misses
+//!    are the entire design, which makes the direct path strictly worse on every workload
+//!    that matters. It was a `--direct-vmm-dma` flag until 2026-08-01; a flag with no
+//!    workload that wants it is not a choice, so it was deleted. (An earlier note here
+//!    blamed a ~40% `mlp` read tax from host-mapped VMM; that configuration is not what
+//!    the flag produced.) The flag was recovered 2026-08-18 as a DIAGNOSTIC for the GLM
+//!    nondeterminism investigation — it answered its question (direct mode diverges too)
+//!    and was deleted again 2026-08-20 with the rest of the diagnostic arms;
+//!    `docs/investigations/glm-nondeterminism-closeout.md` keeps the record.
+//!
+//!    **Re-measured 2026-12-08 (kernel 7.2.15, HIP 7.15 / dev-util/hip-10.0.0): still worse,
+//!    and not direct.** `arena_repro` with a direct arm (O_DIRECT into a `VmmBuf` slot, no
+//!    arena, no copy) on V4.1's `L05.f4` at 18,800,640 B/read, page cache dropped before every
+//!    batch: bounce 728 reads/s (13.7 GB/s end to end), direct 561 reads/s (10.5 GB/s). After a
+//!    direct run the file's cycled blocks sit in the PAGE CACHE (`fincore`: 312 MiB) while a
+//!    bounce run leaves 0 B: btrfs cannot pin the device pages for DMA, so the "direct" read is
+//!    a silent buffered fallback (NVMe -> page cache -> CPU copy into VMM). That would also put
+//!    every miss's bytes in host RAM, which competes with the pool on this unified-memory box.
+//!    0 mismatches in 4096 cold + 16,384 warm direct reads, but this repro never caught the
+//!    GLM defect either, so that is no clearance. The probe patch was not kept:
+//!    `/var/cache/rivoli/scratch/resume-ab/direct-read-probe.patch`, logs `rc-*.out`/`rq-*.out`.
+//!
+//! Repro of (1): `git show 3e1bd96:docs/probes/iouring_vmm.cpp` (faults into VMM) vs the
+//! iou_host probe (pinned host) — both predate the empty-slate rebuild, neither is in the
+//! tree.
 //!
 //! SQPOLL is requested on the ring (own poller thread). Without it, submit is an
 //! `io_uring_enter` in which the CALLING thread walks the SQEs and drives the
@@ -28,22 +73,25 @@
 #![cfg(feature = "rocm")]
 
 use crate::fetch::asyncfetch::FetchFolds;
-#[cfg(feature = "corruption-probe")]
-use crate::fetch::asyncfetch::FoldProbe;
 use crate::fetch::stage; // the HIP FFI half — the ONLY backend-specific block here
 use anyhow::{Result, ensure};
 use io_uring::{IoUring, opcode, types};
-use rivoli_artifact::format::BlockCodec;
 use std::ffi::c_void;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::RawFd;
 use std::time::Instant;
 
-/// O_DIRECT block alignment. 4 KiB is a safe superset of any real logical block
-/// (512/4096) and matches the page/VMM granularity — offset, length, and buffer
-/// must all be multiples of it.
-pub const ALIGN: usize = 4096;
+/// O_DIRECT block alignment: 4 KiB is a safe superset of any real logical block (512/4096)
+/// and matches the page/VMM granularity. One constant with the artifact crate's host reader,
+/// whose [`DiskSpan::window`] is the alignment arithmetic both paths use.
+pub use rivoli_artifact::format::ALIGN;
+pub use rivoli_artifact::format::DiskSpan;
+
+mod transfer;
+#[cfg(feature = "corruption-probe")]
+use transfer::FoldSide;
+pub use transfer::rans_decode_record;
 
 /// Destination bytes needed to O_DIRECT-read `len` bytes starting at an arbitrary
 /// file offset: the aligned superset, upper-bounded independent of the offset so a
@@ -51,31 +99,6 @@ pub const ALIGN: usize = 4096;
 /// straddle (up to `ALIGN-1` leading pad + trailing round-up).
 pub fn slot_span(len: usize) -> usize {
     len.next_multiple_of(ALIGN) + ALIGN
-}
-
-/// Minimum bytes an O_DIRECT completion must deliver to cover the useful window
-/// `[begin, begin+len)`, given the read starts at the aligned-down offset: the
-/// sub-block offset (`begin - align_down(begin)`) plus `len`. A completion of at
-/// least this is fine even if the aligned SUPERSET was truncated by trailing EOF
-/// padding; anything less is a real mid-file short read (stale slot-tail bytes).
-fn min_completion(begin: usize, len: usize) -> u64 {
-    let ab = begin & !(ALIGN - 1);
-    ((begin - ab) + len) as u64
-}
-
-/// A ring of in-flight reads. `entries` caps how many can be queued before a
-/// `reap` batch — sized to a layer's cold-read count with margin.
-/// One read's byte extent. Grouped because `begin` and `len` are two bare `usize` a
-/// caller can transpose and O_DIRECT alignment makes the wrong pair plausible.
-#[derive(Clone, Copy)]
-pub struct ReadSpan {
-    pub begin: usize,
-    /// On-disk bytes to read (`disk_len`).
-    pub len: usize,
-    /// Uncompressed output bytes (`== len` when `codec == BlockCodec::Raw`).
-    pub raw_len: usize,
-    /// On-disk encoding (`Raw`, `Zstd(chunks)`, or GPU-decoded `Rans`).
-    pub codec: BlockCodec,
 }
 
 /// The fetch path's knobs — what survives of the intervention matrix the GLM
@@ -107,8 +130,8 @@ pub struct FetchKnobs {
     pub cpu_bounce: bool,
 }
 
-/// One read's destination: the aligned pointer, the slot whose ticket gates reuse, the
-/// optional divergence-fold target, and the optional decoded destination.
+/// One read's destination: where its bytes land, the staging slot whose ticket gates reuse,
+/// the optional divergence-fold target, and the optional decoded destination.
 #[derive(Clone, Copy)]
 pub struct ReadDst {
     pub ptr: *mut u8,
@@ -121,6 +144,8 @@ pub struct ReadDst {
     pub decode_dst: *mut u8,
 }
 
+/// A ring of in-flight reads. `entries` caps how many can be queued before a `reap` batch —
+/// sized to a layer's cold-read count with margin.
 pub struct Streamer {
     /// `ManuallyDrop` so `Drop` can tear the ring down BEFORE freeing the arena the
     /// ring's SQEs point into (Rust would otherwise run the `Drop` body — the arena
@@ -141,19 +166,15 @@ pub struct Streamer {
     arena_bytes: usize,
     /// `arena` is cacheable host RAM (`alloc_host_cacheable`) rather than HIP-pinned.
     cpu_bounce: bool,
-    /// Per-SLOT VMM destination + aligned read length. `reap` copies
-    /// `nbytes` from the arena slot into `dst`. Indexed by staging slot — which is the
-    /// read's `user_data` — and NOT cleared per batch: a slot's lifetime is owned by its
-    /// [`Ticket`](crate::fetch::asyncfetch::Ticket) now, not by the batch that happened to use it.
-    dst: Vec<*mut u8>,
-    nbytes: Vec<u32>,
-    /// Per-SLOT uncompressed output bytes (`raw_len`) and on-disk block codec.
-    raw_len: Vec<u32>,
-    codec: Vec<BlockCodec>,
-    /// Per-SLOT divergence-fold targets, parallel to `dst`. [`FetchFolds::OFF`] = folds off.
-    fold: Vec<FetchFolds>,
-    /// Per-SLOT decoded destination when caching compressed-in-RAM; null decodes into `dst`.
-    decode_dst: Vec<*mut u8>,
+    /// Per-SLOT queued read: its [`DiskSpan`], whose window says where its useful bytes sit in
+    /// the arena window, and its [`ReadDst`]. A raw read's `reap` copies the useful window —
+    /// `len` bytes from `arena + sub` — to the destination, so that may sit anywhere in a pool
+    /// slot: that is what lets one expert be several unaligned regions of an upstream shard
+    /// (`rivoli_artifact::format::regions`). Indexed by staging slot — which is the read's
+    /// `user_data` — and NOT cleared per batch: a slot's lifetime is owned by its
+    /// [`Ticket`](crate::fetch::asyncfetch::Ticket) now, not by the batch that happened to use
+    /// it.
+    queued: Vec<(DiskSpan, ReadDst)>,
     /// ARENA REFRESH: enqueue a full-width device read of the just-written arena window on the
     /// fetch stream BEFORE the copy. The only intervention measured to make GLM decode
     /// reproduce itself; a MITIGATION with an unexplained mechanism, not a root-cause fix.
@@ -163,11 +184,9 @@ pub struct Streamer {
     /// `--copy-via-cpu`: the bounce→slot hop as a host memcpy on the reaper thread — see
     /// [`FetchKnobs::cpu_copy`].
     cpu_copy: bool,
-    /// One-shot: has the first arm application been LOGGED yet. Positive evidence that the
-    /// intervention ran, not that it was asked for — two rounds of the nondeterminism
-    /// investigation were lost to arms that never applied, and an arm that did not apply reds
-    /// exactly like one that does not work.
-    logged_refresh: bool,
+    /// The applied-line kinds already logged ([`Self::log_applied_once`]): one line per KIND,
+    /// so every path an arm took is positively evidenced in its log (the gates grep for them).
+    logged: Vec<String>,
     /// Device word the refresh kernel stores to only on an impossible value — it exists to stop
     /// the loads being optimised away, is never read, and needs no synchronisation.
     refresh_sink: *mut u64,
@@ -179,10 +198,6 @@ pub struct Streamer {
     /// that never applied and one that does not work produce the same red, so the candidate fix
     /// reports what it DID.
     issued: [u64; 2],
-    /// Per-SLOT minimum completion length (sub-block offset + useful len). `reap` compares
-    /// the completion `res` against it so a real mid-file short read is caught while
-    /// EOF-padding truncation is tolerated.
-    min_res: Vec<u64>,
     /// Accumulated ns blocked in `io_uring` completion waits (pure NVMe wait, no decode).
     uring_wait_ns: u64,
     /// Accumulated ns spent in CPU chunked-zstd decompression.
@@ -192,20 +207,9 @@ pub struct Streamer {
     /// On-disk bytes reaped, and uncompressed bytes produced.
     disk_bytes: u64,
     raw_bytes: u64,
-}
-
-/// Which of the two bracket positions a divergence fold serves — see the BRACKET THE
-/// COPY comment in [`Streamer::reap`]. The position selects everything: the accumulator,
-/// the mode, the log label, and the subject buffer, because the buffer IS what the
-/// position means (pre-copy = the arena window the read landed in, post-copy = the pool
-/// slot the copy targeted).
-#[cfg(feature = "corruption-probe")]
-#[derive(Clone, Copy)]
-enum FoldSide {
-    /// Pre-copy: `bh` hashes what the drive delivered into the pinned arena.
-    Bounce,
-    /// Post-copy: `sc` hashes what arrived in the pool slot.
-    Slot,
+    /// Scale-record bytes decoded from host RAM (`--scales-in-ram`) — what a miss costs that
+    /// `disk_bytes` does not see.
+    ram_bytes: u64,
 }
 
 // SAFETY: the ring + arena are exclusively owned by whoever holds the `Streamer`.
@@ -278,14 +282,20 @@ impl Streamer {
             cpu_copy,
             cpu_bounce,
             arena_bytes,
-            logged_refresh: false,
+            logged: Vec::new(),
             arena,
-            dst: vec![std::ptr::null_mut(); entries as usize],
-            nbytes: vec![0; entries as usize],
-            raw_len: vec![0; entries as usize],
-            codec: vec![BlockCodec::Raw; entries as usize],
-            fold: vec![FetchFolds::OFF; entries as usize],
-            decode_dst: vec![std::ptr::null_mut(); entries as usize],
+            queued: vec![
+                (
+                    DiskSpan::raw(0, 0),
+                    ReadDst {
+                        ptr: std::ptr::null_mut(),
+                        slot: 0,
+                        fold: FetchFolds::OFF,
+                        decode_dst: std::ptr::null_mut(),
+                    }
+                );
+                entries as usize
+            ],
             arena_refresh,
             // The sink is a pinned word, not a device allocation: the kernel's store is never
             // taken, so the address only has to be writable and mapped. It reuses the arena's
@@ -293,12 +303,12 @@ impl Streamer {
             // against teardown order.
             refresh_sink: arena.cast::<u64>(),
             issued: [0; 2],
-            min_res: vec![0; entries as usize],
             uring_wait_ns: 0,
             decode_ns: 0,
             decoded_blocks: 0,
             disk_bytes: 0,
             raw_bytes: 0,
+            ram_bytes: 0,
         })
     }
 }
@@ -327,73 +337,62 @@ fn alloc_arena(entries: u32, span: usize, cpu_bounce: bool) -> Result<(*mut u8, 
     Ok((arena, arena_bytes))
 }
 
+/// An applied line's kind: its text before ` applied`.
+fn applied_kind(text: &str) -> &str {
+    text.split_once(" applied").map_or(text, |(kind, _)| kind)
+}
+
 impl Streamer {
-    /// Log an arm's first APPLICATION, once — positive evidence the intervention ran, as
+    /// Log each kind of arm APPLICATION once — positive evidence the intervention ran, as
     /// against the flag that asked for it. Two rounds of the nondeterminism investigation
     /// were lost to arms that never applied; every arm's acceptance line comes through here.
     fn log_applied_once(&mut self, text: String) {
-        if !self.logged_refresh {
-            self.logged_refresh = true;
+        let kind = applied_kind(&text);
+        if !self.logged.iter().any(|k| k == kind) {
+            self.logged.push(kind.to_owned());
             tracing::info!("{text}");
         }
     }
 
-    /// Queue an O_DIRECT read of `len` disk bytes at file offset `begin` (from `fd`) into
-    /// `dst`, staged through bounce arena slot `slot`. Compressed spans decode `raw_len`
-    /// bytes (into `decode_dst` when non-null, else into `dst`); raw spans copy the aligned
-    /// superset. `dst` must be `ALIGN`-aligned and own at least `max(slot_span(len),
-    /// raw_len)` bytes when `decode_dst` is null, else `slot_span(len)` bytes. Returns the
-    /// sub-block offset where the useful bytes land (0 for compressed spans).
+    /// Queue an O_DIRECT read of `span` from `fd`, staged through bounce arena slot `slot`. The
+    /// read is the aligned superset [`DiskSpan::window`] names. A raw span's useful window
+    /// reaches `dst` and nothing else; a compressed span starts block-aligned and decodes
+    /// `raw_len` bytes (into `decode_dst` when non-null, else into `dst`) or, for a record a
+    /// pool slot keeps whole, copies its aligned superset.
     ///
     /// **`slot` is chosen by the caller, not by queue order.** It used to be a `queued++`
     /// counter reset per batch, which made a slot's lifetime the batch's lifetime; slot
     /// reuse is now gated on the slot's own timeline in `AsyncFetch::take_slot`.
     ///
     /// # Safety
-    /// `dst` must be `ALIGN`-aligned and valid for `slot_span(len)` writable bytes until
-    /// this read's [`reap`](Self::reap) completes; a non-null `decode_dst` must be
-    /// `ALIGN`-aligned and own `raw_len` writable bytes for as long. `slot` must not be in
-    /// use by a read whose bounce copy has not yet retired (the caller's ticket gate).
-    pub unsafe fn queue(&mut self, fd: RawFd, span: ReadSpan, dst: ReadDst) -> Result<usize> {
-        let ReadSpan {
-            begin,
-            len,
-            raw_len,
-            codec,
-        } = span;
-        let ReadDst {
-            ptr: dst,
-            slot,
-            fold,
-            decode_dst,
-        } = dst;
-        debug_assert_eq!(
-            dst as usize % ALIGN,
-            0,
-            "O_DIRECT dst must be block-aligned"
-        );
-        let ab = begin & !(ALIGN - 1);
-        let ae = (begin + len).next_multiple_of(ALIGN);
-        let nbytes = ae - ab;
+    /// Until this read's [`reap`](Self::reap) work has retired, `dst` must own: `len` writable
+    /// bytes for a raw span; `raw_len` for a span decoded into it (zstd, a rANS head, or
+    /// rANS with a null `decode_dst`); the window's `nbytes` — `len` rounded up to [`ALIGN`] — for a record kept
+    /// whole (fused MXFP8, or rANS with a non-null `decode_dst`, which must then own `raw_len`).
+    /// `slot` must not be in use by a read whose bounce copy has not yet retired (the caller's
+    /// ticket gate).
+    pub unsafe fn queue(&mut self, fd: RawFd, span: DiskSpan, dst: ReadDst) -> Result<()> {
+        let w = span.window();
+        let nbytes = w.nbytes;
         ensure!(
             nbytes <= self.span,
             "read superset {nbytes} exceeds bounce span {} (raise Streamer span)",
             self.span
         );
-        let sub = begin - ab; // useful bytes start `sub` into the aligned read
-        if codec.is_compressed() {
+        if span.codec.is_compressed() {
             ensure!(
-                sub == 0,
-                "compressed read must start block-aligned (sub-offset {sub})"
+                w.sub == 0,
+                "compressed read must start block-aligned (sub-offset {})",
+                w.sub
             );
-            if codec.is_rans() {
+            if span.codec.gpu_decodes_from_bounce() {
                 ensure!(
                     !self.cpu_bounce,
                     "GPU rANS decode requires a HIP-pinned bounce arena (cpu_bounce must be false)"
                 );
             }
         }
-        let ud = slot;
+        let ud = dst.slot;
         ensure!(
             ud < self.entries,
             "staging slot {ud} out of range (entries {})",
@@ -406,7 +405,7 @@ impl Streamer {
         // and in bounds.
         let into = unsafe { self.arena.add(ud as usize * self.span) };
         let read = opcode::Read::new(types::Fd(fd), into, nbytes as u32)
-            .offset(ab as u64)
+            .offset(w.start as u64)
             .build()
             .user_data(u64::from(ud));
         // SAFETY: `into` is valid for `nbytes` writable bytes until this read's reap
@@ -421,17 +420,8 @@ impl Streamer {
             "io_uring SQ full: the ring holds {} entries (raise it)",
             self.entries
         );
-        self.dst[ud as usize] = dst;
-        self.nbytes[ud as usize] = nbytes as u32;
-        self.raw_len[ud as usize] = raw_len as u32;
-        self.codec[ud as usize] = codec;
-        self.fold[ud as usize] = fold;
-        self.decode_dst[ud as usize] = decode_dst;
-        // The completion must deliver at least the useful window `[begin,begin+len)`
-        // from the aligned start; a shorter read is mid-file truncation (checked in
-        // `reap` against `min_res`). Trailing EOF padding beyond this is fine.
-        self.min_res[ud as usize] = min_completion(begin, len);
-        Ok(sub)
+        self.queued[ud as usize] = (span, dst);
+        Ok(())
     }
 
     /// Submit the queued reads to the kernel WITHOUT waiting, so they start running
@@ -464,9 +454,10 @@ impl Streamer {
         }
     }
 
-    /// Block for the NEXT completion and validate it: a nonnegative `res` that reaches
-    /// the slot's minimum useful length (`min_res`). Returns the completed read's
-    /// `user_data`, which is its staging slot.
+    /// Block for the NEXT completion and validate it: a nonnegative `res` that reaches the
+    /// end of the slot's useful window, `sub + len` from the aligned start. Less is a real
+    /// mid-file short read; trailing EOF truncation past the window is fine. Returns the
+    /// completed read's `user_data`, which is its staging slot.
     fn next_completed_slot(&mut self) -> Result<usize> {
         // Block for the next completion. A ready CQE is taken immediately; otherwise
         // submit_and_wait(1) parks until at least one more lands (submits nothing new —
@@ -492,10 +483,11 @@ impl Streamer {
             io::Error::from_raw_os_error(-res)
         );
         let ud = ud as usize;
+        let w = self.queued[ud].0.window();
         ensure!(
-            res as u64 >= self.min_res[ud],
-            "short read on expert slot {ud}: {res} < {} useful bytes",
-            self.min_res[ud]
+            w.covered_by(res as usize),
+            "short read on expert slot {ud}: {res} < {} bytes to the window's end",
+            w.useful().end
         );
         Ok(ud)
     }
@@ -511,178 +503,63 @@ impl Streamer {
     /// valid until that stream's completion signal fires.
     pub unsafe fn reap(&mut self, stream: *mut c_void) -> Result<usize> {
         let ud = self.next_completed_slot()?;
-        let codec = self.codec[ud];
-        self.disk_bytes += u64::from(self.nbytes[ud]);
-        self.raw_bytes += u64::from(self.raw_len[ud]);
+        let (read, _dst) = self.queued[ud];
+        let nbytes = read.window().nbytes;
+        self.disk_bytes += nbytes as u64;
+        self.raw_bytes += read.raw_len as u64;
         // SAFETY: `ud < entries`, and every read's `nbytes <= span`, so this slot's arena window
         // is owned and in bounds.
         let src = unsafe { self.arena.add(ud * self.span) };
-        let zstd_cpu = matches!(codec, BlockCodec::Zstd(_));
-        if self.arena_refresh && !zstd_cpu {
-            unsafe {
-                stage::touch_region(src, self.nbytes[ud] as usize, stream, self.refresh_sink)
-            }
-            .map_err(|e| anyhow::anyhow!("arena refresh launch failed: {e}"))?;
+        // ARENA REFRESH, enqueued BEFORE the copy on the fetch stream. See the struct field and
+        // `kernels/async.hip` (at tag `archive/hip-kernels`) for the evidence, the fifteen
+        // alternatives that did not work, and the ceiling. Stream-ordered ahead of the copy, so
+        // it needs no sync of its own. A CPU-decoded zstd record has no GPU reader to refresh.
+        // SAFETY: `src` is this slot's arena window, valid for `nbytes` bytes; the stream is
+        // live; `refresh_sink` is a mapped, writable word the kernel never stores to.
+        if self.arena_refresh && !read.codec.is_zstd() {
+            unsafe { stage::touch_region(src, nbytes, stream, self.refresh_sink) }
+                .map_err(|e| anyhow::anyhow!("arena refresh launch failed: {e}"))?;
         }
+        // `--divergence-log`: BRACKET THE COPY. `bh` hashes what the drive delivered into the
+        // pinned arena; `sc` hashes what arrived in the pool slot. Both are enqueued on the FETCH
+        // stream around the copy, so the three are stream-ordered with no host sync and no
+        // barrier — which is the whole reason this instrument can be pointed at a timing defect.
+        //
+        // A difference in `bh` across two runs means the READ delivered different bytes; `bh`
+        // equal with `sc` differing isolates the copy itself. Each is folded over everything its
+        // side holds — `bh` the whole aligned read (`nbytes`), `sc` what the transfer landed
+        // ([`Self::landed`]) — so neither can miss a corruption by sampling.
+        //
+        // The fold reads the arena as f32 purely to reuse `hash_rows`; it folds raw bits and the
+        // payload is packed indices plus scales, so the interpretation is irrelevant. `nbytes`
+        // is a multiple of the O_DIRECT block and so of 4; a landed length that is not folds its
+        // whole words only (both of 1214's region lengths, 1,105,920 and 17,694,720, are).
+        //
+        // WHY THESE FOLDS CANNOT RACE THE PROBE'S PER-PASS CLEAR, recorded here because the
+        // argument spans three files and a reader of this one deserves it: each read's `bh`/copy/
+        // `sc` are enqueued before THAT read's timeline signal (`asyncfetch.rs::run_job`), the miss
+        // kernel waits on that value, `launch_moe` host-awaits the miss stream, and `run_layer`
+        // ends every layer with an unconditional `device_sync`. `Probe::drain` runs only after
+        // every layer of a pass and syncs again after its own clear. So no fold for pass N+1 can
+        // be enqueued before pass N's clear has executed.
         #[cfg(feature = "corruption-probe")]
-        if self.fold[ud].bh_armed() && !self.cpu_bounce {
-            // SAFETY: this slot's arena window holds `nbytes[ud]` bytes just written by io_uring.
+        if _dst.fold.bh_armed() && !self.cpu_bounce {
+            // THE PRE-COPY POSITION — the one measured to SUPPRESS. If `Nop` suppresses, what
+            // repairs the hazard is the kernel dispatch's acquire and not the bytes read, so the
+            // fix is a coherent arena (or an explicit cache operation) and any read is incidental.
+            //
+            // SAFETY: this slot's arena window holds `nbytes` bytes just written by io_uring.
             unsafe { self.launch_fold(ud, FoldSide::Bounce, stream) };
         }
-        unsafe { self.transfer_slot(ud, (src, codec), stream) }?;
+        unsafe { self.transfer_slot(ud, src, stream) }?;
         #[cfg(feature = "corruption-probe")]
-        if self.fold[ud].sc_armed() {
+        if _dst.fold.sc_armed() {
             // THE POST-COPY POSITION — the one measured to suppress the divergence.
-            // SAFETY: the pool slot holds `raw_len[ud]` bytes, live until this read's signal;
-            // `stream` is live and the copy/decode is already done, so any arm reads it after.
+            // SAFETY: the landing holds what `landed` names, live until this read's signal;
+            // `stream` is live and the copy/decode is already enqueued, so any arm reads after it.
             unsafe { self.launch_fold(ud, FoldSide::Slot, stream) };
         }
         Ok(ud)
-    }
-
-    /// Move or decode slot `ud`'s bounce window into `dst[ud]` according to `codec`, and
-    /// into `decode_dst[ud]` when that target is set.
-    ///
-    /// # Safety
-    /// `src` is slot `ud`'s arena window holding `nbytes[ud]` bytes (`min_res[ud]` useful);
-    /// `dst[ud]` owns the write extent its path needs; a non-null `decode_dst[ud]` owns
-    /// `raw_len[ud]` writable bytes; `stream` is live.
-    unsafe fn transfer_slot(
-        &mut self,
-        ud: usize,
-        (src, codec): (*mut u8, BlockCodec),
-        stream: *mut c_void,
-    ) -> Result<()> {
-        let (nbytes, raw_len) = (self.nbytes[ud] as usize, self.raw_len[ud] as usize);
-        match codec {
-            BlockCodec::Zstd(chunks) => {
-                let record = unsafe { std::slice::from_raw_parts(src, self.min_res[ud] as usize) };
-                let dst = unsafe { std::slice::from_raw_parts_mut(self.dst[ud], raw_len) };
-                let t = Instant::now();
-                rivoli_artifact::zstd::decompress_chunks_into(record, chunks, dst)?;
-                self.decode_ns += t.elapsed().as_nanos() as u64;
-                self.decoded_blocks += 1;
-                self.log_applied_once(format!(
-                    "CPU ZSTD DECODE applied: {nbytes} B -> {raw_len} B (slot {ud}, {chunks} chunks)"
-                ));
-            }
-            BlockCodec::Rans => {
-                let n_tiles = raw_len.div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
-                let decode_dst = self.decode_dst[ud];
-                if decode_dst.is_null() {
-                    unsafe {
-                        rivoli_backend::launch_rans_decode(
-                            src,
-                            self.dst[ud],
-                            raw_len,
-                            n_tiles,
-                            stream,
-                        )
-                    }?;
-                } else {
-                    // Persist compressed bytes into the pool slot via SDMA, then GPU-decode
-                    // from the pinned bounce `src` into `decode_dst` on the same stream.
-                    unsafe { stage::copy_to_slot(self.dst[ud], src, nbytes, stream) }.map_err(
-                        |e| anyhow::anyhow!("compressed staging copy failed on slot {ud} ({e})"),
-                    )?;
-                    unsafe {
-                        rivoli_backend::launch_rans_decode(
-                            src, decode_dst, raw_len, n_tiles, stream,
-                        )
-                    }?;
-                }
-                self.decoded_blocks += 1;
-                self.log_applied_once(format!(
-                    "GPU RANS DECODE applied: {nbytes} B -> {raw_len} B (slot {ud}, {n_tiles} tiles)"
-                ));
-            }
-            BlockCodec::Raw if self.cpu_copy || self.cpu_bounce => {
-                unsafe { std::ptr::copy_nonoverlapping(src, self.dst[ud], nbytes) };
-                self.issued[1] += 1;
-                self.log_applied_once(format!(
-                    "COPY VIA CPU applied: host memcpy of {nbytes} B, arena slot {ud} -> pool slot"
-                ));
-            }
-            BlockCodec::RansMxfp8 => {
-                // Fused MXFP8 rANS: copy the compressed `FMX8` record straight into the pool
-                // slot with zero intermediate decompression; the fused MoE kernel decodes on
-                // the fly directly from the slot.
-                unsafe { stage::copy_to_slot(self.dst[ud], src, nbytes, stream) }.map_err(|e| {
-                    anyhow::anyhow!("fused-rans staging copy failed on slot {ud} ({e})")
-                })?;
-                self.issued[0] += 1;
-            }
-            BlockCodec::Raw => {
-                unsafe { stage::copy_to_slot(self.dst[ud], src, nbytes, stream) }.map_err(|e| {
-                    anyhow::anyhow!("bounce staging copy failed on slot {ud} ({e})")
-                })?;
-                self.issued[0] += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// One divergence fold at either bracket position: pick the buffer extent the armed
-    /// mode calls for and enqueue ONE `hash_rows` on the fetch stream. `i_base = ud * n` is
-    /// non-zero so payload swaps between slots move the fold. LOGGED, NOT `?`: a failure
-    /// must not abandon the batch mid-reap and turn the instrument into the bug.
-    ///
-    /// # Safety
-    /// `Bounce`: the arena window holds `nbytes[ud]` readable bytes; `Slot`: the pool slot
-    /// holds `raw_len[ud]` readable bytes live until this read's signal.
-    #[cfg(feature = "corruption-probe")]
-    unsafe fn launch_fold(&self, ud: usize, side: FoldSide, stream: *mut c_void) {
-        let f = &self.fold[ud];
-        // SAFETY: `ud < entries` and every read's superset fits `span` (checked in `queue`).
-        let (mode, acc, label, base) = match side {
-            FoldSide::Bounce => {
-                let src = unsafe { self.arena.add(ud * self.span) };
-                (f.bh_mode, f.bh, "bh", src as *const f32)
-            }
-            FoldSide::Slot => {
-                let slot = if self.decode_dst[ud].is_null() {
-                    self.dst[ud]
-                } else {
-                    self.decode_dst[ud]
-                };
-                (f.sc_mode, f.sc, "sc", slot as *const f32)
-            }
-        };
-        let n = match side {
-            FoldSide::Bounce => self.nbytes[ud] as usize / 4,
-            FoldSide::Slot => self.raw_len[ud] as usize / 4,
-        };
-        let (buf, count, stride) = match mode {
-            FoldProbe::Off => (base, 0, 1),
-            FoldProbe::Full => (base, n, 1),
-            // Every cache line of the buffer, ~1/32 of its bytes — a sweep that COVERS it,
-            // so unlike reading one line at the front it could actually be a fix.
-            FoldProbe::Line => (base, n, f.line_stride),
-            // Same size, same bandwidth, same duration — a buffer that is NOT the subject.
-            FoldProbe::Decoy => (f.decoy, n, 1),
-            // Same launch and the same stream-boundary cache maintenance, ~no work.
-            FoldProbe::Nop => (f.decoy, 1, 1),
-        };
-        if count == 0 {
-            return;
-        }
-        // SAFETY: caller's contract — `buf` owns `count` readable f32, `acc` is one live
-        // device u64, `stream` is live.
-        let r = unsafe {
-            rivoli_backend::launch_hash_rows(
-                buf,
-                rivoli_backend::HashSpan {
-                    n: count,
-                    stride,
-                    i_base: (ud as u64) * n as u64,
-                },
-                acc,
-                stream,
-            )
-        };
-        if let Err(e) = r {
-            tracing::error!("divergence probe: {label} fold failed on slot {ud} ({e:#})");
-        }
     }
 
     /// Take one ready completion (if any), advancing the CQ head. Returns
@@ -725,6 +602,10 @@ impl Streamer {
     pub fn raw_bytes(&self) -> u64 {
         self.raw_bytes
     }
+
+    pub fn ram_bytes(&self) -> u64 {
+        self.ram_bytes
+    }
 }
 
 impl Drop for Streamer {
@@ -757,45 +638,16 @@ impl Drop for Streamer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rivoli_artifact::format::ReadWindow;
 
     #[test]
     fn slot_span_covers_worst_case_straddle() {
         // Any begin offset's superset fits in slot_span(len).
         for len in [1usize, 4095, 4096, 4097, 19_000_000] {
             for begin in [0usize, 1, 4095, 4096, 100_003] {
-                let ab = begin & !(ALIGN - 1);
-                let ae = (begin + len).next_multiple_of(ALIGN);
-                assert!(ae - ab <= slot_span(len), "len={len} begin={begin}");
+                let w = ReadWindow::of(begin, len);
+                assert!(w.nbytes <= slot_span(len), "len={len} begin={begin}");
                 assert_eq!(slot_span(len) % ALIGN, 0);
-            }
-        }
-    }
-
-    // The short-read guard's threshold arithmetic (the Rust-side logic; the reap only
-    // compares `cqe.res` against it). Forcing a genuine mid-file short io_uring
-    // completion is not unit-testable in this harness — O_DIRECT `open()` returns
-    // EINVAL on tmpfs/overlayfs (the container test stage), and against a valid
-    // snapshot a short read only ever occurs as trailing EOF padding, which the
-    // guard deliberately tolerates. So test the threshold, not the completion.
-    #[test]
-    fn min_completion_covers_useful_window() {
-        // Aligned begin: threshold is exactly the useful length.
-        assert_eq!(min_completion(0, 100), 100);
-        assert_eq!(min_completion(ALIGN, 4096), 4096);
-        // Straddling begin: threshold includes the leading sub-block offset, so the
-        // completion must reach past the pad into the useful bytes.
-        assert_eq!(min_completion(1, 100), 101);
-        assert_eq!(min_completion(4097, 4096), 1 + 4096);
-        assert_eq!(min_completion(100_003, 10), (100_003 - 98_304 + 10) as u64);
-        // The threshold never exceeds the aligned superset actually read.
-        for len in [1usize, 4095, 4096, 4097, 1_000_000] {
-            for begin in [0usize, 1, 4095, 4096, 100_003] {
-                let ab = begin & !(ALIGN - 1);
-                let superset = ((begin + len).next_multiple_of(ALIGN) - ab) as u64;
-                assert!(
-                    min_completion(begin, len) <= superset,
-                    "len={len} begin={begin}"
-                );
             }
         }
     }

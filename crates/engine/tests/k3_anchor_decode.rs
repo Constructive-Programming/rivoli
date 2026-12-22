@@ -82,6 +82,7 @@ use rivoli_backend::{
     HeadCount, HeadDim, NULL_STREAM, device_sync, launch_gated_delta_recurrent_f32,
 };
 use rivoli_core::num::f32_to_bf16;
+use rivoli_engine::fetch::stream::slot_span;
 use rivoli_engine::k3::engine::K3Engine;
 use rivoli_engine::k3::pin::K3Pin;
 use rivoli_engine::resident::{PinCfg, safetensors_bytes};
@@ -516,9 +517,10 @@ fn write_experts(dir: &str, t: &rivoli_artifact::k3_config::K3TextConfig) {
 }
 
 /// Open the engine at one budget. The capacity arithmetic mirrors the pin's floor (tier =
-/// file bytes + its 64 MiB slack, plus the top-2 batch slots) — a MIRROR, not an import,
-/// so if `K3Pin`'s slack ever grows past it the TIGHT arm refuses loudly at build rather
-/// than silently pinning a different count.
+/// file bytes + its 64 MiB slack, plus the top-2 batch slots, plus the fetch ring the pool
+/// charges beside them: one raw read per expert, so `(2 + 4).next_power_of_two()` bounce slots
+/// of `slot_span(unit)`) — a MIRROR, not an import, so if `K3Pin`'s slack ever grows past it
+/// the TIGHT arm refuses loudly at build rather than silently pinning a different count.
 fn open_engine<'c>(
     dir: &str,
     cfg: &'c K3Config,
@@ -526,7 +528,8 @@ fn open_engine<'c>(
     max_ctx: usize,
 ) -> K3Engine<'c> {
     let unit = f4_expert_stride(cfg.text.expert_in, cfg.text.moe_inter);
-    let floor = ok(safetensors_bytes(dir, None), "file bytes") + (64 << 20) + 2 * unit;
+    let ring = (2 + 4usize).next_power_of_two() * slot_span(unit);
+    let floor = ok(safetensors_bytes(dir, None), "file bytes") + (64 << 20) + 2 * unit + ring;
     // Stock allocation AND the stock destination, spelled once at `PinCfg::stock`: a fixture
     // must not silently test a candidate fix. (This initializer was hand-maintained until
     // 2026-08-19, and twice missed fields added upstream — `arena_refresh`, then the

@@ -42,15 +42,17 @@ rivoli /path/to/artifact --bench 64
 # Serve an OpenAI-compatible API (/v1/models, chat completions, SSE streaming, /health)
 rivoli /path/to/artifact --port 8080
 
-# DeepSeek-V4.1 with lossless DSpark speculative decoding on the secondary GPU
-rivoli /path/to/v41-artifact --dspark /path/to/dspark-artifact --port 8080
+# DeepSeek-V4.1 with lossless DSpark speculative decoding on the secondary GPU: the drafter is
+# the snapshot's own mtp.* layers, so --dspark names the same snapshot directory
+rivoli /path/to/v41-snapshot --dspark /path/to/v41-snapshot --port 8080
 ```
 
 Without `--max-mem`, the memory budget is sized from free memory at startup, minus 16 GiB.
 With it, the number is taken literally as GiB of GPU memory.
 
-Artifacts are built from Hugging Face checkpoints with the per-model `convert_*` binaries
-(`convert_v41_dspark` builds the DSpark drafter artifact).
+Artifacts are built from Hugging Face checkpoints with the per-model `convert_*` binaries.
+DeepSeek-V4.1 and its DSpark drafter need none: the engine reads the Hugging Face snapshot in
+place.
 
 ## Container image
 
@@ -70,7 +72,7 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --group-ad
 
 `--security-opt seccomp=unconfined` is required: the NVMe streamer uses io_uring, which
 Docker's default seccomp profile denies. Converters run from the same image with `--entrypoint`, for example
-`--entrypoint convert_v41`. The tarball needs glibc 2.39 or newer and a ROCm 7 runtime
+`--entrypoint convert_k3`. The tarball needs glibc 2.39 or newer and a ROCm 7 runtime
 (`libamdhip64.so.7`) on the host. To build the image yourself, `docker build -t rivoli .`
 from the repository root.
 

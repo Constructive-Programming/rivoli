@@ -1,6 +1,7 @@
-//! Compressed-in-RAM routed pool: every expert block is a Wave32 rANS (`RAN3`) record
+//! Compressed-in-RAM routed pool: every expert block is a Wave32 rANS (`RAN4`) record
 //! smaller than the raw slot, so the arena stores compressed bytes and each layer decodes
-//! its selected experts into a per-layer scratch slot on demand.
+//! its selected experts into a per-layer scratch slot on demand. A fused MXFP8 pool keeps its
+//! `FMX8` records the same way with no scratch: its kernel decodes from the slot.
 //!
 //! The pool's slots hold `pool_stride` bytes (the largest aligned `disk_len`) instead of
 //! the raw `stride`, which fits more experts in the same `--max-mem`. Each `submit`
@@ -8,13 +9,12 @@
 //! into the same scratch, returning a ticket that gates the consumer on the decode:
 //! hits signal on the scratch stream, misses on the reaper's fetch stream.
 
-use super::{
-    MAX_BATCH, PoolCfg, ResolvedBatch, RoutedGeom, RoutedPool, Selection, expert_key, slot_at,
-};
+use super::geom::PoolKind;
+use super::{PoolCfg, RoutedGeom};
 use crate::device::VmmBuf;
-use crate::fetch::asyncfetch::{ReadSpec, Ticket};
-use crate::fetch::stream::ALIGN;
-use anyhow::{Context, Result, ensure};
+use crate::fetch::asyncfetch::Ticket;
+use crate::fetch::stream::{ALIGN, rans_decode_record};
+use anyhow::{Result, ensure};
 use rivoli_backend::Stream;
 
 /// Per-layer uncompressed decode destination plus the dedicated HIP stream that decodes
@@ -55,15 +55,13 @@ impl CompressedScratch {
         scratch_idx: usize,
         raw_len: usize,
     ) -> Result<Ticket> {
-        let n_tiles = raw_len.div_ceil(rivoli_artifact::rans::RANS_TILE_BYTES);
         // SAFETY: `comp_src` is the resident compressed slot; `slot_ptr` owns `raw_len`
         // bytes in the scratch VMM; `flush_hits` completes before `submit` returns.
         unsafe {
-            rivoli_backend::launch_rans_decode(
+            rans_decode_record(
                 comp_src,
                 self.slot_ptr(scratch_idx),
                 raw_len,
-                n_tiles,
                 self.stream.raw(),
             )
         }?;
@@ -87,7 +85,7 @@ pub(super) struct PoolLayout {
 impl PoolLayout {
     pub(super) fn new(geom: &RoutedGeom, budget: usize, max_batch: usize) -> Result<Self> {
         let pool_stride = geom.pool_stride();
-        if geom.compressed_pool() {
+        if geom.kind() == PoolKind::Rans {
             let scratch_bytes = max_batch * geom.stride;
             ensure!(
                 budget >= scratch_bytes + max_batch * pool_stride,
@@ -136,12 +134,12 @@ impl PoolLayout {
         let gib = |n: usize| n as f64 / (1u64 << 30) as f64;
         let slots = self.arena_budget / self.pool_stride;
         let arena_gib = gib(self.arena_budget);
-        if self.scratch.is_some() || geom.fused_mxfp8_pool() {
-            let (tag, sc_gib) = if self.scratch.is_some() {
-                ("compressed-in-ram", gib(cfg.max_batch * geom.stride))
-            } else {
-                ("fused-rans-in-ram", 0.0)
-            };
+        let kept = match geom.kind() {
+            PoolKind::Raw => None,
+            PoolKind::Rans => Some(("compressed-in-ram", gib(cfg.max_batch * geom.stride))),
+            PoolKind::FusedMxfp8 => Some(("fused-rans-in-ram", 0.0)),
+        };
+        if let Some((tag, sc_gib)) = kept {
             tracing::info!(
                 "routed pool [{} {} {tag}]: {arena_gib:.1} GiB arena + {sc_gib:.2} GiB scratch \
                  (~{slots} slots, {}B/slot vs {}B raw)",
@@ -158,89 +156,5 @@ impl PoolLayout {
                 self.pool_stride,
             );
         }
-    }
-}
-
-impl RoutedPool {
-    /// Resolve each key's final slot and hand this batch's cold reads to the reaper.
-    ///
-    /// Compressed-in-RAM pools decode hits into their scratch slot and send misses'
-    /// compressed records through the fetch ring (which caches them in the pool slot and
-    /// decodes into scratch), while raw pools resolve resident slots directly.
-    pub(super) fn resolve(
-        &mut self,
-        sel: Selection<'_>,
-        is_hit: &[bool; MAX_BATCH],
-        out: &mut ResolvedBatch,
-    ) -> Result<()> {
-        ensure!(
-            self.scratch.is_none() || sel.experts.len() <= self.max_batch,
-            "submit: {} experts exceeds pool max_batch {} on a compressed-in-RAM pool",
-            sel.experts.len(),
-            self.max_batch
-        );
-        let mut reads: Vec<ReadSpec> = Vec::new();
-        let mut miss_sel: Vec<usize> = Vec::new();
-        out.tickets.resize(sel.experts.len(), Ticket::RESIDENT);
-        for (i, &e) in sel.experts.iter().enumerate() {
-            let (base, decode_dst, host_ptr, spec) =
-                self.resolve_one((sel.layer, i, e), is_hit[i], &mut out.tickets[i])?;
-            // SAFETY: address arithmetic into the resolved slot; offsets derive from one
-            // `RoutedFmt`, and bytes land when `out.tickets[i]` resolves.
-            out.slots.push(unsafe { slot_at(base, &self.geom.off) });
-            if !is_hit[i] {
-                reads.push(ReadSpec {
-                    fd: spec.fd,
-                    begin: spec.begin,
-                    len: spec.disk_len,
-                    raw_len: spec.raw_len,
-                    codec: spec.codec,
-                    dst: host_ptr,
-                    decode_dst,
-                    fold: sel.fold,
-                });
-                miss_sel.push(i);
-            }
-        }
-        for &i in &miss_sel {
-            self.pending_loaded
-                .push(expert_key(sel.layer, sel.experts[i]));
-        }
-        if let Some(scratch) = self.scratch.as_ref()
-            && miss_sel.len() < sel.experts.len()
-        {
-            scratch.flush_hits()?;
-        }
-        let miss_tickets = self.fetch.submit(reads)?;
-        for (k, &i) in miss_sel.iter().enumerate() {
-            out.tickets[i] = miss_tickets[k];
-        }
-        Ok(())
-    }
-
-    fn resolve_one(
-        &mut self,
-        (layer, i, e): (usize, usize, usize),
-        hit: bool,
-        ticket: &mut Ticket,
-    ) -> Result<(
-        *const u8,
-        *mut u8,
-        *mut u8,
-        rivoli_artifact::format::ExpertReadSpec,
-    )> {
-        let (hot, idx) = self
-            .slot(expert_key(layer, e))
-            .context("expert not resident after alloc (batch exceeds pool — raise --max-mem)")?;
-        let spec = self.geom.spec(layer, e)?;
-        let (dev_ptr, host_ptr) = (self.ptr(hot, idx), self.host_ptr(hot, idx));
-        let Some(scratch) = self.scratch.as_mut() else {
-            return Ok((dev_ptr as *const u8, std::ptr::null_mut(), host_ptr, spec));
-        };
-        let sc_ptr = scratch.slot_ptr(i);
-        if hit {
-            *ticket = scratch.decode_hit(dev_ptr, i, spec.raw_len)?;
-        }
-        Ok((sc_ptr as *const u8, sc_ptr, host_ptr, spec))
     }
 }

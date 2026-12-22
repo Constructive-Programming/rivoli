@@ -27,12 +27,11 @@ use rivoli_artifact::{
     k3_config::K3Config,
     qwen_config::QwenConfig,
     tokenizer::Tokenizer,
-    v4_config::V4Config,
     v41_config::V41Config,
 };
 use rivoli_core::cache::TwoQSplit;
 use rivoli_core::legality::{Arch, Flag, Mode, Outcome, decide};
-use rivoli_engine::{ArchCfg, Engine, OpenSpec, PoolKnobs};
+use rivoli_engine::{ArchCfg, Engine, ExpertSource, OpenSpec, PoolKnobs};
 
 // Private to the binary rather than `pub` in `lib.rs`: these have exactly one consumer,
 // the `rivoli` process, and publishing it would invent a crate API nobody imports. Its
@@ -164,13 +163,6 @@ fn main() -> Result<()> {
             let cfg = GlimmerConfig::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::Glimmer(&cfg))
         }
-        // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
-        // have a routed FORMAT — the checkpoint's experts are `.f4` and there is nothing for
-        // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
-        Arch::DeepseekV4 => {
-            let cfg = V4Config::load(&a.model)?;
-            open_and_run(&a, &tok, inv, ArchCfg::V4(&cfg, pool_knobs(&a)))
-        }
         // The match went EXHAUSTIVE when this arm landed (M9): the "no decode path" bail
         // that stood here would now be an unreachable pattern, which is the design working —
         // a fifth architecture reopens the hole and the compiler reports it.
@@ -192,9 +184,11 @@ fn main() -> Result<()> {
             let cfg = QwenConfig::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::Qwen(&cfg, pool_knobs(&a)))
         }
-        // The eighth architecture: routed like V4 (`.f4` pool, no format choice), with its own
-        // config type because the checkpoint is a different architecture — forty layers, fp8
-        // at `[32, 32]`, four shared KV producers, two Engram tables.
+        // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
+        // have a routed FORMAT — the checkpoint's experts are FP4 and there is nothing for
+        // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
+        // Its own config type: forty layers, fp8 at `[32, 32]`, four shared KV producers, two
+        // Engram tables.
         Arch::V41 => {
             let cfg = V41Config::load(&a.model)?;
             open_and_run(&a, &tok, inv, ArchCfg::V41(&cfg, pool_knobs(&a)))
@@ -340,6 +334,12 @@ fn open_and_run(a: &Args, tok: &Tokenizer, inv: Invocation<'_>, cfg: ArchCfg<'_>
             mtp: a.mtp,
             dspark_dir: a.dspark.clone(),
             dspark_min_conf: a.dspark_min_conf,
+            expert_source: match (&a.expert_copy, a.scales_in_ram) {
+                (Some(dir), _) => ExpertSource::Copy(dir.clone()),
+                (None, true) => ExpertSource::ScalesInRam,
+                (None, false) => ExpertSource::Snapshot,
+            },
+            fetch_ring: a.fetch_ring,
         },
     )?;
     if let Some(url_file) = &a.prompt_store {
@@ -534,6 +534,53 @@ mod tests {
             assert!(
                 real.contains(id),
                 "{} is checked under an unknown clap id {id:?}",
+                flag.spelling()
+            );
+        }
+    }
+
+    /// The D6 knobs' two refusals that are clap's rather than the table's: the two expert
+    /// sources exclude each other, and a ring that is not a power of two is refused at parse
+    /// time. `tests/smoke-v41.sh` quotes the same two fragments from the binary's stderr.
+    #[test]
+    fn expert_read_flags_refuse_at_parse_time() {
+        let err = |argv: &[&str]| {
+            <Args as clap::Parser>::try_parse_from(argv)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let both = [
+            "rivoli",
+            "DIR",
+            "--bench",
+            "1",
+            "--scales-in-ram",
+            "--expert-copy",
+            "C",
+        ];
+        assert!(err(&both).contains("cannot be used with"), "{}", err(&both));
+        let ring = ["rivoli", "DIR", "--bench", "1", "--fetch-ring", "48"];
+        assert!(
+            err(&ring).contains("is not a power of two"),
+            "{}",
+            err(&ring)
+        );
+        let ok = ["rivoli", "DIR", "--bench", "1", "--fetch-ring", "64"];
+        assert!(err(&ok).is_empty(), "{}", err(&ok));
+    }
+
+    /// The converse: every presence-judged flag in the table's vocabulary is ASKED about. A row
+    /// missing here would leave that flag accepted and ignored on every architecture the table
+    /// refuses it on — the legality table is the only refusal `--fetch-ring` or `--scales-in-ram`
+    /// gets off V4.1.
+    #[test]
+    fn every_presence_judged_flag_is_checked() {
+        for flag in Flag::ALL {
+            let by_value = matches!(flag, Flag::Mode(_) | Flag::Attn(_));
+            assert!(
+                by_value || PRESENCE.iter().any(|(_, f)| *f == flag),
+                "{} is never put to the legality table",
                 flag.spelling()
             );
         }

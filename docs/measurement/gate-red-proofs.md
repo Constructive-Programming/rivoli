@@ -2878,3 +2878,474 @@ observed red with its exit code read unpiped, and restored (`cmp`/sha-verified).
 
 One incident: a config plant's restore was not unique and three plants ran on a contaminated
 tree; the line was restored by hand against the diff and those three re-run.
+
+## 34. V4.1-1214 prompt token ids against the checkpoint's own `tokenize_prompt` (added 2026-12-14, deviceless)
+
+The gate lands as `crates/artifact/tests/v41_encoding_gold.rs::whole_string_ids_miss_the_reference_tokenize_prompt`
+(its red-proof form, below) and is renamed when it flips to the gold ids.
+Its fixture, `v41-tokenize-cases.json`, comes from `v41_tokenize_driver.py`, which imports the
+1214 snapshot's own `encoding/encoding.py` (revision `1589ebaa…`) and records, per case, the
+rendered text, `tokenize_prompt`'s ids, and the whole-string `encode(text,
+add_special_tokens=False)` ids (`plain_ids`). The gate checks the live `tokenizer.json`,
+`encoding.py` and the five vendored `test_input_*.json` against the fixture's FNV-1a hashes
+(and requires exactly those seven to be hashed), and pins the population at 9 cases where `ids != plain_ids` and 6 where they agree (the driver
+declares which is which and refuses to write a fixture that disagrees).
+
+**Red, as an executed assertion (the commit that landed the gate).** Before span-carrying
+rendering existed, the gate asserted what today's path produces: Rust's render equals the
+reference text and `Tokenizer::encode` of it equals `plain_ids`, on every case. Run 2026-12-18:
+`CARGO_TARGET_DIR=/var/cache/rivoli/target/stdfmt-v41tok cargo test -p rivoli-artifact
+--no-default-features --test v41_encoding_gold -- --nocapture`, exit 0, `tokenize_prompt cases:
+9 differ from the whole-string encode`, 7 passed. So today's ids miss the reference on exactly
+the nine marker cases and match it on the six agreeing ones.
+
+Four plants on the fixture, each `cmp`-checked to have changed it and restored byte-identical,
+each reddening a different assertion:
+
+| plant | observed (exit 101) |
+|---|---|
+| `tokenizer.json`'s recorded fnv1a64 + 1 | hash assert: `…/tokenizer.json is not the file the ids came from`, left `11874143368125806746` right `11874143368125806747` |
+| id `1` prepended to `plain_agrees`'s `plain_ids` | `plain_agrees: today's path`, left `[0, 128799, …]` right `[1, 0, 128799, …]` |
+| `user_markers_chat`'s `ids` set to its `plain_ids` | population pin: `cases whose ids differ from the whole-string encode`, left `8` right `9` |
+| the `tokenizer.json` key deleted from `fnv1a64` | `hashed files` (the drift check would otherwise have skipped it) |
+
+The K3 driver's FNV-1a moved into the shared `crates/artifact/tests/driver_lib.py` in the same
+commit; a scratch copy of `k3_tokenizer_driver.py` re-run against `/swarm/storage/ai/rivoli/kimi-k3-src`
+(tiktoken 0.13.0) reproduced `k3-tokenizer-cases.json`'s cases and hashes exactly (only the
+recorded Python patch version differed).
+
+**Green (the following commit).** The renderer now pushes into a `Prompt` that records which
+bytes are template control tokens, and `Tokenizer::encode_prompt` gives each span its id and
+encodes the text between spans with the vocabulary's `added_tokens` emptied. The gate was renamed
+`prompt_ids_match_the_reference_tokenize_prompt` and now asserts the gold `ids` on all fifteen
+cases. Run 2026-12-18, same command: exit 0, 7 passed, `9 differ from the whole-string encode`.
+Five plants in the implementation, each `cmp`-restored, all exit 101 at the ids assertion:
+
+| plant | first case red |
+|---|---|
+| `Prompt::tokenize` encoding the text between spans with the FULL vocabulary | `user_markers_chat: ids` |
+| a tool-call argument KEY pushed as plain text, not grounding-marked | `tool_round_thinking: ids` (the only case with a marker in a key) |
+| user text blocks pushed without the image-placeholder scan | `shipped_5: ids` |
+| `Markers::TEMPLATE` holding only `｜DSML｜`, not `<think>`/`</think>` | `shipped_1: ids` |
+| assistant content marked with the content set (placeholder only), not the grounding markers | `user_markers_thinking: ids` |
+
+A first attempt at the first plant (`full.encode` in place of `literal.encode`) is kept as a
+FAILED plant: it left `literal` unused, `warnings = deny` failed the build, and no test ran. The
+working form keeps the parameter read (`let literal = { let _ = literal; full };`).
+
+The boundary refusal added with it (a content block whose `type` contains `<｜deepseek_image｜>`
+is refused, since `[Unsupported …]` would carry a span the reference does not have) is a row in
+`v4_encoding::tests::v41::refusals`. Weakening the guard so it no longer fires reddened that test
+(exit 101, `unwrap_err()` on an `Ok` holding `[Unsupported x<｜deepseek_image｜>]`). A first
+attempt (`|| ty.is_empty()`) never weakened it and ran green; kept as a failed plant.
+
+**Review round on the green commit (same commit).** Review found two classifications no case
+could redden — a tool-call NAME is plain text, and the image placeholder in an argument value is
+text where the grounding markers stay special — and one boundary hole: a `tool_result` block
+whose `content` is a STRING was never scanned, so a typed placeholder there became the image
+token (the reference leaves it text; observed with its `special_spans`). The driver gained the
+case `tool_call_name_and_image_argument` (population 16: 10 differ, 6 agree; the fifteen earlier
+cases regenerated byte-identical), the boundary now refuses that string, and
+`v4_encoding::tests::v41::control_token_spans` asserts the span texts of one conversation
+against the reference's `[str(p)[a:b] for a, b in p.special_spans]` — a deviceless,
+checkpointless check, so the classification is held on CI where the gold gate skips. Green run
+2026-12-18: gold exit 0, 7 passed, `10 differ`; lib `v41` exit 0, 13 passed. Four plants, each
+`cmp`-restored, gold and lib arms run separately:
+
+| plant | gold | lib |
+|---|---|---|
+| argument values marked with the ASSISTANT set (placeholder special) | 101, `tool_call_name_and_image_argument: ids` | 101, `control_token_spans`: an extra `<｜deepseek_image｜>` span |
+| tool-call name grounding-marked | 101, `tool_call_name_and_image_argument: ids` | 101, `control_token_spans`: an extra `<｜box｜>` span inside the invoke tag |
+| user text blocks marked with the ASSISTANT set | 101, `user_markers_chat: ids` | 101, `control_token_spans`: an extra `<｜ref｜>` span |
+| the `tool_result` string guard made `true \|\| …` | 0 (no case reaches it) | 101, `refusals`: `unwrap_err()` on an `Ok` |
+| `Prompt::marked` taking the RIGHTMOST next marker (`max_by_key`) | not run | 101, `control_token_spans`: `<｜ref｜>`, `<｜/ref｜>`, `<｜box｜>` lost before `<｜/box｜>` |
+
+`marked` was rewritten in the same round to cache each marker's next position instead of
+re-searching the rest of the text per match. The delta reviewer ran the old and new walks side by
+side on 200,000 random cases, prefix and overlapping markers included, with no difference; the
+last plant above shows `control_token_spans` (whose assistant content holds adjacent and repeated
+markers) reddens on a wrong choice in that walk without the checkpoint. That plant needs several
+markers in one `marked` call to distinguish, which the test's first form (one marker) lacked.
+
+## 35. DeepSeek-V4.1-1214 read in place: the layout-equivalence gate (added 2026-12-18, deviceless)
+
+`crates/cli/tests/v41_snapshot_equiv.rs` scores the snapshot loader's views against the
+converters they replace (`convert_v41`'s census, resident list and Engram packer,
+`convert_v41_dspark`'s resident list, and `F4Expert::agree` over the routed repack's spans), on
+the 1214 snapshot, before either converter is deleted. The command is in its header and in
+`docs/investigations/standard-formats.md` §4. Green 2026-12-18 on the cold copy
+(`/swarm/storage/ai/rivoli/deepseek-v4.1-flash-1214`; 553 s on the first run, 201 s on
+the reviewed tree):
+
+| part | examined (every count pinned in the gate) |
+|---|---|
+| routed | 15,744 experts, 31,488 regions, all unaligned, 43 ending in their shard's last 4 KiB, owned by 43 experts; 192 sampled experts identical per projection, every tail owner among them by construction |
+| resident | trunk 1,254 tensors (232 widened bf16, 330 widened e8m0, 692 neither), drafter 97 (18, 25, 54); the names `V41Home::of` sends to each tier equal the converter's (the drafter's less its markov head), and `placed_bytes` sizes each tier to exactly the bytes the converter emits: 10,065,052,096 trunk, 586,736,008 drafter |
+| Engram | 136 rows identical across both tables (first two, last two and 64 seeded per table); 134 successor reads refused to match, 126 of them in the scale bytes |
+| e8m0 NaN | 17,411,604,480 routed + 6,144,182,800 Engram + 7,227,904 resident bytes, 0 `0xff` |
+
+**What it does not score.** It compares the loader's VIEWS; which view each engine placer
+calls is `loader_view`, the gate's own model, because the engine is rocm-only. Review found a
+placer outside that model the same day: `try_offload_bf16_head` read `norm.weight` typed F32,
+and 1214 stores it BF16, so every V4.1 build would have refused on the device while this gate
+stood green. Fixed (it reads through `f32_bytes`); a dtype census of every name the V4.1 pins
+read typed (`gate.bias`, `gate.bias_vl` F32; `embed`, `head`, the markov head BF16) found no
+other. The tensors neither widened are the same mmap bytes on both sides, so that part is a
+census of names, shapes and dtypes; the widened parts are the check.
+
+Standing plants inside the gate, judged on every run. On every eighth sampled expert (72
+judged): a LOADER plant, the scale region read 1 B and 4 KiB early through
+`read_regions_into`, must disagree on exactly the three scale grids and agree on the three
+weights (early rather than late, so a region ending at end-of-file still reads whole — the
+first version shifted late and would have failed by a short read, not by its verdict, on a
+tail-owning scale run); and a CHECKER plant, gate's and down's offsets exchanged (equal byte
+sizes, so no length check sees it), must disagree on exactly gate and down and agree on up —
+that proves `F4Expert::agree` distinguishes them, not anything about the loader. Engram: each
+sampled row's successor must NOT match it (134 judged). NaN scan: a copy of a real scale run
+with one byte set to `0xff` must count 1 and be refused by `widen_e8m0`.
+
+**The oracles frozen (2026-12-19).** Before the converters were deleted, the four modules the
+gate includes moved from `crates/cli/src/bin/convert_v41{,_dspark}/` to
+`crates/cli/tests/v41_oracles/`, unchanged. Re-run on the cold copy: green, every pinned count
+the same (222 s; `/var/cache/rivoli/scratch/stdfmt-loader/gate6.log`), and the `.engram.embed.`
+classifier plant below still reddens (`plants5/engram.log`).
+
+Plants on the placement classifier (`crates/artifact/src/v41_home.rs`), each run on the
+resident part alone (about 20 s), exit 101, the file restored from a copy and `cmp`-checked
+(`/var/cache/rivoli/scratch/stdfmt-loader/plants4/`):
+
+| plant | observed |
+|---|---|
+| `.engram.embed.` no longer read in place | `Trunk: the pin's names are not the converter's` |
+| a drafter tensor sent to the primary (`_head.` for `.markov_head.`, so `confidence_head` moves) | `Drafter: the pin's names are not the converter's` — the gate drops the markov head from the converter's side by the converter's spelling, not by the classifier, so this direction can redden |
+| `placed_bytes` counting e8m0 at stored width | `Trunk: the tier is not sized to what it places` (10,045,022,656 against 10,065,052,096) |
+
+Plants on the loader, each `cmp`-checked to have changed the tree and restored byte-identical
+(`/var/cache/rivoli/scratch/stdfmt-loader/plants/`):
+
+| plant | observed |
+|---|---|
+| `read_regions_into` copies from the start of the aligned window instead of `sub` | red, exit 101, at the ALL assertion on the first expert: `trunk layers.0.ffn.experts.0`, every projection false |
+| `widen_bf16` flips the low mantissa bit | red, exit 101: `norm.weight: widening is not the exact bit formula` — the loader-vs-converter comparison stayed green, because the converter calls the same leaf; the independent bit-formula check is what sees a defect in the shared seam |
+
+Unit-level plants (`cargo test`, deviceless): `snapshot_regions_place_the_converters_projection_bytes`
+red on a window copied from `buf[..len]` and on a permuted projection index;
+`a_row_is_its_values_then_its_scales` red on an off-by-one scale row (`row 0` left
+`[208, …]`). After review (`/var/cache/rivoli/scratch/stdfmt-loader/plants2/`):
+`slot_fit_refuses_overlap_overrun_and_an_unaligned_offset` red on the alignment clause removed
+(`unaligned passed`) and on the overlap clause removed (`overlap passed`);
+`direct_and_staged_reads_land_the_same_bytes` red with the direct path disabled (the aligned
+slot went through staging) and with the short-read floor lowered by one block (the past-EOF
+region read without error); `weights_are_named_by_manifest_else_revision_else_refused` red when
+every error kind but `Other` falls through (`an unreadable manifest fell through`) — run on
+`--bin rivoli`, where the test lives: the same plant first run on `--lib` ran 0 tests and
+proved nothing. A first Engram plant (reading the scales from the weight column) did not
+compile (`field scales is never read` under `warnings = deny`), and a first prompt-store plant
+(`Err(_) => {}`) did not compile (`unreachable pattern`); both are kept here as plants that
+reddened the build, not the test.
+
+## 36. The origin/main merge's read path, and its device halves (added 2026-12-19)
+
+Merge commit `3a6939b` (`kryptt/stdfmt-loader`, parents `89c8beb` and `a1edfa1`) made
+`DiskSpan` the one read source and gave the routed pool's slot checks and the codec dispatch
+their own tests. Deviceless plants, each `cmp`-restored:
+
+| plant | observed |
+|---|---|
+| `BlockCodec::decode_into`'s `Rans` arm wired to the mxfp8 decoder | `decode_into_dispatches_each_codec_to_its_own_decoder` red (panic in the rANS row) |
+| `check_slot_fit`'s raw-length clause replaced by `true \|\|` | `raw lengths disagree passed` |
+| `v41_snapshot_equiv` decoding `&buf[..w.useful().end]` (window start kept) | red at `v41_snapshot_equiv.rs:297`, `trunk layers.0.ffn.experts.0` every projection false |
+
+Device halves, PAID 2026-12-19 in window 4 on binaries built from `40e8771` (flocked; logs in
+`/var/cache/rivoli/scratch/park-2026-12-19/w4/`). Before every arm both GPUs read 17/13 MiB
+GTT with KFD empty. After some arms the arm's own KFD pid was still listed, and the timed-out
+prompt-store arm ended with its server still listed and 86 GiB GTT held; *corrected
+2026-12-19:* that server was exiting, not orphaned — the next arm started one second later at
+17 MiB with KFD empty, because a plain `timeout` signals the whole process group, server
+included. The orphan is real on other paths (below). The kernel log held 8311 `init_user_pages: Failed
+to get user pages` lines and 0 OOM, hung or fault lines. These arms took before/after
+snapshots only, with no in-arm contention witness (the two `run_arm` scripts below had one).
+
+| arm | observed |
+|---|---|
+| `routed::geom`: `a_well_formed_table_passes_the_slot_checks`, `every_broken_slot_precondition_is_refused`, `pool_kind_keeps_records_only_when_every_block_is_one_rans_codec_and_smaller` | 3/3 green |
+| plant: `.take(1)` on `check_reads_fit_their_slots`' chunk loop (`geom.rs:215`), so only expert 0 is checked; the planted line was printed from the tree before the build, the planted binary differs from the rebuilt clean one, and the source was `cmp`-restored | red, exit 101, at `geom/tests.rs:137` on the FIRST case, `unaligned compressed record accepted` — its bad region is expert 1, which the plant skips. The loop stops at the first accepted case, so the later cases (the later-expert-past-stride row among them) did not run under the plant and are not proven by it |
+| `compressed_pool_rans` | 1/1 |
+| `kernel_moe_mxfp8_rans` | 2/2 (1 ignored) |
+| `vmm_cpu_decode_visibility` | 1/1 |
+
+`tests/prompt-store.sh`, PAID 2026-12-19 (window 5) with `rivoli-40e8771` on the hot 1214
+snapshot: GREEN, rc 0, arms a, b and c all SAME as ctl; b logged `restored 774 of 796 tokens`
+and prefilled the suffix in 4.2 s, c logged `restored 774 of 774 tokens` with 0 expert reads.
+Contention witness clean on all four arms (`run_arm`, empty witness files, 31 MiB GTT before
+each). The kernel log holds 2756 `init_user_pages` lines and 0 OOM, hung or fault lines, but
+its last line (14:22:28 CET) precedes arm c's prefill by 2 s, so it does not cover the run's end
+(`/var/cache/rivoli/scratch/park-2026-12-19/w5b/`). The first attempt (`w5/`) was VACUOUS
+because the database host did not resolve from the host shell; the rerun went through a
+port-forward (the script's header). Window 4's attempt was INCONCLUSIVE: `RIVOLI_V41_ART` was
+unset, it read the cold NFS snapshot, and it hit the window driver's 1500 s timeout.
+
+`tests/prompt-store.sh`'s server cleanup, red-proofed deviceless 2026-12-19 in the
+planted-and-reverted form: red on the pre-fix script (byte-identical to `447b0ad`'s), green on
+the fix, with the proof recorded rather than kept as a standing fixture
+(`/var/cache/rivoli/scratch/stdfmt-loader/orphan/prove.sh`, results `before3.txt` and
+`after3.txt`). The proof copies the script with two lines changed, both because its stub
+server never touches the device: the GPU lock path becomes a scratch lock file, and `gtt_used`
+reports 0 (a Vulkan tenant on card1 would otherwise hold every arm). The stub is `exec sleep
+3141`, seen alive before each kill; a run is VACUOUS if it never was (the proof's first two
+attempts were, once on a missing `TOUR.md`, once on the GTT wait). After each kill it checks
+three things: the stub is gone, no flock, serve shell or witness loop of the run is left
+(matched by command line; their short-lived children such as a 5 s `sleep` are not checked),
+and the scratch lock is free.
+
+| run ended by | before the fix (`serve`'s `RETURN` trap only) | after (`setpriv --pdeathsig TERM` on serve's shell and the server; `pkill -P $$` on exit) |
+|---|---|---|
+| `timeout 6` (signals the process group) | stub gone, nothing left, lock free | stub gone, nothing left, lock free |
+| `timeout --foreground 6` (signals the script only) | STUB SURVIVED, run processes left, LOCK HELD | stub gone, nothing left, lock free |
+| `kill -TERM` of the script's pid | STUB SURVIVED, run processes left, LOCK HELD | stub gone, nothing left, lock free |
+
+Two paths are not covered. A SIGKILL of the script runs no trap, and flock has no death signal.
+And `setpriv` sets the death signal after its fork, so a parent that dies in that window of a
+few milliseconds, at an arm's or a server's start, leaves the child unsignalled.
+
+**The DSpark drafter's load hang is NOT red-proofed, and nothing here proves a fix.** On
+2026-12-19 at 07:38Z, `tests/dspark-lossless.sh` at its default `--max-mem 108` hung inside the
+drafter load (`89c8beb` release binary; the arm's witness read 31 MiB GTT before it and its
+guard passed). The first global OOM came ~61 min later and the process was still stuck ~80 min in; at
+09:56 CET the stuck process had ~2.5 GB swapped out, about one layer's 2.4 GB host slab.
+`40e8771` then made the slab copy one ~18 MB slot at a time (`secondary_moe::fill_slab`).
+Window 4 reran the OLD binary at 108 with `--dspark`, capped at 300 s, and it did NOT hang
+(rc 0, 82/118 drafts accepted; its throughput is unwitnessed), even though available memory
+fell to ~1.2 GB and swap rose by ~2.2 GiB during the load — the same swap-out that sat beside
+the hang, without one. `40e8771` was GREEN at 108 under `run_arm` (1024 ids over both prompts
+and both min-conf values). The only red is the single unrepeated run, so `40e8771`'s green is
+a green and nothing more. Unrecorded differences between the hung run and the rerun, any of
+which could explain it: the page-cache state left by the preceding runs, node-wide memory
+outside rivoli (12 GiB anonymous at the later OOM, not attributed to any one tenant), and
+concurrent CPU load. A reproduction would need those held and sampled per arm. The drafter
+alone, with no target resident, loaded on the replugged RX 5700 in 3.95 s (window 2,
+`w2/B.out`) and 5.27 s (window 4, `w4/1-drafter-iso.out`); that rules out a card that cannot
+take the load at all, not a card that fails under pressure.
+
+## 37. Window 6 on `550588f`: the rANS decode probe on V4.1 expert scales, and two re-verifications (added 2026-12-19, device)
+
+Four arms, run by the coordinator under `run_arm` on binaries built from `550588f` (clean
+worktree) outside the lock. Every witness file is empty. Logs:
+`/var/cache/rivoli/scratch/stdfmt-loader/w6/`, and `pstore/` beside it for the prompt-store arm
+(its URL copy has been deleted). The commit, the rc values, the dspark GTT, the after-run checks
+and the load averages are from the coordinator's console, written to `w6/coordinator.log`. The
+host was quiet for the dspark arm (load average 5.4 on 32 cores). The prompt-store arm ran at 4.1
+rising to 19.1 and the two probe arms at 12.6 to 17.8, from other tenants' CPU work (rtk, bun),
+not the GPU. So the probe's microsecond figures below are indicative only; its byte checks are
+unaffected.
+
+| arm | observed |
+|---|---|
+| `v41_dspark`, `RIVOLI_V41_ART` unset (the `tests/v41-snapshot.path` default) | rc 0, 2 passed, drafter 100% resident on the RX 5700 in 5.78 s, no skip line; GTT 31 MiB before the arm |
+| `tests/prompt-store.sh`, release binary, hot snapshot, port-forwarded database | rc 0, GREEN: a, b, c all SAME as ctl; b restored 774 of 796 tokens, c 774 of 774; no `serve` process left and the lock free afterwards |
+| `rans_decode_v41_scales`, clean | rc 0, 1 passed; figures below |
+| `rans_decode_v41_scales`, plant (`launch` passes `raw_len - 512`) | rc 101 at `rans_decode_v41_scales.rs:99`: `GPU decode differs from the source scales: 17567 of 1105920 bytes, first at 1062912`; no launch guard fired |
+
+> **Note 2026-12-21:** the probe's `launch` and byte check moved to
+> `crates/engine/tests/common/rans.rs` (shared with `engram_tile_decode.rs`), and the panic now
+> reads `GPU decode differs from the source bytes`. The plant above is now an edit to `launch`
+> there. The check's logic is unchanged; the Engram probe's own device plant re-reddens it.
+
+The probe's sample: 64 experts, one per (layer `i % 40`, expert `(i * 97) % 384`), each record
+the expert's w1, w2 and w3 `.scale` tensors concatenated (1,105,920 B raw); 70,778,880 B raw in
+all, encoded with `rans::encode_block` to 8,807,008 B (12.44%). Event and wall times are
+microseconds per run; the medians are over 64 runs after the first.
+
+| decode | first (event / wall) | median event | median wall |
+|---|---|---|---|
+| one record | 4000.2 / 4139.7 µs | 61.0 µs (18.12 GB/s raw) | 109.3 µs (10.12 GB/s) |
+| 24 records back to back, one stream | 1356.7 / 1376.4 µs | 1347.8 µs (19.69 GB/s) | 1368.4 µs (19.40 GB/s) |
+
+The single record's first run includes the process's first launch, so it pays the module load.
+The batch's first run follows the single runs, so it is warm.
+
+**The plant's first mismatch landed 128 B after the prediction, and the cause is a write race,
+not tile granularity.** At 1,105,408 B the last tile (byte 1,048,576 on) holds 444 quads of
+128 B, so its four waves start at quads 0, 111, 222 and 333. Each wave still writes the 112
+quads its record metadata names. Wave 1's first quad (the data for quad 112) and wave 0's last
+quad (quad 111, correct) therefore race for position 111, the predicted first mismatch at
+1,048,576 + 111 x 128 = 1,062,784. The observed first mismatch is 1,062,912, quad 112, so
+position 111 holds correct bytes: quads 111 and 112 of that record differ, so wave 0's write
+landed last there. The 1,062,784 prediction was a bound at quad level only. Every later position
+up to quad 444 holds a later wave's data, shifted by 128, 256 or 384 B (one, two or three quads,
+by wave), and quads 445 to 447 (384 B) stay zero. The 17,567 differing bytes are 17,183 of the
+42,624 shifted bytes plus that tail. A host simulation by the round's correctness reviewer
+reproduces the observation exactly: record 1 (layer 1, expert 97) with the earlier wave landing
+last at all three shared quads (111, 222, 333) gives 17,567 differing, first at 1,062,912. All 8
+combinations of which wave lands last go red, with 17,554 to 17,617 differing and the first at
+1,062,789 or 1,062,912. The red does not depend on the race: the zero tail cannot match, because
+the probe asserts that no source byte is 0x00. So the first mismatch's position depends on the
+race, and the red itself is deterministic.
+
+## 38. D6 window 8 on `9d28fb1`: arms B and C lossless, both plants red, and the sole-tenant self-refusal (added 2026-12-20, device)
+
+The coordinator ran these arms with `run_arm`. The binaries were built from `9d28fb1` (clean
+worktree, `kryptt/d6-step3`) outside the lock. Every witness file is empty, and every arm started
+at 31 MiB GTT. The commit, the binary sha256s (`rivoli` `64dbfbc66023c219`, plant-b
+`45e3bc10fa4ecb42`, plant-c `8bd91c991a5081e3`), the rc values (read unpiped) and the log index
+are in `/var/cache/rivoli/scratch/d6-step3/w8/coordinator.log`. The logs beside it are `ab.log`,
+`plant-b.log`, `plant-c.log` and `smoke-v41.log`. Window 7 (aborted, `bdcf9c4`) is in `../w7/`.
+
+**Outcome: D6's arms B and C were measured. Both are lossless, and neither gives a tok/s win at
+128 tokens on this prompt.** This is a well-evidenced negative.
+
+### 38.1 `tests/d6-ab.sh`: every expert source decodes a1's ids
+
+Run on `/var/db/rivoli/deepseek-v4.1-flash-1214-c`, with 29 prompt and 128 generated tokens in
+each arm. rc 0, GREEN: 640 ids compared (five arms × 128) and all identical to a1. Every arm had
+the same 27,495 hits and 2,985 misses in the bench line, and 31,122 hits and 5,557 misses in the
+pool totals. The pool counts are the fetch-ring charge at work (D6 step 3, `bdcf9c4`): each
+arm's pool shrinks by its own ring and RAM bytes.
+
+| arm | source | tok/s | B/miss from disk (reads) | B/miss from RAM | ring | charged | pool slots |
+|---|---|---|---|---|---|---|---|
+| a1 | raw snapshot | 8.06 | 18,808,832 (2) | 0 | 64 | 1080.2 MiB | 5642 |
+| b | `--scales-in-ram` | 8.32 | 17,698,816 (1) | 137,855 | 32 | 2571.8 MiB | 5558 |
+| a2 | raw snapshot | 8.20 | 18,808,832 (2) | 0 | 64 | 1080.2 MiB | 5642 |
+| c | `--expert-copy` | 7.97 | 17,834,626 (1) | 0 | 32 | 547.2 MiB | 5671 |
+| b64 | `--scales-in-ram --fetch-ring 64` | 8.20 | 17,698,816 (1) | 137,855 | 64 | 3111.9 MiB | 5528 |
+| c64 | `--expert-copy --fetch-ring 64` | 8.08 | 17,834,626 (1) | 0 | 64 | 1094.5 MiB | 5641 |
+
+Notes on the table:
+- The B/miss figures are measured pool totals divided by misses. The engine's "expert source
+  applied" line gives per-expert figures (B 138,569 B from RAM; C 17,835,319 B from disk).
+- **B's charge** is its 32 × 17,698,816 B bounce ring plus the 2,130,345,724 B packed head region
+  (15,360 heads, the 40 decoder layers × 384; the snapshot's other 384 experts are the three MTP
+  blocks' 128 each, which only the DSpark drafter reads).
+
+**Speed:**
+- The A-vs-A floor is 0.14 tok/s (a1 8.06, a2 8.20), and every arm is DROP against the better A.
+- The two plant runs (§38.2) add two more A-vs-A pairs: 8.02/8.19 (floor 0.17) and 8.18/8.24
+  (floor 0.06).
+- Their unplanted arms were c 8.04 and c64 8.15 in plant-b's run, and b64 7.91 in plant-c's.
+- Across the three runs A spans 8.02 to 8.24 tok/s. Every B and C figure lies inside that spread
+  except b at 8.32, one arm 0.08 above it with no repeat.
+- So cutting about 1.1 MB (6%) from each miss's disk read buys nothing measurable at this
+  length.
+
+### 38.2 The two plants: each reddens exactly its own arms
+
+Both plants are `git apply`'d patches in `/var/cache/rivoli/scratch/d6-step3/plants/`, built
+and then reverted with `git apply -R`. A clean rebuild afterwards was `cmp`-identical to the
+shipped binary, which shows the plant changed the tree and that the revert restored it.
+
+| plant | what it breaks | result |
+|---|---|---|
+| `gpu-b-neighbour-head.patch` | `ram_decode` (`routed/geom.rs`) decodes row `(row + 1) % len`'s head, so every B miss gets its neighbour's scales | `--expect-red=b`: rc 0, EXPECT-RED OK; b and b64 RED at id 1; a2, c and c64 GREEN |
+| `gpu-c-skip-head-decode.patch` | `transfer.rs` skips `rans_decode_record` for the head, so every C miss keeps the record's undecoded bytes where the scales go | `--expect-red=c`: rc 0, EXPECT-RED OK; c and c64 RED at id 0; a2, b and b64 GREEN |
+
+Each plant leaves the other source's arms green, so the two plants also prove the gate can tell
+B from C, in both directions.
+
+Plant b's first differing id is 1, not 0. Why the first id (from prefill) survived the plant has
+not been established; the arm is red either way.
+
+### 38.3 The sole-tenant self-refusal: red in window 7, green in window 8
+
+- **Red:** window 7 on `bdcf9c4`, arm b, aborted (`../w7/ab.log`, `../w7/run1/b.log`). The
+  arm logged the packed head region (2,130,345,724 B in 4.1 s), then its partition, then
+  `refusing to start: 2.0 GiB GPU memory already in use by another tenant (sole-tenant rule; free
+  the GPU and retry)`. GTT was 31 MiB before the arm. The 2.0 GiB was the arm's own head region:
+  `mem_info_gtt_used` counts GTT for the whole device, and the guard ran only in
+  `DeviceTier::new`, after the F4 pin had allocated that region.
+- **Fix** (`45dba39`): `Engine::open` asks the guard first, and the three allocators in
+  `device.rs` each ask it before allocating. The first answer holds for the process.
+- **Green:** window 8, arms b and b64 (§38.1) start and decode with the same head region.
+- **Not exercised:** the guard's refusal half, i.e. a real foreign tenant above 1 GiB still
+  refused under the latched guard. No arm in window 8 planted one. The guard is in the rocm-only
+  `tier` module, so there is no deviceless proof of either half.
+
+### 38.4 `tests/smoke-v41.sh`: the expert-read refusals
+
+rc 0, SMOKE GREEN, 9 cells (`smoke-v41.log`). Four cells are new in D6 step 3 (`bdcf9c4`). Each
+asserts the refusal against the message fragment the code itself defines:
+
+| cell | flags | fragment | how run |
+|---|---|---|---|
+| scales-vs-copy | `--scales-in-ram --expert-copy DIR` | "cannot be used with" | unlocked; refused at parse |
+| ring-not-pow2 | `--fetch-ring 48` | "is not a power of two" | unlocked; refused at parse |
+| ring-below-batch | `--max-mem … --fetch-ring 32` (A needs 64) | "at or above the reads one layer" | `run_arm`, witnessed |
+| copy-revision | `--expert-copy` naming a copy of another `REVISION` | "streams another model's experts" | `run_arm`, witnessed |
+
+`smoke-glm.sh`'s three new arch cells ("streams no V4.1 snapshot" ×2, "wired into the
+DeepSeek V4.1 pin only") were **not run**, because the GLM artifact has been deleted. Their
+deviceless counterparts are the legality test `expert_read_knobs_are_v41s_alone`, red-proofed
+in D6 step 3 by planting V4.1-refuses and GLM-accepts. For the same reason (artifacts deleted or
+only in cold storage), `k3_anchor_decode`, `compressed_pool_rans` and `inkling_*_mxfp8` were not
+run: the fetch-ring charge reaches those engines unwitnessed.
+
+### 38.5 The deferred timing check: d4d1260's whole-record rANS decode costs nothing
+
+`d4d1260` (cherry-picked here as `cf2abcf`) routes every rANS decode through one whole-record
+`rans_decode_record`. The coordinator ran its before/after check in this window. The binaries
+were `kernel_rans_decode` and `kernel_moe_mxfp8_rans`, built in release by
+`/var/cache/rivoli/scratch/deferred-fix/bins.sh`. "Before" is the parent tree (its checkout under
+`deferred-fix/base` has since been removed); "after" is the stdfmt-loader worktree at `d4d1260`.
+They ran ABAB, all 8 arms rc 0 with empty witnesses. Logs:
+`/var/cache/rivoli/scratch/deferred-fix/w8/`.
+
+| probe | before | after |
+|---|---|---|
+| rANS decode, mini L00 e0, warm | 0.077, 0.075 ms | 0.076, 0.076 ms |
+| rANS decode, small L00 e0, warm (cold) | 0.337, 0.335 ms (0.342, 0.339) | 0.337, 0.337 ms (0.342, 0.340) |
+| `fused_v4` Small-8exp | 1221.6, 1233.8 µs | 1240.4, 1221.7 µs |
+
+The decode figures move by at most 0.002 ms. The `fused_v4` after pair (18.7 µs apart) is no
+wider than run-to-run noise, given that the before pair is itself 12.2 µs apart. Every decode is
+BIT-EXACT. No change beyond noise.
+
+## 39. Window 10 on `f8a355d`: the Engram tile-decode probe, clean and plant (added 2026-12-21, device)
+
+The coordinator ran two arms with `run_arm` on release binaries built outside the lock: clean
+from `f8a355d` (clean worktree, sha256 `a4f0b5c4efdbd129`), and plant from `git archive f8a355d`
+plus `/var/cache/rivoli/scratch/engram-probe/plant-neighbour.patch` (sha256 `a741b49e4b0e79a7`),
+each run as `engram_tile_decode --ignored --test-threads=1 --nocapture --exact
+engram_tile_decode_vs_row_gather` with `RIVOLI_V41_ART=/var/db/rivoli/deepseek-v4.1-flash-1214`.
+Both witnesses are empty, GTT was 17 MiB before the clean arm, and the host load average was
+3.8–4.1. The commit, sha256s, rc values (read unpiped) and load averages are in
+`/var/cache/rivoli/scratch/engram-probe/w/coordinator.log`; the arm logs are `clean.out` and
+`plant.out`/`plant.err` beside it. The deviceless half ran before the window from the same clean
+binary (`../cpu-release.log`): 48 distinct tiles for every one of 127 tokens, all 48 of token 0's
+rows found in their decoded tiles, and the CPU plant red at 94,227 of 262,144 bytes, first at 0.
+
+| arm | observed |
+|---|---|
+| clean | rc 0, 1 passed; figures below; `VERDICT BORDERLINE: (b) median wall 2683.9 µs against 1000 / 3300 µs` |
+| plant (each one-tile record encodes the neighbouring tile) | rc 101 at `crates/engine/tests/common/rans.rs:50:9`: `GPU decode differs from the source bytes: 94227 of 262144 bytes, first at 0`, in (a)'s first run |
+
+| figure (127 tokens; medians over the 126 after the first) | first (event / wall) | median event | median wall |
+|---|---|---|---|
+| (a) one cold one-tile record, 262,144 B | 11820.7 / 11840.5 µs | 59.7 µs | 68.4 µs |
+| (b) one token's 48 one-tile records back to back | 2650.1 / 2659.2 µs | 2669.0 µs | 2683.9 µs |
+| (c) today's gather (`prefetch_batch`, both tables), host wall | — | — | 5565.4 µs |
+
+(a)'s first run includes the process's module load. **The plant went red exactly where the CPU
+plant predicted**: the same tile, the same 94,227 differing bytes, the same first offset. So the
+device decoder matches the CPU reference byte for byte on the planted record too, and the shared
+`check` (moved from `rans_decode_v41_scales.rs`, §37) is re-reddened. The plant arm's own (c),
+run second over the same rows, read 3852.1 µs: (c) depends on the page cache, as the probe's
+header says, and it does not enter the verdict.
+
+## 40. The relocation join: `dtod_ordering.rs` and the 512-token gate at 84 (added 2026-12-22)
+
+The defect and its fix are `docs/investigations/v41-determinism.md` §1-2: moved experts on
+`--scales-in-ram` carried the scale head of the slot's next tenant, which an unfinished
+`RoutedPool::relocate` copy explains (confirmed on the device in window 14), and the copy is now joined once per batch.
+
+| gate | red evidence | green |
+|---|---|---|
+| `tests/determinism-v41.sh`, `DET_MAXMEM=84` | 1b4f380 corruption-probe build (window 13, witnesses empty): b1 and b2 differ from a1 at id 85, twice; a2 and lo identical. Plain 1b4f380 (window 14): a2 and lo differ from a1 at 365, b1 and b2 at 85 | PAID 2026-12-22 (window 14): plain c43be94 green 3/3 |
+| `crates/engine/tests/dtod_ordering.rs`, `unjoined_hip_memcpy_is_clobbered` | standing red arm, the relocation as it was (`hipMemcpy`, no join): at least one clobbered destination in 16 copies | PAID 2026-12-22 (window 14): 16/16 clobbered |
+| `crates/engine/tests/dtod_ordering.rs`, `unjoined_null_stream_copy_is_clobbered` | standing red arm, the plant: today's copy (`memcpy_dtod_async` on the null stream) with the join removed | PAID 2026-12-22 (window 14): 16/16 clobbered |
+| `crates/engine/tests/dtod_ordering.rs`, `joined_relocation_survives_a_tenant_write` | the two arms above, on the same shape | PAID 2026-12-22 (window 14): 0/16 clobbered |
+
+The device test gates the copy-and-join mechanism; removing the join from `admit_misses` leaves
+it green, and only the 512-token gate is predicted to redden. The two red arms mean different
+things if they stay green: the plant arm staying green means the shape has no power on this
+device (the 512-token gate is then the only red proof); the `hipMemcpy` arm staying green
+FALSIFIES the inferred cause, because the old copy then blocked the host.

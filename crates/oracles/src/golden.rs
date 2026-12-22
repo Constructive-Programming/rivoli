@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 use rivoli_core::legality::Arch;
 use std::io::{Read, Write};
 
-// Model-bound AND user-visible: goldens are DeepSeek-V4 per-layer activations, and
+// Model-bound AND user-visible: goldens are DeepSeek-V4 per-layer activations (from the frozen
+// `v4oracle` transliteration, which outlived the V4-0731 arm: it scores shared kernels), and
 // `docs/measurement/probes/v4_attn_amplification.py` asserts these eight bytes before
 // reading a file. Kept through the 2026-08-09 rename pass — changing the magic forks the
 // format to fix a name, the same argument `eval.rs` records for `b"V4LT"`.
@@ -59,11 +60,11 @@ const MAGIC_QWEN: &[u8; 8] = b"RIVQWGLD";
 const MAGIC_INKLING_LOOP: &[u8; 8] = b"RIVILGLD";
 const MAGIC_INKLING: &[u8; 8] = b"RIVISGLD";
 
-// V4.1's own bytes, distinct from V4's: the two checkpoints do not share a config schema
-// ([32,32] blocks, Engram, layered KV sources), so a gate reading one model's fixture with
-// the other's reader is exactly the mistake this map exists to catch. No driver writes this
-// magic yet — the arm is deferred — but `magic_of` is total so the identity lands with the
-// recogniser rather than in the commit that first emits an anchor.
+// V4.1's own bytes, distinct from the frozen V4 oracle's `MAGIC`: the two do not share a
+// config schema ([32,32] blocks, Engram, layered KV sources), so a gate reading one fixture
+// with the other's reader is exactly the mistake this map exists to catch. No anchor driver
+// writes this magic: `magic_of` is total over `Arch`, so the identity exists before the first
+// V4.1 anchor does rather than landing in the commit that emits it.
 const MAGIC_V41: &[u8; 8] = b"RIV4VGLD";
 
 /// The metadata key `v4-oracle emit` records its `--defect` under -- one constant, because
@@ -89,7 +90,7 @@ impl GoldenSet {
     }
 
     pub fn write(&self, w: &mut impl Write) -> Result<()> {
-        w.write_all(Self::magic_of(Arch::DeepseekV4))?;
+        w.write_all(MAGIC)?;
         put_u64(w, self.meta.len() as u64)?;
         for (k, v) in &self.meta {
             put_str(w, k)?;
@@ -100,7 +101,7 @@ impl GoldenSet {
     }
 
     pub fn read(r: &mut impl Read) -> Result<Self> {
-        Self::read_magic(r, Self::magic_of(Arch::DeepseekV4))
+        Self::read_magic(r, MAGIC)
     }
 
     /// **The eight bytes that identify one architecture's anchor container.**
@@ -113,14 +114,12 @@ impl GoldenSet {
     /// > on. It also collapsed four near-identical wrapper bodies that jscpd only tolerated by
     /// > token luck.
     ///
-    /// V4's magic is the odd one: [`GoldenSet::read`] reads it WITHOUT the `defect`-key
-    /// precondition, a dated concession to files emitted before 2026-08-07 that
-    /// [`GoldenSet::defect`] argues in full. So the mapping is total here while the two
-    /// READERS stay distinct — which is the honest shape, since the difference is a property
-    /// of V4's file history and not of its eight bytes.
+    /// V4's magic is NOT here: no [`Arch`] names it. The frozen `v4oracle` transliteration writes
+    /// `MAGIC` (it scores the kernels V4.1 shares). [`GoldenSet::write`] and [`GoldenSet::read`]
+    /// name `MAGIC` directly — `read` WITHOUT the `defect`-key precondition, a dated concession to
+    /// files emitted before 2026-08-07 that [`GoldenSet::defect`] argues in full.
     fn magic_of(arch: Arch) -> &'static [u8; 8] {
         match arch {
-            Arch::DeepseekV4 => MAGIC,
             Arch::KimiK3 => MAGIC_K3,
             Arch::MuseGlimmer => MAGIC_GLIMMER,
             Arch::GlmMoeDsa => MAGIC_GLM,

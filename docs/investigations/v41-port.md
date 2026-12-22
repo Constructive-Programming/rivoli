@@ -1,12 +1,20 @@
 ---
 status: live
 scope: v4
-verdict: BUILT AND DECODING ON HOT NVME (updated 2026-12-07; original census 2026-12-05). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. Converter (`convert_v41`), `[32,32]` FP8 kernel tiles, Engram oracle (12/12 + defect matrix), and `V41Engine` decode/serve arm landed in PRs #13-#18; full 468 GiB artifact converted and promoted to `/var/db/rivoli/v41-f4-full`, decoding coherent English at witnessed 4.40 tok/s (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, 227.20 ms/tok, clean KFD witness). Open: device-side HC `pre_mix` blend (currently host round-trip), compressed Engram vocab map (S5), secondary-GPU expert dispatch, and first-party parity/PPL gates.
+verdict: BUILT AND DECODING ON HOT NVME (updated 2026-12-07; original census 2026-12-05). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. Converter (`convert_v41`), `[32,32]` FP8 kernel tiles, Engram oracle (12/12 + defect matrix), and `V41Engine` decode/serve arm landed in PRs #13-#18; full 468 GiB artifact converted and promoted to `/var/db/rivoli/v41-f4-full`, decoding coherent English at witnessed 4.40 tok/s (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, 227.20 ms/tok, clean KFD witness). Open: device-side HC `pre_mix` blend (currently host round-trip), compressed Engram vocab map (S5), secondary-GPU expert dispatch, and first-party parity/PPL gates. CORRECTED 2026-12-19: the converters and the `.f4` artifact are gone; V4.1 reads its 1214 snapshot in place (standard-formats.md).
 ---
 
 # DeepSeek-V4.1-Flash-1017: census and port plan
 
 **LIVE, updated 2026-12-07 (originally 2026-12-05, deviceless census).**
+
+> **CORRECTED 2026-12-19.** V4.1 no longer goes through a converter: the engine reads the
+> upstream 1214 snapshot in place (`docs/investigations/standard-formats.md`), and DSpark drafts
+> from that snapshot's own `mtp.*` layers. `convert_v4`, `convert_v41`, `convert_v41_dspark`,
+> `crates/artifact/src/v4_config.rs` and the V4-0731 engine arm (`v4/attn.rs`, `v4/blocksel.rs`,
+> `v4/moe.rs`, `v4/pin.rs`) are deleted; `crates/engine/src/v4/` survives as the shared helpers
+> V4.1 instantiates. Where this document names those files, or the `v41-f4-full` artifact, as
+> existing, it describes the tree before 2026-12-19.
 **2026-12-07 update (PRs #13–#18 merged to `main`):** `Arch::V41`, `V41Config`, `engram.rs`,
 `v41_schedule.rs`, `[32,32]` FP8 kernel tiles, `engram_oracle.rs`, `convert_v41`, `V41Engine`
 (`crates/engine/src/v41/` + shared `moe_shared.rs`), CLI/serve wiring, and `tests/smoke-v41.sh`

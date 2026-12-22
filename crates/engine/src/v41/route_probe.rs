@@ -84,7 +84,9 @@ impl V41Engine<'_> {
             scores: vec![0.0; n],
             choice: vec![0.0; n],
             sel: Vec::with_capacity(RANKED),
-            pending: (0..self.range.end).map(|_| Default::default()).collect(),
+            pending: (0..self.pin.n_layers())
+                .map(|_| Default::default())
+                .collect(),
             snap: vec![false; n],
             step: 0,
             out: String::new(),
@@ -135,7 +137,7 @@ impl V41Engine<'_> {
             pre: self.hc_pre_mix.ptr().cast(),
         };
         for (ahead, kind) in [(0, OWN), (1, 1), (2, 2)] {
-            if layer + ahead < self.range.end {
+            if layer + ahead < self.pin.n_layers() {
                 self.predict(p, (layer + ahead, kind), src)?;
             }
         }
@@ -192,7 +194,7 @@ impl V41Engine<'_> {
     }
 
     fn record(&self, p: &mut RouteProbe, layer: usize) -> Result<()> {
-        if layer == self.range.start {
+        if layer == 0 {
             p.step += 1;
         }
         let act = &self.moe.union_sel;

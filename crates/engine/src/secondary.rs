@@ -33,7 +33,7 @@ use tracing::{debug, info};
 
 use crate::device::DeviceBuf;
 use crate::greedy::{PICK_BYTES, Pick, launch_pick, read_f32s};
-use crate::resident::{Bf16Weight, Fp8Weight, dims2};
+use crate::resident::{Bf16Weight, Fp8Weight, dims2, place_fp8_with};
 
 /// Bump alignment for [`SecondaryTier`] — the primary tier's (`device::bump`) 256 bytes,
 /// repeated rather than shared because that cursor is private to `device.rs`.
@@ -352,8 +352,8 @@ impl SecondaryTier {
 
     /// Place an F32 tensor (the final norm) and hand back its device address.
     pub fn place_f32(&mut self, st: &Safetensors, name: &str) -> Result<*const f32> {
-        let (bytes, _) = st.typed(name, Dtype::F32)?;
-        Ok(self.place(bytes)? as *const f32)
+        let (bytes, _) = st.f32_bytes(name)?;
+        Ok(self.place(&bytes)? as *const f32)
     }
 
     /// Place a bf16 matrix verbatim (the `lm_head`), dims from its `[o_dim, i_dim]` shape.
@@ -368,40 +368,16 @@ impl SecondaryTier {
         })
     }
 
-    /// Place an fp8-e4m3 block-scaled weight (`<name>.weight` + `<name>.weight_scale_inv`).
+    /// Place an fp8-e4m3 block-scaled weight (`<name>.weight` + its f32 scale grid, read
+    /// through [`Safetensors::fp8_scale_f32`]: an artifact's `.weight_scale_inv` or a
+    /// snapshot's e8m0 `.scale`, widened).
     ///
     /// The SCALE GRID is checked for `resident::place_fp8`'s reason: the kernel derives `sc_cols`
     /// from `i_dim`, so a transposed grid takes a neighbour's scale and a short one reads past the
     /// placement. Silent either way.
     pub fn place_fp8(&mut self, st: &Safetensors, name: &str, block: usize) -> Result<Fp8Weight> {
-        ensure!(block > 0, "{name}: fp8 block must be non-zero");
-        let wname = format!("{name}.weight");
-        let (w, shape) = st.typed(&wname, Dtype::F8E4M3)?;
-        let (o_dim, i_dim) = dims2(&wname, shape)?;
-        let (sc, sshape) = st.typed(&format!("{name}.weight_scale_inv"), Dtype::F32)?;
-        check_grid(name, sshape, (o_dim, i_dim), block)?;
-        let packed = self.place(w)? as *const u8;
-        let scale = self.place(sc)? as *const f32;
-        Ok(Fp8Weight {
-            packed,
-            scale,
-            block,
-            o_dim,
-            i_dim,
-        })
+        place_fp8_with(st, name, block, |bytes| self.place(bytes))
     }
-}
-
-/// The fp8 scale grid must be `[o_dim/block, i_dim/block]`; see [`SecondaryTier::place_fp8`].
-fn check_grid(name: &str, shape: &[usize], dims: (usize, usize), block: usize) -> Result<()> {
-    let (o_dim, i_dim) = dims;
-    let want = [o_dim.div_ceil(block), i_dim.div_ceil(block)];
-    ensure!(
-        shape == want,
-        "{name}.weight_scale_inv is {shape:?}, but [{o_dim}, {i_dim}] at block {block} implies \
-         {want:?} — a grid of the wrong extent mis-tiles silently"
-    );
-    Ok(())
 }
 
 /// The final norm must be exactly `hidden` f32: a short one reads into the head matrix.

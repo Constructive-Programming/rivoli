@@ -55,7 +55,7 @@ pub use mxfp8::{
 };
 pub use naming::{
     ExpertProjs, K3_PACKED, K3_PROJ, K3_SCALE, K3_TEXT_PREFIX, PROJ, V4_PROJ, expert_base,
-    expert_projs, k3_expert_base, v4_expert_base, v4_expert_projs,
+    expert_projs, k3_expert_base, v4_expert_base, v4_expert_projs, v41_mtp_expert_base,
 };
 pub use nvfp4::{
     NVFP4_GROUP, NVFP4_TAIL_BYTES, NVFP4_TENSORS, Nvfp4Layout, check_e4m3_scales,

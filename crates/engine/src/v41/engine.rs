@@ -23,7 +23,7 @@ use super::engram_state::EngramState;
 use super::geometry::{FP8_BLOCK, Geom};
 use crate::device::DeviceBuf;
 use crate::moe_shared::{MoeDims, MoeState};
-use crate::v4::engine::{Ceiling, RopeTables, admit, bind_step, reset_tail};
+use crate::v4::engine::{Ceiling, RopeTables, bind_step, reset_tail};
 use crate::v4::geometry::LayerKind;
 use crate::v4::rope::Params;
 use crate::v41::pin::V41Pin;
@@ -122,14 +122,9 @@ pub struct V41Engine<'a> {
     pub(super) geom: Geom,
     pub(super) rope: RopeTables,
     pub(super) layers: Vec<LayerState>,
-    pub(super) range: std::ops::Range<usize>,
-    /// The KV ceiling and the whole-prompt row bound it implies — [`Ceiling`], the same type
-    /// the V4 engine is sized by, so `max_m == max_ctx - 1` has one author on both arms.
+    /// The KV ceiling and the whole-prompt row bound it implies — [`Ceiling`] is the one
+    /// author of `max_m == max_ctx - 1`.
     pub(super) ceil: Ceiling,
-    /// The token ids of the step in flight. Held because the router's selection bias is
-    /// indexed by token on no layer of this arm — but `forward` still validates each id
-    /// against the vocabulary, and the vector is the one place that happens once.
-    pub(super) step_ids: Vec<u32>,
     /// Every token of the sequence so far, in position order. The Engram hash is an n-gram
     /// over the PREVIOUS tokens, so a decode step cannot compute it from its own id alone.
     pub(super) history: Vec<u32>,
@@ -219,24 +214,20 @@ impl<'a> V41Engine<'a> {
         self.ceil.max_ctx()
     }
 
-    /// Build the engine over `pin`, opening the two Engram side files from `dir`.
+    /// Build the engine over `pin`, opening the two Engram tables in place in the snapshot `dir`.
     ///
     /// Every allocation happens here. `max_ctx` is the run's hard ceiling, and
-    /// [`Ceiling::max_m`] is the whole-prompt row bound it implies — one author for
-    /// `max_ctx - 1` on both arms.
+    /// [`Ceiling::max_m`] is the whole-prompt row bound it implies.
     pub fn new(dir: &str, pin: V41Pin, cfg: &'a V41TextConfig, max_ctx: usize) -> Result<Self> {
-        let range = pin.range();
-        let ceil = admit(&range, cfg.num_hidden_layers, max_ctx)?;
+        let ceil = Ceiling::new(max_ctx)?;
         let geom = Geom::from_config(cfg)?;
         let (max_m, pf_rows, nh, hd) =
             (ceil.max_m(), ceil.max_m() * 2, geom.n_heads, geom.head_dim);
         let f32s = |n: usize| DeviceBuf::new(n * std::mem::size_of::<f32>());
         let mut e = Self {
             rope: RopeTables::from_params(rope_params(cfg), cfg.rope_theta as f32, max_ctx),
-            layers: build_layers(&pin, cfg, &range, ceil)?,
-            range,
+            layers: build_layers(&pin, cfg, ceil)?,
             ceil,
-            step_ids: Vec::with_capacity(max_m),
             history: Vec::with_capacity(max_ctx),
             h: [f32s(max_m * geom.hc_dim())?, f32s(max_m * geom.hc_dim())?],
             cur: 0,
@@ -333,7 +324,7 @@ impl<'a> V41Engine<'a> {
             .iter()
             .copied()
             .find(|&s| s > layer)
-            .unwrap_or(self.range.end);
+            .unwrap_or(self.pin.n_layers());
         layer..next
     }
 
@@ -359,8 +350,6 @@ impl<'a> V41Engine<'a> {
     /// Bind this step's token ids and bound its position; returns the row count.
     pub(super) fn begin_step(&mut self, ids: &[u32], start_pos: usize) -> Result<usize> {
         let m = bind_step(ids, start_pos, (self.ceil.max_m(), self.ceil.max_ctx()))?;
-        self.step_ids.clear();
-        self.step_ids.extend_from_slice(ids);
         if start_pos == 0 {
             self.history.clear();
         } else {
@@ -410,19 +399,12 @@ impl<'a> V41Engine<'a> {
     }
 }
 
-/// Every layer's persistent state, in artifact order.
-fn build_layers(
-    pin: &V41Pin,
-    cfg: &V41TextConfig,
-    range: &std::ops::Range<usize>,
-    ceil: Ceiling,
-) -> Result<Vec<LayerState>> {
+/// Every layer's persistent state, in layer order.
+fn build_layers(pin: &V41Pin, cfg: &V41TextConfig, ceil: Ceiling) -> Result<Vec<LayerState>> {
     let geom = Geom::from_config(cfg)?;
-    let mut layers = Vec::with_capacity(range.len());
-    for l in range.clone() {
-        layers.push(build_one_layer(pin, cfg, &geom, (l, ceil))?);
-    }
-    Ok(layers)
+    (0..pin.n_layers())
+        .map(|l| build_one_layer(pin, cfg, &geom, (l, ceil)))
+        .collect()
 }
 
 fn build_one_layer(

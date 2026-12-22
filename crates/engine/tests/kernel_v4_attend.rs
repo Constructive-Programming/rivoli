@@ -3,10 +3,10 @@
 //!
 //! Ported from `old:tests/f4_attn.rs`. **What came and what could not**: that file drove the whole
 //! `attention` block through one public entry point and scored five goldens off one call. This
-//! tree has no such entry point — `V4Engine::attention_block` is `pub(super)` to the V4 arm — so
-//! what is portable is the half of it that drives these two launchers DIRECTLY, which is also
-//! the half that attributes a failure to one kernel. The five-golden pipeline comparison belongs
-//! to the layer loop's own gate and is named here as absent rather than quietly dropped.
+//! tree has no such entry point — `V41Engine::attention_block` is `pub(super)` to the V4.1 engine
+//! — so what is portable is the half of it that drives these two launchers DIRECTLY, which is
+//! also the half that attributes a failure to one kernel. The five-golden pipeline comparison
+//! belongs to the layer loop's own gate and is named here as absent rather than quietly dropped.
 //!
 //! # One file, because the two share a convention the type checker cannot hold
 //!
@@ -58,23 +58,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use rivoli_backend::hip::{device_sync, launch_gather_attn_shared_kv, launch_rope_adjacent};
-use rivoli_engine::device::DeviceBuf;
-use rivoli_engine::v4::geometry::LayerKind;
-use rivoli_engine::v4::select::{Extent, Sel};
-use rivoli_oracles::v4oracle::forward::{Capture, Defect, Oracle};
-use rivoli_oracles::v4oracle::weights::fixed_bf16;
 
 mod common;
 use common::{
-    Got, Prefill, Want, assert_bits, assert_guard, assert_rel, assert_separates, back, dev, f32b,
-    f32v, flat_freqs, prefill, toy_fixture, worst_rel,
+    Capture, Defect, DeviceBuf, Extent, Got, LayerKind, Oracle, Prefill, Sel, Want, assert_bits,
+    assert_guard, assert_rel, assert_separates, back, dev, f32b, f32v, fixed_bf16, flat_freqs,
+    prefill, toy_fixture, worst_rel,
 };
 
 /// The ratio-0 layer the attend is scored on. Toy layer 0 has `compress_ratio == 0`: no
 /// compressor, no indexer, no YaRN, base `rope_theta` — so `Sel::gather` yields window columns
 /// alone and every index refers to a row of `.kv_entry`. That is exactly what makes the isolated
-/// drive possible, and it is also the least representative layer class in the model, which is why
-/// the compressed classes are `kernel_v4_compress.rs`'s.
+/// drive possible, and it is also the least representative layer class in the model; the
+/// compressed classes' kernels are scored by `tests/bit-identity.sh`.
 const LAYER: usize = 0;
 
 /// Prompt long enough to OUTRUN the toy's 8-slot window, so the selection carries masked slots

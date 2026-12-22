@@ -5,7 +5,8 @@
 #   source "$(dirname "$0")/smoke-lib.sh"
 #   smoke_setup <scratch-stem> <port|''> "$@"   # sets ARTIFACT, MEM, BIN, LOCK, SCRATCH, PORT,
 #                                               # EXPECT_RED, EXPECT_FRAG, pass
-#   refuse <cell> <stderr-fragment> <rivoli args…> ; refuse_clap_exclusivity
+#   refuse <cell> <stderr-fragment> <rivoli args…> ; refuse_witnessed (same, under the lock) ;
+#   refuse_clap_exclusivity
 #   decode <stem> <rivoli args…> || red <cell> "…"   # witnessed arm; returns the arm's rc
 #   GOT=$(ids_of <dump-file>) ; N=$(count_ids <dump-file>) ; bench_hi4 <rivoli args…>   # the pinned 4-id cell; sets GOT
 #   smoke_serve_up <rivoli args…>                # sets SPID
@@ -33,15 +34,8 @@
 #      evidence. Revert the plant afterwards. The same `red()` serves both modes, so the proof is
 #      of THIS gate rather than of a bespoke reading.
 
-# `--expect-red[=FRAGMENT]` as $1: sets EXPECT_RED/EXPECT_FRAG and succeeds when it consumed the
-# argument, so a gate with flags of its own can loop over it.
-expect_red_arg() { # $1 = the argument to read
-    case "${1:-}" in
-        --expect-red=*) EXPECT_RED=1 EXPECT_FRAG=${1#--expect-red=} ;;
-        --expect-red) EXPECT_RED=1 ;;
-        *) return 1 ;;
-    esac
-}
+# shellcheck source=tests/expect-red.sh
+source "$(dirname "${BASH_SOURCE[0]}")/expect-red.sh"  # expect_red_arg
 
 smoke_setup() { # $1 scratch stem, $2 default port ('' = none; SMOKE_PORT overrides), rest = "$@"
     local stem=$1 port=$2 here
@@ -84,11 +78,19 @@ red() { # $1 cell name, $2 message
 # quotes the source's own message (core/legality.rs's consts, or clap's "cannot be used with");
 # if a message is reworded at its source, reword the cell — a fragment match keeps a cell from
 # passing on some unrelated error.
-refuse() { # $1 cell name, $2 expected stderr fragment, rest = args
-    local name=$1 frag=$2; shift 2
+refuse() { refuse_by run_unlocked "$@"; } # $1 cell name, $2 expected stderr fragment, rest = args
+# The same cell for a refusal the engine reaches only after opening the device (budget discovery,
+# the pin's geometry): run through `decode`, so under the flock and the contention witness.
+refuse_witnessed() { refuse_by decode "$@"; }
+run_unlocked() { # $1 evidence stem, rest = rivoli args after the artifact
+    local stem=$1; shift
+    "$BIN" "$ARTIFACT" "$@" >"$SCRATCH/$stem.out" 2>"$SCRATCH/$stem.err"
+}
+refuse_by() { # $1 runner (run_unlocked | decode), $2 cell name, $3 expected stderr fragment, rest = args
+    local run=$1 name=$2 frag=$3; shift 3
     cell "refuse: $name"
     local rc=0
-    "$BIN" "$ARTIFACT" "$@" >"$SCRATCH/$name.out" 2>"$SCRATCH/$name.err" || rc=$?
+    "$run" "$name" "$@" || rc=$?
     [ "$rc" -ne 0 ] || red "$name" "expected a refusal, got exit 0"
     grep -q "$frag" "$SCRATCH/$name.err" ||
         red "$name" "refused (rc=$rc) but without the expected message '$frag'"

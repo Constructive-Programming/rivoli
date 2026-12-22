@@ -166,9 +166,11 @@ fn build_fixture() -> Fixture {
     let set = write_fixture_set(dir_str, stride, raw_len);
     let (mut refs, mut pool_stride) = (Vec::with_capacity(EXPERTS), 0usize);
     for e in 0..EXPERTS {
-        let spec = set.read_spec(0, e).expect("read spec");
-        assert_eq!(spec.codec, BlockCodec::Rans, "expert {e} must be rANS");
-        pool_stride = pool_stride.max(spec.disk_len.next_multiple_of(ALIGN));
+        let [spec] = set.read_regions(0, e).expect("read regions")[..] else {
+            panic!("a layer file's expert {e} must be one region");
+        };
+        assert_eq!(spec.span.codec, BlockCodec::Rans, "expert {e} must be rANS");
+        pool_stride = pool_stride.max(spec.span.len.next_multiple_of(ALIGN));
         let mut raw = vec![0u8; raw_len];
         set.read_expert_into(0, e, &mut raw).expect("cpu decode");
         assert_eq!(raw, payload(e, raw_len), "CPU decode mismatch e={e}");
@@ -178,6 +180,7 @@ fn build_fixture() -> Fixture {
     let scratch_bytes = MAX_BATCH * stride;
     let budget = scratch_bytes + ARENA_SLOTS * pool_stride;
     assert!(budget / stride < ARENA_SLOTS);
+    let geom = RoutedGeom::new(&set).expect("geometry");
     let pool = RoutedPool::new(
         PoolCfg {
             budget,
@@ -188,8 +191,12 @@ fn build_fixture() -> Fixture {
             trace: None,
             arena_refresh: false,
             copy_via_cpu: false,
+            fetch: geom
+                .fetch_shape(MAX_BATCH)
+                .charge(None)
+                .expect("the batch's ring"),
         },
-        RoutedGeom::new(&set).expect("geometry"),
+        geom,
     )
     .expect("compressed-in-RAM pool");
     assert_eq!(pool.budget(), (budget - scratch_bytes) & !(ALIGN - 1));

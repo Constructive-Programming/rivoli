@@ -289,7 +289,7 @@ fn frame_prompt(
             args.think_effort(),
             &rivoli_artifact::glimmer_encoding::utc_date(std::time::SystemTime::now()),
         )?),
-        Framing::V41 => tok.encode(&v41::v41_prompt(body, args)?),
+        Framing::V41 => tok.encode_prompt(&v41::v41_prompt(body, args)?),
         Framing::GlmChat => tok.encode_chat_turns(
             &turns
                 .iter()
@@ -339,13 +339,11 @@ impl Framing {
     fn of(arch: Arch) -> Self {
         match arch {
             Arch::MuseGlimmer => Self::Glimmer,
-            // **DeepSeek-V4 and Kimi-K3 take GLM's framing as a KNOWN GAP, not a decision.** V4
-            // has its own encoder (`tok.encode_dsv4`, `--bench`'s) but no OpenAI-body path gated
-            // here — its checkpoint is not on this machine; K3 ships no template and `main`
-            // refuses `--port` for it. Closing each needs its own id-pinned comparison, as
-            // Glimmer's did.
-            Arch::GlmMoeDsa | Arch::DeepseekV4 | Arch::KimiK3 => Self::GlmChat,
-            // V4.1 closed its gap 2026-12-09 ([`v41`], over the V4 encoder's V4.1 dialect).
+            // **Kimi-K3 takes GLM's framing as a KNOWN GAP, not a decision**: K3 ships no
+            // template and `main` refuses `--port` for it. Closing it needs its own id-pinned
+            // comparison, as Glimmer's did.
+            Arch::GlmMoeDsa | Arch::KimiK3 => Self::GlmChat,
+            // V4.1 closed its gap 2026-12-09 ([`v41`], over `rivoli_artifact::v4_encoding`).
             Arch::V41 => Self::V41,
             Arch::QwenFlashNext => Self::Qwen,
             // **BOTH members (S6, 2026-11-25).** The two checkpoints ship a byte-identical

@@ -43,7 +43,7 @@ use inkling_gate::{N_CTX, NGEN, SPEC, bits, decode, p4};
 use inkling_small::{Scratch, Storage, build_mini, expert_total};
 use rivoli_engine::inkling::engine::InklingEngine;
 use rivoli_engine::resident::PinCfg;
-use rivoli_engine::seam::{ArchCfg, Engine, OpenSpec, PoolKnobs};
+use rivoli_engine::seam::{ArchCfg, Engine, ExpertSource, OpenSpec, PoolKnobs};
 
 /// The budget every SEAM arm opens with. 1 GiB pins the looped fixture's routed set outright,
 /// which is what the sniff test needs: its subject is which pin the manifest chose, not how the
@@ -59,6 +59,8 @@ const ONE_GIB: OpenSpec = OpenSpec {
     // DSpark is a V4.1 arm; this gate opens an Inkling artifact.
     dspark_dir: None,
     dspark_min_conf: 0.0,
+    expert_source: ExpertSource::Snapshot,
+    fetch_ring: None,
 };
 
 /// One greedy run through the SEAM — the same request the direct arms make, so the only variable

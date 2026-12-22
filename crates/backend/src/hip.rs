@@ -39,9 +39,8 @@ use crate::abi::ScoreDims;
 use crate::hiprt::{
     rivoli_device_arch, rivoli_device_count, rivoli_device_mem_info, rivoli_device_name,
     rivoli_device_sync, rivoli_fill_u32, rivoli_get_device, rivoli_memcpy_d2h,
-    rivoli_memcpy_d2h_async, rivoli_memcpy_dtod, rivoli_memcpy_dtod_async, rivoli_memcpy_h2d,
-    rivoli_memcpy_h2d_async, rivoli_memcpy_peer, rivoli_pinned_alloc, rivoli_pinned_free,
-    rivoli_set_device,
+    rivoli_memcpy_d2h_async, rivoli_memcpy_dtod_async, rivoli_memcpy_h2d, rivoli_memcpy_h2d_async,
+    rivoli_memcpy_peer, rivoli_pinned_alloc, rivoli_pinned_free, rivoli_set_device,
 };
 use crate::launch::{rivoli_index_score_blocks, rivoli_index_score_blocks_f32};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -355,29 +354,10 @@ pub fn device_sync() -> Result<()> {
     ensure_hip_status(rivoli_device_sync(), "device_sync")
 }
 
-/// Synchronous device-to-device copy of `bytes` from `src` to `dst` — the routed
-/// arena's slot relocation (compaction). BLOCKS, so the moved expert is in place before
-/// any later kernel reads the new slot.
+/// STREAM-ORDERED device-to-device copy (`hipMemcpyAsync`) — the engine's one same-device copy.
 ///
-/// # Safety
-/// `dst` and `src` must be valid, `bytes`-sized, NON-OVERLAPPING device regions (the
-/// arena guarantees distinct slots).
-pub unsafe fn memcpy_dtod(dst: *mut u8, src: *const u8, bytes: usize) -> Result<()> {
-    ensure_hip_status(
-        unsafe { rivoli_memcpy_dtod(dst, src, bytes) },
-        "memcpy_dtod",
-    )
-}
-
-/// STREAM-ORDERED device-to-device copy — for a pipeline whose kernels are on a stream.
-///
-/// A second entry point rather than a `stream` argument on [`memcpy_dtod`], because the two
-/// are not one operation with a knob: that one **blocks the host**, and the arena relocation
-/// it serves needs exactly that. `memory/routed.rs` compacts a slot while later reads may
-/// still resolve to the old address, and this repo carries a measured defect from a read
-/// outliving its layer and having its slot copied out from under it — 9 of 8452 reads at
-/// `--max-mem 30`, non-deterministic output, and pins do not stop compaction. Replacing that
-/// host barrier with a per-stream one would reopen it.
+/// The routed arena's relocation passes [`NULL_STREAM`] and joins with [`device_sync`]
+/// (`docs/investigations/v41-determinism.md`).
 ///
 /// Added 2026-08-05 for `attn::v4::attention`, which interleaves six device-to-device copies
 /// with sixteen launches. Those launches now take a stream, and a blocking `hipMemcpy`
@@ -388,7 +368,8 @@ pub unsafe fn memcpy_dtod(dst: *mut u8, src: *const u8, bytes: usize) -> Result<
 /// # Safety
 /// `dst` and `src` must be valid, `bytes`-sized, NON-OVERLAPPING device regions, and must
 /// outlive `stream`'s completion — this returns as soon as the copy is *enqueued*, which is
-/// the whole difference from [`memcpy_dtod`] and the whole hazard. `stream` is a live
+/// the whole hazard: a caller joins `stream` before the host or another stream touches either
+/// region. `stream` is a live
 /// `hipStream_t`, or null for the default stream.
 pub unsafe fn memcpy_dtod_async(
     dst: *mut u8,
@@ -483,8 +464,8 @@ pub fn attend_scratch_floats(h: usize, kvl: usize) -> usize {
 // same buffer is an unordered read, which is silently wrong, where leaving the whole block
 // on the null stream is merely slow. A half-converted set is worse than either end.
 //
-// The seventh member of the set is not a launcher: [`memcpy_dtod`] is a BLOCKING
-// `hipMemcpy` and `attn::v4::attention` interleaves six of them with these launches, so it
+// The seventh member of the set is not a launcher: `attn::v4::attention` interleaved six
+// null-stream `hipMemcpy` copies (the since-deleted `memcpy_dtod`) with these launches, so it
 // needed [`memcpy_dtod_async`]. Counting six LAUNCHERS and paying six would have reproduced
 // the very race the earlier decline predicted. `docs/investigations/v4-flash-port.md` requirement 9.
 //
@@ -669,11 +650,14 @@ pub struct PeerSrc {
     pub ptr: *const u8,
 }
 
-/// Copy `bytes` from `src`'s device to `dst`'s device, blocking until the copy completes.
+/// Copy `bytes` from `src`'s device to `dst`'s device. Corrected 2026-12-22: this said
+/// "blocking until the copy completes", which is NOT ESTABLISHED for a device-to-device
+/// `hipMemcpy` (`docs/investigations/v41-determinism.md` §3).
 ///
 /// # Safety
 /// `dst.ptr` owns `bytes` bytes of `dst.dev`'s memory, `src.ptr` is `bytes` bytes of
-/// `src.dev`'s, and both regions are live for the call.
+/// `src.dev`'s, and both regions stay live, unwritten by any other stream or the host, until
+/// the caller joins both devices.
 pub unsafe fn memcpy_peer(dst: PeerDst, src: PeerSrc, bytes: usize) -> Result<()> {
     // SAFETY: the caller's contract, restated by the typed pairs.
     let r = unsafe { rivoli_memcpy_peer((dst.ptr, dst.dev.0), (src.ptr, src.dev.0), bytes) };

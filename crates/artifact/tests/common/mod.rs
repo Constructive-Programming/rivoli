@@ -1,5 +1,5 @@
 //! Shared helpers for the per-architecture load-boundary gates (`glimmer_config.rs`,
-//! `v4_config.rs`, `v41_config.rs`, `k3_config.rs`, `qwen_config.rs`, `inkling_config.rs`).
+//! `v41_config.rs`, `k3_config.rs`, `qwen_config.rs`, `inkling_config.rs`).
 //!
 //! **It exists because jscpd said so, which is this tree's rule for when a helper is shared.**
 //! `v4_config.rs` arrived at M8 as the second gate built on "mutate the shipped config at a JSON
@@ -18,7 +18,7 @@
 // Meta-gate: a mutation that is wrongly ACCEPTED must panic loudly and name itself.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-/// The encoding gold-vector plumbing (`v4_encoding_gold.rs`, `v41_encoding_gold.rs`).
+/// The encoding gold-vector plumbing (`v41_encoding_gold.rs`).
 pub mod vectors;
 
 use rivoli_artifact::schema::{ArchConfig, parse_config};

@@ -27,12 +27,12 @@ pub(super) fn pin_cfg(
     crate::resident::PinCfg {
         arena_refresh: knobs.arena_refresh,
         copy_via_cpu: knobs.copy_via_cpu,
-        capacity,
         cache_policy: knobs.cache_policy,
         two_q: knobs.two_q,
         trace_path: knobs.trace_path,
         secondary_gpu,
         batch_rows: knobs.batch_rows,
+        ..crate::resident::PinCfg::stock(capacity)
     }
 }
 

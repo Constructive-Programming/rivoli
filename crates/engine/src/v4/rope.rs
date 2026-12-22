@@ -14,7 +14,6 @@
 //! in `super` for why the arithmetic half of this arm is not behind the backend.
 
 use super::geometry::LayerKind;
-use rivoli_artifact::v4_config::V4Config;
 
 /// One resolved rotary parameter set — everything [`table`] needs for one layer.
 ///
@@ -36,28 +35,12 @@ pub struct Params {
 }
 
 impl Params {
-    /// The COMPRESSED set, read from the config. The plain set is this one with the pair
-    /// swapped, which is what [`for_layer`] does.
-    pub fn compressed(cfg: &V4Config) -> Self {
-        let rs = &cfg.rope_scaling;
-        Self::of(
-            cfg.qk_rope_head_dim,
-            cfg.compress_rope_theta,
-            (
-                rs.original_max_position_embeddings,
-                rs.factor,
-                rs.beta_fast as f64,
-                rs.beta_slow as f64,
-            ),
-        )
-    }
-
-    /// The compressed set from a config's five rotary fields, in the order every V4-family
-    /// config spells them.
+    /// The COMPRESSED set from a config's five rotary fields, in the order every V4-family
+    /// config spells them. The plain set is this one with the pair swapped, which is what
+    /// [`for_layer`] does.
     ///
-    /// `V4Config` and `V41TextConfig` carry the same numbers under the same names but are
-    /// distinct types (their `rope_scaling` blocks are distinct structs too), so the literal
-    /// lives here once and each arm passes its own — a second copy is how `theta` and
+    /// The V4.1 target and its DSpark drafter carry the same numbers in distinct types, so the
+    /// literal lives here once and each passes its own — a second copy is how `theta` and
     /// `original_seq_len` stop travelling together.
     pub fn of(rope_head_dim: usize, theta: f64, scaling: (usize, f64, f64, f64)) -> Self {
         let (original_seq_len, factor, beta_fast, beta_slow) = scaling;

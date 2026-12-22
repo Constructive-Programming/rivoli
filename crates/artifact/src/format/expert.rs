@@ -74,6 +74,33 @@ pub struct F4Naming {
     pub scale_dtype: Dtype,
 }
 
+impl F4Naming {
+    /// One expert's six tensors in `.f4` slot order — packed then scale, per projection in
+    /// gate/up/down order — as `(name under the expert's base, dtype, shape)`: `[o, i/2]` e2m1
+    /// pairs and `[o, i/32]` e8m0 grids.
+    pub fn tensors(&self, expert_in: usize, moe_inter: usize) -> Vec<(String, Dtype, [usize; 2])> {
+        use crate::quant::{f4_groups, f4_row_bytes, vq_expert_layout};
+        self.projs
+            .into_iter()
+            .zip(vq_expert_layout(expert_in, moe_inter))
+            .flat_map(|(proj, (o, i))| {
+                [
+                    (
+                        format!("{proj}.{}", self.packed),
+                        self.packed_dtype,
+                        [o, f4_row_bytes(i)],
+                    ),
+                    (
+                        format!("{proj}.{}", self.scale),
+                        self.scale_dtype,
+                        [o, f4_groups(i)],
+                    ),
+                ]
+            })
+            .collect()
+    }
+}
+
 /// DeepSeek-V4-Flash: `w1.weight` (`I8`) + `w1.scale` (`F8_E8M0`).
 pub const F4_NAMING_V4: F4Naming = F4Naming {
     projs: crate::quant::V4_PROJ,
@@ -159,21 +186,25 @@ impl F4Expert<'_> {
                 w.len() == wb && sc.len() == o_dim * groups,
                 "{base}.{proj}: source spans are shorter than their shapes"
             );
-            // **The e8m0 NaN check, and this is the one place in the engine that can make
-            // it.** `0xff` is the format's NaN. The kernel decodes it correctly
-            // (`prelude::dot_nib::e8m0f` returns a quiet NaN rather than `2^128`) but cannot
-            // REFUSE it, and `moe_fixed`'s saturating clamp then launders the NaN into a
-            // finite ±2^14 — so one bad byte is 32 weights of plausible garbage with no
-            // error anywhere. `docs/investigations/v4-flash-port.md` §S3 requirement 10.
+            // **The routed e8m0 NaN check, on the repack path.** `0xff` is the format's NaN.
+            // The kernel decodes it correctly (`prelude::dot_nib::e8m0f` returns a quiet NaN
+            // rather than `2^128`) but cannot REFUSE it, and `moe_fixed`'s saturating clamp
+            // then launders the NaN into a finite ±2^14 — so one bad byte is 32 weights of
+            // plausible garbage with no error anywhere. `docs/investigations/v4-flash-port.md`
+            // §S3 requirement 10.
             //
-            // It runs HERE, at repack, because this is the only path that reads every
-            // routed scale byte: at decode the bytes DMA from NVMe straight into the pool
-            // slot and the host never sees them. Measured on the shipped 43-layer set
-            // (9,261,023,232 scale bytes): 9 distinct codes, all in `0x76..=0x7e`
-            // (2^-9..2^-1), zero `0x00` and zero `0xff` — so this guard is green on every
-            // artifact that exists, and the only thing that has made it speak is the
-            // injection in this file's own
-            // `an_e8m0_nan_scale_byte_is_refused_at_repack_and_a_subnormal_one_is_not`.
+            // It runs HERE because repack is the only path that reads every routed scale
+            // byte: at decode the bytes DMA from NVMe straight into the pool slot and the host
+            // never sees them. **A snapshot read in place (`ExpertSet::open_snapshot`) never
+            // repacks, so nothing in the engine refuses a routed `0xff` there**: the one check
+            // is the on-demand full-population scan in `crates/cli/tests/v41_snapshot_equiv.rs`,
+            // and it has scanned 1214 only. (Resident scales are refused at load, by
+            // `widen_e8m0`.) Measured on the shipped 43-layer set (9,261,023,232 scale bytes):
+            // 9 distinct codes, all in `0x76..=0x7e` (2^-9..2^-1), zero `0x00` and zero `0xff`
+            // — so this guard is green on every artifact that exists, and only the injection
+            // in this file's own
+            // `an_e8m0_nan_scale_byte_is_refused_at_repack_and_a_subnormal_one_is_not` has
+            // made it speak.
             //
             // `0x00` is deliberately NOT refused. It is `2^-127`, a legal encoding that
             // `e8m0f` and `quant::e8m0` both decode exactly (f32 carries it as a
@@ -222,11 +253,30 @@ impl F4Expert<'_> {
         Ok(())
     }
 
+    /// Per projection in slot order, whether `slot` holds exactly the bytes [`Self::pack`]
+    /// would write for it, with projection `p` at `slot[at[p]..]` rather than at the `.f4`
+    /// block's offset — a placed expert (an upstream snapshot's regions) scored against the
+    /// repack. Shares `spans()` with `pack`, so it inherits the e8m0 `0xff` refusal too.
+    pub fn agree(&self, slot: &[u8], at: [usize; 6]) -> Result<[bool; 6]> {
+        let spans = self.spans()?;
+        ensure!(
+            spans.len() == 6,
+            "{}: {} spans, not 6",
+            self.base,
+            spans.len()
+        );
+        Ok(std::array::from_fn(|p| {
+            let want = spans[p].1;
+            slot.get(at[p]..at[p] + want.len()) == Some(want)
+        }))
+    }
+
     /// Byte offsets within `block` that disagree with the source tensors. **Empty means
     /// the repack was bit-exact**; anything else names where it was not.
     ///
     /// Returns the offsets rather than a bool so a caller can say WHICH bytes moved —
-    /// which is what lets `convert_v4 --verify` name where a 3.4 GB layer file went wrong.
+    /// which is what lets a converter's `--verify` (`RoutedRepack`) name where a multi-GB
+    /// layer file went wrong.
     /// Note that `diff` shares `spans()` with [`Self::pack`], so against a block derived
     /// from `pack` it is a tautology; its value is against a block read back from DISK,
     /// which is the only way `--verify` uses it.
@@ -234,10 +284,8 @@ impl F4Expert<'_> {
     /// **Sharing `spans()` also means `diff` inherits its e8m0 `0xff` refusal, so on a source
     /// carrying one it returns `Err` instead of a byte list.** Deliberate: a source with an
     /// e8m0 NaN is unusable whether or not the bytes round-tripped, and "your source has a
-    /// NaN scale at w3[7][2]" is the more actionable of the two reports. `convert_v4
-    /// --verify` propagates it and never reaches its "N bytes differ" summary. Nothing
-    /// observable changes on the shipped artifact — measured zero `0xff` across all
-    /// 9,261,023,232 of its scale bytes.
+    /// NaN scale at w3[7][2]" is the more actionable of the two reports. `RoutedRepack`'s
+    /// verify propagates it and never reaches its "N bytes differ" summary.
     pub fn diff(&self, block: &[u8]) -> Result<Vec<usize>> {
         let mut bad = Vec::new();
         for (off, want) in self.spans()? {
@@ -391,8 +439,8 @@ mod tests {
         assert_eq!(got, want, "the repack is not a straight concatenation");
 
         // `diff` agrees with the same independently-built block, and reports the exact
-        // offset of a single changed byte — which is what makes `convert_v4 --verify`
-        // able to name where a 3.4 GB layer file went wrong.
+        // offset of a single changed byte — which is what makes a converter's `--verify`
+        // able to name where a multi-GB layer file went wrong.
         let e = fx.expert(&st);
         assert_eq!(e.diff(&want).unwrap(), Vec::<usize>::new());
         for k in [0, want.len() / 3, want.len() - 1] {

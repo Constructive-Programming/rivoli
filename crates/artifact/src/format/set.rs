@@ -1,5 +1,5 @@
 //! Opening a routed-expert set for DECODE: one O_DIRECT fd per layer, confronted with the
-//! dims the caller believes in, and the read specs the streamer turns into NVMe DMA.
+//! dims the caller believes in, and the read regions the streamer turns into NVMe DMA.
 //!
 //! The read half of what [`super::layer`] writes. Everything here is a check made once at
 //! open, because at decode the bytes go from NVMe straight into a pool slot and the host
@@ -15,14 +15,11 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::os::fd::{AsRawFd, RawFd};
 
 pub use super::compressed::BlockCodec;
-use super::compressed::{
-    self, FLAG_RANS, FLAG_RANS_MXFP8, FLAG_RAW, FLAG_ZSTD, IndexDims, LayerCodec, LayerIndex,
-    read_block_into,
-};
-use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, LayerDims, RoutedFmt};
+use super::header::{LayerDims, RoutedFmt};
+use super::layer_file::{LayerFile, open_layer};
+use super::regions::{ReadRegion, read_regions_into};
 use crate::quant::{VQ_DIM, VQ_K};
 
 /// The dimensions an expert set is opened against. `n_layers` is EXCLUSIVE and is the
@@ -69,57 +66,32 @@ impl SetDims {
             moe_inter,
         }
     }
-}
 
-/// Where one layer file's blocks live: fixed v1 stride, or a validated v2/v3 index table.
-enum LayerLayout {
-    Fixed { hbytes: usize },
-    Indexed(LayerIndex),
-}
-
-/// One block read: an aligned O_DIRECT range in `fd`, plus how its bytes decode.
-/// [`BlockCodec::Raw`] has `raw_len` useful bytes at `begin`; a compressed codec has
-/// `disk_len` bytes at `begin` decoding to `raw_len`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExpertReadSpec {
-    pub fd: RawFd,
-    pub begin: usize,
-    pub disk_len: usize,
-    pub raw_len: usize,
-    pub codec: BlockCodec,
-}
-
-impl ExpertReadSpec {
-    pub fn is_compressed(self) -> bool {
-        self.codec.is_compressed()
-    }
-    pub fn is_zstd(self) -> bool {
-        self.codec.is_zstd()
-    }
-    pub fn is_rans(self) -> bool {
-        self.codec.is_rans()
-    }
-    pub fn is_rans_mxfp8(self) -> bool {
-        self.codec.is_rans_mxfp8()
+    /// The layer range, refused when inverted rather than left to underflow: a
+    /// `n_layers - first_layer` `usize` subtraction panicked inside `Vec::with_capacity`
+    /// instead of naming the range, and splitting the `Range` into two fields to stay
+    /// `Copy` means nothing on the way in rejects an inverted one.
+    pub fn layers(&self) -> Result<std::ops::Range<usize>> {
+        ensure!(
+            self.first_layer <= self.n_layers,
+            "layer range [{}, {}) is inverted",
+            self.first_layer,
+            self.n_layers
+        );
+        Ok(self.first_layer..self.n_layers)
     }
 }
 
 /// The per-layer expert files, opened O_DIRECT — one type for every routed format
-/// ([`RoutedFmt`]). Routed experts (`0..n_experts`) stream via [`ExpertSet::read_spec`];
+/// ([`RoutedFmt`]). Routed experts (`0..n_experts`) stream via [`ExpertSet::read_regions`];
 /// where the format carries a shared block (`.vq3`/`.i4`, block `n_experts`) it is read
 /// once for resident placement via [`ExpertSet::shared_block`].
 pub struct ExpertSet {
-    files: Vec<std::fs::File>, // O_DIRECT, index = layer - first_layer
-    layouts: Vec<LayerLayout>,
+    blocks: Blocks,
     first_layer: usize,
     n_layers: usize,
     n_experts: usize,
     stride: usize,
-    expert_bytes: usize,
-    /// Carried from [`RoutedFmt::has_shared`] so [`Self::shared_block`] and the length
-    /// check in [`Self::open_routed`] can never disagree about whether block `n_experts`
-    /// exists.
-    has_shared: bool,
     /// Which format these blocks are, and where its six projections sit inside one — both
     /// resolved at open, from the same [`RoutedFmt`] that sized the file, so a tier cannot
     /// be built against another format's layout ([`RoutedFmt::slot_offsets`]).
@@ -127,7 +99,52 @@ pub struct ExpertSet {
     slot_offsets: [usize; 6],
 }
 
+/// Where a set's expert bytes live on disk.
+pub(super) enum Blocks {
+    /// A rivoli layer file per layer, opened O_DIRECT (index = layer - first_layer): block `e`
+    /// at `fmt.hbytes() + e·stride` (v1) or where the file's index puts it (v2/v3/v4),
+    /// `expert_bytes` useful — one region per expert, at slot base.
+    Layered {
+        fmt: RoutedFmt,
+        layers: Vec<LayerFile>,
+    },
+    /// An upstream snapshot read in place ([`super::regions`]).
+    Snapshot(super::regions::SnapshotTable),
+    /// A rANS-head copy of a snapshot ([`super::copy`]): one v5 layer file per layer, one region
+    /// per expert at slot base, in the snapshot's slot layout — `stride` and `proj` are the
+    /// snapshot's, taken from it at open, so the two cannot disagree.
+    Copy {
+        layers: Vec<LayerFile>,
+        stride: usize,
+        proj: [usize; 6],
+    },
+}
+
 impl ExpertSet {
+    /// Assemble a set from its dims and its on-disk blocks — the one constructor both openers
+    /// end in. The slot geometry is the blocks': a layer file's from its format, a snapshot's
+    /// from the runs its experts were laid out by.
+    pub(super) fn from_blocks(d: SetDims, blocks: Blocks) -> Self {
+        let (fmt, stride, slot_offsets) = match &blocks {
+            Blocks::Layered { fmt, .. } => (
+                *fmt,
+                fmt.geometry(d.expert_in, d.moe_inter).0,
+                fmt.slot_offsets(d.expert_in, d.moe_inter),
+            ),
+            Blocks::Snapshot(t) => (RoutedFmt::F4, t.stride, t.proj),
+            Blocks::Copy { stride, proj, .. } => (RoutedFmt::F4, *stride, *proj),
+        };
+        Self {
+            blocks,
+            first_layer: d.first_layer,
+            n_layers: d.n_layers,
+            n_experts: d.n_experts,
+            stride,
+            fmt,
+            slot_offsets,
+        }
+    }
+
     /// Open the routed expert set in one format. See [`RoutedFmt`] — extension,
     /// block-start offset, header magic, block count and block geometry are all read
     /// from it.
@@ -139,50 +156,34 @@ impl ExpertSet {
     /// bytes.
     pub fn open_routed(dir: &str, fmt: RoutedFmt, d: SetDims) -> Result<Self> {
         let SetDims {
-            first_layer,
-            n_layers,
             n_experts,
             expert_in,
             moe_inter,
+            ..
         } = d;
-        // Refused rather than left to underflow: `n_layers - first_layer` below is a
-        // `usize` subtraction, so an inverted range panicked inside `Vec::with_capacity`
-        // instead of naming the range. `SetDims` splits the `Range` into two fields to stay
-        // `Copy`, and nothing on the way in rejects an inverted one.
-        ensure!(
-            first_layer <= n_layers,
-            "layer range [{first_layer}, {n_layers}) is inverted"
-        );
-        let (stride, expert_bytes) = fmt.geometry(expert_in, moe_inter);
-        let mut files = Vec::with_capacity(n_layers - first_layer);
-        let mut layouts = Vec::with_capacity(n_layers - first_layer);
-        for layer in first_layer..n_layers {
-            let (f, layout) = open_layer(
-                dir,
-                fmt,
-                LayerDims {
-                    layer,
-                    n_experts,
-                    expert_in,
-                    moe_inter,
-                    stride,
-                },
-            )?;
-            files.push(f);
-            layouts.push(layout);
-        }
-        Ok(Self {
-            files,
-            layouts,
-            first_layer,
-            n_layers,
-            n_experts,
-            stride,
-            expert_bytes,
-            has_shared: fmt.has_shared(),
-            fmt,
-            slot_offsets: fmt.slot_offsets(expert_in, moe_inter),
-        })
+        let stride = fmt.geometry(expert_in, moe_inter).0;
+        let layers = d
+            .layers()?
+            .map(|layer| {
+                open_layer(
+                    dir,
+                    fmt,
+                    LayerDims {
+                        layer,
+                        n_experts,
+                        expert_in,
+                        moe_inter,
+                        stride,
+                    },
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self::from_blocks(d, Blocks::Layered { fmt, layers }))
+    }
+
+    /// Whether this set reads an upstream snapshot in place.
+    pub(super) fn is_snapshot(&self) -> bool {
+        matches!(self.blocks, Blocks::Snapshot(_))
     }
 
     /// Which routed format this set holds.
@@ -218,9 +219,23 @@ impl ExpertSet {
         Self::open_routed(dir, RoutedFmt::Vq3, d)
     }
 
-    /// Cold-read spec for a routed expert: aligned `begin`, on-disk `disk_len`, useful
-    /// `raw_len`, and the block's codec.
-    pub fn read_spec(&self, layer: usize, expert: usize) -> Result<ExpertReadSpec> {
+    /// Cold-read regions for a routed expert.
+    ///
+    /// **Known-thin coverage of a layer file's mapping.** `begin` is a function of the EXPERT
+    /// only, so `layers[layer - first_layer]` is observable solely through which fd comes back,
+    /// and no test in this tree pins it: the two this paragraph used to cite
+    /// (`tests/artifact.rs`, `tests/f4_loading.rs`) are not here. The instrument that did pin
+    /// it resolved each fd through `/proc/self/fd` and asserted the FILENAME — arrived at the
+    /// hard way, after two injected wrong mappings passed a distinct-fds check and an offset
+    /// check, because `layer % files.len()` is *identical* to `layer - first_layer` for a
+    /// 3-layer artifact.
+    ///
+    /// **A list of regions**: one, at slot offset 0, for a rivoli layer file (stored raw or as
+    /// an indexed file's compressed record — see
+    /// [`DiskSpan::codec`](super::regions::DiskSpan::codec)); one per contiguous run of the
+    /// expert's tensors for an upstream snapshot ([`super::regions`]). Every expert of a set
+    /// has the same count ([`Self::regions_per_expert`]) and slot offsets.
+    pub fn read_regions(&self, layer: usize, expert: usize) -> Result<Vec<ReadRegion>> {
         ensure!(
             (self.first_layer..self.n_layers).contains(&layer),
             "layer {layer} out of MoE range"
@@ -230,190 +245,76 @@ impl ExpertSet {
             "expert {expert} >= {}",
             self.n_experts
         );
-        self.spec_for_block(layer, expert)
-    }
-
-    /// Spec for block `block` in `layer` (`0..n_experts` routed, `n_experts` shared).
-    fn spec_for_block(&self, layer: usize, block: usize) -> Result<ExpertReadSpec> {
-        let idx = layer - self.first_layer;
-        let fd = self.files[idx].as_raw_fd();
-        match &self.layouts[idx] {
-            LayerLayout::Fixed { hbytes } => Ok(ExpertReadSpec {
-                fd,
-                begin: hbytes + block * self.stride,
-                disk_len: self.expert_bytes,
-                raw_len: self.expert_bytes,
-                codec: BlockCodec::Raw,
-            }),
-            LayerLayout::Indexed(index) => {
-                let e = *index
-                    .entries
-                    .get(block)
-                    .with_context(|| format!("block {block} not in index"))?;
-                let codec = match (e.flags, index.codec) {
-                    (FLAG_RAW, _) => BlockCodec::Raw,
-                    (FLAG_ZSTD, LayerCodec::Zstd(k)) => BlockCodec::Zstd(k),
-                    (FLAG_RANS, LayerCodec::Rans) => BlockCodec::Rans,
-                    (FLAG_RANS_MXFP8, LayerCodec::RansMxfp8) => BlockCodec::RansMxfp8,
-                    (flags, codec) => anyhow::bail!("block {block}: {flags} under {codec:?}"),
-                };
-                Ok(ExpertReadSpec {
-                    fd,
-                    begin: usize::try_from(e.offset).context("block offset exceeds usize")?,
-                    disk_len: e.disk_len as usize,
-                    raw_len: self.expert_bytes,
-                    codec,
-                })
+        let row = layer - self.first_layer;
+        match &self.blocks {
+            Blocks::Layered { layers, .. } | Blocks::Copy { layers, .. } => {
+                Ok(vec![layers[row].region(expert)?])
             }
+            Blocks::Snapshot(t) => t.regions(row * self.n_experts + expert),
         }
     }
 
-    /// Whether any layer holds at least one compressed (zstd or rANS) block.
+    /// Regions per expert, the same for every expert of the set.
+    pub fn regions_per_expert(&self) -> usize {
+        match &self.blocks {
+            Blocks::Layered { .. } | Blocks::Copy { .. } => 1,
+            Blocks::Snapshot(t) => t.regions_per_expert(),
+        }
+    }
+
+    /// Whether any layer holds at least one compressed (zstd or rANS) block. A snapshot's
+    /// regions are always raw.
     pub fn any_compressed(&self) -> bool {
-        self.layouts.iter().any(|l| match l {
-            LayerLayout::Fixed { .. } => false,
-            LayerLayout::Indexed(i) => i.entries.iter().any(|e| e.flags != FLAG_RAW),
-        })
+        match &self.blocks {
+            Blocks::Layered { layers, .. } | Blocks::Copy { layers, .. } => {
+                layers.iter().any(LayerFile::any_compressed)
+            }
+            Blocks::Snapshot(_) => false,
+        }
     }
 
-    /// Buffered read of one routed expert into `dst` (raw, zstd or rANS decode).
+    /// Read one routed expert into `dst`, decoding a compressed block — [`read_regions_into`]
+    /// over [`Self::read_regions`], with its own staging. `dst` must hold the expert's slot
+    /// layout ([`check_slot_fit`](super::regions::check_slot_fit)).
     pub fn read_expert_into(&self, layer: usize, expert: usize, dst: &mut [u8]) -> Result<()> {
-        ensure!(
-            dst.len() == self.expert_bytes,
-            "destination {} bytes != expert bytes {}",
-            dst.len(),
-            self.expert_bytes
-        );
-        let spec = self.read_spec(layer, expert)?;
-        read_block_into(&self.files[layer - self.first_layer], spec, dst)
+        read_regions_into(&self.read_regions(layer, expert)?, dst, &mut Vec::new())
     }
 
-    /// Read the shared expert's block (index `n_experts`) for resident placement. Refuses on
-    /// a format that has no such block rather than relying on the accidental EOF.
+    /// Read the shared expert's block (index `n_experts`) for resident placement.
+    ///
+    /// Refuses on a format that has no such block. That refusal is **not** redundant with
+    /// the EOF the read would otherwise hit: an `.f4` ends at exactly
+    /// `fmt.hbytes() + n_experts·stride`, so a read there fails only by the accident of
+    /// the file stopping where it does — an `.f4` with any trailing bytes would return
+    /// garbage and call it a shared expert. The check is on the FORMAT, which is the fact.
     pub fn shared_block(&self, layer: usize) -> Result<Vec<u8>> {
+        let Blocks::Layered { fmt, layers } = &self.blocks else {
+            anyhow::bail!(
+                "a snapshot set or its copy has no shared block: the shared expert is resident"
+            );
+        };
         ensure!(
-            self.has_shared,
+            fmt.has_shared(),
             "this expert set has no shared block: it holds {} routed experts and stops \
              there. The `.{}` format's shared expert, where the model has one at all, is a \
              resident tensor — in `resident.safetensors`, not in the layer file",
             self.n_experts,
-            self.fmt.ext()
+            fmt.ext()
         );
         ensure!(
             (self.first_layer..self.n_layers).contains(&layer),
             "layer {layer} out of MoE range"
         );
-        let spec = self.spec_for_block(layer, self.n_experts)?;
-        let mut out = vec![0u8; self.expert_bytes];
-        read_block_into(&self.files[layer - self.first_layer], spec, &mut out)?;
+        let region = layers[layer - self.first_layer].region(self.n_experts)?;
+        let mut out = vec![0u8; region.span.raw_len];
+        read_regions_into(&[region], &mut out, &mut Vec::new())
+            .with_context(|| format!("read shared block layer {layer}"))?;
         Ok(out)
     }
 
     pub fn expert_slot(&self) -> usize {
         self.stride
     }
-}
-
-/// Open one layer file O_DIRECT and confront it with `want`: its 40-byte header where the
-/// format carries one, its exact length for v1, or its validated index table for v2/v3.
-fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<(std::fs::File, LayerLayout)> {
-    let (layer, ext) = (want.layer, fmt.ext());
-    let path = format!("{dir}/L{layer:02}.{ext}");
-    let f = open_direct(&path).with_context(|| format!("open {path}"))?;
-    let len = f.metadata()?.len();
-    // Routed blocks, plus the shared one only where the format has one.
-    let total_blocks = want.n_experts + usize::from(fmt.has_shared());
-    if fmt.magic().is_none() {
-        let bytes = total_blocks as u64 * want.stride as u64;
-        ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
-        return Ok((f, LayerLayout::Fixed { hbytes: 0 }));
-    }
-    // Header via a separate BUFFERED fd — the O_DIRECT one belongs to the streamer, and 40
-    // bytes at offset 0 is neither length- nor buffer-aligned. Measured 2026-08-05: a
-    // 40-byte pread took 0.038 s where `std::fs::read` of 76 GLM layers took 180.1 s.
-    let mut hf =
-        std::fs::File::open(&path).with_context(|| format!("open {path} for its header"))?;
-    let mut raw = [0u8; EXPERT_HEADER_BYTES];
-    std::io::Read::read_exact(&mut hf, &mut raw).with_context(|| format!("read {path} header"))?;
-    let h = ExpertHeader::from_bytes(&raw, fmt)?;
-    check_header_dims(&path, &h, want)?;
-    if matches!(
-        h.version,
-        ExpertHeader::VERSION_V2 | ExpertHeader::VERSION_V3 | ExpertHeader::VERSION_V4
-    ) {
-        let codec = match h.version {
-            ExpertHeader::VERSION_V2 => LayerCodec::Zstd(h.chunks_per_block()?),
-            ExpertHeader::VERSION_V3 => LayerCodec::Rans,
-            ExpertHeader::VERSION_V4 => LayerCodec::RansMxfp8,
-            _ => unreachable!(),
-        };
-        let expert_bytes = fmt.geometry(want.expert_in, want.moe_inter).1;
-        let index = compressed::read_and_validate_index(
-            &mut hf,
-            IndexDims {
-                total_blocks,
-                expert_bytes,
-                stride: want.stride,
-                codec,
-                file_len: len,
-            },
-        )?;
-        return Ok((f, LayerLayout::Indexed(index)));
-    }
-    let bytes = fmt.hbytes() as u64 + total_blocks as u64 * want.stride as u64;
-    ensure!(len == bytes, "{path}: {len} bytes, expected {bytes}");
-    Ok((
-        f,
-        LayerLayout::Fixed {
-            hbytes: fmt.hbytes(),
-        },
-    ))
-}
-
-/// Confront a parsed header with the dims the set is being opened against.
-fn check_header_dims(path: &str, h: &ExpertHeader, want: LayerDims) -> Result<()> {
-    let LayerDims {
-        layer,
-        n_experts,
-        expert_in,
-        moe_inter,
-        stride,
-    } = want;
-    // `stride` is checked too, and it was not before. The converter writes the value it
-    // INDEXED BLOCKS WITH (`ExpertHeader::new`'s doc says why it is passed rather than
-    // re-derived) while `RoutedFmt::geometry` re-derives it here — so without this conjunct
-    // the header's one non-redundant field had no reader, and a writer whose stride disagreed
-    // with this build's would pass every check on a file of the right total length.
-    ensure!(
-        h.layer as usize == layer
-            && h.n_experts as usize == n_experts
-            && h.expert_in as usize == expert_in
-            && h.moe_inter as usize == moe_inter
-            && h.stride as usize == stride,
-        // `expert_in (hidden_size)` rather than bare `expert_in`: whoever reads this
-        // is holding a config.json and an artifact, and `expert_in` is a name that
-        // appears in neither. For GLM and V4 the value IS `hidden_size`; on K3 it
-        // is `routed_expert_hidden_size`, which is why both are named.
-        "{path}: header (layer {} experts {} expert_in {} moe_inter {} stride {}) \
-         disagrees with config (layer {layer} experts {n_experts} \
-         expert_in [hidden_size / routed_expert_hidden_size] {expert_in} \
-         moe_inter [moe_intermediate_size] {moe_inter} stride {stride})",
-        h.layer,
-        h.n_experts,
-        h.expert_in,
-        h.moe_inter,
-        h.stride
-    );
-    Ok(())
-}
-
-/// Open a file O_DIRECT (page-cache-bypassing NVMe DMA).
-fn open_direct(path: &str) -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    Ok(std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECT)
-        .open(path)?)
 }
 
 /// Load the 3 per-projection codebooks from `<dir>/codebooks.f32` (gate, up, down),
@@ -434,9 +335,10 @@ pub fn load_codebooks(dir: &str) -> Result<[Vec<f32>; 3]> {
     ])
 }
 
-/// The `f4_source` provenance block, written by every `.f4` converter and read by
-/// [`f4_layer_range`]. `layers` is the loader's sole source for which layers an artifact holds
-/// (a partial artifact is normal), so producer and consumer sit adjacent.
+/// The `f4_source` provenance block, written by every `.f4` converter (`convert_k3`,
+/// `convert_inkling` and `convert_inkling_small`) and read by [`f4_layer_range`]. `layers` is
+/// the loader's sole source for which layers an artifact holds (a partial artifact is normal),
+/// so producer and consumer sit adjacent.
 ///
 /// **CORRECTED 2026-11-25:** `--f4` on the Inkling converters QUANTIZES via
 /// `quant::quantize_f4_row`; they overwrite `chain` beside this block rather than letting it
@@ -517,10 +419,11 @@ fn source_block(
 /// The layer range an `.f4` artifact actually HOLDS, from `manifest.json`'s `f4_source`,
 /// confronted with the model's own layer count.
 ///
-/// **Read, never inferred from `num_hidden_layers`:** a V4 config's per-layer tables are
-/// indexed by the REAL layer id, so a partial artifact is normal. Absent or malformed is an
-/// ERROR (this is the loader's only source for which layers exist); `to > n_layers` mixes
-/// runs and `from >= to` holds nothing.
+/// **Read, never inferred from `num_hidden_layers`:** the live producer, `convert_k3`, never
+/// writes a routed set that starts at 0 (K3's layers below `first_k_dense_replace` are dense),
+/// and a `--from`/`--to` run writes a PARTIAL artifact of a model whose config still counts
+/// every layer. Absent or malformed is an ERROR (this is the loader's only source for which
+/// layers exist); `to > n_layers` mixes runs and `from >= to` holds nothing.
 pub fn f4_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usize>> {
     // EVERY converter that produces `.f4` is named, because the message is the first thing a
     // reader sees and "not a convert_v4 artifact" in front of a Kimi-K3 directory sends them
@@ -531,7 +434,7 @@ pub fn f4_layer_range(dir: &str, n_layers: usize) -> Result<std::ops::Range<usiz
         std::path::Path::new(dir),
         (
             "f4_source",
-            "convert_v4, convert_v41, convert_k3, convert_inkling, or convert_inkling_small",
+            "convert_k3, convert_inkling, or convert_inkling_small",
         ),
         n_layers,
     )

@@ -110,6 +110,12 @@ pub fn v4_expert_base(layer: usize, e: usize, n_experts: usize) -> String {
     expert_slot_name(&format!("layers.{layer}.ffn"), e, n_experts)
 }
 
+/// DeepSeek-V4.1's DSpark drafter layer `layer`'s routed expert `e`: `mtp.{layer}.ffn.experts.{e}`.
+/// Its shared expert is a resident fp8 tensor, so there is no `e == n_experts` slot to name.
+pub fn v41_mtp_expert_base(layer: usize, e: usize) -> String {
+    routed_expert_name(&format!("mtp.{layer}.ffn"), e)
+}
+
 // --- Kimi-K3 tensor naming ---------------------------------------------------------------
 //
 // Read off the checkpoint's own `model.safetensors.index.json` (497,220 tensors, 96 shards,

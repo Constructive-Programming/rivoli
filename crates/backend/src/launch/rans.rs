@@ -1,4 +1,4 @@
-//! `rans_decode`'s launcher: guards for the `RAN3` record geometry and one workgroup per tile.
+//! `rans_decode`'s launcher: guards for the `RAN4` record geometry and one workgroup per tile.
 
 use super::{Checked, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
@@ -25,7 +25,7 @@ fn checked(a: &RansDecode) -> Checked {
     })
 }
 
-/// Decode a `RAN3` record from `a.src` into `a.dst` on `stream`.
+/// Decode a `RAN4` record from `a.src` into `a.dst` on `stream`.
 ///
 /// # Safety
 /// `a.src` is valid for the record's full `disk_len` bytes, `a.dst` is `a.raw_len` writable

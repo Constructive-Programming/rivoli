@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1-Flash-1017's config schema — one architecture, one file.
 //!
-//! **Not [`crate::v4_config::V4Config`] with optional fields, and that is a measured
-//! decision, not a stylistic one.** V4.1 is a new architecture: 40 text layers plus 3 DSpark
+//! **Not V4-0731's `V4Config` with optional fields, and that is a measured decision, not a
+//! stylistic one.** V4.1 is a new architecture: 40 text layers plus 3 DSpark
 //! draft layers (V4: 43 + 1), `[32,32]` FP8 blocks (V4: `[128,128]`), `rms_norm_eps 1e-20`
 //! (V4: 1e-6), layered KV/index producers instead of per-layer ownership, two streamed Engram
 //! n-gram tables, and NO `tid2eid` hash-routed layers. A shared schema would let any of those

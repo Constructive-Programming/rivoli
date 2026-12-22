@@ -1,7 +1,5 @@
 //! The device-free half of the kernel-oracle scaffolding — the GENERIC slice of the old
-//! tree's tests/common/mod.rs (lines 1-737 there). The V4-checkpoint helpers that shared
-//! the file (Checkpoint/Oracle wiring, `/var/db/rivoli/...` paths) arrive with M8, their
-//! first consumer in this tree.
+//! tree's tests/common/mod.rs (lines 1-737 there). The V4 toy-model helpers are `v4.rs`.
 //!
 //! Originally shared by ten test binaries:
 //! `docs`, `invariants`, `kernel`, `f4_attn`, `kvcompress_kernel`, `kvcompress_probe`,
@@ -65,6 +63,7 @@ mod geometry;
 mod reference;
 mod rows;
 mod scoring;
+mod timing;
 mod upload;
 mod v4;
 
@@ -77,29 +76,38 @@ mod v4;
 // ONE grouped `use` rather than an attribute per line, and the grouping is what keeps the
 // suppression honest: the allow covers the re-export block and nothing else, so a genuinely
 // dead `use` inside a submodule still reports. A file-level `#![allow(unused_imports)]` here
-// would propagate down the module tree into all six files and suppress exactly that — the
+// would propagate down the module tree into every submodule and suppress exactly that — the
 // same argument the `DeviceBuf` re-export in `upload.rs` makes about attributing ONE item.
 #[allow(unused_imports)]
-pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, upload::*, v4::*};
+pub use {asserts::*, geometry::*, reference::*, rows::*, scoring::*, timing::*, upload::*, v4::*};
 
 #[cfg(feature = "rocm")]
 pub mod moe;
+
+#[cfg(feature = "rocm")]
+pub mod rans;
+
+/// The DeepSeek-V4.1-1214 snapshot: `RIVOLI_V41_ART`, else the shell gates' default
+/// (`tests/v41-snapshot.path`, embedded here so the two cannot drift).
+pub fn v41_snapshot_dir() -> String {
+    std::env::var("RIVOLI_V41_ART").unwrap_or_else(|_| {
+        include_str!("../../../../tests/v41-snapshot.path")
+            .trim()
+            .to_string()
+    })
+}
+
+/// The V4.1-1214 snapshot's directory and its shards, opened in place.
+pub fn open_v41_snapshot() -> (String, rivoli_artifact::format::Safetensors) {
+    let dir = v41_snapshot_dir();
+    let st = rivoli_artifact::format::Safetensors::open_dir(&dir).expect("open snapshot");
+    (dir, st)
+}
 
 // (`walk` stayed with its consumers — the cli crate's registry meta-gates own the one
 // copy; the kernel-oracle scaffolding here never walks the tree.)
 
 // ---------------------------------------------------------------------------------------
-// V4-Flash checkpoint scaffolding — `v4.rs`, ARRIVED 2026-08-16 with M8's four oracle suites
+// V4 toy-model scaffolding — `v4.rs`: the toy fixture and the one-layer prefill driver the
+// checkpoint-free V4 oracle suites share.
 // ---------------------------------------------------------------------------------------
-//
-// The old tree kept this in `common/mod.rs` because two suites drove the SAME two compressors
-// (layer 2 at ratio 4, layer 3 at ratio 128), one against the oracle alone and one against the
-// GPU, and a second copy of `compressor_w` would be a second set of shape assertions that could
-// drift apart while both stayed green. Three suites need it here.
-//
-// **The split note this replaces predicted exactly this**: "when that loader arrives it lands
-// in its own submodule beside the six above, not in this file — the umbrella holds module
-// declarations and re-exports only." It did, and `v4.rs` carries one thing the old copy could
-// not: the CONFIG PAIR, `Configs`, which holds the checkpoint's parsed `config.json` against
-// the oracle's hard-coded transliteration of it. Every dimension a launcher is handed comes
-// from the former; the latter builds the `Oracle` and nothing else.

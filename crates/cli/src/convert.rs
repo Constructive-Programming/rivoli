@@ -102,6 +102,25 @@ impl VerifyFlags {
     }
 }
 
+/// A repacker's read-back verdict on one block: `Ok` when `got` is `want` byte for byte, else the
+/// first differing offset — a lossless repack's only correct answer is zero differing bytes.
+pub fn compare_blocks(label: &str, block: usize, want: &[u8], got: &[u8]) -> Result<()> {
+    if want == got {
+        return Ok(());
+    }
+    let offset = want
+        .iter()
+        .zip(got)
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| want.len().min(got.len()));
+    anyhow::bail!(
+        "verify {label} block {block}: byte mismatch at offset {offset} \
+         (source {} bytes, output {} bytes)",
+        want.len(),
+        got.len()
+    );
+}
+
 /// `--from/--to`: the layer range of a converter whose default range is the whole model. One
 /// flattened struct, so converters cannot drift in how a range is spelled, defaulted, or
 /// refused.

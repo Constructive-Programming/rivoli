@@ -345,16 +345,6 @@ pub fn transpose_bf16(b: &[u8], r: usize, c: usize) -> Vec<u8> {
     bytes
 }
 
-/// Exact bf16 → f32 widening, re-serialized little-endian.
-pub fn widen_bf16_f32(b: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(b.len() * 2);
-    for x in b.chunks_exact(2) {
-        let v = bf16_to_f32(u16::from_le_bytes([x[0], x[1]]));
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    bytes
-}
-
 /// The five large attention projections `--fp8` quantizes, as target-name SUFFIXES.
 ///
 /// These are the dense trunk's matmuls — the only Inkling tensors whose every byte is spent in
@@ -413,7 +403,7 @@ pub fn emit_verbatim<'a>(
         return Ok(());
     }
     if wants_f32(&target) && dt == Dtype::Bf16 {
-        let bytes = widen_bf16_f32(b);
+        let bytes = crate::format::widen_bf16(b);
         w.add(target, Dtype::F32, TensorData::new(sh.to_vec(), bytes));
         return Ok(());
     }

@@ -34,20 +34,15 @@
 pub enum Arch {
     /// GLM-5.2: MLA (multi-head latent attention) + q-LoRA, with the DSA lightning indexer.
     GlmMoeDsa,
-    /// DeepSeek-V4-Flash-0731: shared-K=V MQA, sliding window + per-layer KV compression.
-    DeepseekV4,
-    /// DeepSeek-V4.1-Flash-1017: a NEW architecture, not a V4-0731 revision. Shared-K=V
-    /// MQA whose compressed KV and index keys come from 4 and 8 source layers, 384 routed
-    /// FP4 experts top-6, two streamed Engram n-gram tables, and — unlike V4 — no
+    /// DeepSeek-V4.1-Flash (the 1214 snapshot): a NEW architecture, not a V4-0731 revision.
+    /// Shared-K=V MQA whose compressed KV and index keys come from 4 and 8 source layers, 384
+    /// routed FP4 experts top-6, two streamed Engram n-gram tables, and — unlike V4 — no
     /// `tid2eid` hash-routed layers. Recognised at the ROOT spelling only
     /// (`DeepseekV41ForCausalLM` / `deepseek_v41`); the nested `deepseek_v41_text` and
     /// `deepseek_v41_vision` are refused so a trimmed sub-config cannot choose a decode
     /// path, the shape [`Arch::Inkling2`] and Qwen already establish.
     ///
-    /// **No engine arm yet, and the legality row is deliberately V4's.** The table answers
-    /// every flag the way V4's row does — the attention, router and quantization are V4's
-    /// shapes with new constants — while `main` bails at the door with
-    /// [`V41_ARM_NOT_BUILT`]. The port plan is `docs/investigations/v41-port.md`.
+    /// Its legality row is [`deepseek_v41`]. The port plan is `docs/investigations/v41-port.md`.
     V41,
     /// Kimi-K3: 69 KDA (linear-attention) layers interleaved with 24 gated MLA layers, and
     /// routed experts that run in a 3584-wide LATENT rather than at `hidden_size` 7168.
@@ -80,13 +75,12 @@ pub enum Arch {
 /// How many architectures [`Arch::ALL`] must carry. Hand-written on purpose: it is what
 /// turns "someone added a variant and forgot the list" from a silent hole into a length
 /// mismatch on `ALL`'s array type. See [`Arch::ordinal`].
-const ARCH_COUNT: usize = 8;
+const ARCH_COUNT: usize = 7;
 
 impl Arch {
     /// Every architecture, exactly once — the legality product test's first axis.
     pub const ALL: [Arch; ARCH_COUNT] = [
         Arch::GlmMoeDsa,
-        Arch::DeepseekV4,
         Arch::KimiK3,
         Arch::MuseGlimmer,
         Arch::QwenFlashNext,
@@ -108,13 +102,12 @@ impl Arch {
     const fn ordinal(self) -> usize {
         match self {
             Arch::GlmMoeDsa => 0,
-            Arch::DeepseekV4 => 1,
-            Arch::KimiK3 => 2,
-            Arch::MuseGlimmer => 3,
-            Arch::QwenFlashNext => 4,
-            Arch::Inkling2Loop => 5,
-            Arch::Inkling2 => 6,
-            Arch::V41 => 7,
+            Arch::KimiK3 => 1,
+            Arch::MuseGlimmer => 2,
+            Arch::QwenFlashNext => 3,
+            Arch::Inkling2Loop => 4,
+            Arch::Inkling2 => 5,
+            Arch::V41 => 6,
         }
     }
 
@@ -122,7 +115,6 @@ impl Arch {
     pub fn name(self) -> &'static str {
         match self {
             Arch::GlmMoeDsa => "glm-moe-dsa",
-            Arch::DeepseekV4 => "deepseek-v4",
             Arch::KimiK3 => "kimi-k3",
             Arch::MuseGlimmer => "muse-glimmer",
             // The docs scope and the kebab name are the same string on purpose (`SCOPES` in
@@ -147,7 +139,6 @@ impl Arch {
     pub fn summary(self) -> &'static str {
         match self {
             Arch::GlmMoeDsa => "MLA + q-LoRA, DSA lightning indexer",
-            Arch::DeepseekV4 => "shared-K=V MQA, sliding window + per-layer KV compression",
             Arch::KimiK3 => "69 KDA + 24 gated MLA (NoPE), latent-space routed experts",
             Arch::MuseGlimmer => "dense GQA 32Q/2KV, gated, 3 sliding (2048) per full layer",
             Arch::QwenFlashNext => {
@@ -193,56 +184,10 @@ pub enum AttnKind {
     Misa,
 }
 
-/// `--mode`'s accepted spellings, in variant order. ONE table per vocabulary: the parser,
-/// the `--dump-ids` header and any log line all read it, so the spelling a user types and
-/// the spelling a dump file records cannot drift apart.
-pub const MODES: [(&str, Mode); 3] = [
-    ("int3-vq", Mode::Int3Vq),
-    ("int4", Mode::Int4),
-    ("hybrid", Mode::Hybrid),
-];
-
-/// `--attn`'s accepted spellings, in variant order. There is deliberately no `auto`: the
-/// old tree's `auto` resolved to `dsa` when the artifact carried indexer weights, and
-/// with only the dense path built it could resolve to exactly one thing — a value whose
-/// whole purpose is to choose, that cannot choose, is a value that lies.
-pub const ATTNS: [(&str, AttnKind); 4] = [
-    ("dense", AttnKind::Dense),
-    ("streaming", AttnKind::Streaming),
-    ("dsa", AttnKind::Dsa),
-    ("misa", AttnKind::Misa),
-];
-
-/// Resolve one spelling against a vocabulary table, or say what was accepted.
-///
-/// Generic rather than written per enum: two copies of `match s { "..." => Ok(..) }` share a
-/// ~20-token prefix, the duplication `build.rs`'s jscpd gate forbids. The error is a `String`
-/// because that is what clap's `value_parser` takes — which costs core no clap dependency.
-pub fn parse_in<T: Copy>(table: &[(&'static str, T)], flag: &str, s: &str) -> Result<T, String> {
-    table
-        .iter()
-        .find(|(name, _)| *name == s)
-        .map(|(_, v)| *v)
-        .ok_or_else(|| {
-            let accepted: Vec<&str> = table.iter().map(|(name, _)| *name).collect();
-            format!(
-                "unknown {flag} value {s:?} (accepted: {})",
-                accepted.join(" | ")
-            )
-        })
-}
-
-/// The spelling of a value, from the same table its parser reads.
-///
-/// The `"?"` fallback is unreachable (`vocabularies_round_trip` asserts every variant reachable
-/// through [`Flag::ALL`] is in its table); it exists because a total function is cheaper than a
-/// `Result` no caller could act on.
-pub fn name_in<T: Copy + PartialEq>(table: &[(&'static str, T)], v: T) -> &'static str {
-    table
-        .iter()
-        .find(|(_, t)| *t == v)
-        .map_or("?", |(name, _)| *name)
-}
+mod expert_read;
+mod vocab;
+pub use expert_read::ExpertRead;
+pub use vocab::{ATTNS, MODES, name_in, parse_in};
 
 /// One thing a run can ask for, **whose answer can differ by architecture**. Closed on
 /// purpose: the domain is exactly the flags whose legality is an architectural question, so
@@ -264,7 +209,9 @@ pub fn name_in<T: Copy + PartialEq>(table: &[(&'static str, T)], v: T) -> &'stat
 /// Note the asymmetry among the rows that do exist: `Mode` and `Attn` carry their value
 /// because the answer differs per value (int4 decodes, hybrid does not), while
 /// `CachePolicy` does not because all three of its values stand or fall together on any
-/// given architecture.
+/// given architecture. `ExpertRead` carries WHICH knob, not a value: its three flags are
+/// presence-judged like `CachePolicy`, and grouped because one architecture supports them and
+/// the rest refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flag {
     Mode(Mode),
@@ -274,6 +221,7 @@ pub enum Flag {
     Ctx,
     Trace,
     Mtp,
+    ExpertRead(ExpertRead),
 }
 
 /// Where the valueless flags' ordinals start.
@@ -281,12 +229,13 @@ const VALUELESS: usize = MODES.len() + ATTNS.len();
 
 /// How many (arch, flag) columns exist. Same contract as [`ARCH_COUNT`]: the `5` is the
 /// count of valueless [`Flag`] variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` —
-/// hand-written so adding one cannot quietly skip [`Flag::ALL`].
+/// and the `3` the [`ExpertRead`] knobs, hand-written so adding one cannot quietly skip
+/// [`Flag::ALL`].
 ///
 /// > **CORRECTED 2026-08-31 (S1 review).** This once said `the 7 is the count of valueless
 /// > variants` while the expression has always been `VALUELESS + 5`. The five are now named,
 /// > so the next drift is a visible disagreement rather than an arithmetic one.
-const FLAG_COUNT: usize = VALUELESS + 5;
+const FLAG_COUNT: usize = VALUELESS + 5 + 3;
 
 impl Flag {
     /// Every flag value the CLI can present, exactly once — the product test's second
@@ -305,6 +254,9 @@ impl Flag {
         Flag::Ctx,
         Flag::Trace,
         Flag::Mtp,
+        Flag::ExpertRead(ExpertRead::ScalesInRam),
+        Flag::ExpertRead(ExpertRead::ExpertCopy),
+        Flag::ExpertRead(ExpertRead::FetchRing),
     ];
 
     /// Dense index over the whole flag domain — see [`Arch::ordinal`] for why this is an
@@ -333,6 +285,9 @@ impl Flag {
             Flag::Ctx => VALUELESS + 2,
             Flag::Trace => VALUELESS + 3,
             Flag::Mtp => VALUELESS + 4,
+            Flag::ExpertRead(ExpertRead::ScalesInRam) => VALUELESS + 5,
+            Flag::ExpertRead(ExpertRead::ExpertCopy) => VALUELESS + 6,
+            Flag::ExpertRead(ExpertRead::FetchRing) => VALUELESS + 7,
         }
     }
 
@@ -347,6 +302,7 @@ impl Flag {
             Flag::Ctx => "--ctx".to_string(),
             Flag::Trace => "--trace".to_string(),
             Flag::Mtp => "--mtp".to_string(),
+            Flag::ExpertRead(k) => k.spelling().to_string(),
         }
     }
 }
@@ -409,36 +365,36 @@ const TRACE_IS_TOKEN_MAJOR: &str = "--trace forces the prefill back to TOKEN-MAJ
      engine measured layer-major prefill at 2.15x token-major, and 28.20 reads/token \
      against 159.56; both are that engine's numbers, not this one's)";
 
-const V4_FORMAT_IS_THE_CHECKPOINTS: &str = "--mode names how ROUTED EXPERTS are stored, and \
-     on this architecture the checkpoint decides: the experts are `.f4` (e2m1 nibbles, one \
-     e8m0 scale per 32 weights) and there is no second container to choose between. The flag \
-     is ignored, and nothing in the run is stored in the format you named. What DOES move \
-     residency here is --max-mem, which decides how many of the 137 GiB of experts are pinned";
+const EXPERT_FORMAT_IS_THE_SNAPSHOTS: &str = "--mode names how ROUTED EXPERTS are stored, and \
+     on this architecture the checkpoint decides: the experts are read in place from the \
+     snapshot in its own FP4 format (e2m1 nibbles, one e8m0 scale per 32 weights), and there is \
+     no second container to choose between. The flag is ignored, and nothing in the run is \
+     stored in the format you named. What DOES move residency here is --max-mem, which decides \
+     how many of the routed experts are pinned";
 
-const V4_ATTENTION_IS_WINDOW_PLUS_BLOCKS: &str = "--attn names how attention SELECTS the rows \
+const WINDOW_PLUS_BLOCKS_HAS_NO_DENSE_PATH: &str = "--attn names how attention SELECTS the rows \
      it reads, and this architecture does not offer the choice: every layer attends a \
-     sliding_window ring PLUS the pooled blocks its per-layer KV compressor emitted, which is \
-     neither the dense causal prefix nor any of the three sparse selections. `dense` is \
-     ignored rather than honoured — there is no dense path here to fall back to";
+     sliding_window ring PLUS, on every compressed layer, the pooled blocks the shared KV \
+     compressors emitted — neither the dense causal prefix nor any of the three sparse \
+     selections. `dense` is ignored rather than honoured — there is no dense path here to fall \
+     back to";
 
-const V4_SPARSE_ATTN_IS_NOT_A_CHOICE: &str = "--attn names how attention SELECTS the rows \
+const BLOCK_INDEXER_SELECTS_NATIVELY: &str = "--attn names how attention SELECTS the rows \
      it reads, and this architecture does not offer the choice: streaming sinks, the DSA \
      token indexer and MISA are all row selections over a DENSE cache, and this cache is a \
-     sliding-window ring plus pooled blocks. Its own trained-in indexer ranks COMPRESSED \
-     BLOCKS — a different object from GLM's — and since the scored selection landed it \
-     decides the set natively, on every indexed layer, wherever the causally-legal set \
-     outgrows index_topk. Below that the set already fits and both rules name it, so there \
-     is no context ceiling and nothing here to pick. The flag toggles nothing; the run \
-     proceeds with the checkpoint's own selection";
+     sliding-window ring plus pooled blocks from shared compressors. Its own trained-in \
+     indexer ranks COMPRESSED BLOCKS — a different object from GLM's — and decides the set \
+     natively wherever the causally-legal set outgrows index_topk. Below that the set already \
+     fits and both rules name it, so there is no context ceiling and nothing here to pick. The \
+     flag toggles nothing; the run proceeds with the checkpoint's own selection";
 
-const V4_MTP_NEEDS_A_KERNEL: &str = "speculative decode on this architecture is blocked by a \
-     missing KERNEL, not a missing head, and that is which of the two would have to arrive \
-     first. The FP4 expert-range kernel is instantiated at R=1 only and its guard refuses \
-     anything else, so a V4 decode is structurally single-row: there is no verify pass to \
-     batch whatever a draft head might later offer, and no two-row FP4 kernel could be scored \
-     against an oracle that is bsz=1 only";
+const MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL: &str = "--mtp speculation on this architecture is \
+     blocked by a missing KERNEL, not a missing head. The FP4 expert-range kernel is \
+     instantiated at R=1 only and its guard refuses anything else, so the greedy decode is \
+     structurally single-row: there is no verify pass to batch a draft head's tokens. \
+     Speculative decode here is DSpark: pass --dspark with the snapshot directory instead";
 
-const V4_TRACE_PREFILL_IS_ONE_PASS: &str = "--trace still captures the routed-expert access \
+const TRACE_PREFILL_IS_ONE_PASS: &str = "--trace still captures the routed-expert access \
      stream, but this architecture's prefill is ONE whole-prompt pass — attention is its only \
      cross-token operation, so the ring seeding and the block pooling both take every row at \
      once. A v2 trace recovers its token delimiter from the layer id descending, so the whole \
@@ -473,14 +429,6 @@ const QWEN_FORMAT_IS_FP8: &str = "--mode names how ROUTED EXPERTS are stored, an
      block-128 FP8 (F8_E4M3 + widened F32 weight_scale_inv) and there is no second container to \
      choose between. The flag is ignored, and nothing in the run is stored in the format you \
      named. What moves residency here is --max-mem, which decides how many FP8 experts stay pinned";
-/// The V4.1 door's wording, shared by `main`'s dispatch and the CLI's two prompt-framing
-/// matches so the three cannot drift. **It is not a legality cell**: V4.1's row is V4's, so
-/// a bare `--bench` invocation is accepted by the table and this is the first refusal the
-/// user meets. The engine arm is the whole deferral — the config type, Engram tables and
-/// architecture identity all exist (`crates/artifact/src/v41_config.rs`,
-/// `crates/artifact/src/engram.rs`); the port plan is `docs/investigations/v41-port.md`.
-pub const V41_ARM_NOT_BUILT: &str = "DeepSeek-V4.1 engine arm not yet wired — the artifact is recognised and its config \
-     schema exists, but no kernel, converter or decode loop targets it yet";
 
 const QWEN_ATTN_IS_GDN_PLUS_QSA: &str = "--attn names how attention SELECTS the rows it reads, \
      and Qwen3.8-Flash-Next does not offer the choice: 36 of its 48 layers are GatedDeltaNet \
@@ -586,12 +534,7 @@ pub fn decide(arch: Arch, flag: Flag) -> Outcome {
     match arch {
         Arch::GlmMoeDsa => glm(flag),
         Arch::MuseGlimmer => muse_glimmer(flag),
-        // V4.1 shares V4's row on purpose: every flag answered here is an architectural
-        // question (expert format, attention selection, budget, KV ceiling, trace) whose
-        // answer the new checkpoint does not change — it changes constants, not the shape.
-        // The engine arm's absence is `main`'s bail, not a cell, because a `Refuse` on
-        // `--mode` would kill `rivoli DIR --bench N` before the deferral could say why.
-        Arch::DeepseekV4 | Arch::V41 => deepseek_v4(flag),
+        Arch::V41 => deepseek_v41(flag),
         Arch::KimiK3 => kimi_k3(flag),
         Arch::QwenFlashNext => qwen_flash_next(flag),
         Arch::Inkling2Loop => inkling2_loop(flag),
@@ -632,6 +575,7 @@ fn kimi_k3(flag: Flag) -> Outcome {
         // capture is faithful and costs the run nothing to be honest about.
         Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(K3_MTP_NEEDS_TWO_KERNELS),
+        Flag::ExpertRead(k) => k.on(Arch::KimiK3),
     }
 }
 
@@ -650,6 +594,7 @@ fn glm(flag: Flag) -> Outcome {
         // TOLD rather than something buried in an info line.
         Flag::Trace => Outcome::FallbackLoudly(TRACE_IS_TOKEN_MAJOR),
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
+        Flag::ExpertRead(k) => k.on(Arch::GlmMoeDsa),
     }
 }
 
@@ -689,49 +634,54 @@ fn muse_glimmer(flag: Flag) -> Outcome {
         // budgets weights only) — so both are not merely accepted here, they are the two
         // numbers the partition is a function of.
         Flag::MaxMem | Flag::Ctx => Outcome::Support,
+        Flag::ExpertRead(k) => k.on(Arch::MuseGlimmer),
     }
 }
 
-/// DeepSeek-V4-Flash's row — most of it is one fact worked out flag by flag: **this
+/// DeepSeek-V4.1's row — most of it is one fact worked out flag by flag: **this
 /// architecture chooses neither its expert format nor its attention selection.**
 ///
 /// EVERY value-carrying flag falls back loudly, forced the same way Glimmer's `--mode` was.
 /// `--mode` because the checkpoint owns the format; every `--attn` value because it owns the
-/// attention too — a ring plus pooled blocks, with the trained-in block indexer ranking blocks on
-/// the 21 indexed layers natively and always since M15 placed its weights and wired its kernels.
+/// attention too — a ring plus pooled blocks from shared compressors, with the trained-in block
+/// indexer ranking blocks natively.
 /// `Support` would record a knob nothing spent and `Refuse` would kill runs on a flag that
 /// contradicts nothing the user can change ([`muse_glimmer`]'s doc carries the no-flags half).
-/// The sparse three were `Refuse` while the indexer was unplaced and a positional stand-in
-/// imposed a context ceiling; with the ceiling gone, refusing `--attn dsa` on the one arm whose
-/// attention IS natively block-sparse would kill exactly the runs the flag describes.
+/// Refusing `--attn dsa` on the one arm whose attention IS natively block-sparse would kill
+/// exactly the runs the flag describes.
 ///
-/// `--cache-policy` and `--max-mem` are real here for a sharper reason than on GLM: the `.f4`
-/// set is 137 GiB against ~115 GiB of budget, so this arm CANNOT be fully resident on any
-/// configuration this machine has and the policy governs every token. `--ctx` sizes the KV ring,
-/// the compressed regions and the indexer's score scratch; memory is its only bound.
-fn deepseek_v4(flag: Flag) -> Outcome {
+/// `--cache-policy` and `--max-mem` are real here for a sharper reason than on GLM: the routed
+/// experts are read in place from the snapshot and cannot all be resident on any configuration
+/// this machine has, so the policy governs every token. `--ctx` sizes the KV ring, the
+/// compressed regions and the indexer's score scratch; memory is its only bound. `--mtp` is
+/// refused (no R>1 expert kernel); DSpark is the speculative path.
+fn deepseek_v41(flag: Flag) -> Outcome {
     match flag {
         // Every value together: the checkpoint's format is the same whichever was typed.
         Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid) => {
-            Outcome::FallbackLoudly(V4_FORMAT_IS_THE_CHECKPOINTS)
+            Outcome::FallbackLoudly(EXPERT_FORMAT_IS_THE_SNAPSHOTS)
         }
-        Flag::Attn(AttnKind::Dense) => Outcome::FallbackLoudly(V4_ATTENTION_IS_WINDOW_PLUS_BLOCKS),
+        Flag::Attn(AttnKind::Dense) => {
+            Outcome::FallbackLoudly(WINDOW_PLUS_BLOCKS_HAS_NO_DENSE_PATH)
+        }
         // Every sparse value together, like `--mode`: the checkpoint's attention is the
-        // same whichever was typed. Flipped from `Refuse` when M15 landed the scored
-        // selection — the row doc carries the argument.
+        // same whichever was typed, and its own indexer does the selecting — the row doc
+        // carries the argument.
         Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
-            Outcome::FallbackLoudly(V4_SPARSE_ATTN_IS_NOT_A_CHOICE)
+            Outcome::FallbackLoudly(BLOCK_INDEXER_SELECTS_NATIVELY)
         }
-        // The three knobs that are MORE real here than on GLM: the `.f4` set cannot fit on
-        // this machine, so residency governs every token rather than the tail of a working
-        // set — and `--ctx` sizes both the KV ring and the compressed region.
+        // The three knobs that are MORE real here than on GLM: the routed experts cannot all
+        // be resident on this machine, so residency governs every token rather than the tail
+        // of a working set — and `--ctx` sizes both the KV ring and the compressed region.
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        Flag::Trace => Outcome::FallbackLoudly(V4_TRACE_PREFILL_IS_ONE_PASS),
+        Flag::Trace => Outcome::FallbackLoudly(TRACE_PREFILL_IS_ONE_PASS),
         // NOT the shared `MTP_DEFERRED`: that one says the head is not loaded and the verify
         // pass is not built, and describes a decode-loop increment on a batch shape already
         // designed in. Here the blocker is one instantiation lower down and no other arm
         // shares it, so quoting GLM's wording would tell a user to wait for the wrong thing.
-        Flag::Mtp => Outcome::Refuse(V4_MTP_NEEDS_A_KERNEL),
+        Flag::Mtp => Outcome::Refuse(MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL),
+        // The arm the three knobs exist for: the snapshot's slot layout is what they read.
+        Flag::ExpertRead(k) => k.on(Arch::V41),
     }
 }
 
@@ -750,6 +700,7 @@ fn qwen_flash_next(flag: Flag) -> Outcome {
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
         Flag::Trace => Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE),
         Flag::Mtp => Outcome::Refuse(QWEN_MTP_NOT_LOADED),
+        Flag::ExpertRead(k) => k.on(Arch::QwenFlashNext),
     }
 }
 
@@ -758,32 +709,34 @@ fn qwen_flash_next(flag: Flag) -> Outcome {
 /// no longer has, and `--cache-policy` names a choice a static prefix does not offer. Everything
 /// else is [`inkling_row`]'s. Pinned by `inkling2_loop_row_is_the_s5_truth`.
 fn inkling2_loop(flag: Flag) -> Outcome {
-    inkling_row(
-        flag,
-        Members {
-            format: INKLING_MINI_FORMAT_IS_BF16,
-            cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
-        },
-    )
+    inkling_row(flag, MINI)
 }
+
+const MINI: Members = Members {
+    arch: Arch::Inkling2Loop,
+    format: INKLING_MINI_FORMAT_IS_BF16,
+    cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
+};
 
 /// **Inkling 2 Small's row, as of S6 (2026-11-25)** — the bigger-than-memory member, and the
 /// first Inkling row with a routed pool: the ~600 GB `.mxfp8` set makes `--cache-policy`,
 /// `--max-mem` and `--ctx` REAL where Mini refuses or ignores them (and `--trace`, which both
 /// accept since 2026-12-01). Everything else is [`inkling_row`]'s; `inkling2_row_is_the_s6_truth`.
 fn inkling2(flag: Flag) -> Outcome {
-    inkling_row(
-        flag,
-        Members {
-            format: INKLING_SMALL_FORMAT_IS_MXFP8,
-            cache_policy: Outcome::Support,
-        },
-    )
+    inkling_row(flag, SMALL)
 }
 
-/// The two cells where the members differ, named so a transposed pair is visible.
+const SMALL: Members = Members {
+    arch: Arch::Inkling2,
+    format: INKLING_SMALL_FORMAT_IS_MXFP8,
+    cache_policy: Outcome::Support,
+};
+
+/// The two cells where the members differ, named so a transposed pair is visible, and the member
+/// itself, which the [`ExpertRead`] cells are decided for.
 #[derive(Clone, Copy)]
 struct Members {
+    arch: Arch,
     format: &'static str,
     cache_policy: Outcome,
 }
@@ -806,6 +759,7 @@ fn inkling_row(flag: Flag, own: Members) -> Outcome {
         // premise and are owed to their own change.
         Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(INKLING_MTP_NOT_LOADED),
+        Flag::ExpertRead(k) => k.on(own.arch),
     }
 }
 

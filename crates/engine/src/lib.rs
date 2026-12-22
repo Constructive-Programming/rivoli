@@ -92,6 +92,6 @@ pub mod v41;
 // consumer programs against, and making it name the module the enum happens to live in is
 // one more detail the second consumer could get wrong.
 pub use seam::{
-    ArchCfg, DecodeStats, Decoded, Engine, GenSpec, OpenSpec, PoolKnobs, Scored, ScoredTop2,
-    TokenSink,
+    ArchCfg, DecodeStats, Decoded, Engine, ExpertSource, GenSpec, OpenSpec, PoolKnobs, Scored,
+    ScoredTop2, TokenSink,
 };

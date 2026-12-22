@@ -40,7 +40,7 @@
 
 use crate::fetch::stream::Streamer;
 use anyhow::{Result, anyhow, ensure};
-use rivoli_artifact::format::BlockCodec;
+use rivoli_artifact::format::DiskSpan;
 use rivoli_backend::{Stream, Timeline};
 use std::os::fd::RawFd;
 use std::sync::Arc;
@@ -53,18 +53,36 @@ use std::thread::JoinHandle;
 /// under Vulkan its host mapping (`RoutedPool::host_ptr`, not `ptr`).
 pub struct ReadSpec {
     pub fd: RawFd,
-    pub begin: usize,
-    /// On-disk byte count, uncompressed byte count, and on-disk encoding.
-    pub len: usize,
-    pub raw_len: usize,
-    pub codec: BlockCodec,
+    pub span: DiskSpan,
     pub dst: *mut u8,
+    /// Which expert of the batch this read belongs to. An expert streamed from an upstream
+    /// snapshot is several regions, so several reads; none of its tickets is published until
+    /// every one of its reads has its copy enqueued — see [`GroupGate`].
+    pub group: usize,
     /// Compressed-in-RAM pools: null decodes straight into `dst`; non-null caches the
     /// compressed record in `dst` and decodes the raw bytes into this scratch slot.
     pub decode_dst: *mut u8,
     /// `--divergence-log` only; see [`FetchFolds`]. `FetchFolds::OFF` in every build without the
     /// feature and every run without the flag.
     pub fold: FetchFolds,
+    /// `--scales-in-ram` (D6 arm B): the expert's scale head, decoded from host RAM into its slot.
+    /// On the first read of a miss only, `None` everywhere else.
+    pub ram: Option<RamDecode>,
+}
+
+/// D6 arm B: one expert's scale head, a `RAN4` record of `len` bytes at `record` in a
+/// device-visible host buffer, decoded into `raw_len` bytes at `dst` in its pool slot.
+///
+/// Enqueued on the fetch stream when the expert's weight read is QUEUED, before the read is
+/// submitted, so the GPU decodes while the NVMe reads; the expert's tickets publish after its
+/// last copy on that same in-order stream, so they cover the decode too and the consumer side
+/// is unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct RamDecode {
+    pub record: *const u8,
+    pub len: usize,
+    pub dst: *mut u8,
+    pub raw_len: usize,
 }
 
 /// What runs at ONE of the two fetch-path fold positions — before the copy (`bh`) or after it
@@ -261,6 +279,10 @@ pub struct AsyncFetch {
     io_wait_ns: Arc<AtomicU64>,
     /// Accumulated CPU chunked-zstd decode time on the reaper thread.
     decode_ns: Arc<AtomicU64>,
+    /// `[disk, ram]`: bytes the reaper has read from disk (each read's aligned window) and bytes
+    /// of scale records it has decoded from RAM — what a miss COST, so two arms whose bytes per
+    /// miss are equal cannot pass for different ones.
+    bytes: Arc<[AtomicU64; 2]>,
     /// Set once by the reaper on any fetch error: the ring is left dirty by a
     /// mid-batch bail, so it's abandoned rather than reused (reusing it would index
     /// stale `user_data` → C-side OOB / signal-index panic). `submit` then fails
@@ -299,6 +321,7 @@ impl AsyncFetch {
         let fetch_ns = Arc::new(AtomicU64::new(0));
         let io_wait_ns = Arc::new(AtomicU64::new(0));
         let decode_ns = Arc::new(AtomicU64::new(0));
+        let bytes = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
         let poisoned = Arc::new(AtomicBool::new(false));
         let reaper_state = Reaper {
             streamer,
@@ -306,6 +329,7 @@ impl AsyncFetch {
             fetch_ns: fetch_ns.clone(),
             io_wait_ns: io_wait_ns.clone(),
             decode_ns: decode_ns.clone(),
+            bytes: bytes.clone(),
             poisoned: poisoned.clone(),
             slot_tl: slot_tl.clone(),
         };
@@ -318,6 +342,7 @@ impl AsyncFetch {
             fetch_ns,
             io_wait_ns,
             decode_ns,
+            bytes,
             poisoned,
             slot_tl,
             slot_next: vec![0; nslots],
@@ -382,6 +407,11 @@ impl AsyncFetch {
     /// CPU chunked-zstd decompression time accumulated on the reaper thread.
     pub fn decode_ns(&self) -> u64 {
         self.decode_ns.load(Ordering::Relaxed)
+    }
+
+    /// `[disk, ram]` bytes the misses so far have cost — see the field.
+    pub fn bytes(&self) -> [u64; 2] {
+        self.bytes.each_ref().map(|b| b.load(Ordering::Relaxed))
     }
 
     /// Submit a layer's cold reads; returns one [`Ticket`] per read, in the same order.
@@ -483,6 +513,8 @@ struct Reaper {
     io_wait_ns: Arc<AtomicU64>,
     /// Shares [`AsyncFetch::decode_ns`]; this thread is the only writer.
     decode_ns: Arc<AtomicU64>,
+    /// Shares [`AsyncFetch::bytes`]; this thread is the only writer.
+    bytes: Arc<[AtomicU64; 2]>,
     /// Shares [`AsyncFetch::poisoned`]; this thread is the only writer.
     poisoned: Arc<AtomicBool>,
     /// Shares [`AsyncFetch::slot_tl`] — the timelines a ticket is redeemed against.
@@ -495,7 +527,7 @@ impl Reaper {
     fn run(mut self, rx: Receiver<ReapJob>) {
         for job in rx {
             // Once poisoned, the ring is dirty (a prior job bailed mid-batch, leaving
-            // undrained CQEs and stale queued/min_res). Touching it again would index a
+            // undrained CQEs and stale per-slot windows). Touching it again would index a
             // stale user_data → C-side OOB or a panic that kills this thread and hangs
             // every later consumer. So don't: abandon the ring and release the tickets.
             if self.poisoned.load(Ordering::Acquire) {
@@ -525,31 +557,22 @@ impl Reaper {
             fetch,
             io_wait_ns,
             decode_ns,
+            bytes,
             slot_tl,
             ..
         } = self;
         for (r, t) in job.reads.iter().zip(&job.tickets) {
-            // SAFETY: `dst` is an ALIGN-aligned device slot the pipeline keeps live until
-            // this read's signal resolves; the VQ blocks are VQ_ALIGN-aligned so the
-            // returned sub-offset is 0 (the slot start IS the block). `t.slot` came from
-            // `take_slot`, so its previous copy has retired.
-            // The returned sub-offset is DISCARDED, and that is now safe to do rather than
-            // merely customary. It used to feed a `debug_assert_eq!(sub, 0, "VQ expert read
-            // must be block-aligned")` — a check that is compiled out under `--release`, which
-            // is the profile every benchmark and every divergence run uses, so it enforced
-            // nothing exactly where it mattered. `RoutedGeom::check_reads_fit_their_slots`
-            // makes the property an `ensure!` at `open()` instead: block-aligned starts and
-            // supersets that fit one slot, refused before the run rather than during it.
-            // Keeping both would be two checks for one property, one of them inert.
-            let _sub = unsafe {
+            // SAFETY: `dst` (and a non-null `decode_dst`) address device slots the pipeline
+            // keeps live until this read's signal resolves, each owning the extent
+            // `Streamer::queue` names for the span's codec: the routed geometry proves it once
+            // per set at open (`RoutedGeom::check_reads_fit_their_slots` — the raw extents via
+            // `rivoli_artifact::format::check_slot_fit`, a kept record's aligned superset
+            // against the pool stride). `t.slot` came from `take_slot`, so its previous copy
+            // has retired.
+            unsafe {
                 streamer.queue(
                     r.fd,
-                    crate::fetch::stream::ReadSpan {
-                        begin: r.begin,
-                        len: r.len,
-                        raw_len: r.raw_len,
-                        codec: r.codec,
-                    },
+                    r.span,
                     crate::fetch::stream::ReadDst {
                         ptr: r.dst,
                         slot: u32::from(t.slot),
@@ -558,7 +581,14 @@ impl Reaper {
                     },
                 )?
             };
+            if let Some(h) = r.ram {
+                // SAFETY: `h.record` lies in the pool geometry's RAM-head buffer, which the pool
+                // drops only after this thread is joined (`RoutedPool::fetch` is declared first); `h.dst` is the head of the slot `r.dst` heads, owned the
+                // same way until this read's ticket resolves; `fetch` is live.
+                unsafe { streamer.decode_from_ram(h, fetch.raw()) }?;
+            }
         }
+        let mut gate = GroupGate::new(job.reads.iter().map(|r| r.group).collect());
         streamer.submit()?;
         // Everything above is CPU (building and submitting SQEs); the loop below blocks on
         // NVMe completions and CPU-decodes compressed blocks. `io_wait_ns` takes the
@@ -579,23 +609,66 @@ impl Reaper {
                 .ok_or_else(|| {
                     anyhow!("completion for slot {slot}, which this batch never queued")
                 })?;
-            // Publish the ticket: enqueued on the fetch stream AFTER `reap` queued this
-            // read's copy or CPU decode, so reaching this value means the bytes have landed.
-            // This is what a consumer's `wait` is gated on, and now the only thing published
-            // here — a `Signal::arm_on` used to follow, which is a `hipLaunchHostFunc` (a
-            // host round trip recorded INTO this stream) for a future nobody polled.
-            let t = job.tickets[u];
-            slot_tl[t.slot as usize].signal(fetch.raw(), t.value)?;
+            // Publish the tickets of this read's expert once its LAST read is reaped: enqueued
+            // on the fetch stream AFTER every one of that expert's copies or CPU decodes, so —
+            // the stream being in order — any one of those timelines reaching its value means
+            // the whole expert has landed. That is why a consumer waits on one ticket per
+            // expert. This is what a consumer's `wait` is gated on, and the only thing published
+            // here — a `Signal::arm_on` used to follow, a `hipLaunchHostFunc` for a future
+            // nobody polled.
+            for &i in gate.complete(u) {
+                let t = job.tickets[i];
+                slot_tl[t.slot as usize].signal(fetch.raw(), t.value)?;
+            }
         }
         let e_io = std::time::Instant::now();
         io_wait_ns.fetch_add(streamer.uring_wait_ns() - io0, Ordering::Relaxed);
         decode_ns.fetch_add(streamer.decode_ns() - dec0, Ordering::Relaxed);
+        let [disk, ram] = &**bytes;
+        disk.store(streamer.disk_bytes(), Ordering::Relaxed);
+        ram.store(streamer.ram_bytes(), Ordering::Relaxed);
         // Emitted on the REAPER thread against the same shared anchor as the decode
         // thread's spans, so a trace viewer draws them on one timeline. This is the pair
         // whose overlap the whole streaming design is a bet on: io-wait bars should sit
         // underneath the decode thread's gpu-wait bars, not beside them.
         crate::telemetry::spans::record("io-wait/uring-reap", "reaper", t_io, e_io);
         Ok(())
+    }
+}
+
+/// Which reads of a job may publish their tickets: a read's group (its expert) is released
+/// whole, at the reap of its last read. Split out so the release rule is testable without a
+/// device.
+struct GroupGate {
+    group: Vec<usize>,
+    left: Vec<usize>,
+    out: Vec<usize>,
+}
+
+impl GroupGate {
+    fn new(group: Vec<usize>) -> Self {
+        let mut left = vec![0; group.iter().max().map_or(0, |g| g + 1)];
+        for &g in &group {
+            left[g] += 1;
+        }
+        Self {
+            group,
+            left,
+            out: Vec::new(),
+        }
+    }
+
+    /// Read `i` has been reaped: the reads whose tickets may now be published — all of its
+    /// group's if it was the group's last, none otherwise.
+    fn complete(&mut self, i: usize) -> &[usize] {
+        let g = self.group[i];
+        self.left[g] -= 1;
+        self.out.clear();
+        if self.left[g] == 0 {
+            self.out
+                .extend((0..self.group.len()).filter(|&j| self.group[j] == g));
+        }
+        &self.out
     }
 }
 
@@ -681,6 +754,18 @@ mod tests {
             Some(0),
             "the slot whose timeline advanced is the one reissued"
         );
+    }
+
+    /// An expert's tickets are published together, at its LAST read, whatever order the
+    /// reads complete in — and a one-read expert is published at its own completion.
+    #[test]
+    fn a_groups_tickets_publish_at_its_last_read() {
+        let mut gate = GroupGate::new(vec![0, 0, 1, 2, 2]);
+        assert_eq!(gate.complete(1), [] as [usize; 0]);
+        assert_eq!(gate.complete(2), [2]);
+        assert_eq!(gate.complete(4), [] as [usize; 0]);
+        assert_eq!(gate.complete(0), [0, 1]);
+        assert_eq!(gate.complete(3), [3, 4]);
     }
 
     /// Round-robin, not first-fit: a slot just handed back is the LAST candidate, so slots

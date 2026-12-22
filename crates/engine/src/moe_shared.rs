@@ -1,16 +1,9 @@
-//! The routed-MoE machinery both `.f4` arms run: router, streamed experts, shared expert. The
-//! pool-free router GEMV and shared expert live in [`dense`], which DSpark's drafter also calls.
+//! V4.1's routed-MoE machinery: router, streamed experts, shared expert. The pool-free router
+//! GEMV and shared expert live in [`dense`], which DSpark's drafter also calls.
 //!
-//! V4 and V4.1 differ in four numbers (384/6 against 256/6, `moe_inter` 2304 against 2048,
-//! fp8 block 32 against 128) and in whether a hash-router branch exists — and in nothing
-//! else on this path. The launch sequence, the ticket protocol, the launch-order staging and
-//! the accumulator drain are one algorithm, so they live here once and each arm supplies a
-//! [`MoeIo`]: its gate weight's dtype, its bias (and optional hash row), its shared expert
-//! and the three buffers the per-token loop reads and writes.
-//!
-//! **Why this module exists at all.** Writing the second copy is what `build.rs`'s
-//! duplication gate refused; the alternative it forces — a shared body with per-arm inputs —
-//! is also the one that keeps a fix to the ticket protocol from landing in one arm only.
+//! The launch sequence, the ticket protocol, the launch-order staging and the accumulator drain
+//! live here; the engine supplies a [`MoeIo`] per layer — its gate weight's dtype, its bias, its
+//! shared expert and the three buffers the per-token loop reads and writes.
 
 mod dense;
 pub(crate) use dense::{GateWeight, SharedMlp};
@@ -32,6 +25,10 @@ use rivoli_core::routing::{
 };
 
 mod prefill;
+#[cfg(feature = "corruption-probe")]
+mod probe;
+#[cfg(feature = "corruption-probe")]
+pub(crate) use probe::MoeProbe;
 
 /// The routed-expert accumulator's rows: one per producer stream (compute, miss) plus the
 /// optional second device's.
@@ -93,25 +90,21 @@ impl MoeBufs {
     }
 }
 
-/// This layer's router inputs: the gate dtype, the selection bias, the hash table (null when
-/// the layer scores) and the resident shared expert.
+/// This layer's router inputs: the gate dtype, the selection bias and the resident shared
+/// expert.
 #[derive(Clone, Copy)]
 pub(crate) struct MoeArm {
     pub gate: GateWeight,
     pub bias: *const f32,
-    /// The hash layer's `tid2eid` row base for this token, or null when the layer scores.
-    pub hash: *const u32,
     pub shared: Fp8Mlp,
 }
 
 /// One call's per-layer inputs.
 #[derive(Clone, Copy)]
-pub(crate) struct MoeIo<'a> {
+pub(crate) struct MoeIo {
     pub layer: usize,
     pub gate: GateWeight,
     pub bias: *const f32,
-    pub hash: *const u32,
-    pub tokens: &'a [u32],
     pub shared: Fp8Mlp,
     pub xw: *const f32,
     pub xq: *mut f32,
@@ -119,20 +112,18 @@ pub(crate) struct MoeIo<'a> {
     pub m: usize,
 }
 
-impl<'a> MoeIo<'a> {
-    /// One layer's inputs: the arm's router and shared expert, over the engine's scratch.
-    pub(crate) fn new(layer: usize, tokens: &'a [u32], bufs: MoeBufs, arm: MoeArm) -> Self {
+impl MoeIo {
+    /// One layer's inputs over `m` rows: the router and shared expert, over the engine's scratch.
+    pub(crate) fn new(layer: usize, m: usize, bufs: MoeBufs, arm: MoeArm) -> Self {
         Self {
             layer,
             gate: arm.gate,
             bias: arm.bias,
-            hash: arm.hash,
-            tokens,
             shared: arm.shared,
             xw: bufs.xw,
             xq: bufs.xq,
             sub: bufs.sub,
-            m: tokens.len(),
+            m,
         }
     }
 }
@@ -171,7 +162,7 @@ struct RowCall<'a> {
 /// numbers. Bundled so every per-row helper takes the same three and no more.
 struct RowScope<'a, 'b> {
     pool: &'a mut RoutedPool,
-    io: &'b MoeIo<'b>,
+    io: &'b MoeIo,
     d: &'b MoeDims,
 }
 
@@ -184,6 +175,15 @@ struct BatchChunk {
     shared_rows: Option<usize>,
 }
 
+/// What one drain covers: `sub` rows `[t0, t0 + rows)` from `blocks` producer blocks of
+/// `rows * dim` u64 each.
+#[derive(Clone, Copy)]
+struct DrainSpan {
+    t0: usize,
+    rows: usize,
+    blocks: usize,
+}
+
 /// Everything the routed path owns between tokens.
 pub(crate) struct MoeState {
     /// The arm's numbers, resolved once at construction.
@@ -192,8 +192,6 @@ pub(crate) struct MoeState {
     pub gl_host: Vec<u8>,
     pub scores: Vec<f32>,
     pub choice: Vec<f32>,
-    /// `n_experts` zeros, for a hash layer's bias-free routing call.
-    pub zero_bias: Vec<f32>,
     pub sel: Vec<usize>,
     pub pri_sel: Vec<usize>,
     /// The batched path's deduplicated union of a chunk's picks, in first-seen order — and
@@ -219,6 +217,9 @@ pub(crate) struct MoeState {
     pub fetch_wait: std::time::Duration,
     /// The grouped prefill path's scratch, built the first time a layer takes it.
     group: Option<prefill::GroupBufs>,
+    /// `--divergence-log`'s state while armed ([`probe`]).
+    #[cfg(feature = "corruption-probe")]
+    pub(crate) probe: Option<MoeProbe>,
 }
 
 impl MoeState {
@@ -231,7 +232,6 @@ impl MoeState {
             gl_host: Vec::new(),
             scores: vec![0.0; d.n_experts],
             choice: vec![0.0; d.n_experts],
-            zero_bias: vec![0.0; d.n_experts],
             sel: Vec::with_capacity(d.top_k),
             pri_sel: Vec::with_capacity(d.top_k),
             union_sel: Vec::with_capacity(max_experts),
@@ -250,6 +250,8 @@ impl MoeState {
             shared_stream: HipStream::shared()?,
             fetch_wait: std::time::Duration::ZERO,
             group: None,
+            #[cfg(feature = "corruption-probe")]
+            probe: None,
         })
     }
 
@@ -277,9 +279,11 @@ impl MoeState {
     pub(crate) fn forward(
         &mut self,
         pool: &mut RoutedPool,
-        io: &MoeIo<'_>,
+        io: &MoeIo,
         sec: Option<&mut SecondaryMoETier>,
     ) -> Result<()> {
+        #[cfg(feature = "corruption-probe")]
+        self.probe_begin(pool);
         if io.m >= prefill::GROUPED_MIN_ROWS && sec.is_none() {
             return self.forward_grouped(pool, io);
         }
@@ -332,7 +336,7 @@ impl MoeState {
     }
 
     /// The router GEMV and the activation quantization the experts (not the router) see.
-    fn gate(&mut self, d: &MoeDims, io: &MoeIo<'_>) -> Result<()> {
+    fn gate(&mut self, d: &MoeDims, io: &MoeIo) -> Result<()> {
         let (dim, n_experts) = (d.dim, d.n_experts);
         let logits = self.gate_logits.ptr_mut().cast::<f32>();
         let x = io.xw;
@@ -357,13 +361,11 @@ impl MoeState {
     }
 
     /// `Gate.forward` for one row, on the host: fills [`Self::sel`].
-    fn select_row(&mut self, io: &MoeIo<'_>, t: usize) -> Result<()> {
+    fn select_row(&mut self, io: &MoeIo, t: usize) -> Result<()> {
         let (k, n) = (self.dims.top_k, self.dims.n_experts);
         let logits = &self.gl_host[t * n * 4..(t + 1) * n * 4];
-        // SAFETY: the caller's `bias` is `n_experts` f32 and `hash`, when non-null, is the
-        // `top_k` row its pin range-checked at load.
+        // SAFETY: the caller's `bias` is `n_experts` f32, length-checked at load (`read_bias`).
         let bias = unsafe { std::slice::from_raw_parts(io.bias, n) };
-        let hash = !io.hash.is_null();
         let policy = RoutePolicy {
             scoring: Scoring::SqrtSoftplus,
             top_k: k,
@@ -374,14 +376,6 @@ impl MoeState {
             scores: &mut self.scores,
         };
         route_into(logits, bias, policy, scratch);
-        if hash {
-            let tok = io.tokens.get(t).copied().unwrap_or(0) as usize;
-            // SAFETY: a hash layer's `tid2eid` was range-checked into a `[tokens, top_k]`
-            // table at load, and `tok` is a real token of this step.
-            let picks = unsafe { std::slice::from_raw_parts(io.hash.add(tok * k), k) };
-            self.sel.clear();
-            self.sel.extend(picks.iter().map(|&e| e as usize));
-        }
         Ok(())
     }
 
@@ -429,18 +423,12 @@ impl MoeState {
             // primary, so the secondary's row 2 is inside it.
             unsafe { sec.merge_into(self.moe_acc.ptr_mut().cast::<u64>())? };
         }
-        // SAFETY: `sub` row `t` is `dim` f32; `moe_acc` holds at least `MOE_ACC_ROWS * dim`
-        // u64 and every contributing stream drained in `launch_ranges`.
-        unsafe {
-            launch_moe_acc_drain(
-                io.sub.add(t * d.dim),
-                self.moe_acc.ptr_mut().cast::<u64>(),
-                d.dim,
-                MOE_ACC_ROWS,
-                1.0,
-                NULL_STREAM,
-            )
-        }
+        let span = DrainSpan {
+            t0: t,
+            rows: 1,
+            blocks: MOE_ACC_ROWS,
+        };
+        self.drain_rows(scope, span)
     }
 
     /// One batched chunk of rows: route them all, then dispatch their deduplicated union in
@@ -478,7 +466,7 @@ impl MoeState {
     }
 
     /// One chunk's expert dispatch: zero both producer blocks, join the router's
-    /// quantization, launch the union's ranges at `nrow = r`, then drain each row.
+    /// quantization, launch the union's ranges at `nrow = r`, then drain the chunk.
     fn batch_launch(
         &mut self,
         scope: &mut RowScope<'_, '_>,
@@ -503,27 +491,42 @@ impl MoeState {
             nrow: chunk.r,
         };
         self.launch_ranges(scope, args)?;
-        self.drain_rows(io, chunk)
+        // Both producer blocks: the chunk path has no second-device row.
+        let span = DrainSpan {
+            t0: chunk.t0,
+            rows: chunk.r,
+            blocks: 2,
+        };
+        self.drain_rows(scope, span)
     }
 
-    /// Drain each row's compute and miss blocks onto `io.sub`'s row — two `nrow = 1` drains
-    /// per row, because the blocks are `r` rows apart rather than `MOE_ACC_ROWS` lanes.
-    fn drain_rows(&mut self, io: &MoeIo<'_>, chunk: BatchChunk) -> Result<()> {
-        let d = self.dims;
-        let acc = self.moe_acc.ptr_mut().cast::<u64>();
-        // SAFETY: the miss block starts `r` rows into `moe_acc`, which holds
-        // `MOE_ACC_ROWS * MOE_BATCH_ROWS` of them.
-        let acc_miss = unsafe { acc.add(chunk.r * d.dim) };
-        for t in 0..chunk.r {
-            // SAFETY: `sub` row `t0 + t` is `dim` f32; both blocks hold `r * dim` u64 and
-            // every contributing stream drained in `launch_ranges`.
-            unsafe {
-                let out = io.sub.add((chunk.t0 + t) * d.dim);
-                launch_moe_acc_drain(out, acc.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
-                launch_moe_acc_drain(out, acc_miss.add(t * d.dim), d.dim, 1, 1.0, NULL_STREAM)?;
-            }
+    /// Drain `blocks` producer blocks onto `io.sub` rows `[t0, t0 + rows)` in ONE integer sum.
+    /// Producer `b`'s block starts `b * rows * dim` words into `moe_acc` (`launch_ranges` puts
+    /// the miss block `nrow * dim` in, the secondary merges at row 2 of a one-row call), which
+    /// is exactly the drain's block stride at `n = rows * dim`.
+    ///
+    /// One sum is what makes a row's bits independent of which experts were resident, and so
+    /// of `--max-mem` (P4): draining each block with its own f32 add made a chunk row
+    /// `(sub + resident) + missed`, which moves with the split.
+    fn drain_rows(&mut self, scope: &RowScope<'_, '_>, span: DrainSpan) -> Result<()> {
+        #[cfg(feature = "corruption-probe")]
+        self.probe_rows(scope, span)?;
+        let DrainSpan { t0, rows, blocks } = span;
+        let dim = self.dims.dim;
+        // SAFETY: `sub` rows `[t0, t0 + rows)` are `rows * dim` f32. `moe_acc` holds
+        // `MOE_ACC_ROWS * MOE_BATCH_ROWS * dim` u64, and both callers stay inside it: a one-row
+        // call drains `MOE_ACC_ROWS` blocks of `dim`, a chunk 2 blocks of `r * dim` with
+        // `r <= MOE_BATCH_ROWS`. Every contributing stream drained in `launch_ranges`.
+        unsafe {
+            launch_moe_acc_drain(
+                scope.io.sub.add(t0 * dim),
+                self.moe_acc.ptr_mut().cast::<u64>(),
+                rows * dim,
+                blocks,
+                1.0,
+                NULL_STREAM,
+            )
         }
-        Ok(())
     }
 
     /// Hand the second device's experts to its tier and keep the rest for the pool.
@@ -733,7 +736,7 @@ impl MoeState {
     }
 
     /// The resident fp8 shared expert, batched over all rows, on its own stream.
-    fn shared_expert(&mut self, d: &MoeDims, io: &MoeIo<'_>, m: usize) -> Result<()> {
+    fn shared_expert(&mut self, d: &MoeDims, io: &MoeIo, m: usize) -> Result<()> {
         let call = SharedMlp {
             from_xq: Fp8Bf16Gemv {
                 x: io.xq,
