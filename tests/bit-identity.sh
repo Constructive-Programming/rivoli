@@ -313,8 +313,14 @@ rmsnorm_weightless_batch 3 3 10 10'
 # census), `k_vq_wave_r1` (LTO merges it into the identical `k_vq_wave` on the Rust side),
 # `touch_region` (async.hip is not a REF_SOURCE: no output to compare, kernel_coverage's
 # UNROWED). Each must be one-sided, both ends. Rust's `argmax` is hipcc's `argmax_reduce`.
-ONE_SIDED='cmp_bytes cmp_nan_words k_vq_wave_r1 touch_region'
+# The kernels written after the tag are the rest: `no-c-twin.txt`, which `kernel_coverage` holds
+# equal to its own no-C-twin waivers on every `cargo test`.
 if [ -n "$CENSUS" ]; then
+    ONE_SIDED="cmp_bytes cmp_nan_words k_vq_wave_r1 touch_region
+$(grep -v '^#' "$HERE/bit-identity/no-c-twin.txt")" || {
+        echo "FAIL: no kernels read from $HERE/bit-identity/no-c-twin.txt" >&2
+        exit 2
+    }
     # `join` pairs on field 1 while `sort` orders whole lines; under a collating locale `_` and
     # spaces are ignored and the two orders can disagree (review 2026-11-20, reproduced).
     export LC_ALL=C
@@ -360,7 +366,7 @@ if [ -n "$CENSUS" ]; then
         >"$SCRATCH/joined.txt" || { echo "FAIL: join (unsorted input?)" >&2; exit 2; }
     awk -v one="$ONE_SIDED" -v table="$DIVERGE" '
         BEGIN {
-            n = split(one, o, " "); for (i = 1; i <= n; i++) side[o[i]] = 0
+            n = split(one, o, /[ \n]+/); for (i = 1; i <= n; i++) side[o[i]] = 0
             n = split(table, t, "\n")
             for (i = 1; i <= n; i++) { split(t[i], f, " "); pin[f[1]] = f[2] " " f[3] " " f[4] " " f[5] }
         }

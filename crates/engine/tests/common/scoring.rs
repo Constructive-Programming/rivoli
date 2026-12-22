@@ -276,8 +276,9 @@ pub fn guard_words_written(tail: Got, fill: Sentinel) -> usize {
 /// every launch: "untouched" then reads differently from "written".
 pub const UNTOUCHED: Sentinel = Sentinel(f32::from_bits(0x7fc0_5a5a));
 
-/// Words past every launch, which no thread may write: one whole 256-thread block
-/// (`ELEMENTWISE_BLOCK`), so every idle thread of the grid's last block lands on a sentinel.
+/// Words past every launch, which no thread may write. One whole 256-thread block
+/// (`ELEMENTWISE_BLOCK`): each idle thread of an elementwise grid's last block lands on a sentinel,
+/// and the first idle thread of a quantiser grid, whose threads own 128 words each, does too.
 pub const TAIL: usize = 256;
 
 /// `v` followed by [`TAIL`] [`UNTOUCHED`] words.

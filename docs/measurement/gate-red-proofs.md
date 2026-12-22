@@ -2265,6 +2265,26 @@ restored from a scratch copy (`cmp` rc 0), after the review round's changes to t
 present and held) is `classify`, whose plant rule the §18 stub arms red-proofed; it now also
 counts `SAME` as a passing row, which the two stubs above exercise.
 
+**CORRECTED 2026-12-22: the census had gone red unseen, and its list of twinless kernels is now held by a test.**
+Kernels written after the tag have no C twin. The census knew four one-sided names, written by hand in Phase 2, so each
+later Rust-only kernel printed `RED … no twin`: 72 of 118 rows on 2026-12-16, all of them already waived by
+`kernel_coverage`'s `ORACLE_VALIDATED` or `ROW_SUITES`. Nothing reddened on a `cargo test`, because the census runs on
+demand. The list is now `tests/bit-identity/no-c-twin.txt`. `the_barrier_census_lists_every_kernel_without_a_c_twin`
+holds it equal to those waivers on every `cargo test`; the census holds the other end. Receipts:
+`/var/cache/rivoli/scratch/qwen4-35b-work/item9/` and `kc1.log` beside it.
+
+| arm (2026-12-22, HEAD `9603497` plus this change) | observed | exit |
+|---|---|---|
+| clean census | 46/46 rows SAME, GREEN, the row count of the first record above | 0 |
+| `--plant=barrier` | exactly 11 rows red, 35 held; scripted `GREEN (plant barrier)` | 0 |
+| list empty, the new test | red, left `[]`, right the whole owed list | 101 |
+| `vaxpy` dropped from the list, census | `RED vaxpy: no twin` | 1 |
+| `gemv_f32` (has a C twin) added, census | `SETUP: gemv_f32 is listed one-sided but has both twins` | 2 |
+| `no_such_kernel` added, census | `SETUP: one-sided no_such_kernel not found on exactly one side` | 2 |
+
+Not shown: a barrier missing from a twinless kernel. This census compares with C and has nothing to compare there; only
+that kernel's own oracle suite can see it, and a race need not show in the bits.
+
 
 ## 22. Inkling 2 ORACLE_VALIDATED kernels — the census waiver and the device oracles (added 2026-11-24)
 
@@ -4231,3 +4251,40 @@ the predicted one; no witness was non-empty.
 - Real-weight rows are NOT EXAMINED: no vendored golden records one.
 - The rounding of the first quantise input (DE6/P7) is not in this change, and the chain suite cannot see it: its inputs are
   bf16 by construction.
+
+## 37-bis. The member's first quantise rounds its input to bf16 (2026-12-16; re-run on the new base 2026-12-22)
+
+Slice S5 of plan X1 commit 5 (DE6, P7). First-party's quantiser reads a bf16 tensor; the engine's `x_in` is f32. On
+`AmaxDivBf16`, `expert_quantise` rounds the rows to bf16 (`bf16_scale_inplace_f32` with scale 1), then runs
+`expert_quantise_on_grid`; the sibling's launches do not change. The placement is a PROVISIONAL ruling (owner item 12): what
+this section shows is that the engine does what the ruling says, not that the ruling moves the model toward first-party.
+Receipts under `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
+
+**What the gate scores.** `the_first_quantise_rounds_to_bf16_on_the_member_only` (`crates/engine/tests/qwen_expert_chain.rs`)
+moves the golden's bf16 input `x` off the grid (`x_off`, which rounds back to `x`) and runs the general entry on it. The
+member must give `w8a8_qdq(x)`, the sibling `pow2_qdq(x_off)`. The test refuses an arm whose rule does not move between
+`x_off` and `x`. Every quantise in the file now has 256 guard words after its rows.
+
+**Clean result** (`s5-clean3`, HEAD `9603497` plus the item 9 change and comments; binaries built outside the lock, witnesses
+0 bytes): 8 populations, 49,152 words, 0 differ. The chain test is unchanged: 40 populations, 1,277,952 words, 0 differ,
+flips 42 and 46. In the same arms `kernel_silu_mul_bf16` 6 passed, `kernel_act_quant_amax` 8, `kernel_v4_quant` 7. The chain
+and `kernel_silu_mul_bf16` counts are those of `s5-clean2`, run before the rebase onto `a1edfa1`.
+
+**Plants** (specs in `engine-c5/plants-s5/`, predictions written before the runs; witnesses 0 bytes; tree restored):
+
+| plant | S5 test, 8 populations | chain test, 40 populations | as predicted |
+|---|---|---|---|
+| rounding removed | member 4 RED, all 24,576 words; sibling 4 hold | 40 hold | yes |
+| the sibling rounds too | sibling 4 RED (63, 278, 62, 337 words); member 4 hold | 40 hold | yes |
+| rounding after the quantise | member 4 RED; sibling 4 hold | member up 8 RED; 32 hold | yes |
+| rounding covers one row | member prefill 2 RED, 8,192 words each (rows 2 to 5); decode and sibling 6 hold | 40 hold | yes |
+| rounding covers one word too many | panics on the guard: `1 words past n = 2048 were written` | the same panic | yes |
+| no case examined | RED, `VACUOUS: no word examined` | 40 hold | yes |
+
+The first plant ran on 2026-12-22 on the new base (`s5-plants3`). Its first spec did not compile (an unused variable is an
+error here), so its earlier arm tested nothing and is not counted. The other five ran on 2026-12-16, before the rebase
+(`s5-plants2`).
+
+**Not shown.** Whether rounding here moves the member toward first-party at model level: owed at member parity, as rounding
+on and off in paired dNLL with an A-vs-A control, and as a per-layer tap of the MoE input. The engine's own call sites, as in
+§37.

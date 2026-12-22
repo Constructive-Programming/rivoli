@@ -2,7 +2,7 @@
 //! checks, split out of `kernel_coverage.rs` (2026-12-03) to keep that file under the 800-line
 //! soft cap, as `launched_by.rs` was.
 
-use super::launched_by::LAUNCHED_BY;
+use super::launched_by::{LAUNCHED_BY, rowed_as};
 use super::{Cited, LAUNCH_STEM, bullet, common, shipped_kernels};
 use std::path::Path;
 
@@ -120,6 +120,16 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
         "kernel_moe_mxfp8_rans.rs",
     ),
 ];
+
+/// Whether the row name `row` carries an [`ORACLE_VALIDATED`] waiver.
+pub(super) fn waived(row: &str) -> bool {
+    ORACLE_VALIDATED.iter().any(|(k, _)| *k == row)
+}
+
+/// Whether `kernel` has a [`ROW_SUITES`] row.
+fn has_row_suite(kernel: &str) -> bool {
+    ROW_SUITES.iter().any(|(k, _)| *k == kernel)
+}
 
 /// The [`ORACLE_VALIDATED`] both-ends check: each waived name is a row name (`rowed`), and its
 /// oracle suite exists and cites its launcher. A waiver covering a kernel nothing checks is
@@ -268,7 +278,6 @@ fn row_list(dense: &str, name: &str) -> Vec<u32> {
 /// instantiation of the derived population has a row.
 #[test]
 fn every_rust_only_row_instantiation_has_its_row_suite() {
-    let waived = |l: &str| ORACLE_VALIDATED.iter().any(|(k, _)| *k == l);
     let owed: Vec<String> = LAUNCHED_BY
         .iter()
         .filter(|(k, l)| {
@@ -297,10 +306,7 @@ fn every_rust_only_row_instantiation_has_its_row_suite() {
             Some(format!("stale ROW_SUITES row ({k}, {s}): {}", why?))
         })
         .collect();
-    let unrowed: Vec<&String> = owed
-        .iter()
-        .filter(|k| !ROW_SUITES.iter().any(|(r, _)| r == k))
-        .collect();
+    let unrowed: Vec<&String> = owed.iter().filter(|k| !has_row_suite(k)).collect();
     if !unrowed.is_empty() {
         report.push(format!(
             "R >= 2 instantiations no C-twin row reaches, with no ROW_SUITES row:\n  {}",
@@ -312,5 +318,31 @@ fn every_rust_only_row_instantiation_has_its_row_suite() {
         "{} Rust-only row instantiations, each scored row-for-row by its suite ({} rows)",
         owed.len(),
         ROW_SUITES.len()
+    );
+}
+
+/// The one [`ROW_SUITES`] kernel that has a C twin: the tag's `gemv_fp8` takes `nrow = 2`.
+const C_TWINNED_ROW: &str = "gemv_fp8_r2";
+
+/// `tests/bit-identity.sh --census` pairs kernels with the tag's C objects and must be told which
+/// have no twin. Its list is held here to the waivers above, so a newly waived kernel reddens
+/// this test instead of the on-demand census, which is where the list went stale unseen
+/// (72 rows red by 2026-12-16). Not seen here: a Rust-only kernel that `LAUNCHED_BY` rows under
+/// a C-twinned launcher and that owes no `ROW_SUITES` row; the census itself reddens on it, as
+/// it does on a listed kernel that has a C twin or is not in the object.
+#[test]
+fn the_barrier_census_lists_every_kernel_without_a_c_twin() {
+    let path = common::repo_root().join("tests/bit-identity/no-c-twin.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let listed: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    let mut owed: Vec<String> = shipped_kernels()
+        .into_iter()
+        .filter(|k| waived(rowed_as(k)) || (k != C_TWINNED_ROW && has_row_suite(k)))
+        .collect();
+    owed.sort();
+    assert!(!owed.is_empty(), "no kernel without a C twin — wrong scan?");
+    assert_eq!(
+        listed, owed,
+        "{path:?} (left) is not the sorted list of kernels without a C twin (right)"
     );
 }

@@ -137,21 +137,22 @@ pub(super) const LAUNCHED_BY: &[(&str, &str)] = &[
     ("moe_acc_drain_to", "moe_acc_drain_to_s"),
 ];
 
+/// The name `kernel` is rowed under: its [`LAUNCHED_BY`] launcher's, or its own.
+pub(super) fn rowed_as(kernel: &str) -> &str {
+    LAUNCHED_BY
+        .iter()
+        .find(|(k, _)| *k == kernel)
+        .map_or(kernel, |&(_, l)| l)
+}
+
 /// The names the shipped kernels are rowed under — less [`UNROWED`], each kernel's
 /// [`LAUNCHED_BY`] launcher where it has one and its own name otherwise — sorted and
 /// deduplicated (two phases of one launcher are one row).
 pub(super) fn rowed_names() -> Vec<String> {
-    let rowed_as = |kernel: &str| {
-        LAUNCHED_BY
-            .iter()
-            .find(|(k, _)| *k == kernel)
-            .map_or(kernel, |&(_, l)| l)
-            .to_string()
-    };
     let mut rowed: Vec<String> = shipped_kernels()
         .iter()
         .filter(|k| !UNROWED.contains(&k.as_str()))
-        .map(|k| rowed_as(k))
+        .map(|k| rowed_as(k).to_string())
         .collect();
     rowed.sort();
     rowed.dedup();

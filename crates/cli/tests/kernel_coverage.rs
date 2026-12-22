@@ -35,7 +35,7 @@ mod launched_by;
 mod oracle_validated;
 
 use launched_by::{rowed_names, stale_launched_by};
-use oracle_validated::{ORACLE_VALIDATED, assert_oracle_validated};
+use oracle_validated::{ORACLE_VALIDATED, assert_oracle_validated, waived};
 use std::path::Path;
 
 /// Launchers whose oracle files arrive with a later milestone. `arrives` names the
@@ -627,11 +627,7 @@ fn every_rust_kernel_has_a_gate_row_and_a_launchers_row() {
     let rows: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
     // Every finding from both populations, gathered before one assert, so a defect that
     // breaks both shows both (a first assert would mask the second).
-    let rowed_gate: Vec<String> = rowed
-        .iter()
-        .filter(|n| !ORACLE_VALIDATED.iter().any(|(k, _)| *k == n.as_str()))
-        .cloned()
-        .collect();
+    let rowed_gate: Vec<String> = rowed.iter().filter(|n| !waived(n)).cloned().collect();
     let report: Vec<String> = [
         ("the bit-identity ROWS table", &rows, &rowed_gate),
         ("the `=>` launchers! rows", &arrows, &rowed),

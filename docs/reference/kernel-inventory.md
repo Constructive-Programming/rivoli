@@ -74,7 +74,8 @@ column is a query, and a query can be wrong.
   `qk_norm` and `act_quant_f8` were checked the same way on 2026-12-19, when their callers went.
   (CORRECTED 2026-12-16: `act_quant_f8_amax_prefix` and `silu_mul_bf16` are called by the
   `ExpertArith::AmaxDivBf16` arms of `qwen/expert.rs::expert_quantise_on_grid` and
-  `expert_swiglu`.) Their lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
+  `expert_swiglu`, and `bf16_scale_inplace_f32` gains a Qwen caller there, `expert_quantise`, which
+  rounds the member's first quantise input to bf16.) The first two's lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
   not a reachable path. Every CLI door refuses the member that selects that arm
   (`crates/cli/src/main.rs:205`, `bench.rs:128`, `serve/mod.rs:336`, all bailing
   `QWEN4_MOE_ARM_NOT_BUILT` until plan Q6), so no shipped binary reaches it; the only code that
