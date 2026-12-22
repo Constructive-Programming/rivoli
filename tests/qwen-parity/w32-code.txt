@@ -1,0 +1,32 @@
+-- Lending records for a small tool library, with a few useful reports.
+CREATE TABLE member (
+    member_id   INTEGER PRIMARY KEY,
+    full_name   TEXT    NOT NULL,
+    joined_on   DATE    NOT NULL
+);
+
+CREATE TABLE tool (
+    tool_id     INTEGER PRIMARY KEY,
+    label       TEXT    NOT NULL UNIQUE,
+    category    TEXT    NOT NULL,
+    deposit     NUMERIC(6,2) NOT NULL CHECK (deposit >= 0)
+);
+
+CREATE TABLE loan (
+    loan_id     INTEGER PRIMARY KEY,
+    tool_id     INTEGER NOT NULL REFERENCES tool,
+    member_id   INTEGER NOT NULL REFERENCES member,
+    out_on      DATE    NOT NULL,
+    due_on      DATE    NOT NULL,
+    back_on     DATE,
+    CHECK (due_on >= out_on)
+);
+
+-- A tool can only be in one pair of hands at a time.
+CREATE UNIQUE INDEX one_open_loan ON loan (tool_id) WHERE back_on IS NULL;
+
+-- Overdue items, longest outstanding first.
+SELECT m.full_name, t.label, l.due_on
+FROM loan AS l
+JOIN member AS m USING (member_id)
+JOIN

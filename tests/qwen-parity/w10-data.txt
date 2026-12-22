@@ -1,0 +1,25 @@
+{
+  "nursery": "Thornfield Plants",
+  "season": "spring",
+  "updated": "2031-04-14",
+  "currency": "EUR",
+  "beds": [
+    {
+      "bed": "A1",
+      "crop": "lavender",
+      "sown": "2030-09-20",
+      "trays": 36,
+      "cells_per_tray": 24,
+      "germination_rate": 0.71,
+      "unit_price": 3.4,
+      "notes": "Slow start after a cold week; strongest along the south edge."
+    },
+    {
+      "bed": "A2",
+      "crop": "thyme",
+      "sown": "2031-01-11",
+      "trays": 18,
+      "cells_per_tray": 40,
+      "germination_rate": 0.86,
+      "unit_price": 2.1,
+      "notes": "Ready to pot on

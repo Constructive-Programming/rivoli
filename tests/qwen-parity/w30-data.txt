@@ -1,0 +1,7 @@
+2031-06-08T04:12:07Z INFO  pump-ctl  boot: firmware 3.8.2, 4 channels, watchdog armed
+2031-06-08T04:12:09Z INFO  sensor    tank level 62% (1860 L), float switch OK
+2031-06-08T04:30:00Z INFO  schedule  zone=orchard start duration=25m
+2031-06-08T04:30:03Z INFO  valve     ch1 open, flow 41.2 L/min
+2031-06-08T04:41:18Z WARN  valve     ch1 flow 58.9 L/min exceeds expected 42 +/- 6
+2031-06-08T04:41:48Z WARN  valve     ch1 flow 61.4 L/min, possible burst line
+2031-06-08T04:42:1

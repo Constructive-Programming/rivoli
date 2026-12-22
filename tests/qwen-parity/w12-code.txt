@@ -1,0 +1,24 @@
+// A fixed-capacity ring buffer that overwrites its oldest entry when full.
+pub struct Ring<T: Copy + Default, const N: usize> {
+    slots: [T; N],
+    head: usize, // index of the oldest element
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> Ring<T, N> {
+    pub fn new() -> Self {
+        assert!(N > 0, "a ring needs at least one slot");
+        Ring { slots: [T::default(); N], head: 0, len: 0 }
+    }
+
+    /// Push a value, returning whatever had to be thrown away.
+    pub fn push(&mut self, value: T) -> Option<T> {
+        let tail = (self.head + self.len) % N;
+        let evicted = (self.len == N).then(|| self.slots[tail]);
+        self.slots[tail] = value;
+        if evicted.is_some() {
+            self.head = (self.head + 1) % N;
+        } else {
+            self.len += 1;
+        }
+        evicted

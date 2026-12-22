@@ -1,0 +1,7 @@
+How many handshakes take place if every person at a gathering of n people shakes hands once with every other? Each person shakes n - 1 hands, which suggests n times n - 1 handshakes in all. But this counts every handshake twice, once from each side, so the true number is n(n - 1)/2. For ten people that is forty-five.
+
+The argument generalises into a tool called double counting: count one collection in two ways and set the results equal. Here the collection consists of pairs made of a person and a handshake that the person took part in. Counting by handshakes gives twice the number of handshakes. Counting by persons gives the sum of how many hands each one shook.
+
+It follows that in any gathering, however haphazard the greetings, the sum of the individual tallies is even. Consequently the number of people who shook an odd number of hands must itself be even, because an odd number of odd terms would give an odd total. In the language of graphs, every finite graph has an even number of vertices of odd degree.
+
+A second consequence concerns walking. Imagine a town whose landmasses are joined by bridges, and ask for a stroll that crosses each bridge exactly

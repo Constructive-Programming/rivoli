@@ -1,0 +1,27 @@
+/* Run-length encoding for byte buffers, with explicit bounds checks. */
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Writes (count, byte) pairs into out; returns bytes written, or 0 if
+ * the destination is too small. Runs longer than 255 are split. */
+size_t rle_encode(const unsigned char *in, size_t n,
+                  unsigned char *out, size_t cap)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < n;) {
+        size_t run = 1;
+        while (i + run < n && run < 255 && in[i + run] == in[i])
+            run++;
+        if (used + 2 > cap)
+            return 0;
+        out[used++] = (unsigned char)run;
+        out[used++] = in[i];
+        i += run;
+    }
+    return used;
+}
+
+/* The inverse. A zero count or an odd length means corrupt input. */
+size_t rle_decode(const unsigned char *in, size_t n,
+                  unsigned

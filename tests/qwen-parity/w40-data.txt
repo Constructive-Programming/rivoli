@@ -1,0 +1,15 @@
+## Quarterly Report: Riverside Community Kitchen
+
+Figures cover July to September. Meal counts come from the serving sheets; costs from the treasurer's receipts.
+
+| Month     | Sessions | Meals served | Volunteers | Food cost (GBP) | Donated (kg) |
+|-----------|---------:|-------------:|-----------:|----------------:|-------------:|
+| July      |        9 |          612 |         34 |          488.20 |          210 |
+| August    |        8 |          701 |         27 |          603.75 |          164 |
+| September |        9 |          655 |         38 |          437.10 |          318 |
+| **Total** |       26 |         1968 |         48 |         1529.05 |          692 |
+
+The volunteer total counts each person once across the quarter, so it is smaller than the sum of the months.
+
+| Cost per meal | July | August | September |
+|---------------|-----

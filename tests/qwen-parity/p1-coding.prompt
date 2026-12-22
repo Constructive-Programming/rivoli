@@ -1,0 +1,1 @@
+Write a Python command-line program that reads a CSV file of bank transactions, groups them by month and category, flags likely duplicate charges, and prints a readable summary. Explain your design choices and include a few tests.

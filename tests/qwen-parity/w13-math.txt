@@ -1,0 +1,5 @@
+Suppose a village has a single well and two households that share it on alternate days, and suppose each morning there is a one in five chance that the rope breaks. How many mornings, on average, pass before the first break? This is a question about the geometric distribution, and it can be settled without summing any infinite series.
+
+Let E be the expected number of mornings up to and including the first break. On the first morning one of two things happens. With probability 1/5 the rope breaks, and we have waited exactly one morning. With probability 4/5 it holds, we have spent one morning, and the situation is exactly as it was before, because the rope has no memory of having survived. So the remaining wait is again E on average. Writing this out gives E = 1 + (4/5) E, hence E / 5 = 1 and E = 5.
+
+The same method handles richer questions. What is the expected number of coin tosses needed to see two heads in a row? Let A be the expectation from a fresh start and B the expectation when the last toss was a head. From a fresh start we toss once, and we move to state B or stay fresh with equal chance,

@@ -1,0 +1,7 @@
+Consider the sum of the first n odd numbers. For n equal to one we get 1, for two we get 1 + 3 = 4, for three we get 9, and for four we get 16. The pattern suggests that the total is always n squared. Why?
+
+One argument is pictorial. Begin with a single pebble. To turn a square of side k into a square of side k + 1, we must add a row of k pebbles along the top, a column of k pebbles down the side, and one more pebble to fill the corner. That is 2k + 1 new pebbles, which is exactly the next odd number. Since we start with a square and every step produces the next square, the sum of the first n odd numbers is n squared.
+
+The same idea can be written as induction. The base case holds because 1 equals 1 squared. Assume the claim for some k. Adding the next odd number gives k squared + 2k + 1, which factors as (k + 1) squared. The claim therefore holds for k + 1, and hence for every positive integer.
+
+Any difference of two squares, b

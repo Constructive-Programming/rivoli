@@ -1,0 +1,5 @@
+There are infinitely many prime numbers, and the classical proof is short enough to carry in your head. Suppose someone hands you a finite list and claims that it contains every prime. Multiply all the numbers on the list together and add one. The result leaves a remainder of one when divided by any prime on the list, so none of them divides it. Yet every integer greater than one has at least one prime divisor. That divisor is missing from the list, and the claim was false.
+
+A common misreading deserves attention. The argument does not say that the product plus one is itself prime. Take the list 2, 3, 5, 7, 11, 13. The product is 30030, and 30031 equals 59 times 509. Neither factor appears on the list, which is exactly what the proof promised and no more.
+
+The idea can be adapted to show more. Consider primes that leave remainder three on division by four, such as 3, 7, 11 and 19. Suppose there were only finitely many, and let P be their product. Form N = 4P - 1. This N is odd and leaves
