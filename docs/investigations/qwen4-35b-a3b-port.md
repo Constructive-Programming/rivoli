@@ -2337,3 +2337,18 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - `qwen_prefill` looked for `config.json` in this member's artifact, which carries `manifest.json`, so its member test failed before it examined anything. Fixed; its device run is owed.
   - Item 13, first of four windows (255 positions, mean dNLL and sd): first-party bf16 against first-party fp32 -0.0006, 0.122; first-party W8A8 against first-party bf16 +0.0163, 0.170; the engine with this member's arithmetic against first-party W8A8 -0.0125, 0.152, and against first-party fp32 +0.0032, 0.107. The first-party arms differ from each other by as much as the engine differs from them. No decision before all windows are in.
   - Review: correctness, FIX FIRST, all findings applied.
+- **2026-12-22, Round 19 — first device gates, the member's reference, both parity questions measured.** Nothing pushed. Receipts under `/var/cache/rivoli/scratch/qwen4-35b-work/` (`member-gates/`, `t16/`, `engine-arm/ids/`, `sib13/golden/`), every scored arm with an empty witness.
+  - Gates on `66919a83`: long context at 32k GREEN (30,784 tokens prefilled in 934 s, needle exact); determinism GREEN at 100, 40 and 20 GiB, 512 tokens, and the ids are the same at all three budgets; `qwen_prefill` GREEN on both artifacts, 13,670 rows each, zero differing logits; the smoke as `gate-red-proofs.md` §37-quater states.
+  - The capability plant (owner item 6) is red on checks 2, 3 and 9 and on nothing else. The first-party W8A8 reference then ran: seven greedy or scored 256-token cells and `load32`; three greedy cells repeat bit for bit from a copied kernel cache. The n-gram scale loads as bf16.
+  - Greedy ids: `load32` 32 of 32. The 256-token cells leave first-party at token 56, 14 and 12, where its own top-two margins are 0.375, 0.125 and 0. By the ruling on item 2 this is not a pass.
+  - Scored windows, 1,020 positions, mean dNLL, 95% half-width, sd, argmax differences, rms of the top-two margin's change:
+
+    | pair | mean | half | sd | argmax | margin |
+    |---|---|---|---|---|---|
+    | engine - first-party W8A8 | +0.0034 | 0.0182 | 0.296 | 72 | 0.397 |
+    | first-party W8A8 with an fp32 pipeline - first-party W8A8 | +0.0064 | 0.0175 | 0.285 | 71 | 0.397 |
+    | engine - first-party W8A8 with an fp32 pipeline | -0.0030 | 0.0153 | 0.250 | 68 | 0.337 |
+
+    The engine is as far from the reference as the reference is from itself in fp32. The fp32 run tuned its kernels anew, so its row may hold more than rounding. This finds no engine defect and is not a parity pass: no interval is inside the band.
+  - Item 13, the rule fixed in advance (`power.py closer`): INCONCLUSIVE against W8A8 (+0.0022 +- 0.0123) and against W8A8 with an fp32 pipeline (+0.0060 +- 0.0072). The sibling keeps its arithmetic. The gate's fixture is the outlier: engine minus fixture is +0.0111 +- 0.0110, while engine minus first-party on transformers 5.27.0 is +0.0002 (bf16), -0.0088 (W8A8), +0.0083 (fp32) and -0.0010 (W8A8, fp32 pipeline), each +- 0.010 to 0.014. Four windows cannot pass the band at this spread, whatever the engine does.
+  - Shared expert (owner item 14): with the held-back patch the greedy cells leave first-party at 27, 14 and 8, no later than without it. Its scored windows are owed.

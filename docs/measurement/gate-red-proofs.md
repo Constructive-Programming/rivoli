@@ -4365,5 +4365,9 @@ must equal the prompt length the CLI reports. Judged on a stub engine, with no d
 Below 1M the weights alone can exceed the K/V floor, so the memory cell judges nothing there and the green line says so.
 
 **The smoke** has cells for the end of a reply, both thinking modes, the ordered stream, a tool round trip, `--attn`, a
-prefill of more than one chunk, and first-party ids. **Not shown:** none of these cells has run on the device, and none has
-been shown red there; the two reference files are owed, so the ids cells are RED until they land.
+prefill of more than one chunk, and first-party ids. On the device (`66919a83`, 2026-12-22) every cell up to the first
+reference cell passed, and that cell was red on its missing file. With `tests/qwen4-moe-reference-load32.ids` in place it
+passes, 32 of 32 ids. The `ngram` file is still owed, so the gate is RED. **Not shown:** no other cell has been shown red on the device.
+
+An earlier run was discarded at the arm after the server: 36,941 MiB of GTT were still held once the server's lock was free,
+because the driver frees memory after the lock. The smoke now waits for both.

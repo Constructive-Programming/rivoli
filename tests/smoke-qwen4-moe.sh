@@ -96,8 +96,13 @@ grep -qF "unsupported reasoning_effort value" "$SCRATCH/effort.json" ||
     red serve "the 400 does not name reasoning_effort — see effort.json"
 ok "reasoning_effort medium refused with 400, naming the field"
 smoke_serve_down
-# The next arm reads the GTT guard before it takes the lock, so wait until the server's lock is free.
+# The driver frees the server's memory after the lock is free (36,941 MiB still held, 2026-12-22), and
+# the next arm's guard would call that a tenant: wait for both. Memory that stays is that guard's find.
 /usr/bin/flock "$LOCK" true
+for _ in $(seq 60); do
+    [ "$(gtt_used)" -gt $((1 << 30)) ] || break
+    sleep 1
+done
 
 # --- `--attn` inertness above the indexer's dense regime (tests/smoke-qwen-lib.sh) ---
 attn_sparse_ab_cell "toggles nothing"
