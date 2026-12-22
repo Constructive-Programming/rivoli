@@ -48,8 +48,13 @@
 //!
 //! The SwiGLU of the sibling (`launch_swiglu`, f32) has no bit-exact host model here, so its `h`
 //! stage is not scored; the sibling's SwiGLU arm and every call site's own arguments are seen
-//! only by `tests/qwen-parity.sh`. O5's real-weight rows are NOT EXAMINED: no vendored golden
-//! records one.
+//! only by `tests/qwen-parity.sh`.
+//!
+//! **Real weights.** O5's real-weight rows (the vendored taps of two experts in each of two layers,
+//! fed by real text) run the same stages on the prefill body, against the same references and S1's
+//! flip counts for them. The golden does not hold the weights, so that test runs where
+//! `RIVOLI_QWEN4_MOE_CKPT` names the source checkout and is a visible SKIP elsewhere;
+//! `RIVOLI_QWEN4_MOE_CKPT_REQUIRED=1` turns the skip into a failure.
 //!
 //! **S5.** A second test scores the first quantise, `expert_quantise`, on the goldens' `x`
 //! moved off the bf16 grid (`off_grid`): the member rounds to bf16 before quantising, the
@@ -80,9 +85,11 @@ use rivoli_engine::qwen::geometry::Dims;
 use rivoli_engine::resident::Shape;
 use rivoli_oracles::golden::bits_differ;
 use std::collections::BTreeMap;
-use w8a8::draws::{self, BLOCK, DOWN, ExpertId, HIDDEN, INTER, SALTS, TOPK, UP, Weights};
+use w8a8::draws::{self, BLOCK, DOWN, ExpertId, HIDDEN, INTER, SALTS, UP, Weights};
 use w8a8::golden_read::{GoldenSet, float};
-use w8a8::w8a8_s1::S1_MODULE_FLIPS;
+use w8a8::live::qwen4_moe_source;
+use w8a8::w8a8_real::{self, RealLayer};
+use w8a8::w8a8_s1::{S1_MODULE_FLIPS, S1_REAL_FLIPS};
 use w8a8::{DRAWS, golden, swiglu_tap};
 
 const MEMBER_CONFIG: &str =
@@ -304,12 +311,13 @@ fn device_swiglu(arith: ExpertArith, gate: &[f32], up: &[f32]) -> Vec<f32> {
     f32v(&back(&g))
 }
 
-/// One salt, weight draw and case: the golden, its routing and its inputs.
+/// One salt, weight draw and case, or one real-weight layer: the golden, its routing and its
+/// inputs.
 struct Case<'d> {
     label: String,
-    salt: &'static str,
-    spec: CaseSpec,
-    draw: &'static str,
+    body: Body,
+    /// The prefix of the golden's records: the weight draw, or the layer.
+    draw: String,
     g: GoldenSet,
     experts: Vec<ExpertId>,
     /// The token rows, `HIDDEN` wide.
@@ -333,12 +341,25 @@ impl<'d> Case<'d> {
             .collect();
         Self {
             label: format!("{salt} {} {draw}", spec.name),
-            salt,
-            spec,
-            draw,
+            body: spec.body,
+            draw: draw.to_owned(),
             g: golden(spec.name, salt),
             experts,
             x: token_rows(salt, spec.tokens),
+            w,
+        }
+    }
+
+    /// Layer `layer` of the real-weight golden, its experts' weights uploaded as `w`.
+    fn real(layer: &RealLayer, w: &'d [DevWeights<'d>; 2]) -> Self {
+        let g = w8a8_real::golden();
+        Self {
+            label: format!("real {}", layer.tap),
+            body: Body::Prefill,
+            draw: layer.tap.clone(),
+            experts: layer.routes(&g),
+            x: float(&g, &format!("{}.x", layer.tap)).1.to_vec(),
+            g,
             w,
         }
     }
@@ -352,7 +373,7 @@ impl<'d> Case<'d> {
         let (w, stage) = (&self.w[at], PROJECTIONS[at]);
         let label = format!("{}: {} {stage}", self.label, arm.who);
         let want = w.host(arm.reference, r);
-        let got = w.device(arm.arith, r, self.spec.body);
+        let got = w.device(arm.arith, r, self.body);
         let census = Census::measure(&label, Want(&want), Got(&got), &[]);
         ((label, census), got)
     }
@@ -360,7 +381,8 @@ impl<'d> Case<'d> {
     /// The up and down projections of `arm`, the down one fed the golden `h`; with the device
     /// outputs' words off the golden `up.out` and `down.out`.
     fn projections(&self, arm: Arm) -> (Vec<(String, Census)>, usize) {
-        let token_of: Vec<usize> = (0..self.experts.len()).map(|i| i / TOPK).collect();
+        let per_token = self.experts.len() * HIDDEN / self.x.len();
+        let token_of: Vec<usize> = (0..self.experts.len()).map(|i| i / per_token).collect();
         let slot: Vec<usize> = (0..self.experts.len()).collect();
         let up = Routed {
             x: &self.x,
@@ -385,8 +407,7 @@ impl<'d> Case<'d> {
 
     /// The SwiGLU of `arm` on the golden's gate and up halves, against the golden `h`.
     fn swiglu(&self, arm: Arm) -> (String, Census) {
-        let origin = format!("{} {}", self.salt, self.spec.name);
-        let tap = swiglu_tap(&self.g, self.draw, &origin);
+        let tap = swiglu_tap(&self.g, &self.draw, &self.label);
         let got = device_swiglu(arm.arith, &tap.gate, &tap.up);
         let label = format!("{}: {} h", self.label, arm.who);
         let census = Census::measure(&label, Want(&tap.h), Got(&got), &[]);
@@ -395,7 +416,7 @@ impl<'d> Case<'d> {
 
     /// This case's launches on one line: each launch's expert and its routed-row count.
     fn print_launches(&self) {
-        let groups: Vec<String> = launches(&self.experts, self.spec.body)
+        let groups: Vec<String> = launches(&self.experts, self.body)
             .iter()
             .map(|rows| format!("e{}×{}", self.experts[rows[0]].0, rows.len()))
             .collect();
@@ -406,11 +427,22 @@ impl<'d> Case<'d> {
             groups.join(" ")
         );
     }
+
+    /// Every stage of both members on this case, measured into `ms`; the member's flips against
+    /// first-party's `out`.
+    fn score(&self, [member, sibling]: [Arm; 2], ms: &mut Vec<(String, Census)>) -> usize {
+        self.print_launches();
+        let (member_ms, flips) = self.projections(member);
+        ms.extend(member_ms);
+        ms.push(self.swiglu(member));
+        ms.extend(self.projections(sibling).0);
+        flips
+    }
 }
 
 /// Every stage of both members over every salt, weight draw and case; the member's flips against
 /// first-party's `out` per weight draw, printed before any population is held.
-fn run(member: Arm, sibling: Arm) -> BTreeMap<&'static str, usize> {
+fn run(arms: [Arm; 2]) -> BTreeMap<&'static str, usize> {
     let (mut ms, mut flips) = (Vec::new(), BTreeMap::new());
     let salted = SALTS.into_iter().flat_map(|s| DRAWS.map(|d| (s, d)));
     for (salt, draw) in salted {
@@ -420,13 +452,8 @@ fn run(member: Arm, sibling: Arm) -> BTreeMap<&'static str, usize> {
         ];
         let w = host.each_ref().map(DevWeights::upload);
         for spec in CASES {
-            let c = Case::read(salt, draw, spec, &w);
-            c.print_launches();
-            let (member_ms, f) = c.projections(member);
+            let f = Case::read(salt, draw, spec, &w).score(arms, &mut ms);
             *flips.entry(draw).or_insert(0) += f;
-            ms.extend(member_ms);
-            ms.push(c.swiglu(member));
-            ms.extend(c.projections(sibling).0);
         }
     }
     println!("member flips against the golden out, per draw: {flips:?}");
@@ -453,20 +480,39 @@ fn arms() -> [Arm; 2] {
 
 #[test]
 fn both_members_run_their_own_arithmetic_and_the_member_flips_where_s1_does() {
-    println!("O5's real-weight rows NOT EXAMINED: no vendored golden records one");
     let d = dims_of::<Qwen4Moe>(MEMBER_CONFIG);
     assert_eq!(
         (d.hidden, d.moe_inter),
         (HIDDEN, INTER),
         "the member's (hidden, moe_inter) against the anchor's"
     );
-    let [member, sibling] = arms();
-    let flips = run(member, sibling);
+    let flips = run(arms());
     assert_eq!(
         flips.into_iter().collect::<Vec<_>>(),
         S1_MODULE_FLIPS.to_vec(),
         "the member's flips against first-party's out, against S1's"
     );
+}
+
+/// The same stages on the checkpoint's own weights. Where they come from is
+/// `RealLayer::weights`, which holds each tensor to the sha256 the reference run stamped.
+#[test]
+fn the_real_weight_rows_run_both_arithmetics_and_the_member_flips_where_s1_does() {
+    let hole = "the real-weight up, h and down stages of both members";
+    let Some(dir) = qwen4_moe_source("qwen_expert_chain real rows", hole) else {
+        return;
+    };
+    let layers = RealLayer::all(&w8a8_real::golden());
+    let (mut ms, mut flips) = (Vec::new(), Vec::new());
+    for layer in &layers {
+        let host = [UP, DOWN].map(|proj| layer.weights(&dir, proj));
+        let w = host.each_ref().map(DevWeights::upload);
+        let f = Case::real(layer, &w).score(arms(), &mut ms);
+        flips.push((layer.tap.as_str(), f));
+    }
+    println!("member flips against the real golden's out, per layer: {flips:?}");
+    hold_all(&ms);
+    assert_eq!(flips, S1_REAL_FLIPS, "the member's flips against S1's");
 }
 
 /// `x` with a pattern in `1..=0x7fff` ORed into the low half of each nonzero word: every word

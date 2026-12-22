@@ -196,11 +196,17 @@ pub fn meta_json(g: &GoldenSet, key: &str) -> Value {
 /// presence check. Two of K3's were presence-only until review 2026-08-11 and could be
 /// satisfied by the driver's own failure sentinels.
 pub fn provenance(g: &GoldenSet, salt: &str, pairs: &[(&str, &str)]) {
+    assert_eq!(g.meta_get("salt"), Some(salt), "{salt}: metadata salt");
+    unperturbed(g, salt, pairs);
+}
+
+/// [`provenance`] without the salt, for a golden captured on real weights, which draws nothing;
+/// `who` names it in the messages.
+pub fn unperturbed(g: &GoldenSet, who: &str, pairs: &[(&str, &str)]) {
     g.expect_defect("None")
         .expect("a vendored anchor golden is an unperturbed run");
-    assert_eq!(g.meta_get("salt"), Some(salt), "{salt}: metadata salt");
     for (key, want) in pairs {
-        assert_eq!(g.meta_get(key), Some(*want), "{salt}: metadata {key}");
+        assert_eq!(g.meta_get(key), Some(*want), "{who}: metadata {key}");
     }
 }
 

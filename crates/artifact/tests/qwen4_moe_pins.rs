@@ -102,12 +102,6 @@ fn upstream() -> impl Iterator<Item = &'static str> {
 /// fight on every correction. It does not exist yet, and its absence is not a failure either.
 const EXEMPT: &str = "anchor.md";
 
-/// The arming switches of the live half, D6's spellings. `RIVOLI_*` is one flat namespace across
-/// every test binary, so both were grepped for first (2026-12-14: neither existed under
-/// `crates/`, `tests/` or `.github/`).
-const SOURCE: &str = "RIVOLI_QWEN4_MOE_CKPT";
-const REQUIRED: &str = "RIVOLI_QWEN4_MOE_CKPT_REQUIRED";
-
 fn vendored(name: &str) -> Vec<u8> {
     let path = Path::new(DIR).join(name);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -154,22 +148,14 @@ fn the_compiled_in_vocabulary_is_the_pinned_one() {
     common::pins::assert_pin(name, VOCAB, len, fnv);
 }
 
-/// The source checkout the live half confronts, or `None` after a visible SKIP. An empty value
-/// is unset, as it is for the REQUIRED switch; a value that names a directory without the source
-/// in it fails. Both rules are argued on the shared helpers.
+/// The source checkout the live half confronts, or `None` after a visible SKIP.
 fn source() -> Option<PathBuf> {
-    let Some(dir) = std::env::var_os(SOURCE).filter(|v| !v.is_empty()) else {
-        let hole = format!(
-            "{} upstream files and {} shard headers",
-            upstream().count(),
-            SHARDS.rows(6).expect("the header digest parses").len()
-        );
-        common::live::skip_unless_required("qwen4_moe live source half", SOURCE, REQUIRED, &hole);
-        return None;
-    };
-    let dir = PathBuf::from(dir);
-    common::live::require_probe(SOURCE, &dir, "config.json");
-    Some(dir)
+    let hole = format!(
+        "{} upstream files and {} shard headers",
+        upstream().count(),
+        SHARDS.rows(6).expect("the header digest parses").len()
+    );
+    common::live::qwen4_moe_source("qwen4_moe live source half", &hole)
 }
 
 /// Every vendored upstream file byte-for-byte against the source file of its upstream name.

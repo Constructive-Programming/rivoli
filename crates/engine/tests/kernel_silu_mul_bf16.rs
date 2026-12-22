@@ -9,7 +9,7 @@
 //! - every bf16 gate times `u = 1`, against the vendored `act_fn.out` table of both salts (the
 //!   device's bf16 SiLU over all 65,536 patterns, `w8a8-anchor-tables-*.bin`);
 //! - the golden `h` tap, recomputed from the golden's own `up.out` (gate half, up half) for both
-//!   salts, both cases and both weight draws;
+//!   salts, both cases and both weight draws, and for both layers of the real-weight golden;
 //! - random bf16 pattern pairs and constructed edges (product ties, the round-to-infinity edge,
 //!   infinities and NaN, subnormal products, signed zeros), against `tileq` through the table.
 //!   `tileq`'s two-rounding model is itself scored against the golden `h` tap (T3,
@@ -46,7 +46,8 @@ use rivoli_oracles::tileq::{self, Bf16, GateUp};
 use rivoli_oracles::v4oracle::weights::NamedRng;
 use std::cmp::Ordering;
 use w8a8::draws::SALTS;
-use w8a8::golden_read::float;
+use w8a8::golden_read::{GoldenSet, float};
+use w8a8::w8a8_real::{self, RealLayer};
 use w8a8::{DRAWS, golden, swiglu_tap};
 
 /// Every bf16 bit pattern.
@@ -173,19 +174,25 @@ fn every_bf16_gate_reproduces_the_measured_silu_table() {
     score_all(SALTS.into_iter().map(table_pop).collect());
 }
 
+/// The `h` tap of `draw` in `g` against the gate and up halves of its own `up.out`; `origin` names
+/// the golden.
+fn h_pop(g: &GoldenSet, draw: &str, origin: &str) -> Pop {
+    let tap = swiglu_tap(g, draw, origin);
+    Pop {
+        label: format!("{origin} {draw}: golden h tap"),
+        g: tap.gate,
+        u: tap.up,
+        want: tap.h,
+    }
+}
+
 /// One salt's golden `h` taps, each against the gate and up halves of the same golden's `up.out`.
 fn golden_pops(salt: &str) -> Vec<Pop> {
     let mut pops = Vec::new();
     for case in ["decode", "prefill"] {
         let g = golden(case, salt);
         for draw in DRAWS {
-            let tap = swiglu_tap(&g, draw, &format!("{salt} {case}"));
-            pops.push(Pop {
-                label: format!("{salt} {case} {draw}: golden h tap"),
-                g: tap.gate,
-                u: tap.up,
-                want: tap.h,
-            });
+            pops.push(h_pop(&g, draw, &format!("{salt} {case}")));
         }
     }
     pops
@@ -193,7 +200,11 @@ fn golden_pops(salt: &str) -> Vec<Pop> {
 
 #[test]
 fn the_golden_h_tap_is_reproduced_from_its_gate_and_up() {
-    score_all(SALTS.into_iter().flat_map(golden_pops).collect());
+    let real = w8a8_real::golden();
+    let layers = RealLayer::all(&real);
+    let real_pops = layers.iter().map(|l| h_pop(&real, &l.tap, "real"));
+    let salted = SALTS.into_iter().flat_map(golden_pops);
+    score_all(salted.chain(real_pops).collect());
 }
 
 /// Words of `p` where the single-rounding model `rbf16(silu(g) · u)` (f32 SiLU) and where the

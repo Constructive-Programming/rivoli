@@ -4404,3 +4404,22 @@ passed as this arm's. The sampler now starts at the arm's witness file; with ano
 reports the arm's own peak.
 
 **Not shown.** No device run of either parity gate yet: the references are being made.
+
+## 37-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
+
+`w8a8-anchor-real-rows.bin` holds first-party taps of two experts in each of layers 0 and 39 over 20 tokens. The expert
+weights are read from the checkpoint and held to the sha256 stamped by the capture; without `RIVOLI_QWEN4_MOE_CKPT` the
+rows that need them print a skip, and `RIVOLI_QWEN4_MOE_CKPT_REQUIRED=1` turns the skip red. The pinned figures come from a
+numpy replay made before the gate ran. Plants, on a copy of the tree, by the reviewer:
+
+| plant | red |
+|---|---|
+| each expert reads the other's rows | T1, `real/L0.up.` row 0: 3.05e-1 against 5.00e-5 |
+| the router weights reversed | T4, `real/L0: weighted` |
+| gate and up fused in the wrong order | the sha256 stamp |
+| an expert's scales reordered after the hash | T1: 2.09e-1 against 8.80e-5 |
+| the rows of `x` repeated for the wrong token | S1, row 1: 2.98e-2 against 5.89e-5 |
+| one layer of the two scored | the layer list |
+
+**Not shown.** On these rows T4 cannot tell a fp32 router weight from a bf16 one, because all 80 are bf16 values, and T5
+cannot tell the three slot orders apart, because each token has two slots. The salted goldens do both.

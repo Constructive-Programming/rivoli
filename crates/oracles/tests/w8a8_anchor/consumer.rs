@@ -13,16 +13,16 @@
 //! fail for an association reason, only for a wrong rounding count, an underflow, or inputs T0
 //! already pins. So both are asserted, and what moves under a changed association is measured
 //! and pinned instead: the flips against the golden `out` actually read, per family, the count of
-//! outputs off `fl(d)`, and the worst `|acc_A − d| / B_engine` per family inside
-//! [`FLOOR_WINDOW`] of its record.
+//! outputs off `fl(d)`, and the worst `|acc_A − d| / B_engine` per family [`at_floor`] of its
+//! record.
 //!
 //! The taps: each module case's `up.` input (the regenerated `x`, repeated over its routed rows)
 //! against `{draw}.up.acc`/`out`; `{draw}.h` against `{draw}.down.acc`/`out`; each row set's
-//! `.rows` against its `{draw}.acc`/`out`. O5's real-weight rows are NOT EXAMINED (no vendored
-//! golden records one), and the test prints so on every run.
+//! `.rows` against its `{draw}.acc`/`out`. O5's real-weight rows go through the same [`score`] in
+//! `real.rs`.
 
 use super::draws::{BLOCK, Weights};
-use super::scored::{self, FLOOR_WINDOW, Routed, Scored};
+use super::scored::{self, Routed, Scored, at_floor};
 use super::spec;
 use super::w8a8_s1::S1_MODULE_FLIPS;
 use rivoli_core::num::e4m3_to_f32;
@@ -134,7 +134,7 @@ fn consume(x: &[f32], w: &[u8], scales: &[f32], lut: &[f32]) -> f32 {
 /// selection), each code multiplied back by its scale, through [`Fp8Dot::wave`], against the
 /// golden's `acc` and `out`. `worst` is the worst `|acc_A − d| / B_engine`; `off_exact` counts the
 /// outputs off `fl(d)`.
-fn score(r: &Routed, w: &Weights, what: &str, off_exact: &mut usize) -> Scored {
+pub(super) fn score(r: &Routed, w: &Weights, what: &str, off_exact: &mut usize) -> Scored {
     let (k, n_out, tiles) = (w.proj.k, w.proj.n, w.proj.k / BLOCK);
     let out = super::bf16s(r.out);
     let lut = e4m3_lut();
@@ -187,7 +187,6 @@ fn score(r: &Routed, w: &Weights, what: &str, off_exact: &mut usize) -> Scored {
 
 #[test]
 fn s1_candidate_a_through_the_shipped_consumer_lands_inside_both_bounds() {
-    eprintln!("S1: O5's real-weight rows NOT EXAMINED: no vendored golden records one");
     let mut per = BTreeMap::<(String, &str), Scored>::new();
     let mut off_exact = 0;
     scored::each_draw(|d| {
@@ -205,10 +204,8 @@ fn s1_candidate_a_through_the_shipped_consumer_lands_inside_both_bounds() {
     assert_eq!(got, want, "S1 flip counts per (family, draw)");
     for &(family, draw, _, floor) in &S1_PINS {
         let worst = per[&(family.to_owned(), draw)].worst;
-        assert!(
-            (worst / floor - 1.0).abs() <= FLOOR_WINDOW,
-            "{family}/{draw}: worst |acc_A - d|/B_e = {worst:.4e}, recorded {floor:.4e}"
-        );
+        let what = format!("{family}/{draw}: worst |acc_A - d|/B_e");
+        at_floor(worst, floor, &what);
     }
     let pinned: usize = S1_PINS.iter().map(|p| p.2).sum();
     assert_eq!(pinned, S1_FLIPS, "the pinned flips' sum");

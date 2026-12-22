@@ -3,10 +3,13 @@
 //! carries: an absent source is a VISIBLE skip that a REQUIRED switch turns into a failure, and
 //! a source that was named but does not hold what the cell reads is a failure, never a skip.
 //! Callers: `qwen_template.rs` (the id pin), `qwen4_moe_pins.rs` (the source half), `vectors.rs`
-//! (the gold-vector checkpoints) and the engine's `qwen_prefill.rs` (the converted artifact).
+//! (the gold-vector checkpoints), the engine's `qwen_prefill.rs` (the converted artifact), and,
+//! through [`qwen4_moe_source`], the W8A8 anchor's and the chain suite's real-weight rows.
+
+#![allow(dead_code)] // compiled into several binaries, each of which uses a subset
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The skip path of `what`: `source_var` is unset, so `not_examined` was not looked at. Fails
 /// when `required_var` says the cell had to run; otherwise says how big the hole is.
@@ -48,4 +51,21 @@ pub fn require_probe(var: &str, dir: &Path, probe: &str) {
         "{var}={} has no {probe} — refusing to pass by skipping",
         dir.display()
     );
+}
+
+/// Names the source checkout of `Qwen/Qwen4-35B-A3B-FP8`.
+const QWEN4_MOE_CKPT: &str = "RIVOLI_QWEN4_MOE_CKPT";
+const QWEN4_MOE_CKPT_REQUIRED: &str = "RIVOLI_QWEN4_MOE_CKPT_REQUIRED";
+
+/// The Qwen4-35B-A3B source checkout for the live cell `what`, or `None` after a visible SKIP that
+/// says `not_examined` was not looked at. An empty value is unset, as it is for the REQUIRED
+/// switch; a value that names a directory without the source in it fails.
+pub fn qwen4_moe_source(what: &str, not_examined: &str) -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os(QWEN4_MOE_CKPT).filter(|v| !v.is_empty()) else {
+        skip_unless_required(what, QWEN4_MOE_CKPT, QWEN4_MOE_CKPT_REQUIRED, not_examined);
+        return None;
+    };
+    let dir = PathBuf::from(dir);
+    require_probe(QWEN4_MOE_CKPT, &dir, "config.json");
+    Some(dir)
 }

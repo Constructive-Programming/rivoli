@@ -5,7 +5,8 @@
 
 use super::draws::{self, SALTS};
 use super::golden_read::float;
-use super::{CASES, DRAWS, GoldenSet, ROW_SETS, golden, quantised, x_f32};
+use super::w8a8_real::{self, RealLayer};
+use super::{CASES, DRAWS, GoldenSet, ROW_SETS, golden, quantised, sorted, x_f32};
 use rivoli_core::num::e4m3_to_f32;
 use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::tileq::{self, Quantiser, TiledRow};
@@ -42,7 +43,7 @@ struct Tap {
     qdq: Option<(usize, Vec<f32>)>,
 }
 
-/// The one-hot tap's population against `fl(code · a_s)` over one salt.
+/// The one-hot tap's population against `fl(code · a_s)` over one salt, or over the real rows.
 #[derive(Debug, Default, PartialEq)]
 struct Drift {
     /// Elements of the rows free of NaN codes.
@@ -55,25 +56,30 @@ struct Drift {
     nan_rows: usize,
 }
 
-/// The ordered fp32 distance bound, measured: 42,833 finite misses over both salts, 39,162 one
-/// step and 3,671 two steps below `fl(code · a_s)`, none above it and none further.
+/// The ordered fp32 distance bound, measured on the salted goldens: 42,833 finite misses over both
+/// salts, 39,162 one step and 3,671 two steps below `fl(code · a_s)`, none above it and none
+/// further.
 const QDQ_STEPS: i64 = 2;
 
-/// [`Drift`] per salt, measured with numpy on the vendored bytes before this gate ran.
-const QDQ_DRIFT: [Drift; 2] = [
-    Drift {
-        examined: 110_592,
-        misses: 21_426,
-        max: 2,
-        nan_rows: 1,
-    },
-    Drift {
-        examined: 110_592,
-        misses: 21_407,
-        max: 2,
-        nan_rows: 1,
-    },
+/// [`Drift`] per salt, then of the real rows, each measured with numpy on the vendored bytes
+/// before this gate read them.
+const QDQ_DRIFT: [Drift; 3] = [
+    Drift::to_two_steps(110_592, 21_426, 1),
+    Drift::to_two_steps(110_592, 21_407, 1),
+    Drift::to_two_steps(122_880, 32_358, 0),
 ];
+
+impl Drift {
+    /// A population whose worst miss is two steps.
+    const fn to_two_steps(examined: usize, misses: usize, nan_rows: usize) -> Self {
+        Self {
+            examined,
+            misses,
+            max: 2,
+            nan_rows,
+        }
+    }
+}
 
 /// `x` as a point on the fp32 line in order, ±0 one point.
 fn ordered(x: f32) -> i64 {
@@ -91,7 +97,7 @@ impl Tap {
     fn read(g: &GoldenSet, x: Vec<f32>, prefix: &str, qdq: Option<&str>) -> Self {
         let (codes, scales) = quantised(g, prefix);
         let tap = Self {
-            name: format!("{}/{prefix}", g.meta_get("case").unwrap_or("?")),
+            name: format!("{}/{prefix}", g.meta_get("case").unwrap_or("real")),
             x,
             codes,
             scales,
@@ -176,6 +182,21 @@ fn quantised_taps(salt: &str) -> Vec<Tap> {
     taps
 }
 
+/// Every set of rows the device quantised in the real-weight golden: each layer's token rows and
+/// its `h`.
+fn real_taps() -> Vec<Tap> {
+    let g = w8a8_real::golden();
+    let mut taps = Vec::new();
+    for RealLayer { tap, .. } in RealLayer::all(&g) {
+        for (proj, input) in [("up", "x"), ("down", "h")] {
+            let rows = float(&g, &format!("{tap}.{input}")).1.to_vec();
+            let (prefix, qdq) = (format!("{tap}.{proj}."), format!("{tap}.qdq.{proj}"));
+            taps.push(Tap::read(&g, rows, &prefix, Some(&qdq)));
+        }
+    }
+    taps
+}
+
 /// The taps [`quantised_taps`] must return, by name: each case's token rows and both draws' `h`,
 /// the tables golden's row sets, the cast sweep.
 fn expected_taps() -> Vec<String> {
@@ -184,12 +205,7 @@ fn expected_taps() -> Vec<String> {
         std::iter::once(format!("{c}/up.")).chain(downs)
     });
     let rows = ROW_SETS.iter().map(|t| format!("tables/{t}."));
-    let mut names: Vec<String> = modules
-        .chain(rows)
-        .chain(["tables/cast.".to_owned()])
-        .collect();
-    names.sort();
-    names
+    sorted(modules.chain(rows).chain(["tables/cast.".to_owned()]))
 }
 
 /// T0 PINS the surviving set to exactly the as-written rule. Two survivors would be a finding,
@@ -198,21 +214,22 @@ fn expected_taps() -> Vec<String> {
 /// golden can tell all four apart, and a gate that accepted two would no longer say which rule
 /// the device runs. Predicted from the vendored bytes before this test first ran (a numpy model
 /// of the four rules over the table taps): only true/true reproduces both salts; the other three
-/// die on `adv.x`.
+/// die on `adv.x`. The real rows are held to the same rule.
 #[test]
 fn t0_the_bitwise_taps_select_one_quantiser_rule() {
     let mut alive = t0_candidates().to_vec();
     let mut tiles = 0;
+    let mut hold = |tap: Tap| {
+        alive.retain(|&(_, q)| tap.reproduced_by(q));
+        tiles += tap.scales.len();
+    };
     for salt in SALTS {
         let taps = quantised_taps(salt);
-        let mut names: Vec<String> = taps.iter().map(|t| t.name.clone()).collect();
-        names.sort();
+        let names = sorted(taps.iter().map(|t| t.name.clone()));
         assert_eq!(names, expected_taps(), "{salt}: the quantised taps");
-        for tap in taps {
-            alive.retain(|&(_, q)| tap.reproduced_by(q));
-            tiles += tap.scales.len();
-        }
+        taps.into_iter().for_each(&mut hold);
     }
+    real_taps().into_iter().for_each(hold);
     let names: Vec<&str> = alive.iter().map(|c| c.0).collect();
     eprintln!("T0: {tiles} tiles; rules consistent with every tap: {names:?}");
     assert_eq!(
@@ -226,20 +243,22 @@ fn t0_the_bitwise_taps_select_one_quantiser_rule() {
 /// kernel against a one-hot weight), not the dequantiser, so it is not held to `fl(code · a_s)`
 /// bitwise: it lands 0 to [`QDQ_STEPS`] ordered steps below it, never above, and its drift is not
 /// a function of (code, scale) — equal codes in one tile come back with different bits. Every
-/// population is pinned per salt ([`QDQ_DRIFT`]) so a moved count reddens, not only a breached
-/// bound. SCOPE: this tap only witnesses that the device's inline codes are the standalone
-/// codes; the engine is held to codes and scales bitwise (T0 above) and to every `acc` within B
-/// (T1).
+/// population is pinned per golden set ([`QDQ_DRIFT`]) so a moved count reddens, not only a
+/// breached bound. SCOPE: this tap only witnesses that the device's inline codes are the
+/// standalone codes; the engine is held to codes and scales bitwise (T0 above) and to every `acc`
+/// within B (T1).
 #[test]
 fn t0_every_one_hot_qdq_element_is_within_two_steps_below_code_times_scale() {
-    for (salt, want) in SALTS.iter().zip(QDQ_DRIFT) {
+    let [one, two] = SALTS.map(|salt| (salt, quantised_taps(salt)));
+    let sets = [one, two, ("real rows", real_taps())];
+    for ((set, taps), want) in sets.into_iter().zip(QDQ_DRIFT) {
         let mut d = Drift::default();
-        for tap in quantised_taps(salt) {
+        for tap in taps {
             if let Some((width, qdq)) = &tap.qdq {
                 tap.qdq_drift(*width, qdq, &mut d);
             }
         }
-        eprintln!("{salt}: qdq drift {d:?}");
-        assert_eq!(d, want, "{salt}: the qdq tap's measured population");
+        eprintln!("{set}: qdq drift {d:?}");
+        assert_eq!(d, want, "{set}: the qdq tap's measured population");
     }
 }

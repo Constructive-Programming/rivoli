@@ -3,9 +3,11 @@
 //! the provenance pin beside them.** Golden-armed.
 
 use super::draws::{self, SALTS};
-use super::golden_read::{check_pinned_bytes, float, meta_json};
+use super::golden_read::{self, check_pinned_bytes, float, meta_json};
 use super::pins::{PINS, pin};
-use super::{DRAWS, FILES, GOLDENS, ROW_SETS, bf16_tap, expected_names, golden};
+use super::{
+    DRAWS, FILES, GOLDENS, GoldenSet, ROW_SETS, bf16_tap, expected_names, golden, w8a8_real,
+};
 use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::torchdraw::sha256_of;
 use serde_json::Value;
@@ -13,7 +15,7 @@ use serde_json::Value;
 #[test]
 fn the_vendored_bytes_are_the_pinned_bytes() {
     check_pinned_bytes(GOLDENS);
-    assert_eq!(GOLDENS.len(), expected_names().len(), "six vendored files");
+    assert_eq!(GOLDENS.len(), expected_names().len(), "vendored files");
 }
 
 /// The provenance pin beside the bins (`provenance.json`): what the bins cannot carry.
@@ -25,12 +27,14 @@ fn provenance_pin() -> Value {
 /// threshold, 1 GiB.
 const GTT_CLEAN_BYTES: u64 = 1 << 30;
 
-/// The pin and the vendored bytes describe one run: each file's size and sha256, both capture
-/// arms rc 0 under a CLEAN contention witness with under [`GTT_CLEAN_BYTES`] of GTT in use before
-/// the arm, the repeat 6 of 6 with none differing, the launcher that ran them, and the stack stamps
-/// every golden carries equal to the pin's (O4(d)). Every field outside a `record` object is one
-/// of these checks; what sits in a `record` (narrative, wall clock, post-arm GTT, the plant arms,
-/// the receipts) is a record for a reader, and nothing here reads it.
+/// The pin and the vendored bytes agree, each file by size and sha256, and the six operator
+/// goldens are one run's: both capture arms rc 0 under a CLEAN contention witness with under
+/// [`GTT_CLEAN_BYTES`] of GTT in use before the arm, the repeat 6 of 6 with none differing, the
+/// launcher that ran them, and the stack stamps every golden carries equal to the pin's (O4(d)).
+/// The real-weight file is another run's, held by [`pin_holds_the_real_rows`]. Every field outside
+/// a `record` object is one of these checks; what sits in a `record` (narrative, wall clock,
+/// post-arm GTT, the plant arms, the receipts) is a record for a reader, and nothing here reads
+/// it.
 #[test]
 fn the_provenance_pin_describes_the_vendored_bytes_and_a_clean_witnessed_run() {
     let pin = provenance_pin();
@@ -50,6 +54,7 @@ fn the_provenance_pin_describes_the_vendored_bytes_and_a_clean_witnessed_run() {
         "inputs_sha256",
         "kernel_list_sha256",
         "member",
+        "real_rows",
         "record",
         "repeat",
         "venv_lock_sha256",
@@ -65,6 +70,7 @@ fn the_provenance_pin_describes_the_vendored_bytes_and_a_clean_witnessed_run() {
     );
     pin_holds_the_files(&pin);
     pin_holds_two_clean_arms_that_repeat(&pin);
+    pin_holds_the_real_rows(&pin);
     for salt in SALTS {
         for file in FILES {
             let g = golden(file, salt);
@@ -111,22 +117,46 @@ fn pin_holds_the_files(pin: &Value) {
     }
 }
 
-/// Both capture arms rc 0, CLEAN, under [`GTT_CLEAN_BYTES`] before the arm; the repeat over the
+/// `arm`'s contention witness CLEAN, with under [`GTT_CLEAN_BYTES`] of GTT in use before the arm.
+fn clean_witness(arm: &str, a: &Value) {
+    assert_eq!(a["witness"].as_str(), Some("CLEAN"), "{arm}");
+    let gtt = a["gtt_pre_arm_bytes"].as_u64().unwrap();
+    assert!(
+        gtt < GTT_CLEAN_BYTES,
+        "{arm}: {gtt} B of GTT in use before the arm"
+    );
+}
+
+/// The model-level run that wrote the real-weight golden: its witness, the stamps the file carries
+/// for its arm, driver, inputs and full stamp file, a green path gate, and the kernel and lock of
+/// the operator goldens, which that driver writes inside longer strings.
+fn pin_holds_the_real_rows(pin: &Value) {
+    let (g, real) = (w8a8_real::golden(), &pin["real_rows"]);
+    clean_witness("real rows", real);
+    for key in ["arm", "driver_sha256", "inputs_sha256", "stamp_sha256"] {
+        let want = real[key].as_str();
+        assert!(want.is_some(), "the pin has no real_rows.{key}");
+        assert_eq!(g.meta_get(key), want, "real rows: {key}");
+    }
+    path_gate_is_green(&g);
+    for (key, part) in [
+        ("kernel", "hub_commit"),
+        ("kernel", "kernel_list_sha256"),
+        ("stack", "venv_lock_sha256"),
+    ] {
+        let (stamp, want) = (g.meta_get(key).unwrap(), pin[part].as_str().unwrap());
+        assert!(stamp.contains(want), "real rows: {part} not in {stamp}");
+    }
+}
+
+/// Both capture arms rc 0 under a [`clean_witness`]; the repeat over the
 /// two of them 6 of 6 with none differing.
 fn pin_holds_two_clean_arms_that_repeat(pin: &Value) {
     let arms = pin["arms"].as_object().unwrap();
     assert_eq!(arms.len(), 2, "two capture arms");
     for (arm, a) in arms {
-        assert_eq!(
-            (a["rc"].as_u64(), a["witness"].as_str()),
-            (Some(0), Some("CLEAN")),
-            "{arm}"
-        );
-        let gtt = a["gtt_pre_arm_bytes"].as_u64().unwrap();
-        assert!(
-            gtt < GTT_CLEAN_BYTES,
-            "{arm}: {gtt} B of GTT in use before the arm"
-        );
+        assert_eq!(a["rc"].as_u64(), Some(0), "{arm}");
+        clean_witness(arm, a);
     }
     let r = &pin["repeat"];
     let counts = ["examined", "holds", "differing", "rc"].map(|k| r[k].as_u64());
@@ -146,7 +176,7 @@ fn pin_holds_two_clean_arms_that_repeat(pin: &Value) {
 }
 
 /// Every pinned input name in `g`'s `inputs` stamp carries the pinned sha256; returns the count.
-fn stamped_pins(g: &super::GoldenSet, salt: &str, file: &str) -> usize {
+fn stamped_pins(g: &GoldenSet, salt: &str, file: &str) -> usize {
     let case = if file == "tables" { "prefill" } else { file };
     let stamps = meta_json(g, "inputs");
     let mut matched = 0;
@@ -171,16 +201,23 @@ fn every_golden_stamps_the_pinned_inputs_and_a_green_path_gate() {
             let g = golden(file, salt);
             let matched = stamped_pins(&g, salt, file);
             assert_eq!(matched, 9, "{salt}/{file}: every pinned input name stamped");
-            for (check, status) in meta_json(&g, "path_gate").as_object().unwrap() {
-                let s = status.as_str().unwrap();
-                assert!(
-                    s == "GREEN"
-                        || (s.starts_with("NOT APPLICABLE")
-                            && ["7", "10"].contains(&check.as_str())),
-                    "{check}: {s}"
-                );
-            }
+            path_gate_is_green(&g);
         }
+    }
+}
+
+/// Every path-gate check `g` stamps is GREEN; 7 and 10 may instead not apply.
+fn path_gate_is_green(g: &GoldenSet) {
+    let gate = meta_json(g, "path_gate");
+    let checks = gate.as_object().unwrap();
+    assert!(!checks.is_empty(), "the path gate stamps no check");
+    for (check, status) in checks {
+        let s = status.as_str().unwrap();
+        assert!(
+            s == "GREEN"
+                || (s.starts_with("NOT APPLICABLE") && ["7", "10"].contains(&check.as_str())),
+            "{check}: {s}"
+        );
     }
 }
 
@@ -239,29 +276,22 @@ fn gate_class<'c>(name: &str, declared: &'c str) -> &'c str {
 fn every_record_has_a_class_and_every_class_a_record() {
     let mut census = std::collections::BTreeMap::<String, usize>::new();
     let mut overridden = 0;
-    for salt in SALTS {
-        for file in FILES {
-            let g = golden(file, salt);
-            let classes = meta_json(&g, "record_classes");
-            let classes = classes.as_object().unwrap();
-            let mut names: Vec<&str> = g
-                .floats
-                .iter()
-                .map(|r| r.0.as_str())
-                .chain(g.ints.iter().map(|r| r.0.as_str()))
-                .collect();
-            names.sort_unstable();
-            let mut declared: Vec<&str> = classes.keys().map(String::as_str).collect();
-            declared.sort_unstable();
-            assert_eq!(
-                names, declared,
-                "{salt}/{file}: records against record_classes"
-            );
-            for (name, c) in classes {
-                let class = gate_class(name, c.as_str().unwrap());
-                *census.entry(class.to_owned()).or_default() += 1;
-                overridden += usize::from(class != c.as_str().unwrap());
-            }
+    let salted = SALTS
+        .into_iter()
+        .flat_map(|s| FILES.map(|f| (format!("{s}/{f}"), golden(f, s))));
+    let real = ("real rows".to_owned(), w8a8_real::golden());
+    for (who, g) in salted.chain([real]) {
+        let classes = meta_json(&g, "record_classes");
+        let classes = classes.as_object().unwrap();
+        let mut names: Vec<&str> = golden_read::names(&g).collect();
+        names.sort_unstable();
+        let mut declared: Vec<&str> = classes.keys().map(String::as_str).collect();
+        declared.sort_unstable();
+        assert_eq!(names, declared, "{who}: records against record_classes");
+        for (name, c) in classes {
+            let class = gate_class(name, c.as_str().unwrap());
+            *census.entry(class.to_owned()).or_default() += 1;
+            overridden += usize::from(class != c.as_str().unwrap());
         }
     }
     let want = ["bitwise", "bound", "exact-under-measured-rule", "input"];
@@ -270,7 +300,10 @@ fn every_record_has_a_class_and_every_class_a_record() {
         want,
         "the four classes, populated: {census:?}"
     );
-    assert_eq!(overridden, 24, "12 qdq taps per salt read as bound");
+    assert_eq!(
+        overridden, 28,
+        "12 qdq taps per salt and 4 of the real rows read as bound"
+    );
 }
 
 #[test]

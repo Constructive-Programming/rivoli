@@ -18,6 +18,7 @@
     "w8a8-anchor-decode-w8a8-anchor-2.bin": {"bytes": 709410, "sha256": "e5935748758159b90ebac594150c965e52059ee41d4536f801cdbd7474861f27"},
     "w8a8-anchor-prefill-w8a8-anchor-1.bin": {"bytes": 3496103, "sha256": "5c174df21d71f5bcc3f9b922643f410d516a03077eec37f19e9be0ed04a72ad1"},
     "w8a8-anchor-prefill-w8a8-anchor-2.bin": {"bytes": 3496100, "sha256": "cf1c7d82f342e29306f1ecaf175cc119f9d1c0ae9e0e206a02647b8099c63322"},
+    "w8a8-anchor-real-rows.bin": {"bytes": 4945042, "sha256": "2e6d265edea7f67cf276496b81120cd0fd4bc2be3d8e4549e2d081351fdb222c"},
     "w8a8-anchor-tables-w8a8-anchor-1.bin": {"bytes": 2978986, "sha256": "d60f86f2ba7387891c99464d78626dd2aecfea64a169ed8a1817f859a080027b"},
     "w8a8-anchor-tables-w8a8-anchor-2.bin": {"bytes": 2978983, "sha256": "d8220a5995743190d45ed24d5443f10c678a6554f75600efaaa4630e33189662"}
   },
@@ -25,8 +26,21 @@
   "inputs_sha256": "df4c8cabd0a06b0490aee2ca51a1f92fb22cb4f764aedf0fb742ae4cdbeb272f",
   "kernel_list_sha256": "912ea8e2e89b31fae23544336724ccb8ea2675042eb3bf4eff32f7936f46f529",
   "member": "qwen4_moe",
+  "real_rows": {
+    "arm": "A-replay",
+    "driver_sha256": "1d374d4b5ca58e32af08ab2236efe062a61adcaf40e74fbb7b02c4f975b4d1e0",
+    "gtt_pre_arm_bytes": 18702336,
+    "inputs_sha256": "f2b0b61213d2315e6ddc0c0594f6d96bb2308ec740e944b01ef51f7ea5e0a4e5",
+    "record": {
+      "note": "w8a8-anchor-real-rows.bin, copied byte for byte from the real-rows cell of the model-level reference run (w8a8_model.py --cell real-rows). Captured ONCE: no second arm holds this cell, so the repeat verdict below does not cover it. Its weights are not in the file; the bin's real_rows stamp hashes them.",
+      "vendored_from": "/var/cache/rivoli/scratch/qwen4-35b-work/t16/run/A-replay/cells/real-rows",
+      "witness_line": "witness CLEAN arm=A-replay cell=real-rows gtt_before=18702336 loadavg=17.64->3.69"
+    },
+    "stamp_sha256": "57fe3a6204c64428f609b69a18b23f211807be953a2468b6efd8ed98c558c504",
+    "witness": "CLEAN"
+  },
   "record": {
-    "note": "A record for readers; fixture.rs reads nothing under any record key. Provenance of the six vendored tests/w8a8-anchor-*.bin, copied byte for byte from arm w8a8-gold3-A's out/. The bins carry their own stamps (hub_commit, kernel_list_sha256, venv_lock_sha256, driver_sha256, inputs_sha256, versions, device, path_gate, preflight, triton_shim); what a bin cannot carry is the run around it, which the checked fields above pin. A re-vendor invalidates every red proof measured against the old bytes.",
+    "note": "A record for readers; fixture.rs reads nothing under any record key. Provenance of the six operator goldens (tests/w8a8-anchor-{decode,prefill,tables}-*.bin; the seventh file is under real_rows), copied byte for byte from arm w8a8-gold3-A's out/. The bins carry their own stamps (hub_commit, kernel_list_sha256, venv_lock_sha256, driver_sha256, inputs_sha256, versions, device, path_gate, preflight, triton_shim); what a bin cannot carry is the run around it, which the checked fields above pin. A re-vendor invalidates every red proof measured against the old bytes.",
     "generator": "The drivers live in scratch (/var/cache/rivoli/scratch/qwen4-35b-w8a8/drivers), not in the repo; their hashes are the bins' own driver_sha256 stamp. Vendoring them under crates/oracles/tests/ waits on CodeScene 10.0 for w8a8_golden.py and w8a8_preflight.py.",
     "capture_command": "crates/oracles/tests/w8a8-anchor.sh golden <arm>",
     "capture_launcher_sha256": "fa0b8180fe51434dc6a3173bc7cec9c313cdb3be6034b75b87c9ebaea06b94e5",

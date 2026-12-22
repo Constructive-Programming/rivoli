@@ -7,6 +7,7 @@ use super::draws::{self, DOWN, ExpertId, HIDDEN, SALTS, TOPK, UP, Weights};
 use super::golden_read::{float, ints, meta_json};
 use super::spec::{self, COMBINES, Gate};
 use super::tolerance::W8A8_ACC;
+use super::w8a8_real::{self, RealLayer};
 use super::{
     CASES, Case, DRAWS, Expert, GoldenSet, ROW_SETS, bf16_tap, bf16s, golden, pins, quantised,
     route_index, route_weight, x_f32,
@@ -19,7 +20,15 @@ use std::collections::BTreeMap;
 /// rounding (under 0.05%) and summation order (near 1e-11); 1% admits both and reddens a change
 /// to B larger than that: the reviewed 8x plants on either side, or a dropped rounding term (at
 /// least 4.5% of B at 4 tiles).
-pub(super) const FLOOR_WINDOW: f64 = 0.01;
+const FLOOR_WINDOW: f64 = 0.01;
+
+/// `got`, a worst error over its bound, sits within [`FLOOR_WINDOW`] of its measured record.
+pub(super) fn at_floor(got: f64, floor: f64, what: &str) {
+    assert!(
+        (got / floor - 1.0).abs() <= FLOOR_WINDOW,
+        "{what} = {got:.4e}, recorded {floor:.4e}"
+    );
+}
 
 /// What one projection's rows put through a scorer (T1 and T2, or S1).
 #[derive(Default)]
@@ -124,7 +133,7 @@ impl<'a> Routed<'a> {
     }
 
     /// T1 and T2 over every output: `|acc − d| <= B` and `out` inside the directed bracket.
-    fn score(&self, w: &Weights, what: &str) -> Scored {
+    pub(super) fn score(&self, w: &Weights, what: &str) -> Scored {
         let out = bf16s(self.out);
         let mut worst = 0.0f64;
         let examined = self.each_row(w, what, |row, expert, a| {
@@ -201,24 +210,53 @@ pub(super) struct Draw {
     w: [Weights; 2],
 }
 
-/// The module taps of both cases under one draw: the up projection of each token repeated over
-/// its `TOPK` routed rows, the down projection of each routed row (its input the draw's `h`).
+/// One routed module's records in a golden, with the inputs they were computed from.
+pub(super) struct ModuleTaps<'a> {
+    pub(super) g: &'a GoldenSet,
+    /// The prefix of the up input's quantisation, which the weight draws of a golden share.
+    pub(super) up_quant: &'a str,
+    /// The prefix of every other record: a weight draw, or a layer of the real rows.
+    pub(super) prefix: &'a str,
+    /// The token rows.
+    pub(super) x: Vec<f32>,
+    /// The expert of each routed row, a whole number of them per token.
+    pub(super) experts: Vec<ExpertId>,
+}
+
+impl ModuleTaps<'_> {
+    /// Both projections through `score`: the up projection of each token repeated over its routed
+    /// rows, the down projection of each routed row (its input the golden's `h`).
+    pub(super) fn score(&self, w: &[Weights; 2], label: &str, score: &mut Scorer) -> Scored {
+        let slots = self.experts.len() * HIDDEN / self.x.len();
+        let up_taps = format!("{}.up.", self.prefix);
+        let mut up = Routed::read(self.g, self.up_quant, &up_taps, self.experts.clone())
+            .with_x(repeat_rows(&self.x, HIDDEN, slots));
+        up.a_codes = repeat_rows(&up.a_codes, HIDDEN, slots);
+        up.a_scales = repeat_rows(&up.a_scales, HIDDEN / draws::BLOCK, slots);
+        let down_taps = format!("{}.down.", self.prefix);
+        let h = float(self.g, &format!("{}.h", self.prefix)).1.to_vec();
+        let down = Routed::read(self.g, &down_taps, &down_taps, self.experts.clone()).with_x(h);
+        let mut scored = Scored::default();
+        for (w, r, taps) in [(&w[0], up, up_taps), (&w[1], down, down_taps)] {
+            scored.add(r.check(score, w, &format!("{label}/{taps}")));
+        }
+        scored
+    }
+}
+
+/// The module taps of both cases under one draw.
 fn module_rows(d: &Draw, score: &mut Scorer) -> Scored {
     let mut scored = Scored::default();
     for case in CASES {
         let g = golden(case.name(), d.salt);
-        let experts = route_index(d.salt, case);
-        let x = repeat_rows(&x_f32(d.salt, case), HIDDEN, TOPK);
-        let up_taps = format!("{}.up.", d.name);
-        let mut up = Routed::read(&g, "up.", &up_taps, experts.clone()).with_x(x);
-        up.a_codes = repeat_rows(&up.a_codes, HIDDEN, TOPK);
-        up.a_scales = repeat_rows(&up.a_scales, HIDDEN / draws::BLOCK, TOPK);
-        let down_taps = format!("{}.down.", d.name);
-        let h = float(&g, &format!("{}.h", d.name)).1.to_vec();
-        let down = Routed::read(&g, &down_taps, &down_taps, experts).with_x(h);
-        for (proj, r, taps) in [(0, up, up_taps), (1, down, down_taps)] {
-            scored.add(r.check(score, &d.w[proj], &format!("{}/{case}/{taps}", d.salt)));
-        }
+        let taps = ModuleTaps {
+            g: &g,
+            up_quant: "up.",
+            prefix: d.name,
+            x: x_f32(d.salt, case),
+            experts: route_index(d.salt, case),
+        };
+        scored.add(taps.score(&d.w, &format!("{}/{case}", d.salt), score));
     }
     scored
 }
@@ -309,10 +347,7 @@ fn t1_t2_every_accumulator_inside_b_at_its_measured_floor_and_every_output_in_it
     );
     for &(family, draw, floor) in W8A8_ACC {
         let got = worst[&(family.to_owned(), draw)];
-        assert!(
-            (got / floor - 1.0).abs() <= FLOOR_WINDOW,
-            "{family}/{draw}: worst |acc - d|/B = {got:.4e}, recorded floor {floor:.4e}"
-        );
+        at_floor(got, floor, &format!("{family}/{draw}: worst |acc - d|/B"));
     }
 }
 
@@ -335,34 +370,63 @@ fn clean_and_planted(off_clean: usize, off_planted: usize, what: &str) {
     );
 }
 
+/// T3 on the module records under `prefix`: `h` from the golden's own `up.out` halves through
+/// `act`, with O6's two SwiGLU plants.
+fn h_obeys(g: &GoldenSet, prefix: &str, act: &dyn Fn(f32) -> f32, what: &str) {
+    let up = bf16_tap(g, &format!("{prefix}.up.out"));
+    let h = bf16_tap(g, &format!("{prefix}.h"));
+    let model = |plant| -> usize {
+        let rows = up
+            .chunks_exact(2 * draws::INTER)
+            .zip(h.chunks_exact(draws::INTER));
+        rows.map(|(gu, hr)| {
+            let (gate, upv) = gu.split_at(draws::INTER);
+            (0..draws::INTER)
+                .filter(|&i| spec::swiglu(gate[i], upv[i], plant, act) != hr[i])
+                .count()
+        })
+        .sum()
+    };
+    for plant in [Gate::SingleRounding, Gate::Swapped] {
+        let what = format!("{what}/{prefix}: h, {plant:?}");
+        clean_and_planted(model(Gate::Clean), model(plant), &what);
+    }
+}
+
 #[test]
 fn t3_h_is_the_measured_act_table_applied_twice_rounded() {
+    let real = w8a8_real::golden();
     for salt in SALTS {
         let table = bf16_tap(&golden("tables", salt), "act_fn.out");
         let act = tileq::table_act(&table);
         each_module(salt, |case, g, draw| {
-            let up = bf16_tap(g, &format!("{draw}.up.out"));
-            let h = bf16_tap(g, &format!("{draw}.h"));
-            let model = |plant| -> usize {
-                let rows = up
-                    .chunks_exact(2 * draws::INTER)
-                    .zip(h.chunks_exact(draws::INTER));
-                rows.map(|(gu, hr)| {
-                    let (gate, upv) = gu.split_at(draws::INTER);
-                    (0..draws::INTER)
-                        .filter(|&i| spec::swiglu(gate[i], upv[i], plant, &act) != hr[i])
-                        .count()
-                })
-                .sum()
-            };
-            for plant in [Gate::SingleRounding, Gate::Swapped] {
-                let what = format!("{salt}/{case}/{draw}: h, {plant:?}");
-                clean_and_planted(model(Gate::Clean), model(plant), &what);
-            }
+            h_obeys(g, draw, &act, &format!("{salt}/{case}"));
         });
+        for layer in RealLayer::all(&real) {
+            h_obeys(&real, &layer.tap, &act, &format!("{salt}/real"));
+        }
     }
 }
 
+/// Elements of `{prefix}.weighted` that are not `{prefix}.down.out` times its row's weight in `w`,
+/// kept fp32 or not.
+fn weighted_off(g: &GoldenSet, prefix: &str, w: &[f32], keep_fp32: bool) -> usize {
+    let down = bf16_tap(g, &format!("{prefix}.down.out"));
+    let got = bf16_tap(g, &format!("{prefix}.weighted"));
+    assert!(
+        !w.is_empty() && down.len() == w.len() * HIDDEN && got.len() == down.len(),
+        "{prefix}: {} weights, down.out {}, weighted {}",
+        w.len(),
+        down.len(),
+        got.len()
+    );
+    (0..down.len())
+        .filter(|&i| spec::weighted(down[i], w[i / HIDDEN], keep_fp32) != got[i])
+        .count()
+}
+
+/// The real rows are held to the clean product only: the model's router hands its weights over in
+/// bf16 already, so on them the fp32 plant is the clean product.
 #[test]
 fn t4_weighting_is_one_bf16_product_with_the_bf16_routing_weight() {
     for salt in SALTS {
@@ -384,32 +448,45 @@ fn t4_weighting_is_one_bf16_product_with_the_bf16_routing_weight() {
             let w = route_weight(salt, case);
             let wb: Vec<Bf16> = w.iter().map(|&x| Bf16::from_f32(x)).collect();
             assert_eq!(bf16_tap(g, "w.bf16"), wb, "{salt}/{case}: w.bf16");
-            let down = bf16_tap(g, &format!("{draw}.down.out"));
-            let got = bf16_tap(g, &format!("{draw}.weighted"));
-            let model = |keep| {
-                (0..down.len())
-                    .filter(|&i| spec::weighted(down[i], w[i / HIDDEN], keep) != got[i])
-                    .count()
-            };
             let what = format!("{salt}/{case}/{draw}: weighted, fp32 weight");
+            let model = |keep| weighted_off(g, draw, &w, keep);
             clean_and_planted(model(false), model(true), &what);
         });
     }
+    let real = w8a8_real::golden();
+    for RealLayer { tap, .. } in RealLayer::all(&real) {
+        let w = float(&real, &format!("{tap}.weight")).1;
+        let off = weighted_off(&real, &tap, w, false);
+        assert_eq!(off, 0, "real/{tap}: weighted against the golden");
+    }
 }
 
-/// Whether `want[tok][c]` is `model` over the `TOPK` slots `v[tok][s][c]` for every token.
+/// Whether `want[tok][c]` is `model` over the slots `v[tok][s][c]` for every token; the slots per
+/// token are the lengths' ratio.
 fn combines_to(model: spec::Combine, v: &[Bf16], want: &[Bf16]) -> bool {
+    let slots = v.len() / want.len();
+    assert_eq!(v.len(), slots * want.len(), "whole slots per token");
     (0..want.len()).all(|i| {
         let (tok, c) = (i / HIDDEN, i % HIDDEN);
-        let col: Vec<Bf16> = (0..TOPK)
-            .map(|s| v[(tok * TOPK + s) * HIDDEN + c])
+        let col: Vec<Bf16> = (0..slots)
+            .map(|s| v[(tok * slots + s) * HIDDEN + c])
             .collect();
         spec::combine(&col, model) == want[i]
     })
 }
 
+/// The tokens of `{prefix}.out` if every one is `model` over its slots of `{prefix}.weighted`.
+fn combined_tokens(g: &GoldenSet, prefix: &str, model: spec::Combine) -> Option<usize> {
+    let weighted = bf16_tap(g, &format!("{prefix}.weighted"));
+    let out = bf16_tap(g, &format!("{prefix}.out"));
+    combines_to(model, &weighted, &out).then_some(out.len() / HIDDEN)
+}
+
+/// The real rows route two experts a token, where the three models are one addition: they hold the
+/// module's output, and only the slot table and the eight-slot modules tell the models apart.
 #[test]
 fn t5_the_slot_table_selects_the_combine_and_the_module_output_obeys_it() {
+    let real = w8a8_real::golden();
     for salt in SALTS {
         let t = golden("tables", salt);
         let shape = meta_json(&t, "tables")["slot_shape"].clone();
@@ -430,18 +507,21 @@ fn t5_the_slot_table_selects_the_combine_and_the_module_output_obeys_it() {
             "{salt}: the slot table must select exactly one combine model"
         );
         each_module(salt, |case, g, draw| {
-            let weighted = bf16_tap(g, &format!("{draw}.weighted"));
-            let out = bf16_tap(g, &format!("{draw}.out"));
             assert_eq!(
-                out.len(),
-                case.tokens() * HIDDEN,
-                "{salt}/{case}: out shape"
-            );
-            assert!(
-                combines_to(chosen[0], &weighted, &out),
+                combined_tokens(g, draw, chosen[0]),
+                Some(case.tokens()),
                 "{salt}/{case}/{draw}: out against {:?}",
                 chosen[0]
             );
         });
+        for RealLayer { tap, .. } in RealLayer::all(&real) {
+            let tokens = float(&real, &format!("{tap}.x")).0[0];
+            assert_eq!(
+                combined_tokens(&real, &tap, chosen[0]),
+                Some(tokens),
+                "real/{tap}: out against {:?}",
+                chosen[0]
+            );
+        }
     }
 }

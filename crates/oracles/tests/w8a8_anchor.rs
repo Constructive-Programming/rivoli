@@ -18,8 +18,12 @@
 //!   scored against the golden's taps), and `w8a8_anchor/consumer.rs` (S1 of §14 E2: candidate
 //!   A through the engine's shipped fp8 consumer, emulated, inside `B_oracle + B_engine`).
 //!
+//! The real-weight golden (O5, `common/w8a8_real.rs`) goes through the same scorers: T0 and T3-T5
+//! in every run, and T1, T2 and S1 (`w8a8_anchor/real.rs`) where `RIVOLI_QWEN4_MOE_CKPT` names the
+//! source checkout, because the file does not hold the weights.
+//!
 //! [`the_vendored_set_is_complete_and_every_ignore_is_allowed`] holds the vendored set to exactly
-//! the six files, and every `#[ignore` in this file and every `.rs` under `tests/w8a8_anchor/`
+//! the seven files, and every `#[ignore` in this file and every `.rs` under `tests/w8a8_anchor/`
 //! (listed at run time, so a module added later is counted unregistered) to [`IGNORED`].
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
@@ -32,10 +36,14 @@ mod draws;
 mod fixture;
 #[path = "common/golden_read.rs"]
 mod golden_read;
+#[path = "../../artifact/tests/common/live.rs"]
+mod live;
 #[path = "w8a8_anchor/pins.rs"]
 mod pins;
 #[path = "w8a8_anchor/plants.rs"]
 mod plants;
+#[path = "w8a8_anchor/real.rs"]
+mod real;
 #[path = "w8a8_anchor/rules.rs"]
 mod rules;
 #[path = "w8a8_anchor/scored.rs"]
@@ -46,6 +54,8 @@ mod spec;
 mod tolerance;
 #[path = "common/w8a8_goldens.rs"]
 mod w8a8_goldens;
+#[path = "common/w8a8_real.rs"]
+mod w8a8_real;
 #[path = "common/w8a8_s1.rs"]
 mod w8a8_s1;
 
@@ -101,17 +111,19 @@ const HUB_COMMIT: &str = "3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8";
 /// sha256 of `$W/drivers/w8a8_golden_inputs.json`, which the driver pins and stamps.
 const INPUTS_SHA256: &str = "df4c8cabd0a06b0490aee2ca51a1f92fb22cb4f764aedf0fb742ae4cdbeb272f";
 
-fn expected_names() -> Vec<String> {
-    let mut names: Vec<String> = draws::SALTS
-        .iter()
-        .flat_map(|s| {
-            FILES
-                .iter()
-                .map(move |f| format!("w8a8-anchor-{f}-{s}.bin"))
-        })
-        .collect();
+fn sorted(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut names: Vec<String> = names.collect();
     names.sort();
     names
+}
+
+fn expected_names() -> Vec<String> {
+    let salted = draws::SALTS.iter().flat_map(|s| {
+        FILES
+            .iter()
+            .map(move |f| format!("w8a8-anchor-{f}-{s}.bin"))
+    });
+    sorted(salted.chain(["w8a8-anchor-real-rows.bin".to_owned()]))
 }
 
 /// One golden, read as the qwen4_moe anchor container and held to its provenance by value.
@@ -249,12 +261,12 @@ fn the_vendored_set_is_complete_and_every_ignore_is_allowed() {
     assert_eq!(
         vendored,
         expected_names(),
-        "GOLDENS against the six expected files"
+        "GOLDENS against the seven expected files"
     );
     assert_eq!(
         on_disk,
         expected_names(),
-        "tests/ against the six expected files"
+        "tests/ against the seven expected files"
     );
     let mut allowed: Vec<&str> = IGNORED.iter().map(|i| i.0).collect();
     allowed.sort_unstable();
