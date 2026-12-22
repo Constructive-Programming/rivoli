@@ -8,7 +8,7 @@
 //! Impossible budgets are refused at the door via `partition()` before any device allocation.
 
 use super::gdn::GdnWeights;
-use super::geometry::{ChunkGeom, Dims};
+use super::geometry::{Dims, floor_terms};
 use super::ngram::NgramTable;
 use super::pool::{Fp8ExpertPool, PoolPolicyCfg};
 use super::qsa::QsaDeviceWeights;
@@ -18,7 +18,7 @@ use anyhow::{Context as _, Result, ensure};
 use rivoli_artifact::format::{Dtype, Safetensors};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_core::num::bf16_to_f32;
-use rivoli_core::residency::{Bytes, Floor, Partition, Refusal, partition};
+use rivoli_core::residency::{Bytes, Partition, Refusal, partition};
 
 /// Alignment + BF16→F32 widening slack on top of `resident.safetensors`.
 const PIN_SLACK: usize = 64 << 20;
@@ -124,13 +124,7 @@ impl QwenPin {
             .with_context(|| format!("stat {res_path}"))?
             .len() as usize
             + PIN_SLACK;
-        let placement = plan_partition(PartitionPlan {
-            d: &d,
-            cfg,
-            pin,
-            max_ctx,
-            tier_cap,
-        })?;
+        let placement = plan_partition(cfg, pin, max_ctx, tier_cap)?;
 
         let st = Safetensors::open_file(&res_path).with_context(|| format!("open {res_path}"))?;
         let mut tier = DeviceTier::new(tier_cap)?;
@@ -174,44 +168,31 @@ impl QwenPin {
     }
 }
 
-/// Inputs to the P6 partition: composed geometry, validated config, pool knobs, and resident bytes.
-struct PartitionPlan<'a> {
-    d: &'a Dims,
-    cfg: &'a QwenTextConfig,
-    pin: PinCfg<'a>,
+/// Compute and log the P6 residency partition against `pin.capacity` before any device allocation.
+///
+/// The prefill's chunk scratch is charged with the rest: a budget that cannot hold it is refused
+/// now, not by an OOM in the middle of a prompt.
+fn plan_partition(
+    cfg: &QwenTextConfig,
+    pin: PinCfg<'_>,
     max_ctx: usize,
     tier_cap: usize,
-}
-
-/// Compute and log the P6 residency partition against `pin.capacity` before any device allocation.
-fn plan_partition(plan: PartitionPlan<'_>) -> Result<Partition> {
-    let PartitionPlan {
-        d,
-        cfg,
-        pin,
-        max_ctx,
-        tier_cap,
-    } = plan;
-    let (qsa_kv, qsa_scratch) = d.qsa_bytes(cfg, max_ctx)?;
-    let gdn_state = d.gdn_state_bytes();
-    let trunk_scratch = d.trunk_scratch_bytes(cfg.vocab);
-    // The layer-major prefill's chunk scratch is charged HERE, not allocated hopefully: a
-    // budget that cannot hold it is refused by `partition` before any device allocation rather
-    // than by an OOM in the middle of a prompt or — worse — by silently shrinking the chunk.
-    let chunk_scratch = ChunkGeom::new(d).bytes();
+) -> Result<Partition> {
     let slot_unit = Fp8ExpertPool::slot_bytes(cfg.hidden, cfg.moe_inter);
-
-    let floor = Floor {
-        always_resident: Bytes(tier_cap as u64),
-        kv_at_max_ctx: Bytes((qsa_kv + gdn_state) as u64),
-        scratch: Bytes((trunk_scratch + qsa_scratch + chunk_scratch) as u64),
-        slot_bytes: Bytes((cfg.top_k * slot_unit) as u64),
-    };
+    // The n-gram table is exempt from the floor. The pin is a function of FREE memory (P6), and
+    // the table is a read-only file mapping: the kernel takes its clean pages back under pressure
+    // and rereads them, which costs time and never text (P4). Charging it would unpin experts, or
+    // refuse a budget that runs, for memory the run can always give up. The chunk walk's host
+    // staging (`ChunkHost`, about 0.1 GiB) is not charged either: it is anonymous memory of a fixed
+    // size, which the operating system's share outside the budget holds.
+    let slot = Bytes(slot_unit as u64);
+    let terms = floor_terms(cfg, max_ctx, Bytes(tier_cap as u64), slot)?;
     let total_experts = cfg.n_layers * cfg.num_experts;
     let units = stream_units(total_experts, slot_unit);
-    let placement = partition(&units, Bytes(pin.capacity as u64), floor)
+    let placement = partition(&units, Bytes(pin.capacity as u64), terms.floor())
         .map_err(|r: Refusal| anyhow::anyhow!("{r} (qwen pin, --max-mem)"))?;
 
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let n_slots = cfg.top_k + placement.pinned.len();
     tracing::info!(
         "qwen partition: {} of {} FP8 experts pinned resident ({} total slots = {} streaming + {} pinned, \
@@ -222,13 +203,13 @@ fn plan_partition(plan: PartitionPlan<'_>) -> Result<Partition> {
         cfg.top_k,
         placement.pinned.len(),
         pin.cache_policy,
-        tier_cap as f64 / (1u64 << 30) as f64,
-        (qsa_kv + gdn_state) as f64 / (1u64 << 30) as f64,
-        (trunk_scratch + qsa_scratch) as f64 / (1u64 << 30) as f64,
+        gib(terms.resident.0),
+        gib(terms.kv_and_state.0),
+        gib(terms.trunk_scratch.0 + terms.qsa_scratch.0),
     );
     tracing::info!(
         "qwen chunk scratch: {:.3} GiB for C={} rows (layer-major prefill, charged to the floor)",
-        chunk_scratch as f64 / (1u64 << 30) as f64,
+        gib(terms.chunk_scratch.0),
         super::geometry::PREFILL_CHUNK,
     );
     Ok(placement)

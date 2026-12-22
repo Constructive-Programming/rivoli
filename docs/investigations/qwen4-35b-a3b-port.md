@@ -247,9 +247,9 @@ row: renormalisation off reddens the weight-sum assertion.
 | text weights, FP8 | the consumed bytes of §3 = 54.344 GiB | DERIVED |
 | box | MemTotal 124.9 GiB; GTT ceiling 116.0 GiB | READ (`/proc/meminfo`, sysfs) |
 | context ceiling | `max_position_embeddings` 1,048,576, native, `rope_type: default`; the sibling reaches the same figure as 4 x its native limit through YaRN, a coincidence and not a shared rule | READ (both configs) |
-| device need, every expert pinned (10,240), f32 KV | 37.2 / 38.4 / 48.5 / 83.2 GiB at ctx 4,096 / 32,768 / 262,144 / the ceiling | DERIVED (`understand/corrections.md`) |
+| device need, every expert pinned (10,240), f32 KV | 37.1 / 38.3 / 48.4 / 83.1 GiB at ctx 4,096 / 32,768 / 262,144 / the ceiling (CORRECTED 2026-12-22, each 0.1 lower: the floor had charged replicated norm rows no buffer holds) | DERIVED, held by `the_floor_plus_every_expert_is_the_planned_device_need` |
 | of which persistent QSA state at the ceiling | 49,671,147,520 B = 46.26 GiB: K and V 42,949,672,960 B (10 QSA layers, 2 KV heads x 256, f32) plus index keys and indexer score buffers 6,721,474,560 B | DERIVED (`layer_cache_bytes`, `crates/engine/src/qwen/indexer.rs`) |
-| n-gram table | 19.07 GiB, page cache behind mmap, outside the pin floor today | READ (§3 bytes); the placement is an INHERITED defect of the sibling |
+| n-gram table | 19.07 GiB, page cache behind mmap, exempt from the pin floor (argued at `plan_partition`) | READ (§3 bytes); the placement is an INHERITED defect of the sibling |
 | ceiling-context total | device need + n-gram page cache + the 16 GiB reserve the auto-sized budget assumes (`OS_RESERVE`, `crates/engine/src/seam/budget.rs:15`; it applies only when the budget auto-sizes) = 118.3 GiB of MemTotal | DERIVED |
 | weights touched per decoded token | 5.64 GB, of which routed experts 17.8% | DERIVED (`understand/summaries.md`, P5) |
 | sibling at the ceiling | peak GTT 115,167,449,088 B = 107.3 GiB, about 7 GiB over the script's default 100 GiB budget (`tests/qwen-longctx.sh:89`; the run's own `--max-mem` is not recorded), with no recorded explanation; prefill 82,330 s = 22.9 h | INHERITED (`qwen-flash-next-port.md:443-445` and its verdict); a streaming model, so order of magnitude only |
@@ -2331,3 +2331,9 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - Shared expert (owner item 14): a patch that stores its steps in bf16 as first-party does is written and held back. The coordinator's call of round 16 to land it before the first parity run is replaced: parity is measured with and without it, since it adds four launches per MoE layer and no golden covers it.
   - Reviews: quality and correctness, both FIX FIRST, findings applied; a delta correctness review found two gate defects and three stale statements, applied, not re-reviewed. Declined: reading the indexer suite's `RATIO`, `HEADS` and `DIM` from the golden's config, since every record's element count is held against them.
   - Open before a merge offer: member reference and parity, sibling parity (item 13), the smoke's decode, horizon and serve cells, determinism arms, long context.
+- **2026-12-22, Round 18 — the memory floor, long context, the smoke's cells.** Nothing pushed.
+  - The pin floor is a sum of named terms held against the config's shapes; two wrong charges found and fixed. The n-gram table and the chunk walk's host staging stay outside it, argued at `plan_partition`.
+  - `tests/qwen4-moe-longctx.sh` is new, 32,768 tokens by default. `tests/smoke-qwen4-moe.sh` has its decode, serve and reference cells. Evidence and what is not shown: `gate-red-proofs.md` §37-quater.
+  - `qwen_prefill` looked for `config.json` in this member's artifact, which carries `manifest.json`, so its member test failed before it examined anything. Fixed; its device run is owed.
+  - Item 13, first of four windows (255 positions, mean dNLL and sd): first-party bf16 against first-party fp32 -0.0006, 0.122; first-party W8A8 against first-party bf16 +0.0163, 0.170; the engine with this member's arithmetic against first-party W8A8 -0.0125, 0.152, and against first-party fp32 +0.0032, 0.107. The first-party arms differ from each other by as much as the engine differs from them. No decision before all windows are in.
+  - Review: correctness, FIX FIRST, all findings applied.

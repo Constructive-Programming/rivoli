@@ -4,6 +4,12 @@
 #   tests/qwen-longctx.sh [--expect-red[=FRAGMENT]] [--red-proof-truncate-block] \
 #       <artifact-dir> [max-mem-GiB]
 #
+# Overrides, for another member or a smaller window (tests/qwen4-moe-longctx.sh); the defaults are
+# the 1M gate above: LONGCTX_CTX (the prompt length and prefill floor follow it),
+# LONGCTX_SENTENCES, LONGCTX_NGEN, LONGCTX_THINKS=1 (the member thinks first: the thought must end,
+# and the needle is read after `</think>`), LONGCTX_ARTIFACT (when no <artifact-dir> is given),
+# LONGCTX_NAME (scratch).
+#
 # What this gate proves (and what it refuses to accept):
 #   1. `--ctx 1048576` is accepted AND a real 1M-token prompt is prefilled — NEVER accepts a
 #      green that only proves the door accepted the flag. The count comes ONLY from the seam
@@ -85,7 +91,7 @@ done
 
 BIN=${LONGCTX_BIN:-${CARGO_TARGET_DIR:-$HERE/../target}/release/rivoli}
 PPL_TOOL=${PPL_TOOL:-${CARGO_TARGET_DIR:-$HERE/../target}/release/ppl}
-ARTIFACT=${1:?usage: qwen-longctx.sh [--expect-red[=FRAGMENT]] [--red-proof-truncate-block] <artifact-dir> [max-mem-GiB]}
+ARTIFACT=${1:-${LONGCTX_ARTIFACT:?usage: qwen-longctx.sh [--expect-red[=FRAGMENT]] [--red-proof-truncate-block] <artifact-dir> [max-mem-GiB]}}
 MEM=${2:-100}
 LOCK=/var/run/sys-gpu.lock
 PROGRESS=()
@@ -93,12 +99,16 @@ if [ "${LONGCTX_PROGRESS:-0}" = 1 ]; then
     PROGRESS=(--progress)
 fi
 
-# Fixed 1M contract parameters.
-CTX=1048576
+# The 1M contract, unless LONGCTX_CTX names a smaller window.
+CTX=${LONGCTX_CTX:-1048576}
+SIZE=1M WHY_REF="the 1M run activates YaRN, so "
+[ "$CTX" -eq 1048576 ] || { SIZE=$((CTX / 1024))k WHY_REF=""; }
 # QSA indexer block size (`indexer_compress_ratio` in config.json = 4 tokens/block).
 QSA_BLOCK_TOKENS=4
 # Minimum prefill token count required to prove a real 1M prefill happened (refuses flag-only).
-MIN_PREFILL=${LONGCTX_MIN_PREFILL:-1000000}
+MIN_PREFILL=${LONGCTX_MIN_PREFILL:-$((CTX * 1000000 / 1048576))}
+# Filler sentences, 23 tokens each: the prompt scales with the window.
+SENTENCES=${LONGCTX_SENTENCES:-$((CTX * 44500 / 1048576))}
 NGEN=${LONGCTX_NGEN:-32}
 # Pre-registered equivalence band for paired dNLL comparison: +/- ln(1.01) = 0.00995033 nats.
 BAND_NATS="0.009950330853168083"
@@ -117,7 +127,7 @@ NEEDLE_KEY="RIVOLI-QWEN-1M-PASSKEY"
 NEEDLE_VAL="739184625"
 
 source "$HERE/scratch.sh"  # never /tmp: tests/scratch.sh
-SCRATCH=$(scratch_dir qwen-longctx)
+SCRATCH=$(scratch_dir "${LONGCTX_NAME:-qwen-longctx}")
 
 [ -x "$BIN" ] || { echo "FAIL: rivoli binary missing: $BIN (build release binary outside the lock first)" >&2; exit 2; }
 [ -e "$LOCK" ] || { echo "FAIL: GPU lock file missing: $LOCK" >&2; exit 66; }
@@ -149,9 +159,9 @@ sample_peak_gtt() { # $1 = out file, $2 = target pid
 # --red-proof-truncate-block the needle's VALUE is replaced with `[BLOCK_TRUNCATED]` in the
 # haystack — a substitution, not a 4-token cut (the block arithmetic is the engine-side plant in
 # header recipe (a)) — so the payload is absent and the needle cell must redden.
-cell "generate-1m-haystack"
-HAYSTACK="$SCRATCH/haystack-1m.txt"
-python3 - "$HAYSTACK" "$NEEDLE_KEY" "$NEEDLE_VAL" "${RED_TRUNCATE_BLOCK:-0}" <<'EOF'
+cell "generate-${SIZE,,}-haystack"
+HAYSTACK="$SCRATCH/haystack-${SIZE,,}.txt"
+python3 - "$HAYSTACK" "$NEEDLE_KEY" "$NEEDLE_VAL" "${RED_TRUNCATE_BLOCK:-0}" "$SENTENCES" <<'EOF'
 import sys
 
 out_path, key, val, red_trunc = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
@@ -164,8 +174,8 @@ topics = [
     "kernel", "budget", "window", "index", "score", "token", "layer",
     "delta", "state", "residual", "router", "prefix", "shard",
 ]
-total_sentences = 44500
-needle_at = 4450  # 10% depth (~102k tokens in, ~921k tokens before the query)
+total_sentences = int(sys.argv[5])
+needle_at = total_sentences // 10  # 10% depth: at 1M, ~921k tokens before the query
 
 with open(out_path, "w", encoding="utf-8") as f:
     for i in range(total_sentences):
@@ -188,12 +198,12 @@ with open(out_path, "w", encoding="utf-8") as f:
     )
 EOF
 HAY_BYTES=$(wc -c <"$HAYSTACK")
-ok "generated deterministic 1M haystack ($HAY_BYTES bytes, needle at ~10% depth)"
+ok "generated deterministic $SIZE haystack ($HAY_BYTES bytes, needle at ~10% depth)"
 
 # --- cell 2: 1M prefill + decode + needle retrieval + memory witness -----------------
 # Runs under flock + KFD/GTT contention witness. Records wall times without making any tok/s
 # claim. Refuses to pass unless the engine actually prefilled >= MIN_PREFILL tokens.
-cell "longctx-1m-prefill-decode-needle"
+cell "longctx-${SIZE,,}-prefill-decode-needle"
 PEAK_GTT_FILE="$SCRATCH/peak-gtt.bytes"
 GTT_BEFORE=$(gtt_used || true)
 [ -n "$GTT_BEFORE" ] || { echo "FAIL: mem_info_gtt_used unreadable — memory witness unarmed" >&2; exit 2; }
@@ -219,14 +229,14 @@ assert qsa, f"{path}: no full_attention layer_types — cannot derive the QSA K/
 kv_width = int(t["num_key_value_heads"]) * int(t["head_dim"])
 print(len(qsa) * 2 * ctx * kv_width * 4)
 EOF
-) || { echo "FAIL: could not derive the 1M KV floor from $ARTIFACT's config (manifest.json/config.json)" >&2; exit 2; }
+) || { echo "FAIL: could not derive the $SIZE KV floor from $ARTIFACT's config (manifest.json/config.json)" >&2; exit 2; }
 [ -n "$KV_FLOOR" ] && [ "$KV_FLOOR" -gt 0 ] ||
-    { echo "FAIL: derived 1M KV floor is empty or zero — the memory witness would be vacuous" >&2; exit 2; }
-echo "   derived 1M KV floor: $((KV_FLOOR >> 20)) MiB (f32 K/V over the full_attention layers)"
+    { echo "FAIL: derived $SIZE KV floor is empty or zero — the memory witness would be vacuous" >&2; exit 2; }
+echo "   derived $SIZE KV floor: $((KV_FLOOR >> 20)) MiB (f32 K/V over the full_attention layers)"
 T0=$(date +%s)
 rc=0
 (
-    run_arm longctx-1m "$SCRATCH/longctx.out" "$SCRATCH/longctx.err" \
+    run_arm "longctx-${SIZE,,}" "$SCRATCH/longctx.out" "$SCRATCH/longctx.err" \
         "$BIN" "$ARTIFACT" --max-mem "$MEM" --ctx "$CTX" \
         --prompt-file "$HAYSTACK" "${PROGRESS[@]}" --bench "$NGEN" --dump-ids "$SCRATCH/longctx.ids"
 ) &
@@ -245,7 +255,7 @@ WALL_S=$((T1 - T0))
 if [ "$rc" -eq 3 ] || [ "$rc" -eq 2 ]; then
     exit "$rc"
 fi
-[ "$rc" -eq 0 ] || red longctx-1m "1M prefill+decode failed rc=$rc (wall ${WALL_S}s) — see longctx.err"
+[ "$rc" -eq 0 ] || red "longctx-${SIZE,,}" "$SIZE prefill+decode failed rc=$rc (wall ${WALL_S}s) — see longctx.err"
 
 # Parse the engine's OWN completed-prefill count from the seam log
 # (`PREFILL (<label>): N tokens in ... s | M expert reads`,
@@ -256,19 +266,21 @@ fi
 NTOK=$(grep -oE 'PREFILL \([^)]*\): [0-9]+ tokens' "$SCRATCH/longctx.err" |
     grep -oE '[0-9]+ tokens' | awk '{print $1}' | head -1 || true)
 [ -n "$NTOK" ] ||
-    red longctx-1m "stderr reported no 'PREFILL (<label>): N tokens' line — the completed prefill cannot be proven, and the CLI's own prompt count is not a substitute"
+    red "longctx-${SIZE,,}" "stderr reported no 'PREFILL (<label>): N tokens' line — the completed prefill cannot be proven, and the CLI's own prompt count is not a substitute"
 [ "$NTOK" -ge "$MIN_PREFILL" ] ||
-    red longctx-1m "prefilled only $NTOK tokens (< $MIN_PREFILL) — flag acceptance alone is not a 1M green"
+    red "longctx-${SIZE,,}" "prefilled only $NTOK tokens (< $MIN_PREFILL) — flag acceptance alone is not a $SIZE green"
+grep -qE "BENCH .*\| $NTOK prompt \+ " "$SCRATCH/longctx.err" ||
+    red "longctx-${SIZE,,}" "prefilled $NTOK tokens, not the prompt length the CLI reports — the prompt was cut"
 [ "$NTOK" -le $((CTX - NGEN)) ] ||
-    red longctx-1m "prefilled $NTOK tokens, exceeding CTX-NGEN ($((CTX - NGEN)))"
+    red "longctx-${SIZE,,}" "prefilled $NTOK tokens, exceeding CTX-NGEN ($((CTX - NGEN)))"
 
 # Verify finite decoded ids.
 DEC_IDS=$(grep -vE '^#' "$SCRATCH/longctx.ids" || true)
 DEC_COUNT=$(printf '%s\n' "$DEC_IDS" | grep -cE '^[0-9]+$' || true)
 [ "${DEC_COUNT:-0}" -ge 1 ] ||
-    red longctx-1m "expected >= 1 decoded token id after 1M prefill, got ${DEC_COUNT:-0}"
+    red "longctx-${SIZE,,}" "expected >= 1 decoded token id after $SIZE prefill, got ${DEC_COUNT:-0}"
 if grep -qiE '\b(nan|inf|-inf)\b' "$SCRATCH/longctx.err"; then
-    red longctx-1m "non-finite value logged during 1M prefill/decode — see longctx.err"
+    red "longctx-${SIZE,,}" "non-finite value logged during $SIZE prefill/decode — see longctx.err"
 fi
 
 # Extract prefill and decode timings for the record (no tok/s claim).
@@ -276,13 +288,16 @@ PREFILL_S=$(grep -oE 'PREFILL \([^)]*\): [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/
 DECODE_S=$(grep -oE 'DECODE: [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
 PEAK_GTT=$(cat "$PEAK_GTT_FILE" 2>/dev/null || echo 0)
 echo "   timing (recorded, no tok/s claim): wall=${WALL_S}s | ${PREFILL_S:-prefill=?} | ${DECODE_S:-decode=?}"
-echo "   memory witness: GTT pre-arm=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB, derived 1M KV floor=$((KV_FLOOR >> 20)) MiB"
-[ "$PEAK_GTT" -ge $((GTT_BEFORE + KV_FLOOR)) ] ||
-    red longctx-1m "memory witness saw $(( (PEAK_GTT - GTT_BEFORE) >> 20 )) MiB of GTT growth, below the derived 1M KV floor $((KV_FLOOR >> 20)) MiB (pre=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB) — the device did not allocate the 1M QSA K/V slab"
+echo "   memory witness: GTT pre-arm=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB, derived $SIZE KV floor=$((KV_FLOOR >> 20)) MiB"
+# Below 1M the weights alone can exceed the K/V floor, so the growth proves nothing there.
+MEMORY="memory witnessed"
+[ "$CTX" -eq 1048576 ] || MEMORY="memory NOT examined below 1M"
+[ "$CTX" -ne 1048576 ] || [ "$PEAK_GTT" -ge $((GTT_BEFORE + KV_FLOOR)) ] ||
+    red "longctx-${SIZE,,}" "memory witness saw $(( (PEAK_GTT - GTT_BEFORE) >> 20 )) MiB of GTT growth, below the derived $SIZE KV floor $((KV_FLOOR >> 20)) MiB (pre=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB) — the device did not allocate the $SIZE QSA K/V slab"
 
 # Needle check: normalize prompt trailing newlines consistently before stripping the prompt prefix,
 # and require the trimmed completion to equal NEEDLE_VAL exactly (never a substring match).
-python3 - "$SCRATCH/longctx.out" "$HAYSTACK" "$NEEDLE_VAL" <<'EOF' || red longctx-1m "needle-retrieval: needle $NEEDLE_VAL NOT retrieved exactly in completion after 1M prefill (possible KV/indexer truncation by >= 1 block)"
+python3 - "$SCRATCH/longctx.out" "$HAYSTACK" "$NEEDLE_VAL" "${LONGCTX_THINKS:-0}" <<'EOF' || red "longctx-${SIZE,,}" "needle-retrieval: needle $NEEDLE_VAL NOT retrieved exactly in completion after $SIZE prefill (possible KV/indexer truncation by >= 1 block)"
 import sys
 
 out_text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -300,13 +315,16 @@ elif norm_out.startswith(norm_prompt):
 else:
     raise AssertionError("stdout does not start with the normalized prompt prefix")
 
+if sys.argv[4] == "1":
+    _, closed, completion = completion.rpartition("</think>")
+    assert closed, "the thought did not end inside the token budget"
 trimmed = completion.strip()
 assert trimmed == needle, (
     f"exact needle mismatch: want {needle!r}, got {trimmed[:200]!r}"
 )
 print("   needle retrieved exactly:", repr(trimmed))
 EOF
-ok "1M prefill ($NTOK tokens) + decode ($DEC_COUNT ids) + exact needle retrieved + memory witnessed"
+ok "$SIZE prefill ($NTOK tokens) + decode ($DEC_COUNT ids) + exact needle retrieved + $MEMORY"
 
 # --- cell 3: optional paired NLL comparison within pre-registered band ---------------
 # When QWEN_REF_NLL is provided, score the same corpus at `--ctx 1048576` and compare paired dNLL
@@ -327,7 +345,7 @@ if [ -n "$REF_NLL" ]; then
             ;;
     esac
     [ "$REF_CTX" -eq "$CTX" ] || {
-        echo "FAIL: QWEN_REF_CTX=$REF_CTX but this gate scores at --ctx $CTX — the 1M run activates YaRN, so a reference from another window is a different configuration, not a baseline" >&2
+        echo "FAIL: QWEN_REF_CTX=$REF_CTX but this gate scores at --ctx $CTX — ${WHY_REF}a reference from another window is a different configuration, not a baseline" >&2
         exit 2
     }
     [ -x "$PPL_TOOL" ] || { echo "FAIL: ppl tool missing: $PPL_TOOL" >&2; exit 2; }
@@ -377,7 +395,7 @@ EOF
     ok "paired dNLL at --ctx $CTX within +/-ln(1.01) band (>= $MIN_PPL_POS positions)"
 fi
 # Note the QSA block-truncation red-proof recipe in the output for auditability.
-echo "   red-proof note: truncating QSA positional/KV index by 1 block ($QSA_BLOCK_TOKENS tokens) must redden longctx-1m or longctx-band"
+echo "   red-proof note: truncating QSA positional/KV index by 1 block ($QSA_BLOCK_TOKENS tokens) must redden longctx-${SIZE,,} or longctx-band"
 
 if [ -n "$EXPECT_RED" ]; then
     echo "RED-PROOF FAILED: every cell came out green under --expect-red — the gate cannot see the planted defect." >&2

@@ -184,16 +184,13 @@ impl QsaSizing {
             + 2 * g.kv_width()
             + g.indexer.qk_width();
         // Tile scratch, `QSA_TILE_ROWS_MAX` rows of: `q_proj_tile`; `q_tile`, `gate_tile`,
-        // `attn_tile` (3 out_w) and the replicated `q_norm` (out_w); `k_tile`, `v_tile`
-        // (2 kv_w) and the replicated `k_norm` (kv_w); `idx_q_tile` and its replicated norm
-        // (2 idx_q_w); `idx_k_tile`; and the selected-block id slab (block_topk u32, one f32
-        // slot each). The replicas hold a `width` vector repeated per flat row, so their size
-        // is exactly `out_w`/`kv_w`/`idx_q_w` per tile row.
+        // `attn_tile` (3 out_w); `k_tile`, `v_tile` (2 kv_w); `idx_q_tile`; `idx_k_tile`; and
+        // the selected-block id slab (block_topk u32, one f32 slot each).
         let tile_scratch = QSA_TILE_ROWS_MAX
             * (g.q_proj_width()
-                + 4 * g.out_width()
-                + 3 * g.kv_width()
-                + 2 * g.indexer.q_width()
+                + 3 * g.out_width()
+                + 2 * g.kv_width()
+                + g.indexer.q_width()
                 + g.indexer.k_width()
                 + g.indexer.block_topk);
         let per_layer_scratch = (decode_scratch + tile_scratch) * f32_b;

@@ -259,7 +259,7 @@ fn chunked_prefill_is_bitwise_the_sequential_walk_on_the_qwen4_moe_artifact() {
         );
         return;
     };
-    live::require_probe(MEMBER_ARTIFACT, dir.as_ref(), "config.json");
+    live::require_probe(MEMBER_ARTIFACT, dir.as_ref(), "manifest.json");
     let cfg = Qwen4MoeConfig::load(&dir).expect("Qwen4-35B-A3B config");
     score(&dir, &cfg.text, None);
 }

@@ -9,6 +9,7 @@ use super::qsa::QsaGeom;
 use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_artifact::qwen_config::member::ExpertArith;
+use rivoli_core::residency::{Bytes, Floor};
 
 /// Bytes per f32 element (device activations, recurrent states, widened norms).
 const F32: usize = 4;
@@ -128,11 +129,12 @@ impl Dims {
                 + self.gdn_qkv_width * 2
                 + self.gdn_val_width * 3
                 + self.gdn_v_heads * 2
-                // MoE scratch: router_logits, shared gate/up/out, expert gate/up/out/acc
+                // MoE scratch: router_logits, shared gate/up and gate scalar, expert gate/up/out
                 + self.n_experts
                 + self.shared_inter * 2
+                + 1
                 + self.moe_inter * 2
-                + self.hidden * 2
+                + self.hidden
                 // PLE scratch: ple_embed + ple_val (hidden*2), plus all 5 hc_stream device buffers
                 // (ple_key, ple_norm_k, ple_norm_q, ple_v, ple_v_norm).
                 + self.hidden * 2
@@ -165,7 +167,7 @@ pub const PREFILL_ROWS: usize = 512;
 /// Element counts of the chunk-shaped scratch a layer-major prefill allocates.
 ///
 /// **ONE authority.** [`crate::qwen::engine::PrefillBufs`] allocates from these fields and
-/// `plan_partition` charges [`Self::bytes`] into the P6 floor, so a buffer cannot grow without
+/// [`floor_terms`] charges [`Self::bytes`] into the P6 floor, so a buffer cannot grow without
 /// the floor seeing it. Chunk-sized buffers are indexed by the chunk's row; tile-sized ones by
 /// the row within a [`PREFILL_ROWS`] tile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,7 +286,7 @@ impl ChunkGeom {
         }
     }
 
-    /// Total bytes of chunk scratch — the term `plan_partition` adds to the P6 floor.
+    /// Total bytes of chunk scratch — the term [`floor_terms`] adds to the P6 floor.
     ///
     /// Spelled as a fold over the fields rather than a hand-written sum so a field added to
     /// [`Self`] is charged the moment [`Self::new`] fills it.
@@ -326,6 +328,54 @@ impl ChunkGeom {
         ];
         floats.iter().sum::<usize>() * F32
     }
+}
+
+/// Everything the P6 floor charges before the first expert is pinned, by name.
+///
+/// `partition` only refuses a budget BELOW the floor, so a lost term lowers the bound silently;
+/// the names are what a test can hold each charge to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorTerms {
+    pub resident: Bytes,
+    /// QSA K/V and indexer caches at the configured context, plus the GDN and PLE state.
+    pub kv_and_state: Bytes,
+    pub trunk_scratch: Bytes,
+    pub qsa_scratch: Bytes,
+    pub chunk_scratch: Bytes,
+    /// The `top_k` streaming slots one token's routed experts need at once.
+    pub slots: Bytes,
+}
+
+impl FloorTerms {
+    /// The terms as the four charges `partition` takes.
+    pub fn floor(self) -> Floor {
+        Floor {
+            always_resident: self.resident,
+            kv_at_max_ctx: self.kv_and_state,
+            scratch: Bytes(self.trunk_scratch.0 + self.qsa_scratch.0 + self.chunk_scratch.0),
+            slot_bytes: self.slots,
+        }
+    }
+}
+
+/// The floor of `cfg` at `max_ctx`, given the two sizes only the artifact and the pool know: the
+/// `resident` tier and one expert `slot`.
+pub fn floor_terms(
+    cfg: &QwenTextConfig,
+    max_ctx: usize,
+    resident: Bytes,
+    slot: Bytes,
+) -> Result<FloorTerms> {
+    let d = Dims::from_config(cfg)?;
+    let (qsa_kv, qsa_scratch) = d.qsa_bytes(cfg, max_ctx)?;
+    Ok(FloorTerms {
+        resident,
+        kv_and_state: Bytes((qsa_kv + d.gdn_state_bytes()) as u64),
+        trunk_scratch: Bytes(d.trunk_scratch_bytes(cfg.vocab) as u64),
+        qsa_scratch: Bytes(qsa_scratch as u64),
+        chunk_scratch: Bytes(ChunkGeom::new(&d).bytes() as u64),
+        slots: Bytes(d.top_k as u64 * slot.0),
+    })
 }
 
 /// Refuse a context length `text`'s member cannot run, at the door before any allocation.
@@ -381,7 +431,7 @@ mod tests {
         };
         assert_eq!(kv_1k, 12 * (2 * 1024 * 512 * 4 + idx_bytes(1024)));
         assert_eq!(kv_2k, 12 * (2 * 2048 * 512 * 4 + idx_bytes(2048)));
-        // 1M context: 12 layers * (4 GiB f32 KV + 128 MiB+16 B+2 MiB indexer) = 49.52 GiB
+        // 1M context: 12 layers * (4 GiB f32 KV + 0.63 GiB indexer) = 55.5 GiB
         // fits inside the 124 GiB box alongside resident trunk weights.
         let (kv_1m, _) = d.qsa_bytes(&cfg.text, YARN_1M_MAX_CTX).expect("1M sizing");
         assert_eq!(
@@ -396,6 +446,188 @@ mod tests {
         let arith = |t| Dims::from_config(t).expect("dims derive").expert_arith;
         assert_eq!(arith(&flash.text), ExpertArith::Pow2Prescaled);
         assert_eq!(arith(&qwen4_moe_text()), ExpertArith::AmaxDivBf16);
+    }
+
+    /// Bytes of f32 buffers with these shapes.
+    fn f32s(shapes: &[&[usize]]) -> u64 {
+        let floats: usize = shapes.iter().map(|s| s.iter().product::<usize>()).sum();
+        4 * floats as u64
+    }
+
+    /// GDN projection widths `(qkv, value)`: Q and K share the key heads.
+    fn gdn_widths(t: &QwenTextConfig) -> (usize, usize) {
+        let key = t.linear_num_key_heads * t.linear_key_head_dim;
+        let value = t.linear_num_value_heads * t.linear_value_head_dim;
+        (key + key + value, value)
+    }
+
+    /// `(QSA, GDN)` layer counts from the interval, not from the `layer_types` production counts.
+    fn layer_split(t: &QwenTextConfig) -> (u64, u64) {
+        let qsa = t.n_layers / t.full_attention_interval;
+        (qsa as u64, (t.n_layers - qsa) as u64)
+    }
+
+    fn state_by_shape(t: &QwenTextConfig, ctx: usize) -> u64 {
+        let (n_qsa, n_gdn) = layer_split(t);
+        let (qkv, _) = gdn_widths(t);
+        let blocks = ctx / 4;
+        let qsa = f32s(&[
+            &[2, ctx, t.num_key_value_heads, t.head_dim],
+            // The finished block keys, then the open block's four raw keys.
+            &[blocks + 4, t.indexer_head_dim],
+            // Score weights, device scores, host scores.
+            &[512, t.indexer_n_heads],
+            &[512, blocks],
+            &[blocks],
+        ]);
+        let gdn = f32s(&[
+            &[
+                t.linear_num_value_heads,
+                t.linear_key_head_dim,
+                t.linear_value_head_dim,
+            ],
+            &[qkv, t.linear_conv_kernel_dim],
+        ]);
+        // The PLE convolution's dilated history, then its weights.
+        let ple_rows = (t.ple_conv_kernel_size - 1) * t.ngram_size + t.ple_conv_kernel_size;
+        n_qsa * qsa + n_gdn * gdn + f32s(&[&[ple_rows, t.hc_count, t.hidden]])
+    }
+
+    fn trunk_by_shape(t: &QwenTextConfig) -> u64 {
+        let (qkv, value) = gdn_widths(t);
+        f32s(&[
+            // Residual stream, rhat, mix; five PLE rows of the same width.
+            &[3 + 5, t.hc_count, t.hidden],
+            // Inject, scale.
+            &[2, t.hc_count],
+            &[t.hc_lowrank],
+            // x_in, sub, tmp_h; PLE embedding and value; expert out.
+            &[3 + 2 + 1, t.hidden],
+            &[2, qkv],
+            &[3, value],
+            &[2, t.linear_num_value_heads],
+            &[t.num_experts],
+            &[2, t.shared_expert_intermediate_size],
+            // The shared expert's gate scalar.
+            &[1],
+            &[2, t.moe_inter],
+            // Logits, then the argmax pick.
+            &[t.vocab],
+            &[2],
+        ])
+    }
+
+    fn qsa_scratch_by_shape(t: &QwenTextConfig) -> u64 {
+        let (n_qsa, _) = layer_split(t);
+        let kv = t.num_key_value_heads * t.head_dim;
+        let idx_q = t.indexer_n_heads * t.indexer_head_dim;
+        // One decode row and a 512-row tile hold the same projections.
+        let rows = 1 + 512;
+        let per_layer = f32s(&[
+            // Q fused with its gate, then Q, gate and output apart.
+            &[rows, 2 + 3, t.n_heads, t.head_dim],
+            &[rows, 2, kv],
+            &[rows, idx_q + t.indexer_head_dim],
+            // Selected block ids.
+            &[512, t.indexer_budget / 4],
+            // Gathered K and V: the token budget plus an unfinished block of three.
+            &[2, t.indexer_budget + 3, kv],
+        ]);
+        n_qsa * per_layer
+    }
+
+    fn chunk_by_shape(t: &QwenTextConfig) -> u64 {
+        let (qkv, value) = gdn_widths(t);
+        f32s(&[
+            // Per chunk row: stream, rhat, mix; scale, inject; low.
+            &[4096, 3, t.hc_count, t.hidden],
+            &[4096, 2, t.hc_count],
+            &[4096, t.hc_lowrank],
+            // x_in, tmp_h, sub, moe_out, sel_x, sel_down.
+            &[4096, 6, t.hidden],
+            // Router row, shared gate, then the ranks' weights and ids, then a (row, rank) pair.
+            &[4096, t.num_experts + 1],
+            &[4096, 2, t.top_k],
+            &[4096, 2],
+            &[4096, 2, t.moe_inter],
+            &[4096, t.top_k, t.hidden],
+            // Per tile row: sub_tile, PLE embedding and value; PLE key, gated value, query norm.
+            &[512, 3, t.hidden],
+            &[512, 3, t.hc_count, t.hidden],
+            &[512, 2, qkv],
+            &[512, 3, value],
+            &[512, 2, t.linear_num_value_heads],
+        ])
+    }
+
+    /// Three FP8 matrices, each followed by its f32 scale per 128x128 block, on 256-byte bounds.
+    fn slot_by_shape(t: &QwenTextConfig) -> u64 {
+        let weight = (t.moe_inter * t.hidden) as u64;
+        let grid = f32s(&[&[t.moe_inter / 128, t.hidden / 128]]);
+        3 * (weight.next_multiple_of(256) + grid.next_multiple_of(256))
+    }
+
+    /// Hold every named term of `t`'s floor at `ctx` to the buffer shapes, and return the total.
+    fn checked_floor(t: &QwenTextConfig, ctx: usize, resident: u64) -> u64 {
+        let slot = slot_by_shape(t);
+        let f = floor_terms(t, ctx, Bytes(resident), Bytes(slot)).expect("floor terms");
+        let rows = [
+            ("resident", f.resident, resident),
+            ("kv_and_state", f.kv_and_state, state_by_shape(t, ctx)),
+            ("trunk_scratch", f.trunk_scratch, trunk_by_shape(t)),
+            ("qsa_scratch", f.qsa_scratch, qsa_scratch_by_shape(t)),
+            ("chunk_scratch", f.chunk_scratch, chunk_by_shape(t)),
+            ("slots", f.slots, t.top_k as u64 * slot),
+        ];
+        for (name, charged, by_shape) in rows {
+            assert_ne!(charged.0, 0, "{name} is not charged at ctx {ctx}");
+            assert_eq!(charged.0, by_shape, "{name} at ctx {ctx}");
+        }
+        let total = f.floor().total().0;
+        let by_shape: u64 = rows.iter().map(|r| r.2).sum();
+        assert_eq!(total, by_shape, "the floor loses a term at ctx {ctx}");
+        total
+    }
+
+    /// The converted artifacts' `resident.safetensors` lengths plus the pin's 64 MiB of slack.
+    const MOE_RESIDENT: u64 = 5_650_830_755 + (64 << 20);
+    const FLASH_RESIDENT: u64 = 9_895_548_529 + (64 << 20);
+
+    #[test]
+    fn every_floor_term_is_charged_at_the_size_of_its_buffers() {
+        let (moe, flash) = (qwen4_moe_text(), shipped_test_config().text);
+        for ctx in [4096, 1_048_576] {
+            checked_floor(&moe, ctx, MOE_RESIDENT);
+            checked_floor(&flash, ctx, FLASH_RESIDENT);
+        }
+    }
+
+    /// The port plan's device need with every expert pinned
+    /// (`docs/investigations/qwen4-35b-a3b-port.md` §4).
+    #[test]
+    fn the_floor_plus_every_expert_is_the_planned_device_need() {
+        let t = qwen4_moe_text();
+        let experts = (t.n_layers * t.num_experts) as u64 * slot_by_shape(&t);
+        for (ctx, planned) in [
+            (4096, "37.1"),
+            (32_768, "38.3"),
+            (262_144, "48.4"),
+            (1_048_576, "83.1"),
+        ] {
+            let need = checked_floor(&t, ctx, MOE_RESIDENT) + experts;
+            let gib = need as f64 / (1u64 << 30) as f64;
+            assert_eq!(format!("{gib:.1}"), planned, "GiB at ctx {ctx}");
+        }
+    }
+
+    /// The pool is device-only, so its slot layout is held to the same shapes where it compiles.
+    #[cfg(feature = "rocm")]
+    #[test]
+    fn the_pool_lays_a_slot_out_at_the_size_the_floor_is_tested_with() {
+        for t in [qwen4_moe_text(), shipped_test_config().text] {
+            let slot = crate::qwen::pool::Fp8ExpertPool::slot_bytes(t.hidden, t.moe_inter);
+            assert_eq!(slot as u64, slot_by_shape(&t));
+        }
     }
 
     /// The refusals of the door and of the rotary schedule at `max_ctx`, in that order.

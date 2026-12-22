@@ -990,14 +990,13 @@ fn assert_1m_sizing(cfg: &QwenTextConfig, qsa_1m: QsaGeom) {
             * size_of::<f32>();
     assert_eq!(sizing.indexer_per_layer_bytes, want_idx_per_layer);
     // Decode scratch plus the tile scratch `QsaSizing` budgets for `step_tile` (`QSA_TILE_ROWS_MAX`
-    // rows of every tile buffer, the three replicated norm weights it still counts although the
-    // layer now cycles one weight row, and the block-id slab).
+    // rows of every tile buffer and the block-id slab).
     let want_scratch_per_layer = (2 * 2051 * 512
         + 12288
         + 3 * 6144
         + 2 * 512
         + 640
-        + tile * (12288 + 4 * 6144 + 3 * 512 + 2 * 512 + 128 + 512))
+        + tile * (12288 + 3 * 6144 + 2 * 512 + 512 + 128 + 512))
         * size_of::<f32>();
     assert_eq!(sizing.per_layer_scratch_bytes, want_scratch_per_layer);
     assert_eq!(sizing.total_scratch_bytes, 12 * want_scratch_per_layer);

@@ -4328,5 +4328,42 @@ the self-test (exit 2) both times. An empty pair of arms is now RED for GLM as w
 
 **Not shown.** The prefill forms of the rope and residual kernels (`rope_split_half_tile`,
 `gated_residual_collapse_rows_f32`) have no member row of their own; `qwen_prefill` on the member's artifact covers them
-only as chunked against sequential. No row runs the rope kernels above position 262,144. `tests/smoke-qwen4-moe.sh` has
-refusal cells only.
+only as chunked against sequential. No row runs the rope kernels above position 262,144. `tests/smoke-qwen4-moe.sh` had
+refusal cells only when this was written; §37-quater adds the rest.
+
+## 37-quater. The pin floor by shape, the long-context gate for a second member, the smoke's decode cells (2026-12-22)
+
+Receipts as in §37-ter.
+
+**The pin floor.** `floor_terms` names each part of the memory floor, and a deviceless test recomputes each part from the
+config's shapes alone, for both members at 4,096 and 1,048,576 tokens. Writing it found two wrong charges: the replicated
+norm rows of the QSA layers (104,857,600 B on Qwen4-35B-A3B, 176,160,768 B on the sibling), which no buffer holds, and one
+hidden row too many in the trunk scratch, beside a gate scalar that was not charged. Plants, each one exact edit on a
+restored tree (`plants.py`), each red in both floor tests:
+
+| plant | what it breaks |
+|---|---|
+| `floor-lost` | the sum omits the chunk scratch |
+| `floor-chunk` | the chunk scratch is charged as zero |
+| `floor-kv` | the K/V slab is not charged |
+| `floor-qsa` | one replicated row is charged again |
+| `floor-trunk` | the shared expert's gate scalar is not charged |
+
+**The long-context gate**, `tests/qwen-longctx.sh`, takes its window, prompt length and artifact from the environment, and
+`tests/qwen4-moe-longctx.sh` sets them for Qwen4-35B-A3B. It gained one check for every member: the engine's prefill count
+must equal the prompt length the CLI reports. Judged on a stub engine, with no device:
+
+| stub output | verdict |
+|---|---|
+| sibling at 1M, the needle alone | green |
+| sibling at 1M, a thought before the needle | red |
+| this member at 32k and at 1M, an ended thought, then the needle | green |
+| this member, the needle with the thought not ended | red |
+| this member, a wrong number after the thought | red |
+| this member, a prefill shorter than the CLI's prompt | red |
+
+Below 1M the weights alone can exceed the K/V floor, so the memory cell judges nothing there and the green line says so.
+
+**The smoke** has cells for the end of a reply, both thinking modes, the ordered stream, a tool round trip, `--attn`, a
+prefill of more than one chunk, and first-party ids. **Not shown:** none of these cells has run on the device, and none has
+been shown red there; the two reference files are owed, so the ids cells are RED until they land.
