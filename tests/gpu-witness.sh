@@ -85,8 +85,8 @@ host_load() { # 1-minute loadavg, the HOST-tenant witness.
     awk '{print $1}' /proc/loadavg 2>/dev/null || echo "?"
 }
 
-# The pre-arm refusals every witnessed arm owes, BEFORE the lock is taken so an unarmed box costs
-# no device time. Sets ARM_GTT (bytes) for the caller's report.
+# The pre-arm refusals every witnessed arm owes. It waits for the lock but does not keep it, so an
+# unarmed box costs no device time. Sets ARM_GTT (bytes) for the caller's report.
 arm_guards() { # $1 = arm name
     # The witness half gets the same refusal the GTT half has, for the same reason: `witness`
     # silences `find`'s failure, so a missing/renamed KFD node records nothing and the arm
@@ -96,7 +96,12 @@ arm_guards() { # $1 = arm name
         echo "FAIL: /sys/class/kfd/kfd/proc is not a directory — the KFD contention witness is UNARMED, and an unarmed guard reads exactly like a clean box. Find the KFD node before taking any number." >&2
         exit 2
     fi
-    ARM_GTT=$(gtt_used)
+    # The driver frees an arm's memory some time after that arm's lock is released (89,799 MiB still
+    # held at once 2026-12-10, 36,941 MiB 2026-12-22). So wait for the lock, then up to two minutes for
+    # the memory; what stays longer belongs to a tenant.
+    /usr/bin/flock "$LOCK" true
+    local tries=120
+    while ARM_GTT=$(gtt_used) && [ "$ARM_GTT" -gt $((1 << 30)) ] && [ "$((tries--))" -gt 0 ]; do sleep 1; done
     if [ -z "$ARM_GTT" ]; then
         echo "FAIL: no readable mem_info_gtt_used under /sys/class/drm/card*/device — the ghost-tenant guard is UNARMED, and an unarmed guard reads exactly like a clean box. Find the node (the card index moves) before taking any number." >&2
         exit 2
@@ -110,7 +115,7 @@ arm_guards() { # $1 = arm name
     # into a rerun — and it is below the one ghost tenant on record, which is the bound
     # that matters.
     if [ "$ARM_GTT" -gt $((1 << 30)) ]; then
-        echo "DISCARD arm '$1': $((ARM_GTT >> 20)) MiB GTT already held before the arm started — a ghost tenant (Vulkan/llama-swap?) KFD cannot see" >&2
+        echo "DISCARD arm '$1': $((ARM_GTT >> 20)) MiB GTT still held after a wait of two minutes — a ghost tenant (Vulkan/llama-swap?) KFD cannot see" >&2
         exit 3
     fi
 }

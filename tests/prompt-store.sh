@@ -87,12 +87,9 @@ serve() {
 export -f serve
 export bin model drafter port
 
-# A just-stopped server's GTT is reclaimed a few seconds late; wait it out rather than
-# discard the next arm as a ghost tenant (measured 2026-12-10: 89799 MiB still held at once).
 arm() {
     local name=$1
     shift
-    for _ in $(seq 120); do [ "$(gtt_used)" -lt $((1 << 30)) ] && break; sleep 1; done
     echo "== arm $name"
     run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" setpriv --pdeathsig TERM bash -c 'serve "$@"' _ "$SCRATCH/$name" "$@" ||
         { echo "arm $name failed"; cat "$SCRATCH/$name.out"; exit 1; }

@@ -138,10 +138,13 @@ SCRATCH=$(scratch_dir "${LONGCTX_NAME:-qwen-longctx}")
 
 pass=0
 
-# Peak GTT sampler: complements gpu-witness.sh's pre-arm GTT check by recording peak GTT during
-# the 1M prefill+decode so memory usage is witnessed rather than inferred.
-sample_peak_gtt() { # $1 = out file, $2 = target pid
-    local peak=0 cur
+# Peak GTT sampler: records "<GTT before the arm> <peak>", so the 1M prefill+decode's memory is
+# witnessed rather than inferred. run_arm first waits for other tenants to leave; it creates its
+# witness file after that wait, and a sample taken earlier would be theirs.
+sample_peak_gtt() { # $1 = out file, $2 = target pid, $3 = the arm's witness file
+    local before peak=0 cur
+    until [ -e "$3" ] || ! kill -0 "$2" 2>/dev/null; do sleep 0.1; done
+    before=$(gtt_used || true)
     while kill -0 "$2" 2>/dev/null; do
         cur=$(gtt_used || true)
         if [ -n "$cur" ] && [ "$cur" -gt "$peak" ]; then
@@ -149,7 +152,7 @@ sample_peak_gtt() { # $1 = out file, $2 = target pid
         fi
         sleep 2
     done
-    printf '%s\n' "$peak" >"$1"
+    printf '%s %s\n' "${before:-0}" "$peak" >"$1"
 }
 
 # --- cell 1: build deterministic 1M-token haystack with planted needle ---------------
@@ -205,8 +208,6 @@ ok "generated deterministic $SIZE haystack ($HAY_BYTES bytes, needle at ~10% dep
 # claim. Refuses to pass unless the engine actually prefilled >= MIN_PREFILL tokens.
 cell "longctx-${SIZE,,}-prefill-decode-needle"
 PEAK_GTT_FILE="$SCRATCH/peak-gtt.bytes"
-GTT_BEFORE=$(gtt_used || true)
-[ -n "$GTT_BEFORE" ] || { echo "FAIL: mem_info_gtt_used unreadable — memory witness unarmed" >&2; exit 2; }
 
 # The 1M KV floor, DERIVED from the artifact's own config rather than picked: Qwen's
 # `full_attention` (QSA) layers keep K and V in `QsaDeviceState` as f32, so the slab `--ctx CTX`
@@ -233,7 +234,6 @@ EOF
 [ -n "$KV_FLOOR" ] && [ "$KV_FLOOR" -gt 0 ] ||
     { echo "FAIL: derived $SIZE KV floor is empty or zero — the memory witness would be vacuous" >&2; exit 2; }
 echo "   derived $SIZE KV floor: $((KV_FLOOR >> 20)) MiB (f32 K/V over the full_attention layers)"
-T0=$(date +%s)
 rc=0
 (
     run_arm "longctx-${SIZE,,}" "$SCRATCH/longctx.out" "$SCRATCH/longctx.err" \
@@ -241,21 +241,19 @@ rc=0
         --prompt-file "$HAYSTACK" "${PROGRESS[@]}" --bench "$NGEN" --dump-ids "$SCRATCH/longctx.ids"
 ) &
 ARM_PID=$!
-sample_peak_gtt "$PEAK_GTT_FILE" "$ARM_PID" &
+sample_peak_gtt "$PEAK_GTT_FILE" "$ARM_PID" "$SCRATCH/witness-longctx-${SIZE,,}" &
 GTT_PID=$!
 wait "$ARM_PID" || rc=$?
 # Wait for the sampler to exit ON ITS OWN: its loop ends when ARM_PID dies, and it writes the
 # peak only after that loop. A `kill` here lands inside its `sleep 2` and loses the file, which
 # turns the memory witness into a red on the instrument rather than on the tree.
 wait "$GTT_PID" 2>/dev/null || true
-T1=$(date +%s)
-WALL_S=$((T1 - T0))
 
 # Propagate witness discard (rc=3) or setup error (rc=2) directly without classifying as RED.
 if [ "$rc" -eq 3 ] || [ "$rc" -eq 2 ]; then
     exit "$rc"
 fi
-[ "$rc" -eq 0 ] || red "longctx-${SIZE,,}" "$SIZE prefill+decode failed rc=$rc (wall ${WALL_S}s) — see longctx.err"
+[ "$rc" -eq 0 ] || red "longctx-${SIZE,,}" "$SIZE prefill+decode failed rc=$rc — see longctx.err"
 
 # Parse the engine's OWN completed-prefill count from the seam log
 # (`PREFILL (<label>): N tokens in ... s | M expert reads`,
@@ -286,8 +284,8 @@ fi
 # Extract prefill and decode timings for the record (no tok/s claim).
 PREFILL_S=$(grep -oE 'PREFILL \([^)]*\): [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
 DECODE_S=$(grep -oE 'DECODE: [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
-PEAK_GTT=$(cat "$PEAK_GTT_FILE" 2>/dev/null || echo 0)
-echo "   timing (recorded, no tok/s claim): wall=${WALL_S}s | ${PREFILL_S:-prefill=?} | ${DECODE_S:-decode=?}"
+read -r GTT_BEFORE PEAK_GTT <"$PEAK_GTT_FILE"
+echo "   timing (recorded, no tok/s claim): ${PREFILL_S:-prefill=?} | ${DECODE_S:-decode=?}"
 echo "   memory witness: GTT pre-arm=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB, derived $SIZE KV floor=$((KV_FLOOR >> 20)) MiB"
 # Below 1M the weights alone can exceed the K/V floor, so the growth proves nothing there.
 MEMORY="memory witnessed"

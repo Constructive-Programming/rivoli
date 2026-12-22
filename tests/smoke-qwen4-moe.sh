@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # The smoke gate for Qwen4-35B-A3B (`qwen4_moe`): every refusal fires with its own message, a short
 # reply stops before its budget, the server answers, `--attn` is inert, a prefill of more than one
-# chunk decodes, and two prompts match their first-party ids. Cells run cheapest first, except
-# that the two that need a reference file come last: while a file is owed it is RED, and the
-# cells before it still report.
+# chunk decodes, and one prompt matches its first-party ids. Cells run cheapest first.
 #
 #   tests/smoke-qwen4-moe.sh [--refusals] [--expect-red[=FRAGMENT]] [artifact-dir] [max-mem-GiB]
 #
@@ -96,13 +94,6 @@ grep -qF "unsupported reasoning_effort value" "$SCRATCH/effort.json" ||
     red serve "the 400 does not name reasoning_effort — see effort.json"
 ok "reasoning_effort medium refused with 400, naming the field"
 smoke_serve_down
-# The driver frees the server's memory after the lock is free (36,941 MiB still held, 2026-12-22), and
-# the next arm's guard would call that a tenant: wait for both. Memory that stays is that guard's find.
-/usr/bin/flock "$LOCK" true
-for _ in $(seq 60); do
-    [ "$(gtt_used)" -gt $((1 << 30)) ] || break
-    sleep 1
-done
 
 # --- `--attn` inertness above the indexer's dense regime (tests/smoke-qwen-lib.sh) ---
 attn_sparse_ab_cell "toggles nothing"
@@ -118,20 +109,17 @@ LONG=$(prefill_tokens "$SCRATCH/long.err")
 [ "$(count_ids "$SCRATCH/long.ids")" -eq 8 ] || red long "expected 8 ids, got [$(ids_of "$SCRATCH/long.ids")]"
 ok "prefill of $LONG tokens decoded 8 ids"
 
-# --- first-party reference ids; a missing file is RED (tests/smoke-qwen-lib.sh) ---
+# --- 32 first-party reference ids (tests/smoke-qwen-lib.sh). Longer text is tests/qwen4-moe-parity.sh's:
+# past a near-tie in the reference's own logits, equal ids are no predicate ---
 # The README conversation's user text; `<think>` in it is text, not a control token.
 # Both files name their prompt on a `# prompt-ids` line, and the two lines must be equal: the ids of
 # another prompt are no reference.
-first_party_cell() { # $1 cell and reference file stem, $2 prompt
-    local ref prompt
-    ref="$(dirname "$0")/qwen4-moe-reference-$1.ids"
-    cell "$1 against its first-party reference"
-    pinned_ids_cell "$1" "$ref" 32 --max-mem "$MEM" --ctx 512 --prompt "$2" --bench 32
-    prompt=$(grep '^# prompt-ids [0-9]' "$ref") || red "$1" "$ref names no prompt ids"
-    grep -qxF -- "$prompt" "$SCRATCH/$1.ids" || red "$1" "the engine ran another prompt than the reference: want [$prompt]"
-    ok "32/32 ids match the $1 reference"
-}
-first_party_cell load32 "Write a Python function to merge two sorted linked lists. <think>"
-first_party_cell ngram "Explain why hashed bigram and trigram tables placed at layer one overlap host memory prefetching with layer zero compute, and verify all four dilated convolution taps."
+REF="$(dirname "$0")/qwen4-moe-reference-load32.ids"
+cell "load32 against its first-party reference"
+pinned_ids_cell load32 "$REF" 32 --max-mem "$MEM" --ctx 512 --bench 32 \
+    --prompt "Write a Python function to merge two sorted linked lists. <think>"
+PROMPT_IDS=$(grep '^# prompt-ids [0-9]' "$REF") || red load32 "$REF names no prompt ids"
+grep -qxF -- "$PROMPT_IDS" "$SCRATCH/load32.ids" || red load32 "the engine ran another prompt than the reference: want [$PROMPT_IDS]"
+ok "32/32 ids match the load32 reference"
 
 smoke_done

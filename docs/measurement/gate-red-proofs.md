@@ -4370,4 +4370,37 @@ reference cell passed, and that cell was red on its missing file. With `tests/qw
 passes, 32 of 32 ids. The `ngram` file is still owed, so the gate is RED. **Not shown:** no other cell has been shown red on the device.
 
 An earlier run was discarded at the arm after the server: 36,941 MiB of GTT were still held once the server's lock was free,
-because the driver frees memory after the lock. The smoke now waits for both.
+because the driver frees memory after the lock. The smoke now waits for both. (CORRECTED later on
+2026-12-22: the wait is in `arm_guards`, §37-quinquies, and the `ngram` cell is gone, by the owner's ruling that `load32` is
+the only hard identity check.)
+
+## 37-quinquies. The parity gate for two members, and one memory wait for every gate (2026-12-22)
+
+**The parity gate.** `tests/qwen-parity.sh` is one body for both Qwen members; `tests/qwen4-moe-parity.sh` names the second.
+The predicates are Round 20's in `qwen4-35b-a3b-port.md`, fixed before any text was scored, and they are constants in
+`tests/qwen-parity-score.py`. Judged on a stub engine with the witness stubbed too, no device
+(`/var/cache/rivoli/scratch/qwen4-35b-work/parity-gate/cases.sh`):
+
+| fault | verdict |
+|---|---|
+| a mean offset of 0.02 nats; a spread too wide for the band | red, by the interval and by the half-width |
+| a text, a reference or every prompt reference missing; one too many; two texts alike; a short file | red, names the file |
+| another revision, expert arithmetic, pipeline or provenance in one header; a noise-floor control used as reference | red |
+| a text edited after scoring; a reference that names no text hash; a row with a second column | red |
+| the engine leaves the reference, or ends its reply, where the reference's margin is 1.25 | red |
+| the same at a margin of 1.125 or 0.5 | green |
+| the engine goes on where the reference ended at a margin of 2.0; other prompt ids | red |
+| a subset of the cells; no prompt compared | red |
+| a resumed run with another binary or artifact, or with edited evidence | red |
+| a foreign tenant in one arm | discarded; the next run keeps the finished arms |
+
+A verdict names the committed fixture tree it stands on, or says that the tree is not committed.
+
+**The memory wait.** `arm_guards` waits for the lock and then up to two minutes for the last arm's memory, so no gate needs
+its own loop. With the memory reading stubbed: a clean box passes at once, memory that leaves after 7 s passes, memory that
+stays is discarded after 120 s, an unreadable node is a setup error, and a held lock is waited for. The wait opened a hole in
+`tests/qwen-longctx.sh`, found by review: its peak-memory sampler ran during the wait, so another tenant's peak could have
+passed as this arm's. The sampler now starts at the arm's witness file; with another tenant's 100 GB before that file it
+reports the arm's own peak.
+
+**Not shown.** No device run of either parity gate yet: the references are being made.
