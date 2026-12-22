@@ -1,0 +1,286 @@
+# rivoli-ids v1 backend=transformers-rocm-w8a8-fp32 model=Qwen/Qwen4-35B-A3B-FP8 rev=96ea0a8503cae69ab63ba4710bce595e50d2998e mode=teacher-forced tokens=256
+# prompt-ids 2 357 2526 14991 45366 25 1396 2222 369 449 1484 11 5416 369 13849 13 198 1445 14856 1120 41489 198 1445 795 8588 1120 795 1005 198 1445 8606 1120 2321 1358 31 673 1005 925 40838 3497 8 198 1005 27092 25 198 262 1834 25 2321 198 262 50566 25 592 198 262 9197 25 514 220 653 6572 364 54586 11 7968 364 6416 198 262 5020 25 592 283 1535 1358 1005 67926 25 198 262 687 1259 2251 3676 701 8 1411 2168 25 198 285 638 1385 12034 25 1103 58 36792 60 283 2958 271 262 687 3150 1153 11 3166 25 27092 8 1411 2168 25 198 285 653 8288 784 310 1042 5416 708 7968 506 866 1406 303 854 13 198 285 413 638 3375 22470 32953 503 11788 8 478 3166 21859 361 220 15 25 198 309 4673 14953 925 1 1856 3213 313 3288 503 11788 92 310 3921 28700 3288 21859 54084 198 285 638 1385 12034 1989 32953 8 271 262 687 383 22470 1153 11 50566 25 592 8 1411 514 25 198 285 460 2542 1958 21859 364 378 303 638 1385 12034 413 378 503 11788 606 50566 8 271 262 687 15816 1153 8 1411 6249 16793 11 514 5491 198 285 42199 25 6249 16793 11 514 60 283 41489 1494 8 198 285 364 1484 303 638 1385 12034 25 198 309 42199 52955 503 11788 60 1373 1484 21859 198 285 460
+# pipeline=fp32
+# PROVENANCE=first-party W8A8 experts, fp32 pipeline, scoring reference (owner ruling 2026-12-22)
+# model=Qwen/Qwen4-35B-A3B-FP8 rev=96ea0a8503cae69ab63ba4710bce595e50d2998e
+# execution=sequential use_cache=True past_key_values, one input token per forward
+# expert_arithmetic=first-party W8A8: e4m3 dynamic activations (amax/448 per 128) x e4m3 weights (128x128 scales), finegrained-fp8 batched_mm, fp32 in and fp32 out; everything outside the routed experts fp32, cast from bf16 after the load; n-gram table e4m3, its scale fp32
+# stack=torch=2.14.1+rocm7.2 triton-rocm=3.8.0 transformers=5.27.0 lock_sha256=53a1791ac197c8ba88e1f25aec325b2f94fb2a4feaffc34314f45f546ea406e6
+# kernel=kernels-community/finegrained-fp8@3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8 list_sha256=912ea8e2e89b31fae23544336724ccb8ea2675042eb3bf4eff32f7936f46f529
+# device={"arch":"gfx1151","capability":[11,5],"device_count":1,"hip":"7.2.53211","name":"AMD Radeon 8060S"}
+# load_flags={"attn_implementation":"eager","device_map":{"":0},"experts_implementation":"batched_mm","local_files_only":true,"use_kernels":false}
+# load_env=HF_DEACTIVATE_ASYNC_LOAD=1
+# logit_dtype=torch.float32
+# zero_margin_positions=0 of 256; the smaller id is id1 and argmax
+# corpus=tests/qwen-parity/w02-code.txt sha256=12a3a33e3d18fcb50f43acf970bcb8c3ad5f449ae5c6a6c455b18b656b44414a tokens=256
+# prompt_ids_sha256=9128ca69d49a4af6157325b4ce4f1fb4d81e284e2875a85e0d919c52400ec1f9
+# arm=R
+# triton_cache_origin=["R"]
+# path_gate={"1":"GREEN","2":"GREEN","3":"GREEN","4":"GREEN","5":"GREEN","6":"GREEN(fp32 form)","7":"GREEN","8":"GREEN","9":"GREEN","10":"GREEN(fp32 form)"}
+# preflight=kernel-hash,environment,hub-cache-before-and-after,module-census PASS
+# ngram_scale_dtype=F32
+# autotune={"ABNYZGSETIUQZSVUFXWMJ6DLV3NBY6P5JHMZUFSALDVJJUOO2XYQ/w8a8_block_dynamic_fp8_matmul_batched_kernel.autotune.json":{"configs_timings":[[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":2,"pre_hook":null},[2.144397020339966,2.11844801902771,2.182528018951416]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":2,"pre_hook":null},[2.7916688919067383,2.7757270336151123,2.826429605484009]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":2,"pre_hook":null},[3.004127025604248,2.9807591438293457,3.020329093933105]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":4,"pre_hook":null},[1.7084800004959106,1.6832729578018188,1.7611390352249146]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":4,"pre_hook":null},[2.0008270740509033,1.983875584602356,2.0130427837371827]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":4,"pre_hook":null},[2.0368149280548096,2.0050674438476563,2.093080520629883]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":8,"pre_hook":null},[1.7593554854393005,1.719316005706787,1.7906182050704955]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":8,"pre_hook":null},[1.7993299961090088,1.791875958442688,1.8302680253982544]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":8,"pre_hook":null},[1.6986820101737976,1.6557651996612548,1.7378627538681028]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":16,"pre_hook":null},[34.099369049072266,21.260955429077146,37.89836883544922]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":16,"pre_hook":null},[11.696267127990723,11.671301269531249,11.73466796875]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":16,"pre_hook":null},[11.678234100341797,11.660519981384278,11.68519821166992]]],"key":[1024,2048,8,"torch.float32","torch.float8_e4m3fn","torch.float32","torch.float32","torch.int64"]},"UJCNTXFWO7J7IK2AII3L37X6ELO6AIIHAAA6HYKUDKPFYVICIDDQ/w8a8_block_dynamic_fp8_matmul_batched_kernel.autotune.json":{"configs_timings":[[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":2,"pre_hook":null},[0.5944735109806061,0.5688967823982238,0.6047969818115234]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":2,"pre_hook":null},[1.0068860054016113,1.001755952835083,1.0133379697799683]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":2,"pre_hook":null},[1.3204330205917358,1.3132599592208862,1.3272860050201416]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":4,"pre_hook":null},[0.40698251128196716,0.4020330011844635,0.41361498832702637]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":4,"pre_hook":null},[0.6002640128135681,0.5895919799804688,0.6144149780273437]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":4,"pre_hook":null},[0.7426310181617737,0.7308089733123779,0.822116208076477]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":8,"pre_hook":null},[0.49164101481437683,0.4740878105163574,0.5041040182113647]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":8,"pre_hook":null},[0.5480664968490601,0.5247510194778442,0.5563935995101928]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":8,"pre_hook":null},[0.6484950184822083,0.6379063963890076,0.6571263790130615]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":2,"num_warps":16,"pre_hook":null},[4.922900438308716,4.894439601898194,5.063251876831055]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":3,"num_warps":16,"pre_hook":null},[5.0412821769714355,4.99045991897583,5.088787269592285]],[{"ir_override":null,"kwargs":{},"maxnreg":null,"num_ctas":1,"num_stages":4,"num_warps":16,"pre_hook":null},[4.811271905899048,4.8023152351379395,4.824676990509033]]],"key":[2048,512,8,"torch.float32","torch.float8_e4m3fn","torch.float32","torch.float32","torch.int64"]}}
+# ir_sha256=7a54c0e87a0cd3dad9da08531a816177239607e32d2494fc780b6ac6d0fd051b
+# driver_sha256=6fe0f1da6ecf19b414ccafefe2b25f947be3029fbfd4fc9eedcbfc878efcca9a
+# inputs_sha256=b2a8a9729b0d27ca68e82347b957db327ecbbc9bf9aa523669107e56b9ad1456
+# stamp_sha256=a17aec150cb0058d38150a98939c5add610783e3fd1efd902486c45594b586e2
+# witness=witness.txt beside this file, written by the launcher
+# generator=driver.py --kernel-dir /var/cache/rivoli/scratch/qwen4-35b-w8a8/hub-kernel/3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8 --list /var/cache/rivoli/scratch/qwen4-35b-w8a8/hub-kernel/sha256-3c8fcc86c0e42b7abe5bcf666d3a3afdce93a0e8.txt --lock /var/cache/rivoli/scratch/qwen4-35b-w8a8/venv-build/t38-freeze.txt --run-dir /var/cache/rivoli/scratch/qwen4-35b-work/t16/run-ref/R.run.1797976396 --arm R --arm-dir /var/cache/rivoli/scratch/qwen4-35b-work/t16/run-ref/R --cells-sha256 b2a8a9729b0d27ca68e82347b957db327ecbbc9bf9aa523669107e56b9ad1456
+# base_driver_sha256=1d374d4b5ca58e32af08ab2236efe062a61adcaf40e74fbb7b02c4f975b4d1e0
+# run=R.run.1797976396
+220
+3191
+12563
+314
+2393
+220
+1455
+310
+264
+1484
+271
+321
+369
+264
+271
+561
+2
+1259
+1120
+41489
+198
+1445
+795
+8588
+1120
+795
+1005
+11
+1445
+8606
+1120
+8606
+198
+31
+673
+1005
+925
+40838
+3497
+8
+198
+1005
+3539
+25
+198
+262
+50566
+25
+2321
+198
+262
+50566
+25
+592
+198
+262
+41761
+25
+514
+220
+653
+6572
+283
+21867
+11
+7968
+364
+4562
+1358
+262
+2781
+25
+592
+283
+1535
+1358
+1005
+67926
+25
+198
+262
+687
+1259
+2251
+3676
+701
+1590
+1411
+2168
+25
+198
+285
+638
+1385
+12034
+25
+1103
+58
+36792
+60
+283
+2958
+198
+262
+687
+3150
+1153
+11
+6977
+25
+27092
+8
+1411
+2168
+25
+198
+285
+638
+733
+784
+310
+3150
+264
+708
+7968
+13
+279
+1406
+303
+854
+13
+198
+285
+26463
+638
+3375
+22470
+32953
+503
+11788
+11
+478
+3166
+21859
+361
+220
+15
+25
+198
+309
+4673
+14953
+925
+1
+40823
+3213
+5416
+3288
+503
+11788
+92
+364
+3150
+313
+3288
+21859
+54084
+198
+285
+638
+1385
+12034
+1989
+32953
+8
+271
+262
+687
+383
+22470
+1153
+11
+50566
+25
+592
+8
+1411
+514
+25
+198
+285
+460
+2542
+1212
+21859
+364
+378
+303
+638
+1385
+12034
+413
+378
+503
+11788
+606
+50566
+8
+271
+262
+687
+3712
+1153
+11
+1411
+6249
+16793
+11
+514
+5491
+198
+285
+42199
+25
+6249
+16793
+11
+514
+60
+283
+41489
+1494
+8
+198
+285
+364
+378
+303
+638
+1385
+12034
+25
+198
+309
+42199
+52955
+503
+11788
+60
+1373
+1484
+21859
+198
+285
+460
+6249
