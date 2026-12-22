@@ -1024,6 +1024,10 @@ split; an edit to `indexer.rs` or `qsa/device.rs` shrinks it (§8).
     ceil(N/C). The dropped-block count has no engine output today; lane E adds it to that
     line (blocks scored minus blocks selected, per QSA layer). A count that is zero or absent
     is VACUOUS, exit 1. A horizon no QR window crosses is recorded NOT EXAMINED.
+    (CORRECTED 2026-12-22: not built. The owner's ruling leaves `load32` as the only id cell, so no
+    id cell reads these counts, and the count follows from the prompt length alone: it would print
+    the same number for a selection that dropped the wrong blocks. The slot bytes have no reader
+    either.)
   - **Parity.** Parameters: reference revision, arithmetic marker, ctx, window count and
     length, N; and the two predicates become two red calls with distinct fragments,
     `underpowered` and `outside` (one fixed string today, the `red parity` call at `qwen-parity.sh:76`; the two asserts are
@@ -1857,7 +1861,7 @@ Cost (P5 unchanged; compute only): the new quantiser and `silu_mul_bf16` timed a
 
 **Other differences the GPU oracle exposes.**
 
-1. **N-gram scale dtype.** First-party computes `rows.to(weight_scale.dtype) · weight_scale` (`finegrained_fp8.py:467-469`), the parameter declared fp32 and stored bf16; the engine computes `e4m3_to_f32(b) · scale` in f32 (`crates/engine/src/qwen/ngram.rs:188`), exact. One loaded-dtype assertion in the first model-level cell decides it: bf16 means one host-side rbf16 for this member and a small golden of the n-gram rows; fp32 means nothing changes there.
+1. **N-gram scale dtype.** First-party computes `rows.to(weight_scale.dtype) · weight_scale` (`finegrained_fp8.py:467-469`), the parameter declared fp32 and stored bf16; the engine computes `e4m3_to_f32(b) · scale` in f32 (`crates/engine/src/qwen/ngram.rs:188`), exact. One loaded-dtype assertion in the first model-level cell decides it: bf16 means one host-side rbf16 for this member and a small golden of the n-gram rows; fp32 means nothing changes there. (2026-12-22: it loads as bf16. Nothing changes even so: the scoring reference is first-party with an fp32 pipeline, by the owner's ruling, its scale is fp32, and the engine's f32 product is that arithmetic.)
 2. **bf16 pipeline against f32 pipeline.** First-party rounds to bf16 between ops (fp32 islands where the model says `.float()`); the Qwen arm's kernels are the `_f32` family. Not new (the sibling passes its band with it), but it bears on the ids predicate; first-divergence positions are recorded as diagnostics.
 3. **GPU against CPU torch for non-expert ops**: unmeasured; the dequantised references that would isolate it are deferred with the dequantised control arm.
 4. **Implementation choice**: batched is pinned; grouped equalled it bytewise on P2's eight cells.
