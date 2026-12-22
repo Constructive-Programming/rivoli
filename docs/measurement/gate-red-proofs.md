@@ -3335,14 +3335,14 @@ header says, and it does not enter the verdict.
 
 The defect and its fix are `docs/investigations/v41-determinism.md` §1-2: moved experts on
 `--scales-in-ram` carried the scale head of the slot's next tenant, which an unfinished
-`RoutedPool::relocate` copy explains (inferred), and the copy is now joined once per batch.
+`RoutedPool::relocate` copy explains (confirmed on the device in window 14), and the copy is now joined once per batch.
 
 | gate | red evidence | green |
 |---|---|---|
-| `tests/determinism-v41.sh`, `DET_MAXMEM=84` | 1b4f380 corruption-probe build (window 13, witnesses empty): b1 and b2 differ from a1 at id 85, twice; a2 and lo identical. The plain 1b4f380 build has NOT run at 84 | OWED on the fixed plain build, beside a plain 1b4f380 red |
-| `crates/engine/tests/dtod_ordering.rs`, `unjoined_hip_memcpy_is_clobbered` | standing red arm, the relocation as it was (`hipMemcpy`, no join): at least one clobbered destination in 16 copies | OWED (never run) |
-| `crates/engine/tests/dtod_ordering.rs`, `unjoined_null_stream_copy_is_clobbered` | standing red arm, the plant: today's copy (`memcpy_dtod_async` on the null stream) with the join removed | OWED (never run) |
-| `crates/engine/tests/dtod_ordering.rs`, `joined_relocation_survives_a_tenant_write` | the two arms above, on the same shape | OWED (never run) |
+| `tests/determinism-v41.sh`, `DET_MAXMEM=84` | 1b4f380 corruption-probe build (window 13, witnesses empty): b1 and b2 differ from a1 at id 85, twice; a2 and lo identical. Plain 1b4f380 (window 14): a2 and lo differ from a1 at 365, b1 and b2 at 85 | PAID 2026-12-22 (window 14): plain c43be94 green 3/3 |
+| `crates/engine/tests/dtod_ordering.rs`, `unjoined_hip_memcpy_is_clobbered` | standing red arm, the relocation as it was (`hipMemcpy`, no join): at least one clobbered destination in 16 copies | PAID 2026-12-22 (window 14): 16/16 clobbered |
+| `crates/engine/tests/dtod_ordering.rs`, `unjoined_null_stream_copy_is_clobbered` | standing red arm, the plant: today's copy (`memcpy_dtod_async` on the null stream) with the join removed | PAID 2026-12-22 (window 14): 16/16 clobbered |
+| `crates/engine/tests/dtod_ordering.rs`, `joined_relocation_survives_a_tenant_write` | the two arms above, on the same shape | PAID 2026-12-22 (window 14): 0/16 clobbered |
 
 The device test gates the copy-and-join mechanism; removing the join from `admit_misses` leaves
 it green, and only the 512-token gate is predicted to redden. The two red arms mean different

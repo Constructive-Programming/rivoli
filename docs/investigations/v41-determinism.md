@@ -1,7 +1,7 @@
 ---
 status: live
 scope: v4
-verdict: OPEN 2026-12-22, one cause found and fixed, not yet measured green. On DeepSeek V4.1 the --scales-in-ram arm (B) diverged from the default source at id 85 (window 13, 1b4f380 probe build, budget 84, four B arms over two runs); 171/171 bad expert transitions over three B arms were the first use after an arena slot move, 0 same-slot, and in 15 of 16 re-checked events exactly one of the 43 to 2133 experts that landed between the good and the bad use had a head matching the first 16 wrong bytes, and it was the one that landed at the vacated address. Inferred cause: RoutedPool::relocate's null-stream device-to-device hipMemcpy had not run when it returned, so the new tenant's head decode on the non-blocking fetch stream overwrote the source first. Fix: the copy is joined with one device_sync after a batch's last relocation, before any read is submitted. Owed to the GPU: crates/engine/tests/dtod_ordering.rs (which tests the copy-and-join mechanism, not that admit_misses makes the join) and the 512-token gate at DET_MAXMEM=84, predicted to be the only gate that reddens if the join is removed. Still OPEN and not explained by this cause: window 12's two default-source (A) events at budget 108, which the new default of 84 no longer exercises, and the B prefill event at pos 0 layer 2.
+verdict: OPEN 2026-12-22, main cause found, fixed and measured green at budget 84. RoutedPool::relocate's null-stream device-to-device hipMemcpy had not finished when it returned, so the next tenant of the vacated slot could overwrite the source first. Window 13: 171/171 bad expert transitions were the first use after an arena slot move, 0 same-slot. Window 14: the device test clobbers 16/16 copies unjoined and 0/16 joined; plain 1b4f380 at budget 84 is red on the default source (id 365) and on --scales-in-ram (id 85); the fixed c43be94 is green 3/3 (15 arms, one id stream), and costs 0.6 percent on the default source (three pairs, 0.2 to 1.5). dtod_ordering.rs tests the copy-and-join mechanism, not that admit_misses makes the join; the 512-token gate covers that. Still OPEN: the fix is not run at budget 108 (window 12's two default-source events), the B prefill event at pos 0 layer 2, and one window 13 event (layer 10 expert 186) whose wrong bytes do not match the vacated address's tenant.
 ---
 
 # V4.1 greedy determinism
@@ -39,7 +39,7 @@ device to device, null stream) and returned. If the copy is still queued at that
 tenant of the vacated slot is admitted next and `resolve` submits its reads: on B, a rANS decode
 of the head from RAM on the `hipStreamNonBlocking` fetch stream, which starts at once and is not
 ordered against the null stream. It overwrites the source before the copy reads it.
-`crates/engine/tests/dtod_ordering.rs` tests this directly; it has not run yet.
+`crates/engine/tests/dtod_ordering.rs` tests this directly, and window 14 confirmed it (§6).
 
 **This contradicts a claim made in four places in this tree:** `memcpy_dtod`'s doc said it
 BLOCKS, `relocate`'s doc said "Synchronous", `ahead.rs` said "a synchronous device copy", and
@@ -71,7 +71,7 @@ on the null stream under a second name, and its one documented difference was th
   b1 and 0.8 to 2 ms for a1 and lo: 0.3 to 1.5 percent of a ~128 ms token (7.8 tok/s). That is an
   upper bound: decode's JOIN 1 (`moe_shared.rs`, after `dispatch`) already waited for the copies
   before compute, so what the new join costs is the copies' overlap with read submission plus
-  one `hipDeviceSynchronize` call per relocating layer. The paired tok/s check is owed.
+  one `hipDeviceSynchronize` call per relocating layer. Measured in window 14: 0.6 percent (§6).
 
 ## 3. Audit of the other device-to-device copies
 
@@ -92,9 +92,10 @@ on the null stream under a second name, and its one documented difference was th
 
 - **Window 12's two A events (budget 108).** A uses the same `relocate`, but its new tenant's
   bytes arrive from NVMe, so the write to the vacated slot normally comes milliseconds after the
-  copy. Window 13 saw 0/4910 bad moved hits on A at 84. Whether a fast read (page cache) can reach
+  copy. Window 13 saw 0/4910 bad moved hits on A at 84, but window 14's
+  plain 1b4f380 went red on A at 84 (id 365), and the fixed build did not in three runs. Whether a fast read (page cache) can reach
   the vacated slot inside the copy's window is not shown. The fix would cover that case too, but
-  no A event has been tied to it, and the gate's new default budget (84) does not exercise 108.
+  no A event has been tied to it by its bytes, and the gate's new default budget (84) does not exercise 108.
 - **The B prefill event at pos 0 layer 2.** Not explained by this cause; unexamined.
 - **`glm-nondeterminism.md`.** Its fix candidate (`--copy-via-cpu`) and its arm without a bounce
   arena that still diverged are both compatible with a relocation race (both keep `relocate`),
@@ -107,9 +108,31 @@ on the null stream under a second name, and its one documented difference was th
   behind null-stream work, the source head overwritten from the fetch stream. Red arms (must be
   clobbered): the old relocation (`hipMemcpy`, no join) and the new copy with the join removed.
   Green arm (never clobbered): the new copy joined. It gates the mechanism, not the presence of
-  the join in `admit_misses`. Not yet run. If the `hipMemcpy` arm is NOT clobbered, §1's reading
-  is FALSIFIED (the old copy blocked) and the fix may not address window 13's defect.
+  the join in `admit_misses`. Run in window 14: both red arms clobbered 16/16, the joined arm 0/16.
+  Had the `hipMemcpy` arm not been clobbered, §1's reading would have been falsified.
 - `tests/determinism-v41.sh` at `DET_MAXMEM=84` (the default since 2026-12-22): B red at 85 twice
-  on the 1b4f380 probe build is the red evidence; a plain 1b4f380 at 84 has not been run, so the
-  fixed plain binary's green needs that red beside it to compare like with like.
+  on the 1b4f380 probe build, and the plain 1b4f380 red in window 14, are the red evidence; the
+  plain c43be94 is green three times beside it (§6).
 - `docs/measurement/gate-red-proofs.md` §40.
+
+## 6. Window 14: the fix measured (2026-12-22)
+
+Evidence: `/var/cache/rivoli/scratch/v41-determinism/w14/` (`rcs`, one `.out` per step,
+`tokps/`). Plain release builds, budget 84, 512 tokens; every arm's
+contention witness is empty.
+
+| step | result |
+|---|---|
+| `dtod_ordering.rs` | `hipMemcpy` unjoined 16/16 clobbered; null-stream async unjoined 16/16; joined 0/16 |
+| `h2d_ordering.rs` | green |
+| gate, 1b4f380 | RED: a2 and lo differ from a1 at 365, b1 and b2 at 85 |
+| gate, c43be94, three times | GREEN 3/3: every arm's 512 ids equal a1's |
+
+In the red run a2 and lo hold the id stream the fixed build decodes, so a1 was the wrong arm: the
+default source, production's path, is exposed at budget 84 too. The failure is intermittent there
+(window 13's a1 and all three 9d28fb1 default-source speed arms were clean).
+
+**Cost**, 9d28fb1 against c43be94, alternating, decode time per pair. Default source: +0.2, +1.5
+and +0.3 percent, mean +0.6. `--scales-in-ram`: +10.6, +3.2 and +1.3 percent, NOT a like-for-like
+comparison, because the base build decoded a different text in each run (8453, 11960 and 7547
+misses against the fixed build's constant 10337).
