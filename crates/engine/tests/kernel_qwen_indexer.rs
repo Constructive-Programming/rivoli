@@ -112,6 +112,11 @@ mod common;
 #[cfg(feature = "rocm")]
 use {common::DeviceBuf, rivoli_backend::gpustream::HipStream};
 
+// The oracles this suite plants its defects in, and the launches its device test drives.
+#[path = "common/indexer_launch.rs"]
+mod indexer_launch;
+use indexer_launch::{Pool, Score, block_scores, rms_over_mean, rope_rows};
+
 /// The QSA layer the prefill window captures. Index 3 is the first `full_attention` entry in the
 /// checkpoint's own `layer_types`, which the reference ALIASES to `qwen_sparse_attention` before
 /// validating (CFG:180-184) — so it is an indexer layer, which is trap T19.
@@ -191,62 +196,9 @@ impl Idx {
     }
 }
 
-fn rms_over_mean(row: &[f64], eps: f64) -> f64 {
-    let m: f64 = row.iter().map(|x| x * x).sum::<f64>() / row.len() as f64;
-    1.0 / (m + eps).sqrt()
-}
-
-/// Which arithmetic the pool-and-norm oracle performs. The variants ARE the defects.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pool {
-    Reference,
-    /// Blocks grouped one token late — `[b·r+1, (b+1)·r+1)`. Every block still reads `r` real
-    /// cached rows, so nothing structural sees it.
-    StrideOffByOne,
-    /// The block's FIRST key taken as the block key. Not a scale, so unlike the sum it survives
-    /// the norm.
-    FirstRowOnly,
-    /// The norm skipped entirely, the weight applied to the pooled row.
-    NormDropped,
-    /// The norm taken over the SUM of squares (an L2 norm) rather than their MEAN — a real
-    /// `sqrt(d)` factor, which is a scale and would cancel if anything followed it; nothing does.
-    NormOverTheSum,
-}
-
-/// Mean-pool and RMSNorm the first `n_blocks` complete blocks.
+/// Mean-pool and RMSNorm the first `n_blocks` complete blocks of the window.
 fn pool_norm(c: &Idx, n_blocks: usize, form: Pool) -> Vec<f32> {
-    let mut out = vec![0.0f32; n_blocks * c.hd];
-    for b in 0..n_blocks {
-        let base = match form {
-            Pool::StrideOffByOne => (b * c.ratio + 1).min(c.seq - c.ratio),
-            _ => b * c.ratio,
-        };
-        let rows = if form == Pool::FirstRowOnly {
-            1
-        } else {
-            c.ratio
-        };
-        let pooled: Vec<f64> = (0..c.hd)
-            .map(|j| {
-                let s: f64 = (0..rows)
-                    .map(|r| f64::from(c.keys[(base + r) * c.hd + j]))
-                    .sum();
-                s / rows as f64
-            })
-            .collect();
-        let inv = match form {
-            Pool::NormDropped => 1.0,
-            Pool::NormOverTheSum => {
-                let s: f64 = pooled.iter().map(|x| x * x).sum();
-                1.0 / (s + 1e-6).sqrt()
-            }
-            _ => rms_over_mean(&pooled, 1e-6),
-        };
-        for j in 0..c.hd {
-            out[b * c.hd + j] = (pooled[j] * inv * f64::from(c.weight[j])) as f32;
-        }
-    }
-    out
+    indexer_launch::pool_norm(&c.keys, &c.weight, (c.ratio, n_blocks), form)
 }
 
 /// Where a block's RoPE position comes from. `Start` is the reference (MOD:683-688, TR Eq. 13-14:
@@ -259,53 +211,15 @@ enum At {
 }
 
 fn rope_blocks(c: &Idx, kbar: &[f32], at: At) -> Vec<f32> {
-    let mut out = kbar.to_vec();
-    for b in 0..c.n_blocks() {
-        let pos = match at {
-            At::Start => c.starts[b] as usize,
-            At::End => c.starts[b] as usize + c.ratio - 1,
-            At::Zero => 0,
-        };
-        let row = &mut out[b * c.hd..(b + 1) * c.hd];
-        h::rope_row(row, h::Pairing::SplitHalf, c.rot, pos);
-    }
-    out
+    let position = |&start: &i64| match at {
+        At::Start => start as usize,
+        At::End => start as usize + c.ratio - 1,
+        At::Zero => 0,
+    };
+    let positions: Vec<usize> = c.starts.iter().map(position).collect();
+    rope_rows(kbar, &positions, c.rot)
 }
 
-/// Which block score: the reference, or it with one of its two operations dropped.
-enum Score {
-    Reference,
-    ReluDropped,
-    Unscaled,
-}
-
-/// `I_ib = sum_h ReLU(<q_i^h, kbar_b>) / sqrt(hd)` for one query row over `kbar` (`kbar.len()/hd` blocks).
-fn block_scores(c: &Idx, q_roped: &[f32], kbar: &[f32], form: Score) -> Vec<f32> {
-    let (relu, scaled) = match form {
-        Score::Reference => (true, true),
-        Score::ReluDropped => (false, true),
-        Score::Unscaled => (true, false),
-    };
-    let scale = if scaled {
-        1.0 / (c.hd as f64).sqrt()
-    } else {
-        1.0
-    };
-    let nb = kbar.len() / c.hd;
-    (0..nb)
-        .map(|b| {
-            let s: f64 = (0..c.heads)
-                .map(|hh| {
-                    let dot: f64 = (0..c.hd)
-                        .map(|j| f64::from(q_roped[hh * c.hd + j]) * f64::from(kbar[b * c.hd + j]))
-                        .sum();
-                    if relu { dot.max(0.0) } else { dot }
-                })
-                .sum();
-            (s * scale) as f32
-        })
-        .collect()
-}
 /// Select the top-`min(topk, scores.len())` block indices (descending score, lower index breaks
 /// ties), returned in ascending block order.
 fn select_topk_blocks(scores: &[f32], topk: usize) -> Vec<usize> {
@@ -493,7 +407,7 @@ fn assert_rung_selection(
     for hr in q_row.chunks_mut(c.hd) {
         h::rope_row(hr, h::Pairing::SplitHalf, c.rot, q);
     }
-    let scores = block_scores(c, &q_row, &kbar_all[..nb * c.hd], Score::Reference);
+    let scores = block_scores(&q_row, &kbar_all[..nb * c.hd], c.hd, Score::Reference);
     let want_blocks = select_topk_blocks(&scores, topk);
     assert_eq!(
         want_blocks, ref_blocks,
@@ -564,14 +478,14 @@ fn the_host_block_scores_reproduce_the_reference() {
     let c = window();
     let b = h::Bar::at("indexer", HOST_WORST);
     let q = last_query_roped(&c);
-    let scores = block_scores(&c, &q, &c.want_kbar, Score::Reference);
+    let scores = block_scores(&q, &c.want_kbar, c.hd, Score::Reference);
     let prefill = b.site("prefill");
     prefill.hold("scores", &scores, &c.want_scores);
     for (form, name, floor) in [
         (Score::ReluDropped, "ReLU dropped", SCORE_RELU_OFF),
         (Score::Unscaled, "1/sqrt(hd) dropped", SCORE_UNSCALED),
     ] {
-        let moved = h::rel(&block_scores(&c, &q, &c.want_kbar, form), &c.want_scores);
+        let moved = h::rel(&block_scores(&q, &c.want_kbar, c.hd, form), &c.want_scores);
         prefill.separates(name, moved);
         assert!(
             moved >= floor * 0.9,
@@ -715,60 +629,16 @@ fn a_summing_pool_is_cancelled_by_the_norm_that_follows_it() {
 #[cfg(feature = "rocm")]
 #[test]
 fn the_block_key_pipeline_matches_the_anchor() {
-    use common::{back, dev, f32b, f32v, ok, stream, zeros};
-    use rivoli_backend::hip::{device_sync, launch_index_pool_norm_f32, launch_rope_split_half};
+    use common::{back, f32v, stream};
+    use indexer_launch::device::{pool_keys, rope_block_keys};
 
     let c = window();
     let b = h::Bar::at("indexer", HOST_WORST);
     let s = stream();
     let nb = c.n_blocks();
-    let cp = |d: &DeviceBuf| d.ptr() as *const f32;
-    let h::Rotary { rd, theta } = c.rot;
-
-    let keys = dev(&f32b(&c.keys));
-    let weight = dev(&f32b(&c.weight));
-    let mut kbar = zeros(nb * c.hd * 4);
-    let kbar_out = kbar.ptr_mut() as *mut f32;
-    // SAFETY: `keys` holds `n_blocks · ratio · hd` f32 (the whole 16-token window), `weight` holds
-    // `hd`, `kbar` is a distinct `n_blocks · hd` destination, and all three outlive the stream.
-    ok(
-        unsafe {
-            launch_index_pool_norm_f32(
-                cp(&keys),
-                cp(&weight),
-                nb,
-                c.ratio,
-                c.hd,
-                1e-6,
-                kbar_out,
-                s.raw(),
-            )
-        },
-        "index_pool_norm_f32",
-    );
-    // **Join `s` before the RoPE: a defect in this TEST, fixed 2026-11-19 (`rust-kernels.md` §5,
-    // Phase 1 integration, Step 4).** The pool-norm runs on `s`, which `common::stream()` creates
-    // non-blocking; `launch_rope_split_half` takes no stream, so it runs on the legacy null stream,
-    // which does not order against a non-blocking one — the in-place RoPE raced the pool-norm
-    // writing `kbar`. The hipcc build passed by winning that race on timing; the Rust launch path
-    // lost it. The tolerance is untouched: the fix is the missing join, not a looser bar.
-    ok(
-        device_sync(),
-        "join the pool-norm's stream before the null-stream RoPE",
-    );
-    // One RoPE launch per block, each at that block's FIRST token position. `count = 1` and
-    // `stride = hd` address exactly one row; `seg = rotary_dim` is the partial width, so dims
-    // `rotary_dim..hd` pass through untouched — which is the half of trap T16 a fixture with
-    // `hd == rotary_dim` could not see.
-    for blk in 0..nb {
-        let row = unsafe { kbar_out.add(blk * c.hd) };
-        // SAFETY: `row` is inside the `n_blocks · hd` buffer above, and the kernel rewrites the
-        // first `seg` of the `hd` it is handed, in place.
-        ok(
-            unsafe { launch_rope_split_half(row, 1, c.hd, rd, c.starts[blk] as usize, theta) },
-            "rope_split_half on a block key",
-        );
-    }
+    let starts: Vec<usize> = c.starts.iter().map(|&start| start as usize).collect();
+    let mut kbar = pool_keys(&s, &c.keys, &c.weight, c.ratio);
+    rope_block_keys(&mut kbar, c.hd, &starts, c.rot);
     let device = b.site("device");
     device.hold("pooled_keys", &f32v(&back(&kbar)), &c.want_kbar);
     device.hold(
@@ -796,65 +666,18 @@ fn the_block_key_pipeline_matches_the_anchor() {
 /// `q` against the first `nb` RoPE'd block keys in `kbar`, read back.
 #[cfg(feature = "rocm")]
 fn query_scores_at(c: &Idx, s: &HipStream, kbar: &DeviceBuf, (q, nb): (usize, usize)) -> Vec<f32> {
-    use common::{back, dev, f32b, f32v, ok, zeros};
+    use indexer_launch::device::{rope_query, score_blocks};
     use rivoli_backend::abi::ScoreDims;
-    use rivoli_backend::hip::{
-        ScoreBufs, device_sync, launch_index_score_blocks_f32, launch_rope_split_half,
+    // The query side: the reference's own normed rows, RoPE'd at the query's position.
+    let rows = &c.q_normed[q * c.heads * c.hd..(q + 1) * c.heads * c.hd];
+    let qrows = rope_query(rows, c.heads, q, c.rot);
+    let dims = ScoreDims {
+        s: 1,
+        n_comp: nb,
+        heads: c.heads,
+        hd: c.hd,
     };
-    let h::Rotary { rd, theta } = c.rot;
-    // The query side: the reference's own normed rows, RoPE'd at the query's position in ONE
-    // launch — `count = heads`, `stride = hd`, so the four head rows are contiguous and share a
-    // position, which is what a decode step has.
-    let mut qrows = dev(&f32b(
-        &c.q_normed[q * c.heads * c.hd..(q + 1) * c.heads * c.hd],
-    ));
-    let q_out = qrows.ptr_mut() as *mut f32;
-    // SAFETY: `qrows` holds `heads · hd` f32 and the kernel rotates in place.
-    ok(
-        unsafe { launch_rope_split_half(q_out, c.heads, c.hd, rd, q, theta) },
-        "rope_split_half on the indexer query",
-    );
-    // The same race in reverse, joined for the same reason: this RoPE ran on the null stream and
-    // the score below reads `qrows` on `s`. It was ordered only by accident, by the two blocking
-    // null-stream uploads (`w`, `scores`) that happen to sit between the launches.
-    ok(
-        device_sync(),
-        "join the null-stream RoPE before the score on `s`",
-    );
-    let cp = |d: &DeviceBuf| d.ptr() as *const f32;
-    // The score: `w` filled with `1/sqrt(hd)`, which is the scale MOD:693 applies after the sum —
-    // a positive uniform factor distributes over it — and NOT a learned per-head weight, of which
-    // this model has none (trap T6).
-    //
-    // **`launch_index_score_blocks_f32` and not `launch_index_score_blocks`, and the earlier
-    // reading of this line is the reason it exists.** The bf16 twin was scored here as a REUSE and
-    // refuted by this very test on 2026-09-01 at 2.8701737e-3 — see the header.
-    let w = dev(&f32b(&vec![1.0f32 / (c.hd as f32).sqrt(); c.heads]));
-    let mut scores = zeros(nb * 4);
-    let score_out = scores.ptr_mut() as *mut f32;
-    // SAFETY: `q` is `1 · heads · hd`, `kv` is `n_comp · hd`, `w` is `1 · heads`, `score` is
-    // `1 · n_comp`; all four are distinct live allocations outliving the stream.
-    ok(
-        unsafe {
-            launch_index_score_blocks_f32(
-                ScoreBufs {
-                    q: cp(&qrows),
-                    kv: cp(kbar),
-                    w: cp(&w),
-                    score: score_out,
-                },
-                ScoreDims {
-                    s: 1,
-                    n_comp: nb,
-                    heads: c.heads,
-                    hd: c.hd,
-                },
-                s.raw(),
-            )
-        },
-        "index_score_blocks_f32",
-    );
-    f32v(&back(&scores))
+    score_blocks(s, &qrows, kbar, dims)
 }
 
 /// The new launcher refuses the four argument shapes that mean the caller misread a config field.

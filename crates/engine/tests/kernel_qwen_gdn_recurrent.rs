@@ -362,6 +362,30 @@ fn head_step(
     (out, state)
 }
 
+/// One boundary from `get(record under linear_attn, element count)`, the records named as the
+/// sibling's goldens name them.
+fn assemble([qk_heads, v_heads, dk, dv]: [usize; 4], get: impl Fn(&str, usize) -> Vec<f32>) -> Gdn {
+    let rule = |name: &str, n| get(&format!("gated_delta_rule.{name}"), n);
+    Gdn {
+        qk_heads,
+        v_heads,
+        dk,
+        dv,
+        q: rule("in.query", qk_heads * dk),
+        k: rule("in.key", qk_heads * dk),
+        v: rule("in.value", v_heads * dv),
+        a: get("in_proj_a", v_heads),
+        b: get("in_proj_b", v_heads),
+        a_log: rule("in.A_log", v_heads),
+        dt_bias: rule("in.dt_bias", v_heads),
+        state: rule("in.initial_state", v_heads * dk * dv),
+        want_o: rule("out.o", v_heads * dv),
+        want_state: rule("out.state", v_heads * dk * dv),
+        want_g: rule("in.g", v_heads),
+        want_beta: rule("in.beta", v_heads),
+    }
+}
+
 /// Every (draw, GDN layer) pair with its boundary assembled.
 ///
 /// The loader lives inside its one caller and the widths come from the golden's own recorded
@@ -385,27 +409,14 @@ fn for_each_gdn(mut f: impl FnMut(&str, usize, &Gdn)) {
         );
         for layer in GDN_LAYERS {
             let m = format!("model.layers.{layer}.linear_attn");
-            let r = format!("{m}.gated_delta_rule");
-            let repeated_q = d.flat(&format!("{r}.in.query"), v_heads * dk);
-            let repeated_k = d.flat(&format!("{r}.in.key"), v_heads * dk);
-            let c = Gdn {
-                qk_heads,
-                v_heads,
-                dk,
-                dv,
-                q: derepeat(&repeated_q, qk_heads, rep, dk),
-                k: derepeat(&repeated_k, qk_heads, rep, dk),
-                v: d.flat(&format!("{r}.in.value"), v_heads * dv),
-                a: d.flat(&format!("{m}.in_proj_a"), v_heads),
-                b: d.flat(&format!("{m}.in_proj_b"), v_heads),
-                a_log: d.flat(&format!("{r}.in.A_log"), v_heads),
-                dt_bias: d.flat(&format!("{r}.in.dt_bias"), v_heads),
-                state: d.flat(&format!("{r}.in.initial_state"), v_heads * dk * dv),
-                want_o: d.flat(&format!("{r}.out.o"), v_heads * dv),
-                want_state: d.flat(&format!("{r}.out.state"), v_heads * dk * dv),
-                want_g: d.flat(&format!("{r}.in.g"), v_heads),
-                want_beta: d.flat(&format!("{r}.in.beta"), v_heads),
-            };
+            let c = assemble([qk_heads, v_heads, dk, dv], |name, n| {
+                let record = format!("{m}.{name}");
+                if name.ends_with(".in.query") || name.ends_with(".in.key") {
+                    derepeat(&d.flat(&record, n * rep), qk_heads, rep, dk)
+                } else {
+                    d.flat(&record, n)
+                }
+            });
             f(d.salt, layer, &c);
         }
     }
@@ -423,6 +434,22 @@ fn derepeat(v: &[f32], qk_heads: usize, rep: usize, dk: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Hold one step's `(o, state)` to the captures.
+fn hold_outputs(b: h::Bar, at: &str, (o, state): (Vec<f32>, Vec<f32>), c: &Gdn) {
+    let site = b.site(at);
+    site.hold("o", &o, &c.want_o);
+    site.hold("state", &state, &c.want_state);
+}
+
+/// Hold the fused decay and write gate to the captures of the rule's own inputs.
+fn hold_gates(b: h::Bar, at: &str, c: &Gdn) {
+    let (g, beta) = gates(c, Form::Reference);
+    let narrow = |x: Vec<f64>| x.into_iter().map(|x| x as f32).collect::<Vec<_>>();
+    let site = b.site(at);
+    site.hold("g", &narrow(g), &c.want_g);
+    site.hold("beta", &narrow(beta), &c.want_beta);
+}
+
 // ── deviceless ──────────────────────────────────────────────────────────────────────────────
 
 /// The f64 host recurrence reproduces the anchor at every GDN layer of both draws.
@@ -434,11 +461,8 @@ fn the_host_recurrence_reproduces_the_anchor_at_every_gdn_layer() {
     let b = h::Bar::at("gdn_op", HOST_WORST);
     let mut sites = 0;
     for_each_gdn(|salt, layer, c| {
-        let (o, state) = recurrence(c, Form::Reference);
         let at = format!("{salt} L{layer}");
-        let site = b.site(&at);
-        site.hold("o", &o, &c.want_o);
-        site.hold("state", &state, &c.want_state);
+        hold_outputs(b, &at, recurrence(c, Form::Reference), c);
         sites += 1;
     });
     assert_eq!(sites, 8, "two draws times four GDN layers");
@@ -453,15 +477,7 @@ fn the_host_recurrence_reproduces_the_anchor_at_every_gdn_layer() {
 #[test]
 fn the_fused_decay_and_write_gate_reproduce_the_rules_own_inputs() {
     let b = h::Bar::at("gdn_op", HOST_WORST);
-    for_each_gdn(|salt, layer, c| {
-        let (g, beta) = gates(c, Form::Reference);
-        let at = format!("{salt} L{layer}");
-        let g32: Vec<f32> = g.iter().map(|x| *x as f32).collect();
-        let beta32: Vec<f32> = beta.iter().map(|x| *x as f32).collect();
-        let site = b.site(&at);
-        site.hold("g", &g32, &c.want_g);
-        site.hold("beta", &beta32, &c.want_beta);
-    });
+    for_each_gdn(|salt, layer, c| hold_gates(b, &format!("{salt} L{layer}"), c));
 }
 
 /// The three copies of each QK head are BIT-identical, and the tiled reading is not also
@@ -566,7 +582,99 @@ fn every_defect_form_prices_the_difference_it_names() {
     }
 }
 
+// ── the classed member ──────────────────────────────────────────────────────────────────────
+
+/// The classed goldens' own maximum over g, beta, output and state, in f64 on their bytes.
+const MEMBER_WORST: f32 = 2.3837e-7;
+
+/// Every GDN decode call of the classed goldens, under the bar of the rule's own tolerance row.
+/// Their q and k are captured with one row per QK head, so nothing is de-repeated.
+fn for_each_member_gdn(mut f: impl FnMut(&str, h::Bar, &Gdn)) {
+    for d in h::classed::draws("decode") {
+        let dims = [
+            "linear_num_key_heads",
+            "linear_num_value_heads",
+            "linear_key_head_dim",
+            "linear_value_head_dim",
+        ]
+        .map(|key| d.c(key));
+        for (layer, call) in d.sites(".linear_attn.gated_delta_rule.out.0") {
+            let m = format!("{layer}.linear_attn");
+            let flat = |name: &str, n| d.flat(&format!("{m}.{name}#{call}"), n);
+            let c = assemble(dims, |name, n| match name {
+                "in_proj_a" | "in_proj_b" => flat(&format!("{name}.out"), n),
+                "gated_delta_rule.out.o" => flat("gated_delta_rule.out.0", n),
+                "gated_delta_rule.out.state" => flat("gated_delta_rule.out.1", n),
+                "gated_delta_rule.in.A_log" => d.param(&format!("{m}.A_log"), n),
+                "gated_delta_rule.in.dt_bias" => d.param(&format!("{m}.dt_bias"), n),
+                _ => flat(name, n),
+            });
+            let bar = d.bar(&format!("{m}.gated_delta_rule.out.0#{call}"), MEMBER_WORST);
+            f(&format!("{} {layer} #{call}", d.label), bar, &c);
+        }
+    }
+}
+
+#[test]
+fn the_host_recurrence_reproduces_the_classed_members_goldens() {
+    for_each_member_gdn(|at, bar, c| {
+        hold_gates(bar, at, c);
+        hold_outputs(bar, at, recurrence(c, Form::Reference), c);
+    });
+}
+
 // ── on the device ───────────────────────────────────────────────────────────────────────────
+
+/// One launch over `c`'s boundary, returning `(o, state)`.
+#[cfg(feature = "rocm")]
+fn on_device(c: &Gdn) -> (Vec<f32>, Vec<f32>) {
+    use common::{DeviceBuf, back, dev, f32b, f32v, ok, stream, zeros};
+    use rivoli_backend::hip::{GdnBufs, HeadCount, HeadDim, launch_gdn_recurrent_f32};
+
+    // One closure for the seven inputs' cast: written seven times, it is seven chances to write
+    // `ptr_mut` on an input.
+    let r = |d: &DeviceBuf| d.ptr() as *const f32;
+    let s = stream();
+    let (q, k, v) = (dev(&f32b(&c.q)), dev(&f32b(&c.k)), dev(&f32b(&c.v)));
+    let (a, bb) = (dev(&f32b(&c.a)), dev(&f32b(&c.b)));
+    let (a_log, dt) = (dev(&f32b(&c.a_log)), dev(&f32b(&c.dt_bias)));
+    // Uploaded FRESH per site: the state is mutated in place, so a fixture that reused one
+    // buffer across two launches would score the second step of a two-token sequence against
+    // a one-token golden.
+    let mut state = dev(&f32b(&c.state));
+    let mut out = zeros(c.v_heads * c.dv * 4);
+    // Named before the launch: these are the two of the thirteen arguments the kernel mutates.
+    let state_out = state.ptr_mut() as *mut f32;
+    let o_out = out.ptr_mut() as *mut f32;
+    // SAFETY: every pointer is a live device buffer of the size the launcher's contract
+    // states, sized from this fixture's own widths; `state` is the only one written besides
+    // `out` and neither aliases an input.
+    ok(
+        unsafe {
+            launch_gdn_recurrent_f32(
+                GdnBufs {
+                    q: r(&q),
+                    k: r(&k),
+                    v: r(&v),
+                    a: r(&a),
+                    b: r(&bb),
+                    a_log: r(&a_log),
+                    dt_bias: r(&dt),
+                },
+                HeadCount(c.qk_heads),
+                HeadCount(c.v_heads),
+                HeadDim(c.dk),
+                HeadDim(c.dv),
+                state_out,
+                o_out,
+                s.raw(),
+            )
+        },
+        "gdn_recurrent_f32",
+    );
+    // `back` copies out, which joins — there is no separate sync to forget.
+    (f32v(&back(&out)), f32v(&back(&state)))
+}
 
 /// The kernel reproduces the anchor at every GDN layer of both draws, `o` and `state`.
 ///
@@ -599,62 +707,16 @@ fn every_defect_form_prices_the_difference_it_names() {
 #[cfg(feature = "rocm")]
 #[test]
 fn the_gdn_recurrence_kernel_matches_the_anchor_at_every_gdn_layer() {
-    use common::{DeviceBuf, back, dev, f32b, f32v, ok, stream, zeros};
-    use rivoli_backend::hip::{GdnBufs, HeadCount, HeadDim, launch_gdn_recurrent_f32};
-
-    // Seven `x.ptr() as *const f32,` lines in a row is the shape jscpd matched against
-    // `kernel_k3_conv_norm.rs`'s launch block, and it was right about the substance: the cast is
-    // the same on every one of them, so writing it seven times is seven chances to write
-    // `ptr_mut` on an input. One closure, named for what it produces.
-    let r = |d: &DeviceBuf| d.ptr() as *const f32;
     let b = h::Bar::at("gdn_op", HOST_WORST);
-    let s = stream();
     for_each_gdn(|salt, layer, c| {
-        let (q, k, v) = (dev(&f32b(&c.q)), dev(&f32b(&c.k)), dev(&f32b(&c.v)));
-        let (a, bb) = (dev(&f32b(&c.a)), dev(&f32b(&c.b)));
-        let (a_log, dt) = (dev(&f32b(&c.a_log)), dev(&f32b(&c.dt_bias)));
-        // Uploaded FRESH per site: the state is mutated in place, so a fixture that reused one
-        // buffer across two launches would score the second step of a two-token sequence against
-        // a one-token golden.
-        let mut state = dev(&f32b(&c.state));
-        let mut out = zeros(c.v_heads * c.dv * 4);
-        // The two WRITTEN pointers, named before the launch rather than cast inside its argument
-        // list — which is where jscpd matched `kernel_k3_conv_norm.rs` a second time, and naming
-        // them says out loud which two of the thirteen arguments the kernel mutates.
-        let state_out = state.ptr_mut() as *mut f32;
-        let o_out = out.ptr_mut() as *mut f32;
-        // SAFETY: every pointer is a live device buffer of the size the launcher's contract
-        // states, sized from this fixture's own widths; `state` is the only one written besides
-        // `out` and neither aliases an input.
-        ok(
-            unsafe {
-                launch_gdn_recurrent_f32(
-                    GdnBufs {
-                        q: r(&q),
-                        k: r(&k),
-                        v: r(&v),
-                        a: r(&a),
-                        b: r(&bb),
-                        a_log: r(&a_log),
-                        dt_bias: r(&dt),
-                    },
-                    HeadCount(c.qk_heads),
-                    HeadCount(c.v_heads),
-                    HeadDim(c.dk),
-                    HeadDim(c.dv),
-                    state_out,
-                    o_out,
-                    s.raw(),
-                )
-            },
-            "gdn_recurrent_f32",
-        );
-        // `back` copies out, which joins — there is no separate sync to forget.
-        let at = format!("{salt} L{layer}");
-        let site = b.site(&at);
-        site.hold("o", &f32v(&back(&out)), &c.want_o);
-        site.hold("state", &f32v(&back(&state)), &c.want_state);
+        hold_outputs(b, &format!("{salt} L{layer}"), on_device(c), c);
     });
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn the_gdn_recurrence_kernel_matches_the_classed_members_goldens() {
+    for_each_member_gdn(|at, bar, c| hold_outputs(bar, at, on_device(c), c));
 }
 
 /// The launcher refuses the four argument shapes that are wrong rather than merely unusual.
@@ -675,8 +737,7 @@ fn the_launcher_refuses_geometry_it_cannot_mean() {
     let o_out = out.ptr_mut() as *mut f32;
     // Named, because every one of these calls is REFUSED before a launch and so there is nothing
     // for a stream to order — the same reason `common::stream`'s note gives for the guard tests
-    // that pass a null one. It also stops this closure's tail being token-identical to the sibling
-    // suite's, which jscpd reported.
+    // that pass a null one.
     let no_stream: *mut std::ffi::c_void = std::ptr::null_mut();
     let call = |qk: usize, vh: usize, dk: usize, dv: usize| {
         // SAFETY: the buffers above are large enough for every legal case below, and the

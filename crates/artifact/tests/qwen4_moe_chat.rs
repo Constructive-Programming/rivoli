@@ -27,8 +27,8 @@
 mod common;
 
 use common::qwen4_moe::{
-    REFERENCE_DIR, REPLY_CASES, case_name as name, d3b_file as file, d3b_results as results, field,
-    reference_tokenizer, score_rows,
+    REFERENCE_DIR, REPLY_CASES, case_name as name, d3b_file as file, d3b_results as results,
+    expanded, field, reference_tokenizer, score_rows,
 };
 use rivoli_artifact::chatml_segments::{
     self, ChatArgs, ChatRequest, ChatSegment, Effort, THINKING_MAPPING,
@@ -168,35 +168,6 @@ impl OwnedRequest {
     fn ids(&self, tok: &Tokenizer) -> anyhow::Result<Vec<u32>> {
         chatml_segments::encode_ids(tok, &self.request()?)
     }
-}
-
-/// A `content` of the form `{"gen": {prefix, repeat, count, suffix}, "expect_len": n}` is
-/// D3a's generator (`d3a_ids.py` `expand`), its expansion held to `expect_len` code points.
-fn expanded(case: &str, message: &Value) -> Value {
-    let spec = &message["content"];
-    let Some(generator) = spec.get("gen") else {
-        return message.clone();
-    };
-    let known = ["prefix", "repeat", "count", "suffix"];
-    let keys = generator.as_object().expect("gen is an object");
-    assert!(
-        keys.keys().all(|k| known.contains(&k.as_str())),
-        "{case}: gen keys"
-    );
-    let part = |k: &str| generator[k].as_str().unwrap_or("");
-    assert!(!part("repeat").is_empty(), "{case}: gen.repeat is empty");
-    let count = usize::try_from(generator["count"].as_u64().expect("gen.count")).unwrap();
-    let text = format!(
-        "{}{}{}",
-        part("prefix"),
-        part("repeat").repeat(count),
-        part("suffix")
-    );
-    let want = spec["expect_len"].as_u64().expect("expect_len");
-    assert_eq!(text.chars().count() as u64, want, "{case}: expansion");
-    let mut out = message.clone();
-    out["content"] = Value::String(text);
-    out
 }
 
 /// Upstream's segments as `(text, allow_special, tag)`, empty texts dropped (the driver's id

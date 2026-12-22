@@ -2,8 +2,8 @@
 //! artifact this repository does not vendor. One owner for the two rules every such cell
 //! carries: an absent source is a VISIBLE skip that a REQUIRED switch turns into a failure, and
 //! a source that was named but does not hold what the cell reads is a failure, never a skip.
-//! Callers: `qwen_template.rs` (the id pin), `qwen4_moe_pins.rs` (the source half) and
-//! `vectors.rs` (the gold-vector checkpoints).
+//! Callers: `qwen_template.rs` (the id pin), `qwen4_moe_pins.rs` (the source half), `vectors.rs`
+//! (the gold-vector checkpoints) and the engine's `qwen_prefill.rs` (the converted artifact).
 
 use std::io::Write;
 use std::path::Path;

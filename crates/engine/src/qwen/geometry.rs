@@ -1,11 +1,10 @@
-//! Qwen3.8-Flash-Next's derived widths, residency floor sizing, and startup refusals — deviceless
+//! The Qwen members' derived widths, residency floor sizing, and startup refusals — deviceless
 //! arithmetic shared by `pin`, `engine`, `forward`, and `gdn`.
 //!
 //! QSA geometry, KV/indexer sizing, and YaRN rotary schedules are owned by `super::qsa` and
 //! `super::indexer`; this module delegates to `QsaGeom::from_config` / `QsaGeom::sizing` rather
 //! than duplicating them.
 
-use super::indexer::YARN_1M_MAX_CTX;
 use super::qsa::QsaGeom;
 use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
@@ -329,13 +328,15 @@ impl ChunkGeom {
     }
 }
 
-/// Refuse an impossible context length at the door before any allocation.
-pub fn check_context(max_ctx: usize) -> Result<()> {
-    crate::seam::check_context_bounds(
-        max_ctx,
-        YARN_1M_MAX_CTX,
-        "Qwen3.8-Flash-Next's 1M YaRN ceiling",
-    )
+/// Refuse a context length `text`'s member cannot run, at the door before any allocation.
+pub fn check_context(text: &QwenTextConfig, max_ctx: usize) -> Result<()> {
+    let limit = text.context_limit()?;
+    let (member, native) = (limit.member, text.max_position_embeddings);
+    let reason = match limit.yarn_factor {
+        Some(factor) => format!("{member}'s YaRN ceiling ({factor} x its native {native})"),
+        None => format!("{member}'s native ceiling, which no YaRN extends"),
+    };
+    crate::seam::check_context_bounds(max_ctx, limit.ceiling(native), &reason)
 }
 
 #[cfg(test)]
@@ -350,6 +351,15 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+    use crate::qwen::indexer::{NATIVE_MAX_CTX, RopeSchedule, YARN_1M_MAX_CTX};
+
+    fn qwen4_moe_text() -> QwenTextConfig {
+        rivoli_artifact::schema::parse_config::<rivoli_artifact::qwen_config::Qwen4MoeConfig>(
+            include_str!("../../../../docs/measurement/qwen4-35b-a3b-reference/config.json"),
+        )
+        .expect("qwen4 config parses")
+        .text
+    }
 
     #[test]
     fn shipped_config_dims_and_ctx_scaling() {
@@ -383,22 +393,74 @@ mod tests {
     #[test]
     fn expert_arith_follows_the_member() {
         let flash = shipped_test_config();
-        let qwen4: rivoli_artifact::qwen_config::Qwen4MoeConfig =
-            rivoli_artifact::schema::parse_config(include_str!(
-                "../../../../docs/measurement/qwen4-35b-a3b-reference/config.json"
-            ))
-            .expect("qwen4 config parses");
         let arith = |t| Dims::from_config(t).expect("dims derive").expert_arith;
         assert_eq!(arith(&flash.text), ExpertArith::Pow2Prescaled);
-        assert_eq!(arith(&qwen4.text), ExpertArith::AmaxDivBf16);
+        assert_eq!(arith(&qwen4_moe_text()), ExpertArith::AmaxDivBf16);
+    }
+
+    /// The refusals of the door and of the rotary schedule at `max_ctx`, in that order.
+    fn refusals(text: &QwenTextConfig, max_ctx: usize) -> (String, String) {
+        let door = check_context(text, max_ctx).expect_err("the door refuses");
+        let rope = RopeSchedule::from_config(text, max_ctx).expect_err("no schedule");
+        (door.to_string(), rope.to_string())
     }
 
     #[test]
-    fn context_door_refuses_zero_one_and_over_1m() {
-        assert!(check_context(0).is_err());
-        assert!(check_context(1).is_err());
-        assert!(check_context(2).is_ok());
-        assert!(check_context(YARN_1M_MAX_CTX).is_ok());
-        assert!(check_context(YARN_1M_MAX_CTX + 1).is_err());
+    fn extended_member_keeps_its_native_and_yarn_boundaries() {
+        let text = shipped_test_config().text;
+        assert!(check_context(&text, 0).is_err());
+        assert!(check_context(&text, 1).is_err());
+        for (ctx, yarn) in [
+            (2, false),
+            (NATIVE_MAX_CTX, false),
+            (NATIVE_MAX_CTX + 1, true),
+            (YARN_1M_MAX_CTX, true),
+        ] {
+            check_context(&text, ctx).expect("inside the ceiling");
+            let rope = RopeSchedule::from_config(&text, ctx).expect("schedule");
+            assert_eq!(rope.is_yarn(), yarn, "schedule at {ctx}");
+        }
+        let (door, rope) = refusals(&text, YARN_1M_MAX_CTX + 1);
+        assert!(
+            door.contains("exceeds 1048576: Qwen3.8-Flash-Next's YaRN ceiling"),
+            "{door}"
+        );
+        assert!(rope.contains("outside 1..=1048576"), "{rope}");
+    }
+
+    #[test]
+    fn native_member_stops_at_its_own_length_on_the_default_schedule() {
+        let mut text = qwen4_moe_text();
+        assert_eq!(text.max_position_embeddings, 1_048_576);
+        // The two members' shipped ceilings are the same number, so only the second length can
+        // tell this member's own ceiling from the sibling's.
+        for native in [1_048_576, 4096] {
+            text.max_position_embeddings = native;
+            check_context(&text, native).expect("its own ceiling is admitted");
+            assert_eq!(
+                RopeSchedule::from_config(&text, native).expect("native schedule"),
+                RopeSchedule::Default {
+                    rotary_dim: 64,
+                    theta: 1e7,
+                    max_ctx: native,
+                }
+            );
+            let (door, rope) = refusals(&text, native + 1);
+            let want = format!("exceeds {native}: Qwen4-35B-A3B's native ceiling");
+            assert!(door.contains(&want), "{door}");
+            assert!(
+                rope.contains("Qwen4-35B-A3B declares no YaRN extension"),
+                "{rope}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_member_refuses_a_yarn_rope_type() {
+        let mut text = qwen4_moe_text();
+        text.rope_parameters.rope_type = "yarn".to_owned();
+        let err = RopeSchedule::from_config(&text, 4096).expect_err("no factor to run");
+        let msg = err.to_string();
+        assert!(msg.contains("declares no YaRN extension"), "{msg}");
     }
 }

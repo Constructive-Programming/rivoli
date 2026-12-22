@@ -128,6 +128,7 @@
 mod kernel_qwen_harness;
 
 use kernel_qwen_harness as h;
+use kernel_qwen_harness::classed::{ClassedDraw, draws};
 
 // `duplicate_mod`: the harness reaches `common/scoring.rs` by `#[path]` because `common/mod.rs` does
 // not compile deviceless; under `rocm` this loads that same one file again through the umbrella.
@@ -377,6 +378,40 @@ fn for_each_gate(mut f: impl FnMut(&str, &GateNorm)) {
     }
 }
 
+/// The worst the f64 host norm-gate shows against the member's decode goldens, every head of
+/// every GDN site, both draws.
+const MEMBER_WORST: f32 = 1.9226e-7;
+
+/// Every norm-gate the member's decode goldens record, with its output record's name. All heads
+/// are scored: the weight is the drawn parameter, not one recovered from a head.
+fn for_each_member_gate(mut f: impl FnMut(&ClassedDraw, &str, &GateNorm)) {
+    for d in draws("decode") {
+        let heads = d.c("linear_num_value_heads");
+        let head_dim = d.c("linear_value_head_dim");
+        let n = heads * head_dim;
+        let sites = d.sites(".linear_attn.norm.out");
+        assert_eq!(
+            sites.len(),
+            d.sites(".linear_attn.gated_delta_rule.out.0").len(),
+            "{}: one norm-gate per recorded recurrence",
+            d.label
+        );
+        for (layer, call) in sites {
+            let m = format!("{layer}.linear_attn.norm");
+            let record = format!("{m}.out#{call}");
+            let c = GateNorm {
+                heads,
+                head_dim,
+                o: d.flat(&format!("{m}.in.0#{call}"), n),
+                z: d.flat(&format!("{m}.in.1#{call}"), n),
+                weight: d.param(&format!("{m}.weight"), head_dim),
+                want: d.flat(&record, n),
+            };
+            f(&d, &record, &c);
+        }
+    }
+}
+
 // ── deviceless ──────────────────────────────────────────────────────────────────────────────
 
 /// The f64 host norm-gate predicts heads 1..8 from a weight recovered at head 0, at every GDN layer
@@ -414,6 +449,13 @@ fn the_host_norm_gate_predicts_every_other_head() {
         GDN_LAYERS.len() * h::DECODE.len(),
         "one distinct site per (draw, GDN layer): {seen:?}"
     );
+}
+
+#[test]
+fn the_host_norm_gate_matches_the_member_at_every_head() {
+    for_each_member_gate(|d, record, c| {
+        d.hold(record, &gate_norm(c, Form::Reference), MEMBER_WORST);
+    });
 }
 
 /// **Every defect form prices itself, and the two that price the PADDING CHANGE are the two
@@ -550,6 +592,15 @@ fn the_norm_gate_launcher_matches_the_anchor_at_the_width_the_guard_refused() {
         let got = launch(&s, c, &c.o, &c.z);
         b.site(at)
             .hold("norm", &c.predicted(&got), &c.predicted(&c.want));
+    });
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+fn the_norm_gate_launcher_matches_the_member_at_every_head() {
+    let s = common::stream();
+    for_each_member_gate(|d, record, c| {
+        d.hold(record, &launch(&s, c, &c.o, &c.z), MEMBER_WORST);
     });
 }
 

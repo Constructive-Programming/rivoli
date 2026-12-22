@@ -94,6 +94,11 @@ set -uo pipefail
 # with the argument written down. A positional would have to thread past the optional ngen and mem.
 FIX_FLAGS=${DETERMINISM_FIX_FLAGS:-}
 
+# What a sibling member's wrapper replaces; unset, this is the GLM gate. Env vars for the same
+# reason as above, and the arm flags are printed with the verdict.
+GATE=${DETERMINISM_GATE:-determinism-glm}
+ARM_FLAGS=${DETERMINISM_ARM_FLAGS:---mode int3-vq --attn dense}
+
 BIN=${DETERMINISM_BIN:-${CARGO_TARGET_DIR:-$(dirname "$0")/../target}/release/rivoli}
 LOCK=/var/run/sys-gpu.lock
 # The floor, argued in the header. A caller may raise `ngen`, never lower it past this.
@@ -167,6 +172,10 @@ compare_ids() { # $1 = arm A ids, $2 = arm B ids; 0 identical, 1 differ
 classify_lengths() { # $1 = A's ids, $2 = B's ids, $3 = ngen; echoes a verdict, returns its code
     local na nb
     na=$(wc -l <"$1"); nb=$(wc -l <"$2")
+    if [ "$na$nb" = 00 ]; then
+        echo "VACUOUS: neither arm generated an id, so nothing was compared."
+        return 1
+    fi
     if [ "$na" -ne "$nb" ]; then
         echo "RED: the two arms generated DIFFERENT LENGTHS ($na vs $nb ids)."
         echo "     A length difference is a divergence, not a setup problem: the arms reached EOS at"
@@ -182,6 +191,18 @@ classify_lengths() { # $1 = A's ids, $2 = B's ids, $3 = ngen; echoes a verdict, 
         return 2
     fi
     return 0
+}
+
+# The main flow's own use of the classifier, so the self-test runs the exit handling too: `if !
+# classify_lengths …; then rc=$?` read the negation's status, and exited 0 on every refusal.
+judge_lengths() { # $1 = A's ids, $2 = B's ids, $3 = ngen; reports on stderr, returns the verdict's code
+    local rc=0
+    classify_lengths "$@" >&2 || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        compare_ids "$1" "$2" || true
+        printf '  arm %s\n' "A ids: $1" "B ids: $2" >&2
+    fi
+    return "$rc"
 }
 
 if [ "${1:-}" = "--self-test" ]; then
@@ -210,13 +231,16 @@ if [ "${1:-}" = "--self-test" ]; then
     fi
     # THE LENGTH CLASSIFIER, exercised here because the main flow reaches it only after two real
     # 512-token GPU arms. All three branches, including the one that was WRONG (unequal lengths
-    # were filed as a setup error when they are the divergence itself).
+    # were filed as a setup error when they are the divergence itself). Each call has its own
+    # subshell, so a judge that exits is read as its code and does not end the self-test early.
     printf '1\n2\n3\n' >"$d/l3"
     printf '1\n2\n3\n4\n' >"$d/l4"
-    classify_lengths "$d/l3" "$d/l4" 4 >/dev/null && { echo "FAIL: unequal lengths must NOT pass" >&2; exit 2; }
+    ( judge_lengths "$d/l3" "$d/l4" 4 ) 2>/dev/null && { echo "FAIL: unequal lengths must NOT pass" >&2; exit 2; }
     [ $? -eq 1 ] || { echo "FAIL: unequal lengths must be RED (1), not a setup error" >&2; exit 2; }
-    classify_lengths "$d/l3" "$d/l3" 4 >/dev/null; [ $? -eq 2 ] || { echo "FAIL: equal-but-short must be a setup error (2)" >&2; exit 2; }
-    classify_lengths "$d/l4" "$d/l4" 4 >/dev/null || { echo "FAIL: equal-and-full must pass (0)" >&2; exit 2; }
+    ( judge_lengths "$d/l3" "$d/l3" 4 ) 2>/dev/null; [ $? -eq 2 ] || { echo "FAIL: equal-but-short must be a setup error (2)" >&2; exit 2; }
+    ( judge_lengths "$d/l4" "$d/l4" 4 ) 2>/dev/null || { echo "FAIL: equal-and-full must pass (0)" >&2; exit 2; }
+    : >"$d/e"
+    ( judge_lengths "$d/e" "$d/e" 4 ) 2>/dev/null; [ $? -eq 1 ] || { echo "FAIL: two empty streams must be RED (1)" >&2; exit 2; }
 
     echo "SELF-TEST ok: the comparator reddens on a changed id and on a truncated stream;"
     echo "             the length classifier separates RED (unequal) from setup (equal but short);"
@@ -257,8 +281,8 @@ EOF
 
 source "$(dirname "$0")/scratch.sh"  # never /tmp: tests/scratch.sh
 
-SCRATCH=$(scratch_dir determinism-glm)
-echo "== determinism-glm | ngen=$NGEN mem=${MEM}GiB${FIX_FLAGS:+ fix-flags='$FIX_FLAGS'} scratch=$SCRATCH"
+SCRATCH=$(scratch_dir "$GATE")
+echo "== $GATE | ngen=$NGEN mem=${MEM}GiB${FIX_FLAGS:+ fix-flags='$FIX_FLAGS'} scratch=$SCRATCH"
 echo "   bin: $(stat -c '%y' "$BIN") $BIN"
 
 # --- contention witness, per arm ----------------------------------------------------
@@ -277,9 +301,9 @@ arm() { # $1 = arm name, $2 = ids out path
     # KFD witness, and exits 2/3 itself; this gate had its own copy until 2026-12-10, which
     # read an empty GTT sample as `[ "" -gt … ]` — an error the `if` swallowed, so the guard
     # passed unarmed, the exact case gpu-witness.sh's gtt_used exists to refuse.
-    # shellcheck disable=SC2086 # FIX_FLAGS is a flag list, split on purpose
+    # shellcheck disable=SC2086 # ARM_FLAGS and FIX_FLAGS are flag lists, split on purpose
     run_arm "$1" "$SCRATCH/$1.out" "$SCRATCH/$1.log" "$BIN" "$ARTIFACT" --bench "$NGEN" \
-        --mode int3-vq --attn dense --max-mem "$MEM" --prompt "$PROMPT" $FIX_FLAGS \
+        $ARM_FLAGS --max-mem "$MEM" --prompt "$PROMPT" $FIX_FLAGS \
         --dump-ids "$2" || rc=$?
     [ "$rc" -eq 0 ] || { echo "FAIL: arm '$1' exited $rc — tail of its log:" >&2; tail -20 "$SCRATCH/$1.log" >&2; exit 1; }
     # The header line `--dump-ids` writes is stripped, so the comparison is ids only: a header
@@ -290,30 +314,18 @@ arm() { # $1 = arm name, $2 = ids out path
 arm a "$SCRATCH/a"
 arm b "$SCRATCH/b"
 
-NA=$(wc -l <"$SCRATCH/a.ids")
-NB=$(wc -l <"$SCRATCH/b.ids")
-
-if ! classify_lengths "$SCRATCH/a.ids" "$SCRATCH/b.ids" "$NGEN" >"$SCRATCH/verdict"; then
-    rc=$?
-    cat "$SCRATCH/verdict" >&2
-    if [ "$rc" -eq 1 ]; then
-        compare_ids "$SCRATCH/a.ids" "$SCRATCH/b.ids" || true
-        echo "  arm A ids: $SCRATCH/a.ids" >&2
-        echo "  arm B ids: $SCRATCH/b.ids" >&2
-    fi
-    exit "$rc"
-fi
+judge_lengths "$SCRATCH/a.ids" "$SCRATCH/b.ids" "$NGEN" || exit $?
 
 if compare_ids "$SCRATCH/a.ids" "$SCRATCH/b.ids"; then
     echo "GREEN: two runs at identical flags produced identical ids over $NGEN tokens (mem=${MEM}GiB)."
     echo "       binary: $BIN"
-    echo "       flags:  --mode int3-vq --attn dense --max-mem $MEM ${FIX_FLAGS:-<none>}"
+    echo "       flags:  $ARM_FLAGS --max-mem $MEM ${FIX_FLAGS:-<none>}"
     echo "       prompt: $PLEN bytes, md5 $PMD5"
     echo "       This BOUNDS the divergence rate at this length; it does not prove determinism."
     exit 0
 fi
 cat >&2 <<EOF
-GATE RED: GLM greedy decode did not reproduce itself over $NGEN tokens.
+GATE RED ($GATE): greedy decode did not reproduce itself over $NGEN tokens.
   arm A ids: $SCRATCH/a.ids
   arm B ids: $SCRATCH/b.ids
 Next step is a coordinate, not another id diff: re-run both arms on a

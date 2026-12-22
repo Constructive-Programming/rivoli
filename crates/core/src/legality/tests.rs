@@ -221,12 +221,9 @@ fn muse_glimmer_row_is_the_m7_truth() {
 /// > and `main`'s `the_arms_and_the_legality_table_agree_about_who_can_start` remains the
 /// > cross-check that every architecture here is one `main` can dispatch to.
 ///
-/// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** From Q1 until Q6 the population holds one
-/// > architecture with NO engine arm, `Arch::Qwen4Moe`. It stays green here because it shares
-/// > Qwen's row, whose default cells fall back loudly; the premise "every architecture here HAS
-/// > an arm" is carried for that window by `serve::qwen::tests::qwen4_moe_is_refused_by_name_at_all_three_doors`,
-/// > which asserts the member is refused at each door BY NAME. Q6 removes the bail and
-/// > corrects this note again.
+/// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** The population held one architecture with no
+/// > engine arm, `Arch::Qwen4Moe`. CORRECTED 2026-12-22 (Q6): its arm is live, so every
+/// > architecture here has one again.
 #[test]
 fn every_architecture_with_an_arm_decodes_with_no_flags_typed() {
     let default_mode = parse_in(&MODES, "--mode", "int3-vq").expect("int3-vq parses");

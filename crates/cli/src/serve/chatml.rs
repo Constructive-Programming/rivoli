@@ -1,4 +1,6 @@
-//! A finished ChatML reply with a `<think>` prefill, read back whole by
+//! The segment-framed ChatML prompt for one request ([`chatml_prompt`]), and its reply.
+//!
+//! The finished reply, with a `<think>` prefill, is read back whole by
 //! `rivoli_artifact::chatml_reply::parse_reply` into the protocol's reasoning, prose and calls,
 //! and the same reply's channels split for the stream.
 //!
@@ -23,13 +25,49 @@
 //! calls dropped, where the first-party reader returns them.
 
 use super::Ask;
+use super::oai::{TemplateArgs, messages};
 use super::reply::{Generation, ReadBack};
 use super::tool_calls::{Opener, ParsedCall};
 use anyhow::{Result, bail};
 use rivoli_artifact::chatml_reply::{Reply, parse_reply};
+use rivoli_artifact::chatml_segments::{self, ChatArgs, ChatRequest, ChatSegment};
 use rivoli_artifact::qwen_encoding::{IM_END, THINK_CLOSE, THINK_OPEN};
 use rivoli_artifact::tokenizer::Tokenizer;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// The raw `messages` array through the checkpoint's own encoder, generation prompt on, as
+/// segments rather than a string: a control spelling typed by the user must stay text.
+///
+/// `args.effort` is not read: [`thinking_options`] takes the thinking fields from the body.
+pub fn chatml_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Vec<ChatSegment>> {
+    chatml_segments::encode(&ChatRequest {
+        messages: messages(body)?,
+        tools: args.tools,
+        args: ChatArgs::from_options(&thinking_options(body, args.think))?,
+    })
+}
+
+/// The encoder's options as the request states them, unparsed, so a value of the wrong type is
+/// refused by the encoder rather than read as absent.
+///
+/// Two rows are the server's. A request that states neither field takes `default`. OpenAI's
+/// `"none"`, which the encoder does not know, is thinking off; beside `enable_thinking: true` it
+/// is a contradiction, and passes through to be refused.
+fn thinking_options(body: &Value, default: bool) -> Value {
+    let (enable, effort) = match (&body["enable_thinking"], &body["reasoning_effort"]) {
+        (Value::Null, Value::Null) => (json!(default), Value::Null),
+        (Value::Null | Value::Bool(false), Value::String(effort)) if effort == "none" => {
+            (json!(false), Value::Null)
+        }
+        (enable, effort) => (enable.clone(), effort.clone()),
+    };
+    json!({
+        "add_generation_prompt": true,
+        "enable_thinking": enable,
+        "reasoning_effort": effort,
+        "preserve_thinking": body["preserve_thinking"],
+    })
+}
 
 /// Whether the prompt left `<think>` open, from its tail's control ids: `<think>` alone is open,
 /// `<think></think>` is closed. A generation prompt ends in one of the two

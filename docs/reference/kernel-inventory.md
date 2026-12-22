@@ -76,10 +76,8 @@ column is a query, and a query can be wrong.
   `ExpertArith::AmaxDivBf16` arms of `qwen/expert.rs::expert_quantise_on_grid` and
   `expert_swiglu`, and `bf16_scale_inplace_f32` gains a Qwen caller there, `expert_quantise`, which
   rounds the member's first quantise input to bf16.) The first two's lit Qwen cells are what the census reads: the text of a call under `crates/engine/src`,
-  not a reachable path. Every CLI door refuses the member that selects that arm
-  (`crates/cli/src/main.rs:205`, `bench.rs:128`, `serve/mod.rs:336`, all bailing
-  `QWEN4_MOE_ARM_NOT_BUILT` until plan Q6), so no shipped binary reaches it; the only code that
-  reaches that arm is the chain suite `crates/engine/tests/qwen_expert_chain.rs`.
+  not a reachable path. (CORRECTED 2026-12-22: the CLI refused the member that selects that arm
+  until plan Q6; `main.rs::dispatch` now opens it, so the shipped binary reaches these calls.)
 
 ## The table
 
@@ -180,7 +178,7 @@ column is a query, and a query can be wrong.
 | `grouped_dyn_conv_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: conv_prepare, conv_finish |
 | `row_topk16_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: select |
 | `rope_interleave` | `rope_interleave` | activation.rs | **✓** | · | · | · | · | glm/attn :: cache_and_absorb |
-| `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/indexer :: apply_device_heads_at |
+| `rope_split_half` | `rope_split_half` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/indexer/rope :: apply_device_heads_at |
 | `situ_glu_f32` | `situ_glu_f32` | activation.rs | · | · | **✓** | · | · | k3/forward :: situ_mlp |
 | `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; qwen/expert :: expert_swiglu; qwen/forward :: moe_shared_and_router |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | moe_shared/dense :: run |

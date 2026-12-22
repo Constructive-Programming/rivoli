@@ -15,9 +15,11 @@ mod common;
 // This member's document, pinned by FNV-1a in `qwen4_moe_pins.rs`.
 use common::qwen_census::QWEN4_MOE_CONFIG as MEMBER;
 use rivoli_artifact::arch::Arch;
+use rivoli_artifact::qwen_config::member::{CONTEXT_LIMITS, EXPERT_ARITH, ExpertArith};
 use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig};
 use rivoli_artifact::schema::{ArchConfig, parse_config};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// Qwen3.8-Flash-Next's document, pinned in `qwen_names.rs`.
 const SIBLING: &str = include_str!("../../../docs/measurement/qwen-reference/config.json");
@@ -125,4 +127,42 @@ fn a_wrong_text_half_or_a_padded_root_is_refused() {
         .collect();
     common::each_refusal::<Qwen4MoeConfig>(MEMBER, &rows);
     common::padded_architectures_refusal::<Qwen4MoeConfig>(common::Object::root(MEMBER));
+}
+
+#[test]
+fn vendored_configs_map_to_their_arithmetic() {
+    let flash: QwenConfig = parse_config(SIBLING).expect("sibling config parses");
+    let qwen4: Qwen4MoeConfig = parse_config(MEMBER).expect("qwen4 config parses");
+    assert_eq!(
+        flash.text.expert_arith().expect("row"),
+        ExpertArith::Pow2Prescaled
+    );
+    assert_eq!(
+        qwen4.text.expert_arith().expect("row"),
+        ExpertArith::AmaxDivBf16
+    );
+}
+
+#[test]
+fn unknown_text_model_type_is_refused() {
+    let mut cfg: Qwen4MoeConfig = parse_config(MEMBER).expect("qwen4 config parses");
+    cfg.text.model_type = "not_a_member_text".to_owned();
+    let err = cfg.text.expert_arith().expect_err("no row");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no routed-expert arithmetic is declared for text model_type"),
+        "{msg}"
+    );
+    assert!(msg.contains("not_a_member_text"), "{msg}");
+}
+
+#[test]
+fn tables_name_the_same_distinct_members() {
+    // No member list is exposed to derive a row count from, so distinctness is what is
+    // checkable: a duplicate key would make the later row unreachable.
+    let keys: BTreeSet<_> = EXPERT_ARITH.iter().map(|&(k, _)| k).collect();
+    assert_eq!(keys.len(), EXPERT_ARITH.len());
+    let limits: BTreeSet<_> = CONTEXT_LIMITS.iter().map(|&(k, _)| k).collect();
+    assert_eq!(limits.len(), CONTEXT_LIMITS.len());
+    assert_eq!(limits, keys);
 }

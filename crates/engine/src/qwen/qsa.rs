@@ -27,9 +27,8 @@ use rivoli_artifact::qwen_config::QwenTextConfig;
 
 use super::indexer::{IndexerGeom, RopeSchedule};
 
-/// Maximum tile height `QsaDeviceState::step_tile` accepts. The engine's `PREFILL_ROWS` is 8;
-/// the tile scratch in `QsaDeviceState::new` is sized for exactly this many rows, and
-/// [`QsaSizing`] counts it in both feature arms.
+/// Maximum tile height `QsaDeviceState::step_tile` accepts. The tile scratch in
+/// `QsaDeviceState::new` is sized for exactly this many rows, and [`QsaSizing`] counts it in both feature arms.
 pub const QSA_TILE_ROWS_MAX: usize = 512;
 
 /// Validated QSA layer geometry derived once from [`QwenTextConfig`].

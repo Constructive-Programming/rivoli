@@ -25,7 +25,7 @@ use rivoli_artifact::{
     glm_config::ModelConfig,
     inkling_config::{Inkling2Config, Inkling2LoopConfig},
     k3_config::K3Config,
-    qwen_config::QwenConfig,
+    qwen_config::{Qwen4MoeConfig, QwenConfig},
     tokenizer::Tokenizer,
     v41_config::V41Config,
 };
@@ -152,8 +152,7 @@ fn main() -> Result<()> {
 /// Load `arch`'s config and hand its engine arm to `run`, or refuse at the door.
 ///
 /// `run` is [`open_and_run`] in the binary. It is a parameter so the door arms can be called
-/// from a unit test without a tokenizer or a device: the Qwen4-35B-A3B bail below is asserted
-/// that way (`serve::qwen::tests`), which needs no model on disk.
+/// from a unit test without a tokenizer or a device, over the vendored configs.
 fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -> Result<()> {
     // **Each arm owns its config for the whole run, because the engine borrows it.** The
     // arms are two lines apiece and then rejoin: `open_and_run` is the shared tail, so a
@@ -191,10 +190,11 @@ fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -
             let cfg = QwenConfig::load(&a.model)?;
             run(ArchCfg::Qwen(&cfg, pool_knobs(a)))
         }
-        // Its own arm, NOT `| Arch::Qwen4Moe` on the sibling's: the legality row is shared, the
-        // engine is not, and the sibling's arm would load this checkpoint as Qwen3.8-Flash-Next.
-        // Removed at Q6, when the member's `ArchCfg` arm exists.
-        Arch::Qwen4Moe => bail!("{QWEN4_MOE_ARM_NOT_BUILT}"),
+        // Not `| Arch::Qwen4Moe` on the sibling's arm: the outer config types differ.
+        Arch::Qwen4Moe => {
+            let cfg = Qwen4MoeConfig::load(&a.model)?;
+            run(ArchCfg::Qwen4Moe(&cfg, pool_knobs(a)))
+        }
         // `PoolKnobs` and not `RoutedSpec`: this architecture HAS a routed pool and does not
         // have a routed FORMAT — the checkpoint's experts are FP4 and there is nothing for
         // `--mode` to select, which is what the three `FallbackLoudly` cells told the user.
@@ -226,15 +226,6 @@ fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -
         }
     }
 }
-
-/// Why a Qwen4-35B-A3B artifact cannot decode yet, quoted by all three doors: `dispatch`,
-/// `bench::framing` and serve's `prompt_text`, so the three cannot drift. **Not a legality
-/// cell**: the member shares Qwen3.8-Flash-Next's row, so a bare invocation passes the table and
-/// this is the first refusal the user meets. Its shape is `V41_ARM_NOT_BUILT`'s. Deleted with
-/// the three bails at the port's Q6, when the engine arm and the member's chat encoding land.
-const QWEN4_MOE_ARM_NOT_BUILT: &str = "Qwen4-35B-A3B engine arm not built yet — the artifact is \
-     recognised and its legality row is decided, but no converter, chat encoding or decode loop \
-     targets it yet; the port's plan of record is docs/investigations/qwen4-35b-a3b-port.md";
 
 /// Why a K3 artifact cannot serve. A named const like the legality rows', because the wording
 /// is data rather than a string literal buried in a branch.
@@ -642,9 +633,8 @@ mod tests {
     /// the two cannot drift — asserted as "a refusal on the `--mtp` cell while `--mode` falls
     /// back", not against the wording, which stays the table's.
     ///
-    /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** Four rows now, and one is not armed:
-    /// > `Arch::Qwen4Moe` shares the Qwen row, so its cells are the sibling's, while its
-    /// > `dispatch` arm is a door bail until Q6. The ordering claim holds for it unchanged.
+    /// > **CORRECTED 2026-12-22.** Four rows now, all armed: `Arch::Qwen4Moe` shares the Qwen
+    /// > row, so its cells are the sibling's.
     ///
     /// Asserted on the ORDER and on the outcome of the first flag, not on a formatted string:
     /// the wording belongs to the table, and re-asserting it here would be the second
@@ -670,8 +660,8 @@ mod tests {
         // The architectures whose `--mode` cell falls back loudly: that is what makes
         // `--mtp` the first refusal `check_legality` meets on each, which is the ordering the
         // smoke scripts quote. A row flipping back to `Refuse` must redden here, because the
-        // cell the CLI prints is `--mode`'s. `Qwen4Moe` shares the Qwen row (2026-12-14), so a
-        // `--mtp` run on it meets the same refusal before `dispatch`'s door bail.
+        // cell the CLI prints is `--mode`'s. `Qwen4Moe` shares the Qwen row, so a
+        // `--mtp` run on it meets the same refusal.
         for arch in [
             Arch::QwenFlashNext,
             Arch::Qwen4Moe,
@@ -709,12 +699,9 @@ mod tests {
     /// > dispatch is the compiler's exhaustive `match`, which a new variant breaks.
     ///
     /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** "Every architecture now has a live arm" is
-    /// > false again: `Arch::Qwen4Moe`'s `dispatch` arm is a named BAIL until the port's Q6, so
-    /// > `Arch::ALL` is the set of arms the compiler checks but not the set that decode. This
-    /// > test stays green because the shared Qwen row's two default cells fall back loudly; that
-    /// > the member is then refused by name, not silently started, is carried from Q1 to Q6 by
-    /// > `serve::qwen::tests::qwen4_moe_is_refused_by_name_at_all_three_doors`. Corrected again at
-    /// > Q6, when the bail becomes the arm.
+    /// > false while `Arch::Qwen4Moe`'s `dispatch` arm was a named bail. CORRECTED 2026-12-22: the
+    /// > arm is live, and `dispatch_opens_each_qwen_member_as_itself` holds
+    /// > the two Qwen members apart.
     ///
     /// The defaults come from PARSING a bare invocation through the same two functions
     /// `main` uses, not from restating clap's `default_value` attributes — a restatement is
@@ -783,5 +770,27 @@ mod tests {
             parse(&["--no-secondary-gpu"]).no_secondary_gpu,
             "--no-secondary-gpu must set the opt-out"
         );
+    }
+
+    /// The members share a legality row, so `dispatch` is where a checkpoint could be opened as
+    /// its sibling. Each vendored reference directory must reach the engine under its own name.
+    #[test]
+    fn dispatch_opens_each_qwen_member_as_itself() {
+        for (arch, name) in [
+            (Arch::QwenFlashNext, "qwen-reference"),
+            (Arch::Qwen4Moe, "qwen4-35b-a3b-reference"),
+        ] {
+            let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/measurement");
+            let dir = format!("{docs}/{name}");
+            let a = <Args as clap::Parser>::try_parse_from(["rivoli", &dir, "--bench", "1"])
+                .expect("the bare invocation must parse");
+            let mut opened = None;
+            dispatch(arch, &a, |cfg| {
+                opened = Some(cfg.arch());
+                Ok(())
+            })
+            .expect("dispatch loads the vendored config");
+            assert_eq!(opened, Some(arch), "{name}");
+        }
     }
 }

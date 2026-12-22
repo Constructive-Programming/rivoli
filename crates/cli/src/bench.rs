@@ -13,8 +13,9 @@
 //! "a profile nothing fills" trap `ProfileSummary`'s doc names, one level up. This is its
 //! first caller.
 
-use crate::{BENCH_PROMPT, QWEN4_MOE_ARM_NOT_BUILT, args::Args, serve};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{BENCH_PROMPT, args::Args, serve};
+use anyhow::{Context, Result, ensure};
+use rivoli_artifact::chatml_segments::{ChatSegment, segments_to_ids};
 use rivoli_artifact::tokenizer::Tokenizer;
 use rivoli_core::legality::{ATTNS, Arch, MODES, name_in};
 use rivoli_engine::{Engine, GenSpec};
@@ -46,24 +47,26 @@ pub(crate) struct Bench<'a> {
 /// > `render` → the shipped tokenizer → `apply_chat_template`'s own ids), so the arm is split
 /// > and Glimmer renders its own template. **This CHANGES Glimmer bench ids**, which is why it
 /// > is its own commit and why no fp8 A/B may straddle it.
-fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
+pub(crate) fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Vec<u32>> {
     match framing(arch, text)? {
         Framed::Text(s) => tok.encode(&s),
+        Framed::Segments(segments) => segments_to_ids(tok, &segments),
         Framed::GlmChat => tok.encode_chat(text),
     }
 }
 
-/// What [`frame_prompt`] hands the tokenizer. GLM's encoder builds its markers itself, from
-/// ids looked up by name, so only the other arms are a string here. Split from the encode so the door arms are callable without a tokenizer: the
-/// Qwen4-35B-A3B bail is asserted that way (`serve::qwen::tests`).
-pub(crate) enum Framed<'t> {
+/// What [`frame_prompt`] hands the tokenizer. GLM's encoder builds its markers itself, from ids
+/// looked up by name, so only the other arms are a string or a segment list here.
+enum Framed<'t> {
     /// Tokenized as-is: a rendered template, or the raw prompt.
     Text(std::borrow::Cow<'t, str>),
+    /// Tokenized piece by piece, so a control spelling in the prompt stays text.
+    Segments(Vec<ChatSegment>),
     GlmChat,
 }
 
 /// The architecture's own framing of `text`, short of the tokenizer — see [`frame_prompt`].
-pub(crate) fn framing(arch: Arch, text: &str) -> Result<Framed<'_>> {
+fn framing(arch: Arch, text: &str) -> Result<Framed<'_>> {
     use rivoli_artifact::glimmer_encoding;
     Ok(match arch {
         // **A STRING then tokenized, unlike GLM's id list** — Glimmer's template is a hand-port
@@ -110,10 +113,7 @@ pub(crate) fn framing(arch: Arch, text: &str) -> Result<Framed<'_>> {
         Arch::QwenFlashNext => Framed::Text(
             serve::qwen_prompt(&one_turn(text), serve::TemplateArgs::default())?.into(),
         ),
-        // NOT the sibling's arm: its template is Qwen3.8-Flash-Next's, and this member's is
-        // `encoding_qwen4.py`, unported until the plan's Q5. Q6 replaces the bail with the
-        // member's renderer, shared with serve.
-        Arch::Qwen4Moe => bail!("{QWEN4_MOE_ARM_NOT_BUILT}"),
+        Arch::Qwen4Moe => Framed::Segments(chatml_segments(text)?),
         // RAW, on K3's argument: V4.1 ships a chat template (S6 owns its hand-port), but a
         // bench prompt is document continuation and raw encoding is the honest spelling of
         // that. Framing it in another model's markers would be the failure `frame_prompt`
@@ -145,6 +145,14 @@ fn glimmer_text(text: &str, date: &str) -> Result<String> {
 /// Inkling's twin of [`glimmer_text`].
 fn inkling_text(text: &str) -> Result<String> {
     serve::inkling_prompt(&one_turn(text), (false, None))
+}
+
+/// One user turn at effort `high`, unlike the arms above: the checkpoint's published prompt ids
+/// are framed at it, so a bench of that prompt is comparable with the reference's decode.
+fn chatml_segments(text: &str) -> Result<Vec<ChatSegment>> {
+    let mut body = one_turn(text);
+    body["reasoning_effort"] = "high".into();
+    serve::chatml_prompt(&body, serve::TemplateArgs::default())
 }
 
 fn one_turn(text: &str) -> serde_json::Value {

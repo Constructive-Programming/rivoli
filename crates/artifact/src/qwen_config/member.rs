@@ -69,67 +69,75 @@ pub const EXPERT_ARITH: [(&str, ExpertArith); 2] = [
     (Qwen4Moe::TEXT_MODEL_TYPE, ExpertArith::AmaxDivBf16),
 ];
 
+/// How far a member runs, relative to its config's native `max_position_embeddings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLimit {
+    /// The member's name as a refusal prints it.
+    pub member: &'static str,
+    /// The static YaRN factor the publisher documents past the native length; `None` where the
+    /// native length is the end.
+    pub yarn_factor: Option<usize>,
+}
+
+impl ContextLimit {
+    /// The longest context the member runs, given its native length.
+    pub const fn ceiling(self, native: usize) -> usize {
+        match self.yarn_factor {
+            Some(factor) => native.saturating_mul(factor),
+            None => native,
+        }
+    }
+}
+
+/// Context limit per member, keyed as [`EXPERT_ARITH`] is. A table and not a config read: both
+/// shipped configs say `rope_type: "default"`, and the sibling's factor is stated only in its
+/// model card (`docs/reference/qwen-architecture.md` §7).
+pub const CONTEXT_LIMITS: [(&str, ContextLimit); 2] = [
+    (
+        FlashNext::TEXT_MODEL_TYPE,
+        ContextLimit {
+            member: "Qwen3.8-Flash-Next",
+            yarn_factor: Some(4),
+        },
+    ),
+    (
+        Qwen4Moe::TEXT_MODEL_TYPE,
+        ContextLimit {
+            member: "Qwen4-35B-A3B",
+            yarn_factor: None,
+        },
+    ),
+];
+
 impl super::QwenTextConfig {
     /// The routed-expert arithmetic of the member this text half belongs to, found in
     /// [`EXPERT_ARITH`] by `model_type`.
     pub fn expert_arith(&self) -> anyhow::Result<ExpertArith> {
-        EXPERT_ARITH
+        self.member_row(&EXPERT_ARITH, "routed-expert arithmetic", "EXPERT_ARITH")
+    }
+
+    /// The context limit of the member this text half belongs to, found in [`CONTEXT_LIMITS`]
+    /// by `model_type`.
+    pub fn context_limit(&self) -> anyhow::Result<ContextLimit> {
+        self.member_row(&CONTEXT_LIMITS, "context limit", "CONTEXT_LIMITS")
+    }
+
+    /// This member's row of `table`; `what` and `name` say what is missing and where to add it.
+    fn member_row<T: Copy>(
+        &self,
+        table: &[(&str, T)],
+        what: &str,
+        name: &str,
+    ) -> anyhow::Result<T> {
+        table
             .iter()
-            .find_map(|&(ty, arith)| (ty == self.model_type).then_some(arith))
+            .find_map(|&(ty, row)| (ty == self.model_type).then_some(row))
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no routed-expert arithmetic is declared for text model_type {:?}; add a row \
-                     to EXPERT_ARITH when admitting a member",
+                    "no {what} is declared for text model_type {:?}; add a row to {name} when \
+                     admitting a member",
                     self.model_type
                 )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::expect_used)]
-
-    use super::*;
-    use crate::qwen_config::{Qwen4MoeConfig, QwenConfig};
-    use crate::schema::parse_config;
-
-    const FLASH: &str = include_str!("../../../../docs/measurement/qwen-reference/config.json");
-    const QWEN4: &str =
-        include_str!("../../../../docs/measurement/qwen4-35b-a3b-reference/config.json");
-
-    #[test]
-    fn vendored_configs_map_to_their_arithmetic() {
-        let flash: QwenConfig = parse_config(FLASH).expect("sibling config parses");
-        let qwen4: Qwen4MoeConfig = parse_config(QWEN4).expect("qwen4 config parses");
-        assert_eq!(
-            flash.text.expert_arith().expect("row"),
-            ExpertArith::Pow2Prescaled
-        );
-        assert_eq!(
-            qwen4.text.expert_arith().expect("row"),
-            ExpertArith::AmaxDivBf16
-        );
-    }
-
-    #[test]
-    fn unknown_text_model_type_is_refused() {
-        let mut cfg: Qwen4MoeConfig = parse_config(QWEN4).expect("qwen4 config parses");
-        cfg.text.model_type = "not_a_member_text".to_owned();
-        let err = cfg.text.expert_arith().expect_err("no row");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("no routed-expert arithmetic is declared for text model_type"),
-            "{msg}"
-        );
-        assert!(msg.contains("not_a_member_text"), "{msg}");
-    }
-
-    #[test]
-    fn table_keys_are_distinct() {
-        // No member list is exposed to derive a row count from, so distinctness is what is
-        // checkable: a duplicate key would make the later row unreachable.
-        let keys: std::collections::BTreeSet<_> = EXPERT_ARITH.iter().map(|&(k, _)| k).collect();
-        assert_eq!(keys.len(), EXPERT_ARITH.len());
     }
 }

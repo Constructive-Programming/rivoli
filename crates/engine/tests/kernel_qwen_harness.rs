@@ -63,6 +63,13 @@ pub mod tol;
 #[path = "common/scoring.rs"]
 pub mod scoring;
 
+// The second member's goldens: another container, other record names and their own tolerance table,
+// so another reader rather than more entries in `DECODE`. `duplicate_mod`: that reader loads
+// `golden_read.rs` and `tolerance.rs`, which this file also reaches; each is one file on disk.
+#[allow(clippy::duplicate_mod)]
+#[path = "common/classed_draw.rs"]
+pub mod classed;
+
 use scoring::{Got, Want, worst_rel};
 use serde_json::Value;
 
@@ -154,9 +161,7 @@ impl Draw {
     /// way to the launcher — [`rivoli_backend::hip::launch_rope_split_half`] takes `theta: f64`
     /// because the real value is 1e7 and the frequency exponent is evaluated in double.
     pub fn rope_theta(&self) -> f64 {
-        self.cfg["rope_parameters"]["rope_theta"]
-            .as_f64()
-            .expect("rope_parameters.rope_theta")
+        rope_theta_in(&self.cfg)
     }
 
     /// One float tensor's shape and values.
@@ -212,6 +217,12 @@ pub fn decode_draws() -> Vec<Draw> {
 /// query position, and therefore the only one that can see the indexer's dense/selective ladder.
 pub fn prefill_draw() -> Draw {
     Draw::of(&PREFILL)
+}
+
+fn rope_theta_in(cfg: &Value) -> f64 {
+    cfg["rope_parameters"]["rope_theta"]
+        .as_f64()
+        .expect("rope_parameters.rope_theta")
 }
 
 /// The logistic sigmoid in `f64`.

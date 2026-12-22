@@ -4288,3 +4288,45 @@ error here), so its earlier arm tested nothing and is not counted. The other fiv
 **Not shown.** Whether rounding here moves the member toward first-party at model level: owed at member parity, as rounding
 on and off in paired dNLL with an A-vs-A control, and as a per-layer tap of the MoE input. The engine's own call sites, as in
 §37.
+
+## 37-ter. The engine arm of Qwen4-35B-A3B: doors, context ceiling, member kernel rows (2026-12-22)
+
+Receipts under `/var/cache/rivoli/scratch/qwen4-35b-work/engine-arm/`. Every plant was one exact edit, applied to a
+restored tree (host) or to a copy of it (device), with the predicted colour written into the script before the run.
+
+**Host plants** (`plants.py`, logs in `plants/`; each suite's clean run is green beside it):
+
+| plant | what it breaks | red |
+|---|---|---|
+| `flat-string` | the chat segments are joined and tokenized as one string | the door tests of `serve/chatml/tests.rs` |
+| `sibling-renderer` | the member's requests go through the sibling's template | the same |
+| `dispatch-sibling` | the member's config opens as the sibling's arch | `dispatch_opens_each_qwen_member_as_itself` |
+| `allow-yarn` | the member's context limit gets the sibling's factor 4 | the ceiling tests of `qwen/geometry.rs` |
+| `sibling-ceiling` | the ceiling is a constant, not the member's | the same |
+| `gdn-ratio`, `group-ratio` | the host oracle uses the sibling's head ratio | the member rows of `kernel_qwen_gdn_recurrent`, `kernel_qwen_qsa_group` |
+| `onorm-gate`, `hyper-mean`, `rope-pos`, `idx-rope`, `idx-norm` | one term of each host oracle | the member rows of the suite named |
+
+The first `sibling-renderer` edit did not compile and `idx-norm` first named a file without the text; neither counted, and
+both were corrected and run.
+
+**Device rows** (`dev2/`, seven suites, witnesses 0 bytes): 110 passed, 0 failed. **Device plants** (`devplant-build.sh`,
+`devplant1/`, witnesses 0 bytes): one build holds one plant per kernel, because each suite launches its own.
+
+| plant | red | held |
+|---|---|---|
+| `gdn_recurrent_f32`: heads per key head at least 3, the sibling's ratio | the member's row, 1.10 against 1.19e-5 | the sibling's row |
+| `rmsnorm_gate_heads_f32`: gate input zeroed | the member's row and both sibling rows | the guard test |
+| `gated_residual_collapse_f32`: sum, not mean, over the streams | both members' rows | the guard test |
+| `gqa_attend`, `gqa_selected_attend`: group of 12, the sibling's | the decode and the prefill row | the host row |
+| `index_pool_norm_f32`: norm over the sum of squares, not their mean | both members' rows | the guard test |
+| `rope_split_half`: launched one position early | the member's row | the sibling's row |
+
+**The determinism gate could not fail on length.** `if ! classify_lengths …; then rc=$?` reads the status of the negation,
+so `tests/determinism-glm.sh` exited 0 when its arms gave unequal, short or empty output. The call and its exit now live in
+`judge_lengths`, which `--self-test` runs in a subshell; planting the old form back, with `return` and with `exit`, fails
+the self-test (exit 2) both times. An empty pair of arms is now RED for GLM as well.
+
+**Not shown.** The prefill forms of the rope and residual kernels (`rope_split_half_tile`,
+`gated_residual_collapse_rows_f32`) have no member row of their own; `qwen_prefill` on the member's artifact covers them
+only as chunked against sequential. No row runs the rope kernels above position 262,144. `tests/smoke-qwen4-moe.sh` has
+refusal cells only.

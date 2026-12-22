@@ -337,7 +337,7 @@ struct EpochInput<'a> {
 impl<'a> QwenEngine<'a> {
     /// Construct a `QwenEngine` from a built `QwenPin`, validated config, and `max_ctx`.
     pub fn new(pin: QwenPin, cfg: &'a QwenTextConfig, max_ctx: usize) -> Result<Self> {
-        check_context(max_ctx)?;
+        check_context(cfg, max_ctx)?;
         validate_pin(&pin, cfg)?;
         let d = pin.d;
         let qsa_geom = QsaGeom::from_config(cfg, max_ctx)?;

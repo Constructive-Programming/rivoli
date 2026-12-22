@@ -68,16 +68,29 @@ fn write_probe(
     Ok(())
 }
 
+/// The text half of whichever member `dir` holds.
+#[cfg(feature = "pred-probe")]
+fn text_config(dir: &str) -> anyhow::Result<rivoli_artifact::qwen_config::QwenTextConfig> {
+    use rivoli_artifact::arch::Arch;
+    use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig};
+
+    Ok(match rivoli_artifact::schema::arch_of_artifact(dir)? {
+        Arch::QwenFlashNext => QwenConfig::load(dir)?.text,
+        Arch::Qwen4Moe => Qwen4MoeConfig::load(dir)?.text,
+        other => anyhow::bail!("{dir} holds {other:?}, not a Qwen member"),
+    })
+}
+
 #[cfg(feature = "pred-probe")]
 fn main() -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
-    use rivoli_artifact::qwen_config::QwenConfig;
     use rivoli_artifact::tokenizer::Tokenizer;
     use rivoli_engine::qwen::engine::QwenEngine;
     use rivoli_engine::qwen::pin::QwenPin;
     use rivoli_engine::resident::PinCfg;
 
-    let dir = std::env::var("RIVOLI_QWEN_ARTIFACT").context("RIVOLI_QWEN_ARTIFACT is required")?;
+    let dir =
+        std::env::var("RIVOLI_QWEN_ARTIFACT").context("either member's artifact directory")?;
     let prompt_path = std::env::var("RIVOLI_QWEN_PROBE_PROMPT").context("probe prompt path")?;
     let out = std::env::var("RIVOLI_QWEN_PROBE_OUT").context("probe output directory")?;
     let position: usize = std::env::var("RIVOLI_QWEN_PROBE_POSITION")
@@ -87,18 +100,19 @@ fn main() -> anyhow::Result<()> {
         Ok(v) => v.parse::<usize>()? << 30,
         Err(_) => 100 << 30,
     };
-    let cfg = QwenConfig::load(&dir)?;
+    let cfg = text_config(&dir)?;
     let tok = Tokenizer::load(&dir)?;
     let text = std::fs::read_to_string(&prompt_path)?;
     let ids = tok.encode(&text)?;
     ensure!(position < ids.len(), "probe position is past the prompt");
-    let pin = QwenPin::build(&dir, &cfg.text, PinCfg::stock(capacity), ids.len() + 1)?;
-    let mut engine = QwenEngine::new(pin, &cfg.text, ids.len() + 1)?;
+    let pin = QwenPin::build(&dir, &cfg, PinCfg::stock(capacity), ids.len() + 1)?;
+    let mut engine = QwenEngine::new(pin, &cfg, ids.len() + 1)?;
     let rows = engine.prefill_probe(&ids, position)?;
-    write_probe(&out, &rows, cfg.text.n_layers, cfg.text.top_k)?;
+    write_probe(&out, &rows, cfg.n_layers, cfg.top_k)?;
     println!(
-        "wrote {} layers for token {position} to {out}",
-        rows.layers.len()
+        "wrote {} layers for token {position} of {} to {out}",
+        rows.layers.len(),
+        cfg.model_type
     );
     Ok(())
 }

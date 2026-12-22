@@ -107,6 +107,25 @@ struct Gr {
     want_scale: Vec<f32>,
 }
 
+impl Gr {
+    /// Read the records named `[rhat, mix, inject, x, scale]` through either golden's reader.
+    fn read(
+        (n_r, dim): (usize, usize),
+        [rhat, mix, inject, x, scale]: [&str; 5],
+        flat: impl Fn(&str, usize) -> Vec<f32>,
+    ) -> Self {
+        Self {
+            n_r,
+            dim,
+            rhat: flat(rhat, n_r * dim),
+            mix: flat(mix, n_r * dim),
+            inject: flat(inject, n_r),
+            want_x: flat(x, dim),
+            want_scale: flat(scale, n_r),
+        }
+    }
+}
+
 /// Which arithmetic the oracle performs. The variants ARE the defects.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Form {
@@ -211,19 +230,63 @@ fn for_each_wrapper(mut f: impl FnMut(&str, &Gr)) {
         for layer in LAYERS {
             for wrapper in ["attn_hyper_connection", "mlp_hyper_connection"] {
                 let p = format!("model.layers.{layer}.{wrapper}");
-                let c = Gr {
-                    n_r,
-                    dim,
-                    rhat: d.flat(&format!("{p}.hc_norm"), n_r * dim),
-                    mix: d.flat(&format!("{p}.input_mix_weight_up"), n_r * dim),
-                    inject: d.flat(&format!("{p}.block_inject_weight"), n_r),
-                    want_x: d.flat(&format!("{p}.0"), dim),
-                    want_scale: d.flat(&format!("{p}.2"), n_r),
-                };
+                let names = [
+                    "hc_norm",
+                    "input_mix_weight_up",
+                    "block_inject_weight",
+                    "0",
+                    "2",
+                ]
+                .map(|part| format!("{p}.{part}"));
+                let c = Gr::read(
+                    (n_r, dim),
+                    names.each_ref().map(String::as_str),
+                    |name, n| d.flat(name, n),
+                );
                 f(&format!("{} L{layer} {wrapper}", d.salt), &c);
             }
         }
     }
+}
+
+/// The worst the f64 reading of the classed goldens shows on either output, measured 2026-12-22.
+const CLASSED_WORST: f32 = 1.3931e-7;
+
+/// Every (draw, kept layer, wrapper, decode call) of the classed goldens, with the names of the
+/// records holding `x` and `scale`.
+fn for_each_classed_wrapper(mut f: impl FnMut(&h::classed::ClassedDraw, [&str; 2], &Gr)) {
+    for d in h::classed::draws("decode") {
+        let widths = (d.c("hc_count"), d.c("hidden_size"));
+        for wrapper in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let sites = d.sites(&format!(".{wrapper}.out.0"));
+            let layers = sites.iter().filter(|(_, call)| *call == 0).count();
+            assert_eq!(
+                sites.len(),
+                layers * d.decode_positions().len(),
+                "{}: one {wrapper} site per kept layer and decode call",
+                d.label
+            );
+            for (layer, call) in sites {
+                let names = [
+                    "hc_norm.out",
+                    "input_mix_weight_up.out",
+                    "block_inject_weight.out",
+                    "out.0",
+                    "out.2",
+                ]
+                .map(|part| format!("{layer}.{wrapper}.{part}#{call}"));
+                let names = names.each_ref().map(String::as_str);
+                let c = Gr::read(widths, names, |name, n| d.flat(name, n));
+                f(&d, [names[3], names[4]], &c);
+            }
+        }
+    }
+}
+
+/// Both outputs of one classed site, each under its record's own tolerance row.
+fn hold_classed(d: &h::classed::ClassedDraw, [x, scale]: [&str; 2], got: (Vec<f32>, Vec<f32>)) {
+    d.hold(x, &got.0, CLASSED_WORST);
+    d.hold(scale, &got.1, CLASSED_WORST);
 }
 
 // ── deviceless ──────────────────────────────────────────────────────────────────────────────
@@ -244,6 +307,18 @@ fn the_host_gated_residual_reproduces_the_anchor_everywhere() {
         "two draws times seven captured layers times two wrappers — a smaller count means a \
          wrapper or a layer silently stopped being covered"
     );
+}
+
+/// The same oracle reproduces the classed goldens, at their widths and under their own rows.
+#[test]
+fn the_host_gated_residual_reproduces_the_classed_goldens() {
+    for_each_classed_wrapper(|d, records, c| {
+        let got = (
+            collapse(c, Form::Reference),
+            inject_scale(c, Form::Reference),
+        );
+        hold_classed(d, records, got);
+    });
 }
 
 /// **The inject scale is `2·sigma(inject / n_r)`**, and none of the three other readings of
@@ -311,6 +386,41 @@ fn the_collapse_is_a_sigmoid_gated_mean() {
 
 // ── on the device ───────────────────────────────────────────────────────────────────────────
 
+/// One launch of the collapse kernel over `c`: `(x, scale)`.
+#[cfg(feature = "rocm")]
+fn launched(c: &Gr, s: &rivoli_backend::gpustream::HipStream) -> (Vec<f32>, Vec<f32>) {
+    use common::{DeviceBuf, back, dev, f32b, f32v, ok, zeros};
+    use rivoli_backend::hip::launch_gated_residual_collapse_f32;
+
+    let cp = |d: &DeviceBuf| d.ptr() as *const f32;
+    let rhat = dev(&f32b(&c.rhat));
+    let mix = dev(&f32b(&c.mix));
+    let inject = dev(&f32b(&c.inject));
+    let mut x = zeros(c.dim * 4);
+    let mut scale = zeros(c.n_r * 4);
+    let x_out = x.ptr_mut() as *mut f32;
+    let scale_out = scale.ptr_mut() as *mut f32;
+    // SAFETY: `rhat` and `mix` hold `n_r · dim` f32 each, `inject` holds `n_r`, and the two
+    // destinations are distinct allocations of `dim` and `n_r` — five separate buffers, so the
+    // kernel's all-`__restrict__` contract holds, and all live until `back` joins.
+    ok(
+        unsafe {
+            launch_gated_residual_collapse_f32(
+                cp(&rhat),
+                cp(&mix),
+                cp(&inject),
+                c.n_r,
+                c.dim,
+                x_out,
+                scale_out,
+                s.raw(),
+            )
+        },
+        "gated_residual_collapse_f32",
+    );
+    (f32v(&back(&x)), f32v(&back(&scale)))
+}
+
 /// The kernel reproduces both outputs at every one of the 28 sites, from ONE launch.
 ///
 /// # RED-PROOF PLAN — for the integrator's first device run
@@ -330,42 +440,22 @@ fn the_collapse_is_a_sigmoid_gated_mean() {
 #[cfg(feature = "rocm")]
 #[test]
 fn the_gated_residual_kernel_matches_the_anchor_everywhere() {
-    use common::{DeviceBuf, back, dev, f32b, f32v, ok, stream, zeros};
-    use rivoli_backend::hip::launch_gated_residual_collapse_f32;
-
     let b = h::Bar::at("hc_attn", HOST_WORST);
-    let s = stream();
-    let cp = |d: &DeviceBuf| d.ptr() as *const f32;
+    let s = common::stream();
     for_each_wrapper(|at, c| {
-        let rhat = dev(&f32b(&c.rhat));
-        let mix = dev(&f32b(&c.mix));
-        let inject = dev(&f32b(&c.inject));
-        let mut x = zeros(c.dim * 4);
-        let mut scale = zeros(c.n_r * 4);
-        let x_out = x.ptr_mut() as *mut f32;
-        let scale_out = scale.ptr_mut() as *mut f32;
-        // SAFETY: `rhat` and `mix` hold `n_r · dim` f32 each, `inject` holds `n_r`, and the two
-        // destinations are distinct allocations of `dim` and `n_r` — five separate buffers, so the
-        // kernel's all-`__restrict__` contract holds, and all live until `back` joins.
-        ok(
-            unsafe {
-                launch_gated_residual_collapse_f32(
-                    cp(&rhat),
-                    cp(&mix),
-                    cp(&inject),
-                    c.n_r,
-                    c.dim,
-                    x_out,
-                    scale_out,
-                    s.raw(),
-                )
-            },
-            "gated_residual_collapse_f32",
-        );
+        let (x, scale) = launched(c, &s);
         let site = b.site(at);
-        site.hold("x", &f32v(&back(&x)), &c.want_x);
-        site.hold("scale", &f32v(&back(&scale)), &c.want_scale);
+        site.hold("x", &x, &c.want_x);
+        site.hold("scale", &scale, &c.want_scale);
     });
+}
+
+/// The same launch at the classed goldens' widths.
+#[cfg(feature = "rocm")]
+#[test]
+fn the_gated_residual_kernel_matches_the_classed_goldens() {
+    let s = common::stream();
+    for_each_classed_wrapper(|d, records, c| hold_classed(d, records, launched(c, &s)));
 }
 
 /// The launcher refuses the two argument shapes that mean the caller passed the wrong config

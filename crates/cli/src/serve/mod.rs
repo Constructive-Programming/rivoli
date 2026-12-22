@@ -38,8 +38,8 @@
 //!   parsing, think splitting, streaming deltas. Pure functions, and where the tests are.
 //! - [`reply`] — the reply half of a request: the SSE decode loop, the stream epilogue, the
 //!   JSON body and the per-request log line.
-//! - [`chatml`] — a finished ChatML reply read whole by `chatml_reply::parse_reply`, for the
-//!   framing whose reasoning, prose and calls that parser reads.
+//! - [`chatml`] — the segment-framed ChatML prompt, and its finished reply read whole by
+//!   `chatml_reply::parse_reply`.
 //! - this file — the socket loop, request parsing and framing.
 //!
 //! Deliberately absent, so nobody goes looking:
@@ -73,11 +73,13 @@ mod v41;
 /// `--bench` frames its one-turn prompt through these, `think == false`: one renderer per
 /// template rather than a second copy of each one's options in `bench.rs`.
 pub(crate) use {
-    glimmer::glimmer_prompt, inkling::inkling_prompt, oai::TemplateArgs, qwen::qwen_prompt,
+    chatml::chatml_prompt, glimmer::glimmer_prompt, inkling::inkling_prompt, oai::TemplateArgs,
+    qwen::qwen_prompt,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reply::{finish, read_generation, report, stream_decode};
+use rivoli_artifact::chatml_segments::{ChatSegment, segments_to_ids};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
 use rivoli_core::legality::Arch;
 use rivoli_engine::{Engine, GenSpec};
@@ -299,6 +301,7 @@ fn frame_prompt(
     let ids = match prompt_text(body, framing, args)? {
         Rendered::Text(text) => tok.encode(&text),
         Rendered::Marked(prompt) => tok.encode_prompt(&prompt),
+        Rendered::Segments(segments) => segments_to_ids(tok, &segments),
         Rendered::GlmTurns => tok.encode_chat_turns(
             &turns
                 .iter()
@@ -318,14 +321,15 @@ fn frame_prompt(
 enum Rendered {
     /// Tokenized whole, control spellings recognised throughout.
     Text(String),
+    /// Tokenized piece by piece, control spellings recognised only in the template's own pieces.
+    Segments(Vec<ChatSegment>),
     /// V4.1's, which marks the bytes that are control tokens.
     Marked(rivoli_artifact::v4_encoding::Prompt),
     /// GLM's framing, which is built as ids and so is [`frame_prompt`]'s.
     GlmTurns,
 }
 
-/// The request rendered by its template. Split from the encode so the arms are callable without a
-/// tokenizer: the Qwen4-35B-A3B door bail is asserted that way (`qwen::tests`).
+/// The request rendered by its template.
 fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result<Rendered> {
     match framing {
         Framing::Glimmer => glimmer::glimmer_prompt(
@@ -340,10 +344,7 @@ fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result
         // GLM group above: its `chat_template.jinja` carries a `reasoning_effort` axis and its
         // own tool-call markup, so the GLM renderer would frame the wrong turns.
         Framing::Qwen => qwen::qwen_prompt(body, args).map(Rendered::Text),
-        // The door: the member's template is `encoding_qwen4.py`, unported until the plan's Q5,
-        // and the sibling's renderer here would frame it in Qwen3.8-Flash-Next's turns. Q6
-        // replaces the bail with the member's renderer.
-        Framing::Qwen4Moe => bail!("{}", crate::QWEN4_MOE_ARM_NOT_BUILT),
+        Framing::Qwen4Moe => chatml::chatml_prompt(body, args).map(Rendered::Segments),
         // Inkling 2 Mini (S5, 2026-11-24): its own OpenAI-body renderer, which quotes the
         // checkpoint's `reasoning_effort` axis rather than collapsing it into a boolean — the
         // provider field `reasoning_effort` is passed through verbatim by `thinking_mode`.
@@ -443,7 +444,7 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
         // markers back. Wiring one without the other is the M11b revert this pair prevents.
         Framing::Inkling => inkling::split_inkling(text, complete),
         // The member's channels split where its parser splits them, so the stream says what the
-        // finished read says. Unreachable while `prompt_text` bails; live at the plan's Q6.
+        // finished read says.
         Framing::Qwen4Moe => chatml::split(text, ask.think, complete),
     }
 }

@@ -4,6 +4,9 @@
 //! with what `parse_assistant_response_ids` returned, as the client would be told it. The record
 //! and its readers are the parser gate's own (`qwen4_moe` below); the population is the file's,
 //! read at run time, and zero rows fail.
+//!
+//! The prompt side is scored the same way: every D3b encode case goes in as an HTTP request body
+//! through the server's own request parse, against the first-party ids.
 
 // `expect_used` only, as in the parent module's tests: every panic names what it expected.
 #![allow(clippy::expect_used)]
@@ -19,11 +22,10 @@ use super::super::tool_calls::streamable;
 use super::super::{Framing, Opts, ask_from, tests::ask_for};
 use super::*;
 use qwen4_moe::{
-    agrees, case_name, data_only, departure, field, recorded_ids, reference_tokenizer, reply_rows,
-    score_rows,
+    agrees, case_name, d3b_results, data_only, departure, expanded, field, recorded_ids,
+    reference_tokenizer, reply_rows, score_rows,
 };
 use rivoli_core::legality::Arch;
-use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 /// The completion id every call's envelope is derived from.
@@ -335,8 +337,7 @@ fn a_partial_end_marker_ending_the_reasoning_is_never_streamed() {
 /// The request's `tools` reach the member's reader through the real request parse: the
 /// detector returns a `string`-typed `75001` as text (`qwen4_detector.py:69-72`, the data-only
 /// case `d8_schema_string_typing`), and without a schema it is `json.loads`'s number, as
-/// `reply_one_tool_call_typed_by_json` records. The parse frames the request in the sibling's
-/// template, because the member's renderer is still the door bail.
+/// `reply_one_tool_call_typed_by_json` records.
 #[test]
 fn the_requests_tool_schemas_type_the_arguments() {
     let tok = reference_tokenizer();
@@ -345,14 +346,7 @@ fn the_requests_tool_schemas_type_the_arguments() {
         .find(|e| case_name(e) == "d8_schema_string_typing")
         .expect("the schema-typing case is vendored");
     let body = json!({"messages": [{"role": "user", "content": "zip?"}], "tools": entry["tools"]});
-    let opts = Opts {
-        port: 0,
-        model_id: String::new(),
-        think: false,
-        arch: Arch::QwenFlashNext,
-    };
-    let parsed = ask_from(body.to_string().as_bytes(), &tok, &opts, 1 << 20);
-    let parsed = parsed.expect("the request parses");
+    let parsed = door(&tok, &body, false).expect("the request parses");
     assert_eq!(
         parsed.tools.as_ref(),
         Some(&entry["tools"]),
@@ -415,4 +409,181 @@ fn a_refused_reply_is_logged_with_the_parsers_message() {
         .expect("the reply writes");
     let log = String::from_utf8_lossy(&log.0.lock().expect("the log is not poisoned")).into_owned();
     assert!(log.contains("missing </tool_call>"), "{log:?}");
+}
+
+/// The encode cases the door refuses in other words than the record's, each with the door's: a
+/// role the server's own check meets first, and the requests upstream renders and this port
+/// refuses on purpose (media parts, call ids and numbers; `chatml_segments`' module header).
+const DOOR_REFUSALS: [(&str, &str); 9] = [
+    ("refuse_role_function", "messages[0].role is \"function\""),
+    (
+        "media_image_parts",
+        "`messages`: unsupported media content part \"image\"",
+    ),
+    (
+        "media_video_parts",
+        "`messages`: unsupported media content part \"video\"",
+    ),
+    (
+        "media_audio_parts",
+        "`messages`: unsupported media content part \"audio\"",
+    ),
+    ("r2_call_id_bool_vs_string", "`messages`: tool call id true"),
+    ("r2_call_id_float", "`messages`: tool call id 1.0"),
+    ("r2_number_small_float_in_schema", "`tools`: refused number"),
+    (
+        "r2_number_big_int_in_arguments",
+        "`messages`: refused number",
+    ),
+    ("r2_number_in_range_floats", "`messages`: refused number"),
+];
+
+/// The request fields a refusal can be about, one of which every refusal names.
+const FIELDS: [&str; 5] = [
+    "messages",
+    "tools",
+    "enable_thinking",
+    "reasoning_effort",
+    "preserve_thinking",
+];
+
+/// The server's request parse, whose error `chat` answers as a 400: the member's door, on a
+/// server started with or without `--think`.
+fn door(tok: &Tokenizer, body: &Value, think: bool) -> Result<Ask, String> {
+    let opts = Opts {
+        port: 0,
+        model_id: String::new(),
+        think,
+        arch: Arch::Qwen4Moe,
+    };
+    ask_from(body.to_string().as_bytes(), tok, &opts, 1 << 20).map_err(|e| format!("{e:#}"))
+}
+
+/// The prompt ids [`door`] frames.
+fn door_ids(tok: &Tokenizer, body: &Value, think: bool) -> Result<Vec<u32>, String> {
+    door(tok, body, think).map(|ask| ask.prompt_ids)
+}
+
+/// The encode row named `case`.
+fn encode_row(case: &str) -> &'static Value {
+    let row = d3b_results().iter().find(|r| case_name(r) == case);
+    row.unwrap_or_else(|| panic!("no recorded case {case}"))
+}
+
+/// An encode row's recorded prompt ids.
+fn prompt_ids(row: &Value) -> Vec<u32> {
+    serde_json::from_value(row["outcome"]["ids"].clone()).expect("outcome.ids")
+}
+
+/// An encode row as the body a client sends.
+fn request_body(row: &Value) -> Value {
+    let request = &row["request"];
+    let messages = request["messages"].as_array().expect("messages").iter();
+    let mut body = request["options"].clone();
+    body["messages"] = messages.map(|m| expanded(case_name(row), m)).collect();
+    body["tools"] = request["tools"].clone();
+    body
+}
+
+/// The ids the door owes an accepted row: the recorded ones, and, where the case asked for no
+/// generation prompt, which the server always adds, the recorded generation prompt of a case at
+/// the same effort. That prompt is upstream's last segments and nothing else
+/// (`encoding_qwen4.py:309-317`).
+fn framed_ids(row: &Value) -> Vec<u32> {
+    let mut ids = prompt_ids(row);
+    let options = &row["request"]["options"];
+    if options["add_generation_prompt"].as_bool() == Some(false) {
+        let donor = prompt_ids(encode_row(match options["reasoning_effort"].as_str() {
+            Some("off") => "mapping_none_off",
+            _ => "mapping_none_none",
+        }));
+        // Every prompt opens with the turn opener, so its last occurrence opens the reply.
+        let opener = donor.iter().rposition(|id| *id == donor[0]);
+        ids.extend(&donor[opener.expect("a turn opener")..]);
+    }
+    ids
+}
+
+/// The fragment the door must refuse `row` with, or `None` where it must frame it.
+fn door_refusal(row: &Value) -> Option<&str> {
+    let listed = DOOR_REFUSALS.iter().find(|(c, _)| *c == case_name(row));
+    let recorded = || match field(row, "expect") {
+        "refusal" => field(row, "refusal_match"),
+        _ => field(&row["outcome"], "message"),
+    };
+    let listed = listed.map(|(_, fragment)| *fragment);
+    listed.or_else(|| refuses(row).then(recorded))
+}
+
+/// One encode row through the door: framed to the first-party ids, or refused as
+/// [`door_refusal`] says with a request field named.
+fn score_door(tok: &Tokenizer, row: &Value) -> Result<(), String> {
+    let got = door_ids(tok, &request_body(row), true);
+    let agrees = match (&got, door_refusal(row)) {
+        (Ok(ids), None) => *ids == framed_ids(row),
+        (Err(m), Some(fragment)) => m.contains(fragment) && FIELDS.iter().any(|f| m.contains(f)),
+        _ => false,
+    };
+    let want = door_refusal(row).unwrap_or("the recorded ids");
+    let differs = || format!("{}: want {want:?}, got {got:?}", case_name(row));
+    agrees.then_some(()).ok_or_else(differs)
+}
+
+/// Every first-party encode case as a request to a server started with `--think`, whose default
+/// is then the encoder's own. Every [`DOOR_REFUSALS`] row names a case.
+#[test]
+fn the_door_frames_every_first_party_encode_case_as_recorded() {
+    let tok = reference_tokenizer();
+    let rows = d3b_results().iter();
+    let rows: Vec<&Value> = rows.filter(|r| field(r, "kind") != "reply").collect();
+    for (case, _) in DOOR_REFUSALS {
+        assert!(rows.contains(&encode_row(case)), "{case} is an encode case");
+    }
+    score_rows("encode door", &rows, |row| score_door(&tok, row));
+}
+
+/// The checkpoint README's prompt, whose user text holds a literal `<think>`, to the ids the
+/// README prints, from the server's door and from the bench's.
+#[test]
+fn both_doors_frame_the_readme_prompt_to_its_printed_ids() {
+    let tok = reference_tokenizer();
+    let row = encode_row("readme_conversation");
+    let printed: Vec<u32> =
+        serde_json::from_value(row["request"]["expect_ids"].clone()).expect("the printed ids");
+    let served = door_ids(&tok, &request_body(row), false);
+    assert_eq!(served.as_ref(), Ok(&printed), "the server's door");
+    let prompt = field(&row["request"]["messages"][0], "content");
+    let benched = crate::bench::frame_prompt(&tok, Arch::Qwen4Moe, prompt);
+    let benched = benched.map_err(|e| format!("{e:#}"));
+    assert_eq!(benched.as_ref(), Ok(&printed), "the bench's door");
+}
+
+/// The rows of the thinking table that are the server's and not the encoder's: `--think` decides
+/// where the request states nothing, and OpenAI's `"none"` is thinking off, except beside
+/// `enable_thinking: true`, which is refused.
+#[test]
+fn the_server_default_and_effort_none_pick_a_recorded_effort() {
+    let tok = reference_tokenizer();
+    let (high, off) = ("mapping_none_high", "mapping_none_off");
+    let messages = &encode_row(high)["request"]["messages"];
+    for (fields, think, case) in [
+        (json!({}), true, high),
+        (json!({}), false, off),
+        (json!({"enable_thinking": true}), false, high),
+        (json!({"reasoning_effort": "none"}), true, off),
+        (
+            json!({"enable_thinking": false, "reasoning_effort": "none"}),
+            true,
+            off,
+        ),
+    ] {
+        let mut body = fields.clone();
+        body["messages"] = messages.clone();
+        let want = Ok(prompt_ids(encode_row(case)));
+        assert_eq!(door_ids(&tok, &body, think), want, "{fields} {think}");
+    }
+    let mut both = json!({"enable_thinking": true, "reasoning_effort": "none"});
+    both["messages"] = messages.clone();
+    let refused = door_ids(&tok, &both, true).expect_err("a contradiction");
+    assert!(refused.contains("reasoning_effort"), "{refused}");
 }

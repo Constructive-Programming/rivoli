@@ -45,7 +45,7 @@ use rivoli_artifact::inkling_config::{Inkling2Config, Inkling2LoopConfig};
 #[cfg(feature = "rocm")]
 use rivoli_artifact::inkling_config::InklingTextConfig;
 use rivoli_artifact::k3_config::K3Config;
-use rivoli_artifact::qwen_config::QwenConfig;
+use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig};
 use rivoli_artifact::v41_config::V41Config;
 use rivoli_core::cache::TwoQSplit;
 use rivoli_core::legality::Arch;
@@ -338,6 +338,9 @@ pub enum ArchCfg<'a> {
     /// Qwen3.8-Flash-Next (`qwen4_exp`): 36 GDN + 12 QSA layers, FP8 block-128 MoE every layer,
     /// 4-wide Gated Residual, hashed n-gram PLE at layer 1.
     Qwen(&'a QwenConfig, PoolKnobs<'a>),
+    /// Qwen4-35B-A3B (`qwen4_moe`): the sibling's text schema and engine under its own root
+    /// spellings, so it opens through the same [`open_qwen`].
+    Qwen4Moe(&'a Qwen4MoeConfig, PoolKnobs<'a>),
     /// DeepSeek-V4.1-Flash — a `.f4`-shaped pool and no format choice, so the same
     /// [`PoolKnobs`], and the text config is the borrowed authority: its Engram tables
     /// and shared-attention schedule are read by the engine, never re-derived here.
@@ -369,6 +372,7 @@ impl ArchCfg<'_> {
             Self::InklingLoop(..) => Arch::Inkling2Loop,
             Self::Inkling(..) => Arch::Inkling2,
             Self::Qwen(..) => Arch::QwenFlashNext,
+            Self::Qwen4Moe(..) => Arch::Qwen4Moe,
             Self::V41(..) => Arch::V41,
         }
     }
@@ -407,20 +411,15 @@ impl V41Arm<'_> {
 /// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers), Kimi-K3,
 /// Qwen3.8-Flash-Next, DeepSeek-V4.1, and BOTH Inkling 2 members behind ONE variant: a 24-layer
 /// looped stack (bf16 slabs or `.mxfp8` slots) and a 48-layer `.mxfp8` pool differ in the pin, not
-/// in the input, the decode loop or the output. Every `rivoli_core::legality::Arch` has an arm
+/// in the input, the decode loop or the output. The two Qwen members share one variant too. Every `rivoli_core::legality::Arch` has an arm
 /// here; `rivoli_core::legality::decide` is what tells a user which of its flags that arm honours,
 /// and why.
 ///
 /// **`large_enum_variant` is allowed, and boxing would be the wrong fix here.** The arms are
 /// 1792 and 632 bytes (clippy, 2026-08-16), so the enum is the larger of the two — and that
-/// lint is about values that get copied, collected or passed by value on a hot path. This one
-/// is constructed exactly ONCE per process, moved once out of [`Engine::open`] onto `main`'s
-/// stack, and reached through `&mut` for the rest of the run; `serve` holds the same single
-/// value across every request. A `Box` would buy a 1.8 KB startup memcpy back and pay for it
-/// with a heap allocation and an indirection on each of the two methods below.
-///
-/// What would change the answer: an `Engine` stored per request, per session or in a
-/// collection. If one ever is, box the arms rather than widening this allowance.
+/// lint is about values copied on a hot path. This one is built once per process and reached
+/// through `&mut` afterwards, so a `Box` would only add an indirection. If an `Engine` is ever
+/// stored per request or in a collection, box the arms rather than widening this allowance.
 #[cfg(feature = "rocm")]
 #[allow(clippy::large_enum_variant)]
 pub enum Engine<'a> {
@@ -516,17 +515,8 @@ impl<'a> Engine<'a> {
                 (capacity, knobs, spec.secondary_gpu),
                 spec.max_ctx,
             )?)),
-            ArchCfg::Qwen(cfg, knobs) => {
-                crate::qwen::geometry::check_context(spec.max_ctx)?;
-                let pin = crate::qwen::pin::QwenPin::build(
-                    dir,
-                    &cfg.text,
-                    pin_cfg(capacity, knobs, spec.secondary_gpu),
-                    spec.max_ctx,
-                )?;
-                let e = crate::qwen::engine::QwenEngine::new(pin, &cfg.text, spec.max_ctx)?;
-                Ok(Engine::Qwen(e))
-            }
+            ArchCfg::Qwen(cfg, knobs) => open_qwen(dir, &cfg.text, (capacity, knobs), &spec),
+            ArchCfg::Qwen4Moe(cfg, knobs) => open_qwen(dir, &cfg.text, (capacity, knobs), &spec),
             ArchCfg::V41(cfg, knobs) => open_v41(dir, cfg.text(), (capacity, knobs), &spec),
         }
     }
@@ -587,13 +577,9 @@ impl<'a> Engine<'a> {
     /// false from it to stop early. The delegating match is the whole seam — everything
     /// architecture-shaped is on the other side of it.
     ///
-    /// **The two builds are separate blocks rather than one `#[cfg]`-attributed match**,
-    /// which is the shape every other method here uses. The hoist forced it originally
-    /// and it is kept for its own sake: featureless,
-    /// the only surviving arm is the uninhabited one, so the match diverges and the `Ok`
-    /// after it is `unreachable_code` — an error under this workspace's `-D warnings`. The
-    /// split says the same thing without asking the compiler to reason about a match that
-    /// has no reachable arms.
+    /// **The two builds are separate blocks rather than one `#[cfg]`-attributed match**:
+    /// featureless, the only arm is uninhabited, so anything after the match would be
+    /// `unreachable_code`, an error under `-D warnings`.
     pub fn generate(&mut self, req: GenSpec<'_>, sink: TokenSink<'_>) -> Result<Decoded> {
         #[cfg(not(feature = "rocm"))]
         {
@@ -733,6 +719,21 @@ fn open_v41<'a>(
         drafter,
         dspark_min_conf: spec.dspark_min_conf,
     })))
+}
+
+/// Open either Qwen member: everything past the outer config is the shared text schema.
+#[cfg(feature = "rocm")]
+fn open_qwen<'a>(
+    dir: &str,
+    text: &'a rivoli_artifact::qwen_config::QwenTextConfig,
+    (capacity, knobs): (usize, PoolKnobs<'_>),
+    spec: &OpenSpec,
+) -> Result<Engine<'a>> {
+    crate::qwen::geometry::check_context(text, spec.max_ctx)?;
+    let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
+    let pin = crate::qwen::pin::QwenPin::build(dir, text, pin, spec.max_ctx)?;
+    let e = crate::qwen::engine::QwenEngine::new(pin, text, spec.max_ctx)?;
+    Ok(Engine::Qwen(e))
 }
 
 /// Open the Inkling 2 member `dir` holds, on the pin its CONTAINER implies.

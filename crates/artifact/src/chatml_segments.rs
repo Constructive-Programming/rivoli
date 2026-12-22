@@ -13,7 +13,7 @@
 //! **Why segments and not a string.** Upstream's own docstring: only protocol delimiters are
 //! encoded with specials allowed, and every piece of data with them off, so a `<|im_end|>` typed
 //! into a system prompt, a tool result or a tool schema stays ordinary text and cannot inject
-//! the stop id. [`encode`] returns that segment list and [`encode_ids`] feeds it through
+//! the stop id. [`encode`] returns that segment list and [`segments_to_ids`] feeds it through
 //! [`Tokenizer::encode_segments`]; a flat string-then-tokenize encoder cannot reproduce either.
 //!
 //! **Gate.** `crates/artifact/tests/qwen4_moe_chat.rs` scores every encode case the D3b driver
@@ -69,7 +69,7 @@
 use crate::py_str::str_or_dumps;
 use crate::tiktoken::SpecialMode;
 use crate::tokenizer::{Tokenizer, segment::Segment};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 mod numbers;
@@ -109,16 +109,22 @@ pub struct ChatRequest<'a> {
 
 /// `Qwen4ChatEncoder.encode`: the segment list for a whole conversation. Refusals arrive in
 /// upstream's order — roles (`normalize_messages`), then tool specs (`_normalize_tools`), then
-/// whatever rendering meets first; the option refusals already happened in [`ChatArgs`].
+/// whatever rendering meets first; the option refusals already happened in [`ChatArgs`]. Each is
+/// prefixed with the request field it is about, since a door quotes it to the client.
 pub fn encode(request: &ChatRequest<'_>) -> Result<Vec<ChatSegment>> {
-    let turns = turns::normalize(request.messages, request.args.preserve_thinking)?;
-    let tools = tool_calls::normalize_tools(request.tools)?;
-    render::conversation(&turns, &tools, &request.args)
+    let turns =
+        turns::normalize(request.messages, request.args.preserve_thinking).context("`messages`")?;
+    let tools = tool_calls::normalize_tools(request.tools).context("`tools`")?;
+    render::conversation(&turns, &tools, &request.args).context("`messages`")
 }
 
-/// [`encode`], then each segment through the tokenizer under its own mode (`to_tokens`).
+/// [`encode`], then [`segments_to_ids`].
 pub fn encode_ids(tok: &Tokenizer, request: &ChatRequest<'_>) -> Result<Vec<u32>> {
-    let segments = encode(request)?;
+    segments_to_ids(tok, &encode(request)?)
+}
+
+/// Each segment through the tokenizer under its own mode (`to_tokens`).
+pub fn segments_to_ids(tok: &Tokenizer, segments: &[ChatSegment]) -> Result<Vec<u32>> {
     let view: Vec<Segment<'_>> = segments.iter().map(ChatSegment::as_segment).collect();
     tok.encode_segments(&view)
 }

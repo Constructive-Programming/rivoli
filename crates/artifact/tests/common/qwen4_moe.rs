@@ -214,3 +214,33 @@ pub fn score_rows(label: &str, cases: &[&Value], score: impl Fn(&Value) -> Resul
     assert!(!cases.is_empty(), "{label}: zero cases parsed");
     assert_eq!(wrong, Vec::<String>::new(), "{label} cases that differ");
 }
+
+/// A `content` of the form `{"gen": {prefix, repeat, count, suffix}, "expect_len": n}` is
+/// D3a's generator (`d3a_ids.py` `expand`), its expansion held to `expect_len` code points.
+pub fn expanded(case: &str, message: &Value) -> Value {
+    let spec = &message["content"];
+    let Some(generator) = spec.get("gen") else {
+        return message.clone();
+    };
+    let known = ["prefix", "repeat", "count", "suffix"];
+    let keys = generator.as_object().expect("gen is an object");
+    assert!(
+        keys.keys().all(|k| known.contains(&k.as_str())),
+        "{case}: gen keys"
+    );
+    let part = |k: &str| generator[k].as_str().unwrap_or("");
+    assert!(!part("repeat").is_empty(), "{case}: gen.repeat is empty");
+    let count = usize::try_from(generator["count"].as_u64().expect("gen.count"))
+        .expect("gen.count fits usize");
+    let text = format!(
+        "{}{}{}",
+        part("prefix"),
+        part("repeat").repeat(count),
+        part("suffix")
+    );
+    let want = spec["expect_len"].as_u64().expect("expect_len");
+    assert_eq!(text.chars().count() as u64, want, "{case}: expansion");
+    let mut out = message.clone();
+    out["content"] = Value::String(text);
+    out
+}

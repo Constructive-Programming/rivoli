@@ -176,6 +176,43 @@ fn turned(s: &Site, turn: Turn) -> Vec<f32> {
     got
 }
 
+/// The worst the f64 reading of the classed goldens shows, measured 2026-12-22.
+const CLASSED_WORST: f32 = 2.9737e-7;
+
+/// Every (draw, decode call, q and k) rotation of the classed goldens, with the name of the record
+/// holding its output. The position is per call, so eight positions are scored, not one.
+fn for_each_classed_site(mut f: impl FnMut(&h::classed::ClassedDraw, &str, &Site)) {
+    for d in h::classed::draws("decode") {
+        let hd = d.c("head_dim");
+        let calls = d.sites(".self_attn.rope_qk.out.0");
+        assert_eq!(
+            calls.len(),
+            d.decode_positions().len(),
+            "{}: one kept QSA layer at every decode call",
+            d.label
+        );
+        for (layer, call) in calls {
+            for (which, out, heads) in [
+                ("q", 0, d.c("num_attention_heads")),
+                ("k", 1, d.c("num_key_value_heads")),
+            ] {
+                let rope = format!("{layer}.self_attn.rope_qk");
+                let record = format!("{rope}.out.{out}#{call}");
+                let s = Site {
+                    at: format!("{} {record}", d.label),
+                    hd,
+                    rd: d.rotary_width(),
+                    pos: d.decode_positions().start + call,
+                    theta: d.rope_theta(),
+                    src: d.flat(&format!("{rope}.in.{which}#{call}"), heads * hd),
+                    want: d.flat(&record, heads * hd),
+                };
+                f(&d, &record, &s);
+            }
+        }
+    }
+}
+
 // ── deviceless ──────────────────────────────────────────────────────────────────────────────
 
 /// The host split-half rotation at position `seq` reproduces the reference, and the three wrong
@@ -210,7 +247,33 @@ fn the_host_split_half_rotation_is_the_reference_and_the_wrong_doors_are_not() {
     }
 }
 
+/// The same rotation reproduces the classed goldens, under their own row.
+#[test]
+fn the_host_split_half_rotation_reproduces_the_classed_goldens() {
+    for_each_classed_site(|d, record, s| {
+        d.hold(record, &turned(s, Turn::Reference), CLASSED_WORST);
+    });
+}
+
 // ── on the device ───────────────────────────────────────────────────────────────────────────
+
+/// One launch of the split-half rotation over every head of one site, at `pos`.
+#[cfg(feature = "rocm")]
+fn launched(s: &Site, pos: usize) -> Vec<f32> {
+    use common::{back, dev, f32b, f32v, ok};
+    use rivoli_backend::hip::launch_rope_split_half;
+
+    let heads = s.src.len() / s.hd;
+    let mut x = dev(&f32b(&s.src));
+    let p = x.ptr_mut() as *mut f32;
+    // SAFETY: `x` holds `heads · hd` f32 and the kernel rotates the first `rd` of each
+    // `hd`-strided row in place; nothing else addresses the buffer while the stream runs.
+    ok(
+        unsafe { launch_rope_split_half(p, heads, s.hd, s.rd, pos, s.theta) },
+        "rope_split_half",
+    );
+    f32v(&back(&x))
+}
 
 /// The launcher reproduces the reference's rotation at every site, leaves the tail dims
 /// bit-identical, and does NOT reproduce it one position early.
@@ -231,21 +294,9 @@ fn the_host_split_half_rotation_is_the_reference_and_the_wrong_doors_are_not() {
 #[cfg(feature = "rocm")]
 #[test]
 fn the_split_half_rope_launcher_is_qwens_partial_rope() {
-    use common::{back, dev, f32b, f32v, ok};
-    use rivoli_backend::hip::launch_rope_split_half;
-
     let b = h::Bar::at("indexer", HOST_WORST);
     for s in sites() {
-        let heads = s.want.len() / s.hd;
-        let mut x = dev(&f32b(&s.src));
-        let p = x.ptr_mut() as *mut f32;
-        // SAFETY: `x` holds `heads · hd` f32 and the kernel rotates the first `rd` of each
-        // `hd`-strided row in place; nothing else addresses the buffer while the stream runs.
-        ok(
-            unsafe { launch_rope_split_half(p, heads, s.hd, s.rd, s.pos, s.theta) },
-            "rope_split_half",
-        );
-        let got = f32v(&back(&x));
+        let got = launched(&s, s.pos);
         let site = b.site(&s.at);
         site.hold("rotation", &got, &s.want);
         // The dims above `rotary_dim` must be UNTOUCHED. Agreement over the whole row cannot
@@ -260,13 +311,16 @@ fn the_split_half_rope_launcher_is_qwens_partial_rope() {
             );
         }
         // And the position is load-bearing.
-        let mut y = dev(&f32b(&s.src));
-        let q = y.ptr_mut() as *mut f32;
-        // SAFETY: as above.
-        ok(
-            unsafe { launch_rope_split_half(q, heads, s.hd, s.rd, s.pos - 1, s.theta) },
-            "rope_split_half one position early",
+        site.separates(
+            "one position early",
+            h::rel(&launched(&s, s.pos - 1), &s.want),
         );
-        site.separates("one position early", h::rel(&f32v(&back(&y)), &s.want));
     }
+}
+
+/// The same launcher at the classed goldens' widths and positions.
+#[cfg(feature = "rocm")]
+#[test]
+fn the_split_half_rope_launcher_matches_the_classed_goldens() {
+    for_each_classed_site(|d, record, s| d.hold(record, &launched(s, s.pos), CLASSED_WORST));
 }
