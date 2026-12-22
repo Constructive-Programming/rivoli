@@ -50,6 +50,11 @@
 //! drains in ONE D2H per pass at a point the end-of-layer `device_sync` has already idled,
 //! and the records are written after the last token.
 //!
+//! **`ex` is the deliberate exception** (`probe/experts.rs`): it drains 8 words per MoE layer
+//! after that layer's `device_sync`, and on a CHANGE reads the slot and the disk mid-run. That
+//! buys checking a changed slot before the next layer can evict it, at the cost of exactly the
+//! perturbation above, so a run that stops diverging under `ex` says nothing about the defect.
+//!
 //! That is also why this is its own feature rather than part of `trace`, which adds a poison
 //! fill and a `device_sync` per layer-with-misses. **Never debug this defect under `--trace`,
 //! and never accept a green obtained with tracing enabled.**
@@ -57,9 +62,11 @@
 use crate::device::DeviceBuf;
 use crate::fetch::asyncfetch::FoldProbe;
 use anyhow::{Context, Result, ensure};
-use rivoli_backend::{fill_u32, launch_hash_rows};
+use rivoli_backend::launch_hash_rows;
 
+mod experts;
 mod moe;
+mod slab;
 pub use moe::{DivergenceHost, MoeRecord, PoolCounters};
 
 /// The device-folded quantities. The ORDER is the cut described in this module's header —
@@ -151,6 +158,9 @@ pub struct Folds {
     pub sc: crate::fetch::asyncfetch::FoldProbe,
     /// Fold every slot the layer used, at end of layer.
     pub se: bool,
+    /// Fold each used expert's slot ALONE at every use, and check it on the CPU when its hash
+    /// moves between two uses ([`experts`]).
+    pub ex: bool,
 }
 
 /// Refuse a second arm at a ladder position. One function for both positions, because the message
@@ -188,6 +198,7 @@ impl Default for Folds {
             bh: FoldProbe::Off,
             sc: FoldProbe::Off,
             se: false,
+            ex: false,
         }
     }
 }
@@ -237,6 +248,7 @@ impl Folds {
                 "xa" => set_flag(&mut f.xa, "xa")?,
                 "ac" => set_flag(&mut f.ac, "ac")?,
                 "se" => set_flag(&mut f.se, "se")?,
+                "ex" => set_flag(&mut f.ex, "ex")?,
                 "bh" => set_ladder(&mut f.bh, "bh", FoldProbe::Full)?,
                 "bh-nop" => set_ladder(&mut f.bh, "bh", FoldProbe::Nop)?,
                 "bh-decoy" => set_ladder(&mut f.bh, "bh", FoldProbe::Decoy)?,
@@ -246,7 +258,7 @@ impl Folds {
                 "sc-decoy" => set_ladder(&mut f.sc, "sc", FoldProbe::Decoy)?,
                 "sc-line" => set_ladder(&mut f.sc, "sc", FoldProbe::Line)?,
                 other => anyhow::bail!(
-                    "unknown --divergence-folds entry {other:?} (xa, ac, se, and \
+                    "unknown --divergence-folds entry {other:?} (xa, ac, se, ex, and \
                      {{bh,sc}}[-nop|-decoy|-line[:STRIDE]])"
                 ),
             }
@@ -282,6 +294,9 @@ impl Folds {
         v.extend(arm("sc", self.sc, self.line_stride));
         if self.se {
             v.push("se".into());
+        }
+        if self.ex {
+            v.push("ex".into());
         }
         match v.is_empty() {
             true => "light".to_string(),
@@ -448,12 +463,8 @@ pub struct Cols {
 
 /// The `--divergence-log` state: the device fold slab, and the records so far.
 pub struct Probe {
-    /// `[n_layers][NQ]` device u64. Zeroed at construction and re-zeroed by every
-    /// [`Probe::drain`] — the fold is an XOR and `hipMalloc` does not zero, so an unzeroed slab
-    /// would corrupt exactly the first token's hashes, the one token an investigation into
-    /// onset POSITION least wants to distrust.
-    dev: DeviceBuf,
-    host: Vec<u8>,
+    /// `[n_layers][NQ]` fold accumulators.
+    slab: slab::FoldSlab,
     /// Per-layer host columns for the pass in flight; `None` on a dense layer, which has no
     /// router and no pool.
     cols: Vec<Option<Cols>>,
@@ -475,13 +486,26 @@ pub struct Probe {
     /// 512 tokens x 78 layers that would be 40k heap allocations on a path whose entire design
     /// goal is to add nothing to the run.
     recs: String,
+    /// `ex`'s per-expert folds and their log, when enabled.
+    ex: Option<experts::ExLog>,
 }
 
 impl Probe {
     /// `slot_bytes` sizes the decoy buffer — the pool's slot stride, so a no-touch arm moves
-    /// exactly as many bytes as the arm that reads the slot.
-    pub fn new(n_layers: usize, folds: Folds, slot_bytes: usize) -> Result<Self> {
+    /// exactly as many bytes as the arm that reads the slot. `ex_width` is the widest union an
+    /// `ex` fold sees, `None` on an arm with no `ex` site, which then refuses `ex` here rather
+    /// than log it armed and fold nothing.
+    pub fn new(
+        n_layers: usize,
+        folds: Folds,
+        slot_bytes: usize,
+        ex_width: Option<usize>,
+    ) -> Result<Self> {
         ensure!(n_layers > 0, "divergence probe over a 0-layer model");
+        ensure!(
+            !folds.ex || ex_width.is_some(),
+            "--divergence-folds ex: this arm has no per-expert fold site"
+        );
         // Allocated ONLY for the arms that need it: a slot is ~15 MiB, and a cell that does not
         // use the decoy should not pay for it or have it resident to confuse a memory reading.
         let decoy = match matches!(folds.sc, FoldProbe::Nop | FoldProbe::Decoy) {
@@ -494,17 +518,16 @@ impl Probe {
             }
             false => None,
         };
-        let bytes = n_layers * NQ * 8;
-        let mut dev = DeviceBuf::new(bytes)?;
-        // SAFETY: `dev` owns `bytes`, just allocated, and `bytes` is a multiple of 4.
-        unsafe { fill_u32(dev.ptr_mut(), 0, bytes)? };
         Ok(Self {
-            dev,
-            host: vec![0u8; bytes],
+            slab: slab::FoldSlab::new(n_layers * NQ)?,
             cols: vec![None; n_layers],
             folds,
             decoy,
             recs: String::new(),
+            ex: match folds.ex {
+                true => ex_width.map(experts::ExLog::new).transpose()?,
+                false => None,
+            },
         })
     }
 
@@ -530,9 +553,7 @@ impl Probe {
             "divergence probe: Q index {} >= NQ {NQ} — a variant was added without bumping NQ",
             q as usize
         );
-        // SAFETY: `layer * NQ + (q as usize) < cols.len() * NQ` by the check above and `q < NQ`,
-        // so the offset is inside the slab this `DeviceBuf` owns.
-        Ok(unsafe { (self.dev.ptr_mut() as *mut u64).add(layer * NQ + q as usize) })
+        self.slab.word(layer * NQ + q as usize)
     }
 
     /// Which fetch-path folds are enabled.
@@ -605,35 +626,7 @@ impl Probe {
     /// live if one ever did. XOR is self-inverse, so a stale slot is not a loud failure but a
     /// wrong hash.
     pub fn drain(&mut self, pos: usize, nrow: usize, layers: std::ops::Range<usize>) -> Result<()> {
-        self.dev.copy_out_into(&mut self.host)?;
-        let bytes = self.host.len();
-        // SAFETY: `dev` owns `bytes` (allocated with exactly this length) and it is a multiple of 4.
-        unsafe { fill_u32(self.dev.ptr_mut(), 0, bytes)? };
-        // THE SYNC IS LOAD-BEARING AND WAS A REAL BUG WITHOUT IT.
-        //
-        // `fill_u32` is an ASYNC launch on the null stream. The three fetch-path folds (`Bh`,
-        // `Sc`, `Se`) are launched by the REAPER THREAD on the FETCH stream, which is
-        // `hipStreamNonBlocking` — so the null stream carries no implicit ordering against them.
-        // Without this, the next pass's arena fold could land BEFORE this clear executed and then
-        // be wiped: two runs would read 0 and "agree" about bytes neither hashed (a false
-        // exclusion), or one would read 0 and the other a hash (a false positive naming the wrong
-        // hop). Either is the instrument lying, which is the one thing it may not do.
-        //
-        // It is also closed by `route_layer`'s blocking gate-logits D2H (GLM's JOIN 1, the
-        // `NullStreamDrained` it returns), which sits between this clear and any later fold — but
-        // an instrument must not rest on a barrier that belongs to another sublayer.
-        //
-        // The cost is nil where it stands: `drain` runs at the end of a pass, immediately after
-        // its own blocking D2H, at a point `run_layer`'s per-layer `device_sync` has already
-        // idled the device. It adds no barrier that was not already there — which is the test any
-        // sync in this file has to pass, because added syncs are what MASKED this defect's
-        // predecessor.
-        rivoli_backend::device_sync()?;
-        let words: Vec<u64> = self
-            .host
-            .chunks_exact(8)
-            .map(|c| c.try_into().map(u64::from_le_bytes).unwrap_or(0))
-            .collect();
+        let words = self.slab.drain()?;
         for l in layers {
             let row = format_row(
                 RowCoord {
@@ -699,6 +692,9 @@ impl Probe {
         );
         out.push_str(&self.recs);
         std::fs::write(path, out).with_context(|| format!("write {path}"))?;
+        if let Some(ex) = &self.ex {
+            ex.write(&format!("{path}.ex"))?;
+        }
         tracing::info!(
             "wrote {} divergence records to {path}",
             self.recs.lines().count()

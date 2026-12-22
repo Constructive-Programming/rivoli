@@ -351,10 +351,12 @@ impl crate::probe::DivergenceHost for GlmEngine<'_> {
     /// folds into it and every pass drains it.
     fn arm_divergence_log(&mut self, folds: crate::probe::Folds) -> Result<()> {
         let slot_bytes = self.pin.routed.slot_bytes();
+        // No `ex` site: GLM's `se` folds its union at the one point the layer is at rest.
         self.probe = Some(crate::probe::Probe::new(
             self.cfg.n_layers,
             folds,
             slot_bytes,
+            None,
         )?);
         Ok(())
     }

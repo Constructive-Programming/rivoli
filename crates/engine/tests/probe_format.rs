@@ -65,6 +65,10 @@ fn folds_parse_arms_each_position_and_nothing_else() {
         Folds::parse("se, bh ,sc-line").expect("spaced").label(),
         Folds::parse("bh,sc-line,se").expect("plain").label()
     );
+    let ex = Folds::parse("ex,xa").expect("ex");
+    assert!(ex.ex && !ex.se, "ex is its own fold, not se");
+    assert_eq!(ex.label(), Folds::parse("xa,ex").expect("ex").label());
+    assert!(Folds::parse("ex,ex").is_err(), "ex asked twice");
 }
 
 /// The refusals: unknown names, one position asked for twice, and the empty list.

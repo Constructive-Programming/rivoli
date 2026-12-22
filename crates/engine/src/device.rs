@@ -586,6 +586,12 @@ mod tier {
             self.ptr_mut()
         }
 
+        /// The HOST base, for reading on the CPU: [`VmmBuf::host_mut`]'s read-only twin, with
+        /// the same coincidence stated there.
+        pub fn host(&self) -> *const u8 {
+            self.ptr()
+        }
+
         /// Bytes the mapping holds: the length asked for, rounded up to the allocation
         /// granularity — what a caller charging this buffer to a budget must count.
         pub fn mapped(&self) -> usize {

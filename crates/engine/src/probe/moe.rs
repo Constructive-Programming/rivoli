@@ -1,7 +1,8 @@
 //! The routed-MoE record shared by the arms that carry a [`Probe`]: one call per launch folds
-//! `h`, `ac` and `se` and sets the layer's host columns.
+//! `h`, `ac`, `se` and `ex` and sets the layer's host columns.
 
 use super::{Cols, FoldBuf, Folds, Probe, Q};
+use crate::fetch::asyncfetch::Ticket;
 use crate::routed::RoutedPool;
 use anyhow::Result;
 
@@ -31,6 +32,8 @@ pub struct MoeRecord<'a> {
     pub pk: u64,
     /// The experts the launch ran, in launch-union order.
     pub union: &'a [usize],
+    /// The pool's tickets for `union`, in the same order (`ex` reads which were misses).
+    pub tickets: &'a [Ticket],
     /// The pool's counters when the layer began.
     pub base: PoolCounters,
     /// The SwiGLU intermediate, bounded to exactly its written extent.
@@ -83,6 +86,10 @@ impl Probe {
             let se = self.slot_ptr(layer, Q::Se)?;
             // SAFETY: `se` is one live u64 in the slab; the slots' writers retired (contract).
             unsafe { pool.fold_slots(layer, r.union, se)? };
+        }
+        if r.at_rest {
+            // SAFETY: the slots' writers retired (contract).
+            unsafe { self.fold_experts(layer, pool, &r)? };
         }
         self.set_cols(layer, cols)
     }

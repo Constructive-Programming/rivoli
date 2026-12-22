@@ -41,10 +41,18 @@ arm() { # $1 = name, rest = extra args; leaves $SCRATCH/$1.ids (ids only, no hea
     grep -v '^#' "$SCRATCH/$name.raw" > "$SCRATCH/$name.ids"
 }
 
-require_full() { # $1 = arm; refuses setup (exit 2) when it emitted fewer than TOKENS ids
+n_ids() { wc -l < "$SCRATCH/$1.ids"; } # $1 = arm
+
+short_of() { # $1 = arm; prints why it emitted fewer than TOKENS ids, nothing when it did not
     local n
-    n=$(wc -l < "$SCRATCH/$1.ids")
-    [ "$n" -ge "$TOKENS" ] || { echo "FAIL: $1 emitted $n ids, want >= $TOKENS" >&2; exit 2; }
+    n=$(n_ids "$1")
+    [ "$n" -ge "$TOKENS" ] || echo "$1 emitted $n ids, want >= $TOKENS"
+}
+
+require_full() { # $1 = arm; refuses setup (exit 2) when it emitted fewer than TOKENS ids
+    local m
+    m=$(short_of "$1")
+    [ -z "$m" ] || { echo "FAIL: $m" >&2; exit 2; }
 }
 
 first_diff() { # $1 $2 = id files → first differing 0-based position, or "none"
@@ -52,14 +60,18 @@ first_diff() { # $1 $2 = id files → first differing 0-based position, or "none
 }
 
 
+# `first_diff` reads a missing id as a difference, so a stream that is a prefix of the other
+# reports the shorter length: only then is the count the finding, and a real divergence earlier in
+# a stream that also stopped early keeps its position.
+prefix_only() { # $1 $2 = two id counts, $3 = their first_diff; true when it is only the shorter's end
+    [ "$1" -ne "$2" ] && [ "$3" = $(($1 < $2 ? $1 : $2)) ]
+}
+
 judge_ids() { # $1 = reference arm, $2 = arm; adds to `checked`, fails when the ids differ
     local n m d
-    n=$(wc -l < "$SCRATCH/$2.ids") m=$(wc -l < "$SCRATCH/$1.ids")
+    n=$(n_ids "$2") m=$(n_ids "$1")
     d=$(first_diff "$SCRATCH/$1.ids" "$SCRATCH/$2.ids")
-    # `first_diff` reads a missing id as a difference, so a stream that is a prefix of the other
-    # reports the shorter length: only then is the count the finding, and a real divergence
-    # earlier in a stream that also stopped early keeps its position.
-    [ "$n" -eq "$m" ] || [ "$d" != $((n < m ? n : m)) ] || d="the count ($n ids against $m)"
+    ! prefix_only "$n" "$m" "$d" || d="the count ($n ids against $m)"
     checked=$((checked + n))
     if [ "$d" = none ]; then
         echo "GREEN $2: $n ids identical to $1"

@@ -303,6 +303,31 @@ impl RoutedGeom {
         expert: usize,
         slot: *mut u8,
     ) -> Result<Option<RamDecode>> {
+        Ok(self
+            .ram_entry(layer, expert)?
+            .map(|(h, off, len)| RamDecode {
+                // SAFETY: `off + len` lies inside the packed buffer `pack_heads` wrote these from.
+                record: unsafe { h.buf.ptr().add(off) },
+                len,
+                dst: slot,
+                raw_len: h.head,
+            }))
+    }
+
+    /// `(layer, expert)`'s RAM scale record as host bytes, and the head it decodes to, or
+    /// `None` when the table already reads the whole expert.
+    #[cfg(feature = "corruption-probe")]
+    pub(super) fn ram_record(&self, layer: usize, expert: usize) -> Result<Option<(&[u8], usize)>> {
+        Ok(self.ram_entry(layer, expert)?.map(|(h, off, len)| {
+            // SAFETY: `off + len` lies inside the packed buffer `pack_heads` wrote, which the
+            // geometry owns and nothing writes after the pool opens.
+            let record = unsafe { std::slice::from_raw_parts(h.buf.host().add(off), len) };
+            (record, h.head)
+        }))
+    }
+
+    /// The RAM heads and `(layer, expert)`'s `(offset, length)` in their pack.
+    fn ram_entry(&self, layer: usize, expert: usize) -> Result<Option<(&RamHeads, usize, usize)>> {
         let Some(h) = &self.ram else {
             return Ok(None);
         };
@@ -310,13 +335,7 @@ impl RoutedGeom {
         let &(off, len) =
             h.at.get(row)
                 .context("unreachable: `row` bounds the index")?;
-        Ok(Some(RamDecode {
-            // SAFETY: `off + len` lies inside the packed buffer `pack_heads` wrote these from.
-            record: unsafe { h.buf.ptr().add(off) },
-            len,
-            dst: slot,
-            raw_len: h.head,
-        }))
+        Ok(Some((h, off, len)))
     }
 
     /// What this pool's fetch path costs, for [`FetchShape::charge`]: its reads per expert, one

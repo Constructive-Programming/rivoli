@@ -60,6 +60,7 @@ impl MoeState {
                 .context("divergence probe: gate-logits staging shorter than the rows")?,
             pk: fnv1a_u64s(self.union_sel.iter().map(|&e| e as u64)),
             union: &self.union_sel,
+            tickets: &self.resolved.tickets,
             base: p.base,
             // EXACTLY the written extent: the range kernels write `h[(e·R + t)·inter + j]` for
             // `e < union_sel.len()` and `R == rows` (the single-row launch runs at

@@ -60,14 +60,24 @@ impl V41Engine<'_> {
         unsafe { p.fold(q, layer, buf) }
     }
 
-    /// The end of a layer: fold `x`, and after the last layer drain the pass in one D2H — the
-    /// one place both layer loops (`forward`, the verify block) pass through.
+    /// The end of a layer: fold `x`, check `ex`'s uses, and after the last layer drain the pass
+    /// in one D2H — the one place both layer loops (`forward`, the verify block) pass through.
+    ///
+    /// `ex` drains EVERY layer, not once per pass: `join_layer` has just idled the device and
+    /// the next layer has submitted nothing, so the slot a use folded still holds its key and
+    /// a CHANGE is checked in the state it was folded in. The cost, only with `ex` armed: per
+    /// MoE layer an 8-word D2H, a fill and a `device_sync` after the one `join_layer` made — a
+    /// host round trip per layer the run did not have (see the `probe` module header).
     pub(super) fn probe_layer_end(&mut self, layer: usize, at: Extent) -> Result<()> {
         self.probe_fold(Residual::X, layer, at.seqlen)?;
         let n = self.pin.n_layers();
-        match (layer + 1 == n, self.moe.probe.as_mut()) {
-            (true, Some(p)) => p.log.drain(at.start_pos, at.seqlen, 0..n),
-            _ => Ok(()),
+        let Some(p) = self.moe.probe.as_mut() else {
+            return Ok(());
+        };
+        p.log.drain_experts(at.start_pos, &self.pin.routed)?;
+        match layer + 1 == n {
+            true => p.log.drain(at.start_pos, at.seqlen, 0..n),
+            false => Ok(()),
         }
     }
 }
@@ -77,10 +87,17 @@ impl DivergenceHost for V41Engine<'_> {
         ensure!(
             folds.bh == FoldProbe::Off && folds.sc == FoldProbe::Off,
             "--divergence-folds {}: bh and sc fold on the fetch stream, which V4.1's submit \
-             path does not hand the pool; use xa, ac and se",
+             path does not hand the pool; use xa, ac, se and ex",
             folds.label()
         );
-        let log = Probe::new(self.pin.n_layers(), folds, self.pin.routed.slot_bytes())?;
+        // `ex` folds only one-launch layers (`m == 1`), whose union is one row's picks.
+        let ex_width = Some(self.moe.dims.top_k);
+        let log = Probe::new(
+            self.pin.n_layers(),
+            folds,
+            self.pin.routed.slot_bytes(),
+            ex_width,
+        )?;
         self.moe.probe = Some(crate::moe_shared::MoeProbe::new(log, &self.pin.routed));
         Ok(())
     }

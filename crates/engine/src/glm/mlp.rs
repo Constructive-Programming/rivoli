@@ -144,6 +144,8 @@ impl GlmEngine<'_> {
                     .flat_map(|r| r.iter().map(|&e| e as u64)),
             ),
             union: &self.union,
+            // GLM refuses `ex` at arm time, the one reader of these.
+            tickets: &[],
             base,
             // EXACTLY the written extent: the kernel writes `h[(e·R + t)·inter + j]` for
             // `e < descs.len()` and `R == nrow`.

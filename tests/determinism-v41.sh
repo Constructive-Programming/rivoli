@@ -19,14 +19,15 @@
 # identical to a1's, first differing position printed; an arm that never took its path (no
 # applied line for its source or its FLAG, or lo on a1's pool) is a SETUP red, named
 # `<arm>:setup` so `--expect-red=ARM` is met only by an id comparison. a1 short of DET_TOKENS (an
-# early EOS) refuses at setup.
+# early EOS) refuses at setup — under DET_DIVLOG only after every arm ran and its logs were read.
 # `--expect-red` inverts the verdict so a planted defect is judged by this script's own code.
 # `D6_TOKENS=512 tests/d6-ab.sh` compares a1/a2/b too, with no budget arm and a COPY_DIR.
 #
 # Never builds (parity-glm.sh's rule): build a release binary first, outside the lock.
 # env: DET_BIN (REQUIRED: the login CARGO_TARGET_DIR names a shared dir, so its default could be a
 #      sibling's binary), RIVOLI_V41_ART, DET_TOKENS (512), DET_MAXMEM (108),
-#      DET_DIVLOG (unset; `light` or a `--divergence-folds` list: a `corruption-probe` binary
+#      DET_DIVLOG (unset; `light` or a `--divergence-folds` list (`ex` adds per-expert slot hashes and
+#      the excheck reader): a `corruption-probe` binary
 #      writes every arm's `--divergence-log`; a2 and lo are diffed against a1, b1 against a1 and b2
 #      against b1, cross-pool pairs on the residual folds only. A pair whose ids differ while no
 #      fold differs by the pass that produced the first differing id is RED `<arm>:divlog`. An
@@ -60,7 +61,15 @@ run() { # $1 = arm, $2 = the line its path must log, rest = its own flags; the g
 }
 RAW='expert source applied: raw:'
 run a1 "$RAW"
-require_full a1
+# A short a1 (an early EOS) refuses the ids gate either way. Under DET_DIVLOG the arms still run:
+# divergence-columns.sh compares the common prefix of two logs, and the event is the finding.
+short=
+if [ -n "${DET_DIVLOG:-}" ]; then
+    short=$(short_of a1)
+    [ -z "$short" ] || echo "NOTE  $short: the ids gate will refuse; logs compare on their common prefix"
+else
+    require_full a1
+fi
 run a2 "$RAW"
 run b1 'SCALES FROM RAM applied' --scales-in-ram
 run b2 'SCALES FROM RAM applied' --scales-in-ram
@@ -71,6 +80,42 @@ MAXMEM=80 run lo "$RAW"
 residual() { awk '/^# rivoli-divergence v5 / { print $1, $2, $3, $4, $5, $6, $7, $8, $11; next }
     /^# rivoli-divergence v/ { print "# rivoli-divergence: not v5, columns unknown"; next }
     /^#/ { print; next } { print $1, $2, $3, $4, $5, $8 }' "$1"; }
+# `ex` (a `.ex` beside each log): an expert's bytes are a constant of the model, so every use of a
+# (layer, expert) in every arm must fold to one hash. A reader: it prints each arm's use count,
+# each key with more than one hash (the arm and pos where each first appeared) and every CHANGE
+# line, whose fields say which case it was (crates/engine/src/probe/experts.rs). Every decode pass
+# (ids - 1 of them; id 0 is prefill's) folds top_k experts on each MoE layer (a `.div` row with a
+# `pk`), so an arm with no `.ex`, or fewer uses than passes x MoE layers, is RED `<arm>:ex`: an
+# empty reader reads exactly like a clean one. Loose by top_k on purpose: it catches an arm that
+# folds only some layers, not one that folds fewer experts. So is a refused header.
+# awk: map each header name to its field, the header's fields counted from `first`.
+COLS='function cols(first) { split("", c); for (i = first; i <= NF; i++) c[$i] = i - first + 1 }'
+excheck() {
+    local f=() a n moe want
+    for a in a1 a2 b1 b2 lo; do
+        n=$(grep -cv '^#' "$SCRATCH/$a.div.ex" 2>/dev/null)
+        moe=$(awk "$COLS"' /^# rivoli-divergence v5 / { cols(4); next } /^#/ { next }
+            $c["pk"] != "-" { L[$c["layer"]] = 1 } END { print length(L) }' "$SCRATCH/$a.div" 2>/dev/null)
+        want=$(( ($(n_ids "$a") - 1) * ${moe:-0} ))
+        echo "EX    $a: ${n:-no .ex} uses; floor $want (passes x $moe MoE layers)"
+        [ "${n:-0}" -ge "$want" ] && [ "${n:-0}" -gt 0 ] ||
+            { echo "RED   $a: ex armed but too little examined (VACUOUS)"; reds+=("$a:ex"); continue; }
+        f+=("$SCRATCH/$a.div.ex")
+    done
+    [ ${#f[@]} -gt 0 ] || return 0
+    grep -H '^# CHANGE' "${f[@]}"
+    # Columns by NAME from each file's header, so a format change refuses instead of mis-keying.
+    awk "$COLS"' FNR == 1 { if ($2 != "rivoli-divergence-ex") { print "EX    refused: " FILENAME " has no ex header"; refused = 1; nextfile }
+                    cols(3)
+                    if (!("pos" in c && "layer" in c && "expert" in c && "hash" in c && "use" in c)) {
+                        print "EX    refused: " FILENAME " lacks a column excheck keys on"; refused = 1; nextfile } }
+        /^#/ { next }
+        { k = $c["layer"] " " $c["expert"]; h = $c["hash"]; arm = FILENAME; sub(/.*\//, "", arm); sub(/\.div\.ex$/, "", arm)
+          if (!((k, h) in seen)) { seen[k, h] = arm "@" $c["pos"] " " $c["use"]; n[k]++; at[k] = at[k] " " h "=" seen[k, h] } }
+        END { for (k in n) if (n[k] > 1) { printf "EX    layer expert %s: %d hashes:%s\n", k, n[k], at[k]; bad++ }
+              printf "EX    %d (layer, expert) keys with more than one hash\n", bad + 0; exit refused * 3 }' "${f[@]}" ||
+        reds+=(ex:format)
+}
 divcheck() { # $1 = reference arm, $2 = arm, $3 = full|residual: name the first differing log row
     local a=$SCRATCH/$1.div b=$SCRATCH/$2.div out d n pos
     [ "$3" = residual ] || "$(dirname "$0")/divergence-columns.sh" "$a" "$b" ||
@@ -83,6 +128,8 @@ divcheck() { # $1 = reference arm, $2 = arm, $3 = full|residual: name the first 
     [ "$3" = full ] || echo "$out"
     d=$(first_diff "$SCRATCH/$1.ids" "$SCRATCH/$2.ids")
     [ "$d" != none ] || return 0
+    # One stream a prefix of the other (an early EOS) has no event to time: judge_ids' rule.
+    ! prefix_only "$(n_ids "$1")" "$(n_ids "$2")" "$d" || return 0
     n=$(grep -o 'PREFILL: [0-9]*' "$SCRATCH/$1.log" | grep -o '[0-9]*$' | head -1)
     [ -n "$n" ] || { echo "RED   $1: no PREFILL line, so no pass can be named"; reds+=("$1:setup"); return; }
     # Id d comes from the pass at position n + d - 1 (n prompt tokens): a fold that saw the event
@@ -99,5 +146,7 @@ done
 # Same-config pairs diff whole rows; cross-pool pairs only the residual folds.
 if [ -n "${DET_DIVLOG:-}" ]; then
     divcheck a1 a2 full; divcheck a1 b1 residual; divcheck b1 b2 full; divcheck a1 lo residual
+    [[ ",${DET_DIVLOG// /}," != *,ex,* ]] || excheck
 fi
+[ -z "$short" ] || { echo "FAIL: ids gate refused: $short" >&2; exit 2; }
 finish_gate "every arm decodes a1's ids" "${reds[@]}"

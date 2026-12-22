@@ -365,6 +365,10 @@ pub(crate) struct Args {
     /// on the fetch path; a null on those cannot exonerate a hop, because a corruption landing
     /// between the fold and the consumer's read is invisible to them.
     ///
+    /// `ex` (V4.1 only) hashes each used expert's slot alone and, when one changes between two
+    /// uses, checks it on the CPU against disk, written to `<log>.ex`. It drains every MoE layer,
+    /// so it perturbs timing more than any other fold.
+    ///
     /// The `sc` forms are alternatives at one pipeline position, not additions, and each removes
     /// one ingredient of the known suppressor: `sc` reads the whole slot; `sc-nop` is the same
     /// launch with ~no work; `sc-decoy` moves the same bytes from a buffer that is NOT the slot;

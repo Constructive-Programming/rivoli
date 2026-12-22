@@ -32,6 +32,8 @@
 
 mod ahead;
 mod compressed;
+#[cfg(feature = "corruption-probe")]
+mod forensic;
 mod geom;
 mod preload;
 mod resolve;
@@ -454,57 +456,6 @@ impl RoutedPool {
     /// restatement, 2026-08-21).
     pub fn fetched(&self) -> crate::seam::Fetched {
         crate::seam::Fetched::new(self.hits, self.misses)
-    }
-
-    /// XOR-fold the pool slots of `experts` into `out` — the `se` column, taken at END OF LAYER on
-    /// the null stream once both MoE lanes have been awaited.
-    ///
-    /// **What this answers that `bh`/`sc` cannot.** Those two are taken inside the fetch stream,
-    /// around the copy. This one is taken after the layer's compute has finished. So `sc == se`
-    /// while `h` differs says the bytes AT REST are right and the kernel read them before they
-    /// landed — a ticket/timeline ordering failure rather than a corrupt payload — and `sc != se`
-    /// says something wrote the slot after the copy.
-    ///
-    /// **Folds every expert the caller passes, and the caller passes the WHOLE UNION** — not just
-    /// the misses. That is deliberate and it is the expensive choice: ~9 experts x 14.6 MiB x 75
-    /// MoE layers is ~9.8 GB/token of extra device reads, against ~1.9 GB if it followed the one
-    /// or two misses. It buys the elimination of an entire branch of the diagnosis. `bh` and `sc`
-    /// can only see the expert that was READ this layer, so with them alone a divergence in a
-    /// RESIDENT expert's bytes — loaded on some earlier token and corrupted since — is
-    /// indistinguishable from the kernel reading a fresh slot too early. Folding the union
-    /// separates those two outright, and they are the two most likely survivors.
-    ///
-    /// If that cost ever masks the defect, narrowing this to the misses is a one-line change at
-    /// the call site — and it costs exactly the resident-expert branch, which is what to say when
-    /// making it.
-    ///
-    /// # Safety
-    /// `out` is one live device u64; every writer of the named slots has retired.
-    #[cfg(feature = "corruption-probe")]
-    pub unsafe fn fold_slots(&self, layer: usize, experts: &[usize], out: *mut u64) -> Result<()> {
-        let n = self.geom.pool_stride() / 4;
-        for (j, &e) in experts.iter().enumerate() {
-            // NOT a silent `continue`. An expert with no slot would leave its bytes out of the
-            // fold, and two runs would then "agree" about a payload neither hashed — the one
-            // failure mode this instrument may not have. Unreachable today (`resolve` already
-            // `?`-ed on every union member's slot and nothing evicts before this point), which is
-            // exactly why a skip here would never be noticed.
-            let (hot, idx) = self
-                .slot(expert_key(layer, e))
-                .with_context(|| format!("fold_slots: (layer {layer}, expert {e}) has no slot"))?;
-            let p = self.ptr(hot, idx) as *const f32;
-            // `j * n` offsets each slot into its own window of one virtual array, so the combined
-            // fold is NOT invariant under two experts' payloads being swapped between slots — see
-            // `launch_hash_rows`. `experts` is the union in a fixed order, so `j` is comparable
-            // across runs (and `sl` folds the same order, which is what makes the pair meaningful).
-            let span = rivoli_backend::HashSpan {
-                n,
-                stride: 1,
-                i_base: (j * n) as u64,
-            };
-            unsafe { rivoli_backend::launch_hash_rows(p, span, out, rivoli_backend::NULL_STREAM)? };
-        }
-        Ok(())
     }
 
     /// Compaction relocations executed so far. Read as a per-layer DELTA — the question
