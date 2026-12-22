@@ -12,7 +12,8 @@
 #   a2   a1 again — the A-vs-A repeat
 #   b1   --scales-in-ram (a different read path and a smaller pool)
 #   b2   b1 again: b1 also differed from itself on 2026-12-21
-#   lo   a1 at --max-mem 80, a smaller pool: P4 across budgets
+#   lo   a1 at --max-mem 80, a smaller pool: P4 across budgets (partition 3948 against a1's 4176
+#        at 84, measured 2026-12-22, window 13)
 #
 # Every FLAG is appended to every arm (e.g. `--copy-via-cpu`, the fetch-path fix candidate of
 # `docs/investigations/glm-nondeterminism-closeout.md` §6). GATED (exit 1): every arm's ids
@@ -25,7 +26,9 @@
 #
 # Never builds (parity-glm.sh's rule): build a release binary first, outside the lock.
 # env: DET_BIN (REQUIRED: the login CARGO_TARGET_DIR names a shared dir, so its default could be a
-#      sibling's binary), RIVOLI_V41_ART, DET_TOKENS (512), DET_MAXMEM (108),
+#      sibling's binary), RIVOLI_V41_ART, DET_TOKENS (512), DET_MAXMEM (84,
+#      production's budget; 108 left under 2 GiB MemAvailable on rh-anine and two windows were
+#      stopped by the memory guard, 2026-12-22),
 #      DET_DIVLOG (unset; `light` or a `--divergence-folds` list (`ex` adds per-expert slot hashes and
 #      the excheck reader): a `corruption-probe` binary
 #      writes every arm's `--divergence-log`; a2 and lo are diffed against a1, b1 against a1 and b2
@@ -37,6 +40,7 @@ set -uo pipefail
 
 [ -n "${DET_BIN:-}" ] || { echo "FAIL: set DET_BIN to the release binary under test" >&2; exit 2; }
 # shellcheck source=tests/v41-arms.sh
+: "${DET_MAXMEM:=84}"  # production's budget; v41-arms.sh's default (108) is this gate's old one
 source "$(dirname "$0")/v41-arms.sh" determinism-v41 DET 512  # BIN TOKENS MAXMEM SCRATCH, arm
 if expect_red_arg "${1:-}"; then shift; fi
 FLAGS=("$@")

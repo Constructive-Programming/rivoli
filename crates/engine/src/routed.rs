@@ -46,7 +46,7 @@ use crate::fetch::asyncfetch::{AsyncFetch, Ticket};
 use crate::fetch::stream::{Streamer, slot_span};
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::RoutedFmt;
-use rivoli_backend::memcpy_dtod;
+use rivoli_backend::{NULL_STREAM, memcpy_dtod_async};
 use rivoli_core::arena::{AllocOutcome, Arena, Reloc};
 use rivoli_core::cache;
 use rivoli_core::hybrid::HybridPolicy;
@@ -125,8 +125,9 @@ pub struct ResolvedBatch {
 
 /// The routed-expert pool over the two-ended byte [`Arena`]. A byte-aware
 /// [`HybridPolicy`] owns residency and the (floating) COLD/HOT split; on a cross-tier
-/// rebalance the arena emits a relocation, which we execute as a synchronous device
-/// memcpy of the expert's bytes and remap its key. `slot_of`/`key_at` are inverse maps.
+/// rebalance the arena emits a relocation, which we execute as a null-stream device copy of
+/// the expert's bytes (joined once per batch) and remap its key. `slot_of`/`key_at` are
+/// inverse maps.
 pub struct RoutedPool {
     /// Per-expert async cold-fetch: owns the io_uring demand ring on a reaper thread
     /// and signals each miss's [`Ticket`] when its bytes land. The expert stream awaits
@@ -294,7 +295,7 @@ impl RoutedPool {
     }
 
     /// The slot's DEVICE address — the base every expert descriptor's six projection
-    /// pointers are built from, and what `memcpy_dtod`/`fill_u32` take.
+    /// pointers are built from, and what `memcpy_dtod_async`/`fill_u32` take.
     ///
     /// Host-dereferenceable under HIP, where unified addressing makes this and
     /// [`RoutedPool::host_ptr`] the same number — but relying on that is what the split
@@ -396,8 +397,14 @@ impl RoutedPool {
     }
 
     /// Execute one compaction relocation: memcpy the slot's bytes `from`→`to` (distinct,
-    /// non-overlapping slots) and remap the key that lived there. Synchronous, so it
-    /// lands before the layer's compute or any later cold read touches the new slot.
+    /// non-overlapping slots) and remap the key that lived there. The copy is on the null
+    /// stream and may still be running when this returns; [`Self::admit_misses`] joins it
+    /// before anything can write the vacated slot or read the new one.
+    ///
+    /// Corrected 2026-12-22: this said "Synchronous, so it lands before the layer's compute
+    /// or any later cold read touches the new slot". Window 13 found a moved expert's scale
+    /// head replaced by the head of the expert that landed where it had been, which is what an
+    /// unfinished copy produces (inferred; `docs/investigations/v41-determinism.md`).
     fn relocate(&mut self, r: Reloc) -> Result<()> {
         let moved = self
             .key_at
@@ -411,7 +418,7 @@ impl RoutedPool {
         let src = self.ptr(r.hot, r.from) as *const u8;
         let dst = self.ptr(r.hot, r.to);
         // SAFETY: distinct slots (non-overlapping), each `pool_stride` bytes within the VMM.
-        unsafe { memcpy_dtod(dst, src, self.geom.pool_stride())? };
+        unsafe { memcpy_dtod_async(dst, src, self.geom.pool_stride(), NULL_STREAM)? };
         self.slot_of.insert(moved, (r.hot, r.to));
         self.key_at.insert((r.hot, r.to), moved);
         // The relocation copies the bytes with the key, so `moved` stays loaded.
@@ -629,14 +636,14 @@ impl RoutedPool {
 
     /// Allocate the misses (evict + place + compact). Slots may relocate.
     fn admit_misses(&mut self, sel: Selection<'_>, is_hit: &[bool; MAX_BATCH]) -> Result<()> {
-        let mut any_miss = false;
-        for (i, &e) in sel.experts.iter().enumerate() {
-            if !is_hit[i] {
-                self.misses += 1;
-                self.alloc(expert_key(sel.layer, e))?;
-                any_miss = true;
-            }
-        }
+        let relocs_before = self.relocs;
+        let mut misses =
+            (sel.experts.iter().zip(is_hit)).filter_map(|(&e, &hit)| (!hit).then_some(e));
+        let n_miss = misses.clone().count();
+        self.misses += n_miss as u64;
+        // Held until after the join: an error from a later admission must not skip the join
+        // for the copies earlier admissions already enqueued.
+        let admitted = misses.try_for_each(|e| self.alloc(expert_key(sel.layer, e)));
         // The poison fills in `alloc` run on the DEFAULT stream; the reaper's
         // bounce->slot copies run on a `hipStreamNonBlocking` fetch stream, which does
         // not synchronise with it. Unordered, a fill could land AFTER the read and
@@ -648,13 +655,17 @@ impl RoutedPool {
         // allocation, before reads are submitted) than the per-layer D2H that masked
         // the fault, so it is not the same barrier — but a clean run under poisoning is
         // NOT proof the bug is absent. Only a poison HIT is positive evidence.
-        #[cfg(feature = "trace")]
-        if any_miss {
+        //
+        // The relocation join is not a diagnostic: `relocate`'s copies may still be queued,
+        // and every writer of a vacated slot (the fetch stream, `--copy-via-cpu`'s host store)
+        // and reader of a new one starts after this returns. `hipDeviceSynchronize` waits for
+        // every stream, the null stream included. Once per batch is enough, also for a chain
+        // (A to B, then C to A): the null stream runs its copies in order.
+        let trace_join = cfg!(feature = "trace") && n_miss > 0;
+        if self.relocs != relocs_before || trace_join {
             rivoli_backend::device_sync()?;
         }
-        #[cfg(not(feature = "trace"))]
-        let _ = any_miss; // the join is the diagnostic's ordering; without it, unused
-        Ok(())
+        admitted
     }
 }
 

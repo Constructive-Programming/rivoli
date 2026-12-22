@@ -8,6 +8,10 @@ use rivoli_engine::fetch::stream::rans_decode_record;
 
 use super::{DeviceBuf, Timing, dev, median, time_on, zeros};
 
+/// Raw size of one V4.1 expert's three scale tensors (w1 and w3 are [2304, 160], w2 is
+/// [5120, 72]): one rANS record, and the scale head `--scales-in-ram` decodes into a slot.
+pub const RAW_PER_EXPERT: usize = 1_105_920;
+
 /// One record: the source bytes it must decode to, the encoded record on the device, and its
 /// decode destination.
 pub struct Rec {

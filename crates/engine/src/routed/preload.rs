@@ -100,12 +100,11 @@ impl RoutedPool {
             0,
             "a preload is not a demand access"
         );
-        // The `trace` FEATURE poisons every slot `alloc` places — a device fill on the
-        // DEFAULT stream — and the fill below is a CPU-driven DMA write that stream does
-        // not order. A poison kernel still in flight would land on top of the real bytes,
-        // so the fills are retired first: one join for the whole set, where `admit_misses`
-        // needs one per layer for exactly this reason.
-        #[cfg(feature = "trace")]
+        // `alloc` can leave null-stream work in flight: the `trace` FEATURE's poison fill of
+        // every slot it places, and a relocation copy if one ever happens here (the budget
+        // precondition above says none does). The fill below is a CPU-driven DMA write that
+        // stream does not order, so a fill or copy still in flight would land on top of the real
+        // bytes. One join for the whole set, where `admit_misses` joins once per batch.
         rivoli_backend::device_sync()?;
         let reads = self.read_list(&population)?;
         fill_slots(&reads, self.geom.pool_stride())?;

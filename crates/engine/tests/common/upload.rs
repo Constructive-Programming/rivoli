@@ -431,3 +431,87 @@ pub fn fold_back(out: &rivoli_engine::device::DeviceBuf) -> u64 {
     w.copy_from_slice(&back(out)[..8]);
     u64::from_le_bytes(w)
 }
+
+/// Do the `want.len()` f32 at device address `dst`, folded on `stream` into the zeroed scratch
+/// word `out`, differ from `want`? The stale-read tripwires' verdict for one iteration.
+/// `fold_back` joins the whole device (every stream) before reading, and `out` is zeroed again
+/// AFTER the read, so no runtime call sits between a caller's write and this fold.
+///
+/// # Safety
+/// `dst` is `want.len()` live device f32 and `out` holds a zeroed u64 (as `zeros(8)` leaves it,
+/// and as this leaves it); `stream` is live or null.
+#[cfg(feature = "rocm")]
+pub unsafe fn fold_differs(
+    dst: *const u8,
+    want: &[f32],
+    out: &mut rivoli_engine::device::DeviceBuf,
+    stream: *mut std::ffi::c_void,
+) -> bool {
+    // SAFETY: the caller's contract; `fold_back` joins before `out` is touched again.
+    unsafe { hash_fold(dst.cast(), want.len(), out.ptr_mut().cast(), stream) };
+    let differs = fold_back(out) != rivoli_core::hash::xor_fold(want);
+    out.copy_in_at(0, &[0u8; 8]).expect("re-zero the fold");
+    differs
+}
+
+/// Null-stream work queued ahead of a copy so the copy is still pending when the host moves on:
+/// a 64 MiB fold, whose value is never read. What gives the ordering tripwires' red arms power
+/// at small copy sizes, where the copy alone would finish first. Dropping one joins the device,
+/// since a queued fold still reads its buffer.
+#[cfg(feature = "rocm")]
+pub struct NullDelay {
+    buf: rivoli_engine::device::DeviceBuf,
+    out: rivoli_engine::device::DeviceBuf,
+}
+
+#[cfg(feature = "rocm")]
+impl NullDelay {
+    const BYTES: usize = 64 << 20;
+
+    pub fn new() -> Self {
+        Self {
+            buf: zeros(Self::BYTES),
+            out: zeros(8),
+        }
+    }
+
+    /// Enqueue the fold on the null stream and return at once.
+    pub fn queue(&mut self) {
+        // SAFETY: `buf` is BYTES/4 live f32 and `out` one live u64, both owned by `self`; the
+        // fold's value is never read, so `out` needs no zeroing.
+        unsafe {
+            hash_fold(
+                self.buf.ptr().cast(),
+                Self::BYTES / 4,
+                self.out.ptr_mut().cast(),
+                rivoli_backend::NULL_STREAM,
+            )
+        };
+    }
+}
+
+#[cfg(feature = "rocm")]
+impl Drop for NullDelay {
+    fn drop(&mut self) {
+        rivoli_backend::device_sync().expect("retire a queued delay fold before freeing it");
+    }
+}
+
+/// The stale-read tripwires' loop: `iters` times, a fresh `words`-f32 pattern (every word differs
+/// from the previous iteration's, so a stale read moves the fold) handed to `step`, which writes,
+/// reads and answers [`fold_differs`]. Returns how many iterations read stale.
+pub fn count_stale(
+    words: usize,
+    iters: u32,
+    seed: u64,
+    mut step: impl FnMut(&[f32]) -> bool,
+) -> usize {
+    let mut r = super::Lcg(seed);
+    let base: Vec<u32> = (0..words).map(|_| r.f().to_bits()).collect();
+    (0..iters)
+        .filter(|&it| {
+            let want: Vec<f32> = base.iter().map(|&b| f32::from_bits(b ^ (it + 1))).collect();
+            step(&want)
+        })
+        .count()
+}

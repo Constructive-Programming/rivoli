@@ -9,8 +9,9 @@
 //! - `submit` opens a new pin set, so batch `i + 1`'s misses may EVICT batch `i`'s experts and
 //!   read into their slots while batch `i`'s kernels read them.
 //!   [`RoutedPool::submit_holding`] pins `hold` (batch `i`) through the new admissions.
-//! - an admission may RELOCATE a resident slot (a synchronous device copy). A held expert keeps
-//!   its bytes but moves, so the slots `submit` resolved for batch `i` can be stale.
+//! - an admission may RELOCATE a resident slot (a null-stream device copy, joined before
+//!   [`RoutedPool::submit_holding`] returns; corrected 2026-12-22 from "synchronous"). A held
+//!   expert keeps its bytes but moves, so the slots `submit` resolved for batch `i` can be stale.
 //!   [`RoutedPool::reslot`] resolves them again, after the admissions.
 //!
 //! The overlap needs room for two batches, which a small `--max-mem` may not leave:

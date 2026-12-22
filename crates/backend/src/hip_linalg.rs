@@ -323,10 +323,8 @@ launchers! {
     /// rivoli's streams are `hipStreamNonBlocking` — giving wrong logits and therefore a wrong
     /// SELECTION, which is the one V4 defect class no downstream numeric comparison can attribute.
     ///
-    /// Not a V4-only twin launcher, and the contrast with [`memcpy_dtod_async`] earlier in this
-    /// file is the reason: those two are separate entry points because they differ in whether the
-    /// HOST blocks, which is a contract split the arena relocation depends on. Two spellings of
-    /// one dispatch differing only in a stream handle has no such justification.
+    /// Not a V4-only twin launcher: two spellings of one dispatch differing only in a stream
+    /// handle have no justification.
     ///
     /// All seven existing call sites pass [`NULL_STREAM`] and are unchanged in behaviour, on both
     /// backends: `vk::launch_gemv_f32` routes the same argument through `Q::parse`, which maps 0

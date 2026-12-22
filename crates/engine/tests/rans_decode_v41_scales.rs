@@ -27,7 +27,7 @@ use rivoli_backend::gpustream::HipStream;
 
 mod common;
 use common::open_v41_snapshot;
-use common::rans::{Rec, report, timed};
+use common::rans::{RAW_PER_EXPERT, Rec, report, timed};
 
 /// Experts sampled, spread over every layer and the expert range.
 /// A name outside the snapshot fails at `typed`, so a wrong shape constant cannot pass silently.
@@ -39,8 +39,6 @@ const EXPERTS_PER_LAYER: usize = 384;
 const REPS: usize = N_EXPERTS;
 /// A top-k batch: 6 routed experts for each of 4 rows.
 const BATCH: usize = 6 * 4;
-/// Raw size of one expert's three scale tensors (w1 and w3 are [2304, 160], w2 is [5120, 72]).
-const RAW_PER_EXPERT: usize = 1_105_920;
 
 fn load_records(st: &Safetensors) -> Vec<Rec> {
     (0..N_EXPERTS)
