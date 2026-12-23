@@ -9,7 +9,7 @@ use super::llvm::{maxnum, minnum, rcp};
 /// `x / (1 + e^-x)`, the division form: `moe.hip::siluf` at tag `archive/hip-kernels`, and
 /// torch's own SiLU, whose bf16 output first-party W8A8 measured over all 65,536 bf16 inputs.
 /// `rbf16` of this, each f32 operation correctly rounded, equals that table on all 65,536
-/// inputs (host count, `docs/measurement/gate-red-proofs.md` §36-bis). The division form is
+/// inputs (host count, `docs/measurement/gate-red-proofs.md` §42-bis). The division form is
 /// kept because it is what both references write.
 #[inline(always)]
 pub fn silu(x: f32) -> f32 {

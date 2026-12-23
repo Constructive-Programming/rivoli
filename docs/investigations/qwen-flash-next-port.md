@@ -346,7 +346,7 @@ arrive first; the ~4B tensors stay excluded by name), YaRN beyond the S7 1M acce
 scored against first-party W8A8 experts with an fp32 pipeline. Reference `8bccd417`, committed before any engine scored it; engine
 `66919a83`, its arithmetic unchanged; 24 texts, 6,120 positions, every witness empty: mean dNLL -0.00002, 95% CI
 [-0.00570, +0.00566] inside +-0.00995, half-width 0.00568, sd 0.227. Evidence `/var/cache/rivoli/scratch/parity-qwen-flash-next.Ebuhhj`,
-red proofs `docs/measurement/gate-red-proofs.md` §37-quinquies. The old four windows were too few for the band at any offset (half-width
+red proofs `docs/measurement/gate-red-proofs.md` §43-quinquies. The old four windows were too few for the band at any offset (half-width
 0.0110), and their reference quantised no activation. That set (`tests/qwen-reference-*`) and its generator `sequential_golden.py`
 are deleted: no gate reads them, and they are in history before this change. The predicates and the sample size were fixed in
 Round 20 of `qwen4-35b-a3b-port.md`, before a text was written.

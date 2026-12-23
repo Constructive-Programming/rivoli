@@ -411,7 +411,8 @@ impl V41Arm<'_> {
 /// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers), Kimi-K3,
 /// Qwen3.8-Flash-Next, DeepSeek-V4.1, and BOTH Inkling 2 members behind ONE variant: a 24-layer
 /// looped stack (bf16 slabs or `.mxfp8` slots) and a 48-layer `.mxfp8` pool differ in the pin, not
-/// in the input, the decode loop or the output. The two Qwen members share one variant too. Every `rivoli_core::legality::Arch` has an arm
+/// in the input, the decode loop or the output. The two Qwen members share one variant too. Every
+/// `rivoli_core::legality::Arch` has an arm
 /// here; `rivoli_core::legality::decide` is what tells a user which of its flags that arm honours,
 /// and why.
 ///

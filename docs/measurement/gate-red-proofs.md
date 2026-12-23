@@ -3370,7 +3370,10 @@ things if they stay green: the plant arm staying green means the shape has no po
 device (the 512-token gate is then the only red proof); the `hipMemcpy` arm staying green
 FALSIFIES the inferred cause, because the old copy then blocked the host.
 
-## 34. The Qwen4-MoE pin gate, `qwen4_moe_pins.rs` (added 2026-12-14, deviceless; live half armed)
+## 41. The Qwen4-MoE pin gate, `qwen4_moe_pins.rs` (added 2026-12-14, deviceless; live half armed)
+
+*Numbering.* Sections 41 to 43 were 34, 36 and 37 on this port's branch until the sync with main of 2026-12-23, which had
+taken 34 to 40. The messages of the port's commits still use the old numbers.
 
 `crates/artifact/tests/qwen4_moe_pins.rs` has three tests. Two are always armed: an 11-row `PINS`
 table over the 9 vendored upstream files plus the two TSVs in `qwen4-35b-a3b-reference/` (a
@@ -3456,10 +3459,9 @@ Not covered, accepted:
   `redproofs.sh` under scratch, not in the tree, so a regression in the gate is caught only by
   someone re-running them.
 
-## 34-bis. The Qwen4-MoE admission, plan stage Q1 (added 2026-12-14, deviceless)
+## 41-bis. The Qwen4-MoE admission, plan stage Q1 (added 2026-12-14, deviceless)
 
-Numbered 34-bis because §35 and §36 are already promised, by section number, to the W8A8 oracle
-anchor and the new kernels (`docs/investigations/qwen4-35b-a3b-port.md` §14). Every plant below
+Every plant below
 was applied by script with an exact-match count of one, observed red on the assertion named, and
 reverted by copying the saved file back, the revert checked byte for byte (`cmp`). Logs:
 `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/q1/plant-*.log`.
@@ -3483,7 +3485,7 @@ run a second time after its test moved from the shared reader module into `golde
 strings (`arch.rs`); the vendored member `config.json` is not yet run through
 `schema::arch_of_named`, which arrives with the config wrapper (plan Q4).
 
-## 34-ter. The Qwen4-MoE member config and tokenizer shape, plan stages Q4 (config) and Q5 (vocabulary half) (added 2026-12-15, deviceless)
+## 41-ter. The Qwen4-MoE member config and tokenizer shape, plan stages Q4 (config) and Q5 (vocabulary half) (added 2026-12-15, deviceless)
 
 Every plant below was applied by one substitution to a backed-up file, shown to change the tree
 (`cmp` against the backup differs), run through the named test binary deviceless with the exit code
@@ -3531,7 +3533,7 @@ logs and diffs under `plants/` in the same directory. Test names are shortened t
   plants), provenance (18), the tiny config (26 plants; the declared red set equals the observed one
   for each), and the W8A8 draws (33; scratch, not yet in the tree).
 
-## 34-quater. The Qwen4-MoE per-member census, `qwen4_moe_names.rs` and `qwen_names.rs` (added 2026-12-15, deviceless)
+## 41-quater. The Qwen4-MoE per-member census, `qwen4_moe_names.rs` and `qwen_names.rs` (added 2026-12-15, deviceless)
 
 Every plant below was one substitution to a backed-up file, shown to change the tree (`cmp` against
 the backup differs), run through the named test binary deviceless with the exit code read unpiped, and
@@ -3579,9 +3581,9 @@ through two binaries.)
   `ple-two` and `linear-shift` are the moved-tensor rows' own proof: they did not exist before the
   fix, and all four redden that test.
 
-## 34-quinquies. The Qwen4-MoE converter member path, `convert_qwen` (added 2026-12-15, deviceless)
+## 41-quinquies. The Qwen4-MoE converter member path, `convert_qwen` (added 2026-12-15, deviceless)
 
-Numbered 34-quinquies for the reason §34-bis gives: §35 and §36 stay reserved. Every plant below was
+Every plant below was
 one substitution to a backed-up file, shown to change the tree (`cmp` against the backup differs), run
 deviceless through the converter's three test binaries (`qwen4_moe_convert`, `qwen_convert` and the
 `convert_qwen` bin's unit tests) with the exit code read unpiped, and restored by `cp` and checked with
@@ -3644,9 +3646,9 @@ has 24 rows.
 - The conservation check is a count: a name swap at equal count is outside it, and none of the
   `conserved-*` plants tests that.
 
-## 34-sexies. The Qwen4-MoE segment door and the CPU anchor golden writer (added 2026-12-15, deviceless)
+## 41-sexies. The Qwen4-MoE segment door and the CPU anchor golden writer (added 2026-12-15, deviceless)
 
-Numbered 34-sexies for the reason §34-bis gives: §35 and §36 stay reserved. Two plant populations, both
+Two plant populations, both
 deviceless, recorded as the plan's Round 8 reports them. Receipts are in
 `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
 
@@ -3664,9 +3666,9 @@ test results ok, 0 failed). The K3 armed gate (`RIVOLI_K3_REQUIRED=1`) read 9 pa
 Not recorded here: a per-plant table for either population (the receipts hold them), and the ids file's
 `cases` and `driver` sha256 stamps, which are OWED a comparison with the vendored files.
 
-## 34-septies. The Qwen4-MoE anchor golden reader, commit `525f9b0` (added 2026-12-16, deviceless)
+## 41-septies. The Qwen4-MoE anchor golden reader, commit `525f9b0` (added 2026-12-16, deviceless)
 
-Numbered 34-septies for the reason §34-bis gives: §35 and §36 stay reserved. Recorded as the plan's Round 9
+Recorded as the plan's Round 9
 reports it. Receipts are in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
 
 **Matrix.** 29 defect rows against the four vendored RIVQ4GLD goldens, read by
@@ -3684,9 +3686,9 @@ Not recorded here: a per-plant table (the receipts hold it), and the three items
 (a mask entry's rows/kind/source/boundary not held equal to its derived_from entry; eight reader refusals
 without a plant; gap minima checked for consistency, not recomputed).
 
-## 34-octies. The Qwen4-MoE chat encoder, D3a stamp check and reply parser, commits `8b611c1`, `a6a649f` and `696741f` (added 2026-12-16, deviceless)
+## 41-octies. The Qwen4-MoE chat encoder, D3a stamp check and reply parser, commits `8b611c1`, `a6a649f` and `696741f` (added 2026-12-16, deviceless)
 
-Numbered 34-octies for the reason §34-bis gives: §35 and §36 stay reserved. Three plant populations, all
+Three plant populations, all
 deviceless, recorded as the plan's Round 10 reports them. Receipts are in
 `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
 
@@ -3699,7 +3701,7 @@ score the unplanted tree are `q5c-b9/`, `q5c-b10/` and `q5c-b11/` (all steps rc 
 
 **D3a stamp check, commit `a6a649f`** (`d3a_stamps_match_vendored_cases_and_driver`). 3 plants, all red: the
 comparison itself, one byte of `cases.json`, one byte of `d3a_ids.py`. Receipts: `q4tok-plants.out` and
-`q4tok-plants2.out`. This closes the item §34-sexies left OWED.
+`q4tok-plants2.out`. This closes the item §41-sexies left OWED.
 
 **Reply parser, commit `696741f`** (`chatml_reply::parse_reply`). 29 distinct plants red, in three receipts:
 `q6-plants1.out` 18 of 22 red, where the other 4 were compile errors and so lying plants; `q6-plants2.out`
@@ -3707,9 +3709,9 @@ those 4 rewritten into a compiling form, 4 of 4 red; `q6-plants3.out` 7 of 7 red
 
 Not recorded here: a per-plant table for any of the three populations (the receipts hold them).
 
-## 34-nonies. The Qwen4-MoE anchor tolerances and scorer matrix, commit `3f94410` (added 2026-12-16, deviceless)
+## 41-nonies. The Qwen4-MoE anchor tolerances and scorer matrix, commit `3f94410` (added 2026-12-16, deviceless)
 
-Numbered 34-nonies for the reason §34-bis gives: §35 and §36 stay reserved. One plant population plus the
+One plant population plus the
 four plants that were GREEN first, all deviceless, recorded as the plan's Round 11 reports them. Receipts are
 in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`.
 
@@ -3776,9 +3778,9 @@ cites; and the two items the commit leaves OWED (nothing checks that `RowMap::re
 record's own values; the fp16 pass counts in `tolerance.rs` are dated, not gated). The last small batch of
 fixes was not re-reviewed.
 
-## 34-decies. The W8A8 operator anchor gate, `w8a8_anchor.rs` (added 2026-12-16, deviceless gate; device path plants)
+## 41-decies. The W8A8 operator anchor gate, `w8a8_anchor.rs` (added 2026-12-16, deviceless gate; device path plants)
 
-Numbered 34-decies for the reason §34-bis gives: §35 and §36 stay reserved. Recorded as the plan's Round 12
+Recorded as the plan's Round 12
 reports it. Receipts are in `/var/cache/rivoli/scratch/qwen4-35b-work/receipts/round5/`. The gate is
 `crates/oracles/tests/w8a8_anchor.rs` with `w8a8_anchor/`, its model `crates/oracles/src/tileq.rs`; what it
 scores is in `docs/measurement/qwen4-35b-a3b-reference/anchor.md`, W8A8 section. The armed run
@@ -3817,9 +3819,9 @@ withheld pending owner item 6, so the capability path check has no recorded red.
 and the move of `sha256_of` into `rivoli_oracles::torchdraw` were not re-reviewed. The per-plant table beyond
 the families above is in the receipts, not here.
 
-## 36. `act_quant_f8_amax_prefix`, the first-party W8A8 activation quantiser (added 2026-12-16; deviceless checks and device arms RAN 2026-12-16, P7 OPEN)
+## 42. `act_quant_f8_amax_prefix`, the first-party W8A8 activation quantiser (added 2026-12-16; deviceless checks and device arms RAN 2026-12-16, P7 OPEN)
 
-§35 is the oracle lane's W8A8 anchor section and lands in its own commit; this section follows it. The kernel is
+The kernel is
 `crates/kernels/src/mla.rs::act_quant_f8_amax_prefix`, an instantiation of the prefix quantiser's body
 (`act_quant_prefix`) under `prelude/group_scale.rs::amax_div_scales`. Its launcher
 `launch_act_quant_f8_amax_prefix` and `launch_act_quant_f8_prefix` are emitted together by
@@ -3991,7 +3993,7 @@ Not proven or owed:
 - The final fix batch of this kernel slice was reviewed before it, not after (if a later sentence in the commit says
   otherwise, the commit rules).
 
-## 36-bis. `silu_mul_bf16`, first-party W8A8's SwiGLU (added 2026-12-16; deviceless prediction written 2026-12-16; clean arm, nine plant arms, ISA check and bit-identity arm RAN 2026-12-16)
+## 42-bis. `silu_mul_bf16`, first-party W8A8's SwiGLU (added 2026-12-16; deviceless prediction written 2026-12-16; clean arm, nine plant arms, ISA check and bit-identity arm RAN 2026-12-16)
 
 The kernel is `crates/kernels/src/activation.rs::silu_mul_bf16` on the `Gate` kernarg: `rbf16(rbf16(silu(g)) · u)`,
 two roundings, as first-party's `act_fn(gate) * up` on bf16 tensors (transformers `integrations/finegrained_fp8.py:821`;
@@ -4070,7 +4072,7 @@ population of the four scoring tests is listed by the aliasing assertion. Per-po
 `predict`.
 
 **Recorded check owed, deviceless: the moved `silu` changes no other kernel's instructions.** The instruction streams
-that must be identical before and after this commit, in the embedded object, by the §36 recipe: `swiglu`,
+that must be identical before and after this commit, in the embedded object, by the §42 recipe: `swiglu`,
 `moe_gateup_vq`, `moe_gateup_vq_r2`, `moe_gateup_i4`, `moe_gateup_i4_r2`. Their bit-identity launcher rows must stay
 BIT-IDENTICAL.
 
@@ -4115,7 +4117,7 @@ manifest predicts (`gated_delta_recurrent_f32`, `gdn_recurrent_f32`, `moe_expert
 `moe_expert_range_f4_situ`) and left the other 61 of 66 bit-identical: `rows=66 of 66 red=5 vacuous=0 rc=101`, judged GREEN by
 `--expect-red`. Log directory `/var/cache/rivoli/scratch/bit-identity/20261223T031009-3378709`.
 
-## 37. The routed-expert arithmetic dispatch and its chain rows (2026-12-16)
+## 43. The routed-expert arithmetic dispatch and its chain rows (2026-12-16)
 
 Plan stage X1 commit 5 (`docs/investigations/qwen4-35b-a3b-port.md` §14), as snapshot commit `b0fd64b`. The routed experts' two
 arithmetic steps, the activation quantise and the SwiGLU, are chosen per member by `ExpertArith` from a checked table
@@ -4256,7 +4258,7 @@ the predicted one; no witness was non-empty.
 - The rounding of the first quantise input (DE6/P7) is not in this change, and the chain suite cannot see it: its inputs are
   bf16 by construction.
 
-## 37-bis. The member's first quantise rounds its input to bf16 (2026-12-16; re-run on the new base 2026-12-22)
+## 43-bis. The member's first quantise rounds its input to bf16 (2026-12-16; re-run on the new base 2026-12-22)
 
 Slice S5 of plan X1 commit 5 (DE6, P7). First-party's quantiser reads a bf16 tensor; the engine's `x_in` is f32. On
 `AmaxDivBf16`, `expert_quantise` rounds the rows to bf16 (`bf16_scale_inplace_f32` with scale 1), then runs
@@ -4291,9 +4293,9 @@ error here), so its earlier arm tested nothing and is not counted. The other fiv
 
 **Not shown.** Whether rounding here moves the member toward first-party at model level: owed at member parity, as rounding
 on and off in paired dNLL with an A-vs-A control, and as a per-layer tap of the MoE input. The engine's own call sites, as in
-§37.
+§43.
 
-## 37-ter. The engine arm of Qwen4-35B-A3B: doors, context ceiling, member kernel rows (2026-12-22)
+## 43-ter. The engine arm of Qwen4-35B-A3B: doors, context ceiling, member kernel rows (2026-12-22)
 
 Receipts under `/var/cache/rivoli/scratch/qwen4-35b-work/engine-arm/`. Every plant was one exact edit, applied to a
 restored tree (host) or to a copy of it (device), with the predicted colour written into the script before the run.
@@ -4333,11 +4335,11 @@ the self-test (exit 2) both times. An empty pair of arms is now RED for GLM as w
 **Not shown.** The prefill forms of the rope and residual kernels (`rope_split_half_tile`,
 `gated_residual_collapse_rows_f32`) have no member row of their own; `qwen_prefill` on the member's artifact covers them
 only as chunked against sequential. No row runs the rope kernels above position 262,144. `tests/smoke-qwen4-moe.sh` had
-refusal cells only when this was written; §37-quater adds the rest.
+refusal cells only when this was written; §43-quater adds the rest.
 
-## 37-quater. The pin floor by shape, the long-context gate for a second member, the smoke's decode cells (2026-12-22)
+## 43-quater. The pin floor by shape, the long-context gate for a second member, the smoke's decode cells (2026-12-22)
 
-Receipts as in §37-ter.
+Receipts as in §43-ter.
 
 **The pin floor.** `floor_terms` names each part of the memory floor, and a deviceless test recomputes each part from the
 config's shapes alone, for both members at 4,096 and 1,048,576 tokens. Writing it found two wrong charges: the replicated
@@ -4375,10 +4377,10 @@ passes, 32 of 32 ids. The `ngram` file is still owed, so the gate is RED. **Not 
 
 An earlier run was discarded at the arm after the server: 36,941 MiB of GTT were still held once the server's lock was free,
 because the driver frees memory after the lock. The smoke now waits for both. (CORRECTED later on
-2026-12-22: the wait is in `arm_guards`, §37-quinquies, and the `ngram` cell is gone, by the owner's ruling that `load32` is
+2026-12-22: the wait is in `arm_guards`, §43-quinquies, and the `ngram` cell is gone, by the owner's ruling that `load32` is
 the only hard identity check.)
 
-## 37-quinquies. The parity gate for two members, and one memory wait for every gate (2026-12-22)
+## 43-quinquies. The parity gate for two members, and one memory wait for every gate (2026-12-22)
 
 **The parity gate.** `tests/qwen-parity.sh` is one body for both Qwen members; `tests/qwen4-moe-parity.sh` names the second.
 The predicates are Round 20's in `qwen4-35b-a3b-port.md`, fixed before any text was scored, and they are constants in
@@ -4424,7 +4426,7 @@ judged against changed copies of the reference: an unchanged copy stays green, a
 of 0.6 nats as `underpowered`, two references exchanged and a text edited after scoring are red as `scored on another text`. This
 member has no greedy half, and no defect was planted in its model.
 
-## 37-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
+## 43-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
 
 `w8a8-anchor-real-rows.bin` holds first-party taps of two experts in each of layers 0 and 39 over 20 tokens. The expert
 weights are read from the checkpoint and held to the sha256 stamped by the capture; without `RIVOLI_QWEN4_MOE_CKPT` the

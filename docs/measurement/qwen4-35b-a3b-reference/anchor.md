@@ -1,13 +1,13 @@
 ---
 status: data
 scope: qwen
-verdict: The Qwen4-35B-A3B tiny-config fp32 CPU anchor has 22 report-record tolerance rows (QWEN4_MOE in crates/oracles/tests/common/tolerance.rs), each 10x a floor measured as fp32 against a float64 twin with the twelve in-forward float32 casts lifted, on both vendored weight draws, prefill and decode; every row is Rel, the smallest margin to its weakest planted defect is router at 33,680x, and the measurement is pinned (qwen4-moe-anchor-tolerance.json) and gated deviceless, with a scorer matrix red-proofed in gate-red-proofs.md section 34-nonies. It scores the tiny CPU anchor only, not the FP8 checkpoint or the W8A8 GPU path, so the release-diff question stays OPEN; the routed-expert rows price fp32 expert arithmetic, not W8A8 experts.
+verdict: The Qwen4-35B-A3B tiny-config fp32 CPU anchor has 22 report-record tolerance rows (QWEN4_MOE in crates/oracles/tests/common/tolerance.rs), each 10x a floor measured as fp32 against a float64 twin with the twelve in-forward float32 casts lifted, on both vendored weight draws, prefill and decode; every row is Rel, the smallest margin to its weakest planted defect is router at 33,680x, and the measurement is pinned (qwen4-moe-anchor-tolerance.json) and gated deviceless, with a scorer matrix red-proofed in gate-red-proofs.md section 41-nonies. It scores the tiny CPU anchor only, not the FP8 checkpoint or the W8A8 GPU path, so the release-diff question stays OPEN; the routed-expert rows price fp32 expert arithmetic, not W8A8 experts.
 ---
 
 # The Qwen4-35B-A3B CPU anchor: report-record tolerances (Q7)
 
 Added 2026-12-16 for commit `3f94410`. The four vendored goldens and their reader are the
-subject of `gate-red-proofs.md` §34-septies; this file is the tolerance slice on top of them.
+subject of `gate-red-proofs.md` §41-septies; this file is the tolerance slice on top of them.
 
 **Release-diff verdict: OPEN.** Nothing below scores the pinned FP8 checkpoint or the W8A8 GPU
 path. It scores the tiny-config fp32 CPU anchor's `report` records. The release-diff question
@@ -146,7 +146,7 @@ equal to five significant figures.
   `q7/round6/selftest-O.out`; the pin written beside that run carries script sha256 `3423de9b...`,
   not the committed script's, so the self-test's own run on the committed bytes is not recorded).
 - Evidence for the Rust half: deviceless battery `q7-b6` (all steps rc 0, 175 ok results) and the
-  plants of `gate-red-proofs.md` §34-nonies.
+  plants of `gate-red-proofs.md` §41-nonies.
 
 ## Owed
 
@@ -158,7 +158,7 @@ equal to five significant figures.
 
 ## W8A8 operator anchor (added 2026-12-16)
 
-Plan Round 12 reports the capture; the red proofs are `gate-red-proofs.md` §34-decies. This section
+Plan Round 12 reports the capture; the red proofs are `gate-red-proofs.md` §41-decies. This section
 is the record of what is vendored and what the deviceless gate scores. It makes no claim beyond them.
 
 **Capture.** Device rh-anine gfx1151, arms `w8a8-gold3-A` and `w8a8-gold3-B` through

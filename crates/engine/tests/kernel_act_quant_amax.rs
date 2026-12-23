@@ -14,7 +14,7 @@
 //! NaN words are counted and held to the rows built to make them, and every other word is
 //! compared bit for bit, `-0.0` against `0.0` included.
 //!
-//! Populations, each for a defect (`docs/measurement/gate-red-proofs.md` §36): tiled draws over
+//! Populations, each for a defect (`docs/measurement/gate-red-proofs.md` §42): tiled draws over
 //! 29 binades at the shapes the member and its sibling run (P1, P2, P6); one row of constructed
 //! tiles reaching every branch of the rule (P3, P4, P5, P1b, A, C); a signalling-NaN element in
 //! a row of its own; a single-spike row; a non-bf16 row scored against the spec on the raw input

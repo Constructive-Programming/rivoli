@@ -26,7 +26,7 @@
 //! The goldens are read through the anchor's own list (`oracles/tests/common/w8a8_goldens.rs`,
 //! included once for the engine's suites by `tests/w8a8/mod.rs`). This suite checks no pin: the
 //! anchor gate holds each file to its `len` and `fnv` there and to the sha256s of
-//! `w8a8_anchor/provenance.json`. Plants: `docs/measurement/gate-red-proofs.md` §36-bis.
+//! `w8a8_anchor/provenance.json`. Plants: `docs/measurement/gate-red-proofs.md` §42-bis.
 #![cfg(feature = "rocm")]
 // Tests: a failed launch, readback or golden read is the failure being reported, and the goldens
 // are pinned fixtures whose absence must be loud rather than threaded out as a `Result`; the

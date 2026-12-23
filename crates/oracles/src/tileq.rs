@@ -337,7 +337,7 @@ pub struct GateUp {
 /// T3). Other callers pass `rivoli_core::num::silu` (`x·sigmoid(x)`); torch writes
 /// `x / (1 + exp(-x))`. Rounded to bf16, the two forms, each f32 operation correctly rounded,
 /// agree with each other and with the table on all 65,536 inputs (host count,
-/// `docs/measurement/gate-red-proofs.md` §36-bis).
+/// `docs/measurement/gate-red-proofs.md` §42-bis).
 pub fn silu_mul_bf16(pair: GateUp, act: impl Fn(f32) -> f32) -> Bf16 {
     let gate = Bf16::from_f32(act(pair.gate.to_f32())).to_f32();
     Bf16::from_f32(gate * pair.up.to_f32())
