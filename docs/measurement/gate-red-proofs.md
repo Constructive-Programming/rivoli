@@ -4403,7 +4403,13 @@ stays is discarded after 120 s, an unreadable node is a setup error, and a held 
 passed as this arm's. The sampler now starts at the arm's witness file; with another tenant's 100 GB before that file it
 reports the arm's own peak.
 
-**Not shown.** No device run of either parity gate yet: the references are being made.
+**On device evidence (2026-12-23).** The gate is green for Qwen4-35B-A3B (Round 22 of the port doc). Its 48 arms were then judged
+again against changed copies of the reference: an unchanged copy stays green, a shift of 0.017 nats is red as `outside`,
+added noise of 0.6 nats as `underpowered`, a margin of 1.25 at the split of `p8` as that split, and one other prompt id as
+`prompt ids differ`. The first try was refused, because the resume key held the fixture directory's path; it now holds the
+input's hash and the arguments without that path.
+
+**Not shown.** No device run for the sibling yet: its reference is being made.
 
 ## 37-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
 

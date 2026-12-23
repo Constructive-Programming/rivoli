@@ -78,8 +78,9 @@ for cell in "${CELLS[@]}"; do
             ;;
     esac
     [ -f "$input" ] || red fixtures "no such cell: $cell"
+    engine_args=${args[*]//"$SCRATCH/"/}
     key=$(printf '%s\n' "binary $BIN_SHA" "artifact $ARTIFACT_SHA" "input $(sha256sum <"$input")" \
-        "arguments --max-mem $MEM ${args[*]//"$SCRATCH/"/}")
+        "arguments --max-mem $MEM ${engine_args//"$FIXTURE_DIR/"/}")
     if [ -f "$out.arm" ]; then
         [ "$(head -n 4 "$out.arm")" = "$key" ] ||
             red reuse "$cell was run with another binary, artifact, input or budget, see $cell.arm"
