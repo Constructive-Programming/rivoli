@@ -79,8 +79,7 @@ pub(crate) use {
 
 use anyhow::{Context, Result, ensure};
 use reply::{finish, read_generation, report, stream_decode};
-use rivoli_artifact::chatml_segments::{ChatSegment, segments_to_ids};
-use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer};
+use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer, segment::Segment};
 use rivoli_core::legality::Arch;
 use rivoli_engine::{Engine, GenSpec};
 use serde_json::{Value, json};
@@ -301,7 +300,7 @@ fn frame_prompt(
     let ids = match prompt_text(body, framing, args)? {
         Rendered::Text(text) => tok.encode(&text),
         Rendered::Marked(prompt) => tok.encode_prompt(&prompt),
-        Rendered::Segments(segments) => segments_to_ids(tok, &segments),
+        Rendered::Segments(segments) => tok.encode_segments(&segments),
         Rendered::GlmTurns => tok.encode_chat_turns(
             &turns
                 .iter()
@@ -322,7 +321,7 @@ enum Rendered {
     /// Tokenized whole, control spellings recognised throughout.
     Text(String),
     /// Tokenized piece by piece, control spellings recognised only in the template's own pieces.
-    Segments(Vec<ChatSegment>),
+    Segments(Vec<Segment>),
     /// V4.1's, which marks the bytes that are control tokens.
     Marked(rivoli_artifact::v4_encoding::Prompt),
     /// GLM's framing, which is built as ids and so is [`frame_prompt`]'s.

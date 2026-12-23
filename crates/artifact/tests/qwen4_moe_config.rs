@@ -15,8 +15,8 @@ mod common;
 // This member's document, pinned by FNV-1a in `qwen4_moe_pins.rs`.
 use common::qwen_census::QWEN4_MOE_CONFIG as MEMBER;
 use rivoli_artifact::arch::Arch;
-use rivoli_artifact::qwen_config::member::{CONTEXT_LIMITS, EXPERT_ARITH, ExpertArith};
-use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig};
+use rivoli_artifact::qwen_config::member::{ExpertArith, MEMBERS};
+use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig, QwenTextConfig};
 use rivoli_artifact::schema::{ArchConfig, parse_config};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -141,6 +141,8 @@ fn vendored_configs_map_to_their_arithmetic() {
         qwen4.text.expert_arith().expect("row"),
         ExpertArith::AmaxDivBf16
     );
+    let yarn = |text: &QwenTextConfig| text.context_limit().expect("row").yarn_factor;
+    assert_eq!((yarn(&flash.text), yarn(&qwen4.text)), (Some(4), None));
 }
 
 #[test]
@@ -157,12 +159,9 @@ fn unknown_text_model_type_is_refused() {
 }
 
 #[test]
-fn tables_name_the_same_distinct_members() {
+fn the_table_names_distinct_members() {
     // No member list is exposed to derive a row count from, so distinctness is what is
     // checkable: a duplicate key would make the later row unreachable.
-    let keys: BTreeSet<_> = EXPERT_ARITH.iter().map(|&(k, _)| k).collect();
-    assert_eq!(keys.len(), EXPERT_ARITH.len());
-    let limits: BTreeSet<_> = CONTEXT_LIMITS.iter().map(|&(k, _)| k).collect();
-    assert_eq!(limits.len(), CONTEXT_LIMITS.len());
-    assert_eq!(limits, keys);
+    let keys: BTreeSet<_> = MEMBERS.iter().map(|&(k, ..)| k).collect();
+    assert_eq!(keys.len(), MEMBERS.len());
 }

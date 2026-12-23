@@ -13,10 +13,11 @@ use crate::tiktoken::SpecialMode;
 use anyhow::Result;
 
 /// One contiguous piece of a rendered conversation and the mode its special spellings take —
-/// `EncodeSegment(text, allow_special)` without the training-only `trainable` and `tag`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Segment<'t> {
-    pub text: &'t str,
+/// `EncodeSegment(text, allow_special)` without the training-only `trainable` and `tag`,
+/// owned, because tool bodies and schemas are built rather than borrowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub text: String,
     pub specials: SpecialMode,
 }
 
@@ -29,13 +30,13 @@ impl Tokenizer {
     /// **Refused on the HuggingFace arm**: this crate has no specials-off encode for it, and
     /// answering every segment with specials allowed would be the flat encode this door exists
     /// to prevent.
-    pub fn encode_segments(&self, segments: &[Segment<'_>]) -> Result<Vec<u32>> {
+    pub fn encode_segments(&self, segments: &[Segment]) -> Result<Vec<u32>> {
         let Vocabulary::Tiktoken(v) = &self.vocab else {
             anyhow::bail!("segment door: no specials-off encode is wired for HuggingFace");
         };
         let mut out = Vec::new();
         for s in segments {
-            out.extend(v.encode_as(s.text, s.specials)?);
+            out.extend(v.encode_as(&s.text, s.specials)?);
         }
         Ok(out)
     }

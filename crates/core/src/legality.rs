@@ -31,7 +31,7 @@
 /// by construction.
 ///
 /// List order is `ALL` order. The ordinal is still written per entry rather than taken from
-/// the position, because the ordinals predate the list (`V41` is declared third and is `6`)
+/// the position, because the ordinals predate the list (`V41` is declared second and is `6`)
 /// and are the dense index the completeness checks score; the `const` assertion after the
 /// invocation holds them dense in every build.
 macro_rules! arches {
@@ -370,8 +370,7 @@ pub fn decide(arch: Arch, flag: Flag) -> Outcome {
         Arch::KimiK3 => kimi_k3(flag),
         // One row for both Qwen members, on V4.1's precedent: the members differ in config
         // values and at the doors (vocabulary, chat encoder, reply parser), not in any answer a
-        // flag can ask for. So the row's texts name neither member's counts; a member-specific
-        // door that is not built yet is `main`'s bail, not a cell, for V4.1's reason above.
+        // flag can ask for. So the row's texts name neither member's counts.
         Arch::QwenFlashNext | Arch::Qwen4Moe => qwen(flag),
         Arch::Inkling2Loop => inkling2_loop(flag),
         Arch::Inkling2 => inkling2(flag),

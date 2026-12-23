@@ -641,7 +641,10 @@ fn the_segment_door_reproduces_the_readme_ids() {
         (&text[start..end], SpecialMode::Ordinary),
         (&text[end..], SpecialMode::Allowed),
     ]
-    .map(|(text, specials)| Segment { text, specials });
+    .map(|(text, specials)| Segment {
+        text: text.to_owned(),
+        specials,
+    });
     assert_eq!(tok.encode_segments(&segments).unwrap(), ids, "segment door");
     assert_ne!(
         tok.encode(&text).unwrap(),
@@ -668,7 +671,7 @@ fn a_segment_boundary_stops_a_merge() {
     let (ta, tb) = (a.text(), b.text());
     let want = [a.ids.as_slice(), b.ids.as_slice()].concat();
     let segments = [ta.as_str(), tb.as_str()].map(|text| Segment {
-        text,
+        text: text.to_owned(),
         specials: SpecialMode::Ordinary,
     });
     let tok = reference_tokenizer();

@@ -531,9 +531,7 @@ fn python_repr(v: &Value) -> String {
 /// from its own `json.dumps` on exactly the three singletons and agrees with it on the digits of
 /// every number — so JSON carries everything else and there is nothing for a `Number` arm to do.
 /// (`python_json` is this crate's `json.dumps`, with the float gap the header names; a number in
-/// a refusal message is the least consequential place that gap can land.) Which is also
-/// why the variant form was a 24-token jscpd clone against `str_or_dumps`: two matches over
-/// `Value` both tailing into `python_json` are the same five tokens twice.
+/// a refusal message is the least consequential place that gap can land.)
 fn python_str(v: &Value) -> String {
     match v.as_bool() {
         Some(true) => "True".into(),

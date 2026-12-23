@@ -41,7 +41,7 @@ import qwen4_moe_anchor_provenance as provenance  # noqa: E402
 import qwen4_moe_anchor_taps as taps  # noqa: E402
 import qwen_anchor_lib  # noqa: E402
 import redproof_lib  # noqa: E402
-from redproof_lib import check  # noqa: E402
+from redproof_lib import check, outcome  # noqa: E402
 
 HEADER = {"stand_in": "self-test; the real header is golden.release_header"}
 PLANT_RUN = "prefill"
@@ -63,15 +63,6 @@ def _sha(b):
     return hashlib.sha256(b).hexdigest()[:12]
 
 
-def _outcome(tag, fn):
-    """`{}` when `fn()` passes, `{tag: message}` when it raises AssertionError."""
-    try:
-        fn()
-    except AssertionError as e:
-        return {tag: str(e)}
-    return {}
-
-
 def _with_record(judged, name, tensor):
     """`judged` with one prefill record's tensor replaced (the capture copied, the record copied)."""
     cap = copy.copy(judged.prefill.capture)
@@ -89,7 +80,7 @@ def _roundtrip(patch, run_name=PLANT_RUN):
         clean = base.clean[run_name]
         check(blob != clean, "the plant did not change the bytes")
         evidence = f"bytes {_sha(clean)} -> {_sha(blob)}, len {len(clean)} -> {len(blob)}"
-        return _outcome("roundtrip", lambda: golden.verify(blob, base.judged, run)), evidence
+        return outcome("roundtrip", lambda: golden.verify(blob, base.judged, run)), evidence
     return plant
 
 
@@ -124,13 +115,13 @@ def _is_int32(e):
 def plant_byte_flipped(base):
     blob = bytearray(base.clean[PLANT_RUN])
     blob[-1] ^= 0x01
-    return _outcome("roundtrip", lambda: golden.verify(bytes(blob), base.judged, base.judged.prefill)), "last byte xor 1"
+    return outcome("roundtrip", lambda: golden.verify(bytes(blob), base.judged, base.judged.prefill)), "last byte xor 1"
 
 
 def plant_nondeterministic(base):
     stamp = _wrap("_identity_meta", lambda m, *_a: m + [("written_at", str(time.perf_counter_ns()))])
     with stamp():
-        return _outcome("determinism", lambda: golden.write_checked(base.judged, base.judged.prefill, HEADER)), "time"
+        return outcome("determinism", lambda: golden.write_checked(base.judged, base.judged.prefill, HEADER)), "time"
 
 
 def plant_mask_third_value(base):
@@ -210,7 +201,7 @@ def plant_family_missing(base):
 
 # Refusal plants: what reaches the writer is not a fully judged, coverable capture.
 def _refused(judged, run_name=PLANT_RUN):
-    return _outcome("refuse", lambda: golden.encode_run(judged, getattr(judged, run_name), HEADER))
+    return outcome("refuse", lambda: golden.encode_run(judged, getattr(judged, run_name), HEADER))
 
 
 def _quiet_judge(draw, plan):
@@ -258,7 +249,7 @@ def plant_dtype_unknown(base):
 
 
 def _release(other_root):
-    return lambda _base: (_outcome("refuse", lambda: golden.release_header(LOCK, other_root)), f"other root {other_root}")
+    return lambda _base: (outcome("refuse", lambda: golden.release_header(LOCK, other_root)), f"other root {other_root}")
 
 
 def plant_release_init_only(base):
@@ -277,7 +268,7 @@ def _left(out):
 def plant_draw2_refused(base):
     out = base.tmp / "draw2-refused"
     bad = _quiet_judge(2, SQUARE_RED)
-    failures = _outcome("refuse", lambda: golden.publish(out, [base.judged, bad], HEADER))
+    failures = outcome("refuse", lambda: golden.publish(out, [base.judged, bad], HEADER))
     _left(out)
     return failures, f"draw 2 prefill failures {sorted(bad.prefill.failures)}; nothing under {out.name}"
 
@@ -322,7 +313,7 @@ def plant_write_fails_empty_out(base):
 
 def plant_out_no_parent(base):
     out = base.tmp / "no-parent" / "out"
-    failures = _outcome("refuse", lambda: golden.refuse_out(out))
+    failures = outcome("refuse", lambda: golden.refuse_out(out))
     check(not out.parent.exists(), f"{out.parent} was created")
     return failures, f"--out {out}"
 
@@ -331,12 +322,12 @@ def plant_out_not_empty(base):
     out = base.tmp / "not-empty"
     out.mkdir()
     (out / "stray").write_bytes(b"x")
-    return _outcome("refuse", lambda: golden.refuse_out(out)), "one stray file"
+    return outcome("refuse", lambda: golden.refuse_out(out)), "one stray file"
 
 
 def plant_out_in_repo(_base):
     out = HERE / "q2gold-plant-out"
-    failures = _outcome("refuse", lambda: golden.refuse_out(out))
+    failures = outcome("refuse", lambda: golden.refuse_out(out))
     check(not out.exists(), f"{out} was created")
     return failures, f"--out {out}"
 

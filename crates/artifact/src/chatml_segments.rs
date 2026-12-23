@@ -13,8 +13,9 @@
 //! **Why segments and not a string.** Upstream's own docstring: only protocol delimiters are
 //! encoded with specials allowed, and every piece of data with them off, so a `<|im_end|>` typed
 //! into a system prompt, a tool result or a tool schema stays ordinary text and cannot inject
-//! the stop id. [`encode`] returns that segment list and [`segments_to_ids`] feeds it through
-//! [`Tokenizer::encode_segments`]; a flat string-then-tokenize encoder cannot reproduce either.
+//! the stop id. [`encode`] returns that segment list and
+//! [`Tokenizer::encode_segments`](crate::tokenizer::Tokenizer::encode_segments) encodes it; a
+//! flat string-then-tokenize encoder cannot reproduce either.
 //!
 //! **Gate.** `crates/artifact/tests/qwen4_moe_chat.rs` scores every encode case the D3b driver
 //! produced by executing the pinned file (`tests/data/qwen4-moe-d3b-cases.json`): ids and
@@ -68,7 +69,7 @@
 
 use crate::py_str::str_or_dumps;
 use crate::tiktoken::SpecialMode;
-use crate::tokenizer::{Tokenizer, segment::Segment};
+use crate::tokenizer::segment::Segment;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
@@ -79,24 +80,6 @@ mod tool_calls;
 mod turns;
 
 pub use thinking::{ChatArgs, Effort, THINKING_MAPPING};
-
-/// One contiguous piece of the rendered conversation — `EncodeSegment(text, allow_special)`,
-/// owned, because tool bodies and schemas are built rather than borrowed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatSegment {
-    pub text: String,
-    pub specials: SpecialMode,
-}
-
-impl ChatSegment {
-    /// The tokenizer door's borrowed view.
-    fn as_segment(&self) -> Segment<'_> {
-        Segment {
-            text: &self.text,
-            specials: self.specials,
-        }
-    }
-}
 
 /// An OpenAI-shaped request: `messages` and `tools` stay JSON because upstream accepts several
 /// shapes per field (content as string, parts or anything `json.dumps` can write; arguments as a
@@ -111,29 +94,18 @@ pub struct ChatRequest<'a> {
 /// upstream's order — roles (`normalize_messages`), then tool specs (`_normalize_tools`), then
 /// whatever rendering meets first; the option refusals already happened in [`ChatArgs`]. Each is
 /// prefixed with the request field it is about, since a door quotes it to the client.
-pub fn encode(request: &ChatRequest<'_>) -> Result<Vec<ChatSegment>> {
+pub fn encode(request: &ChatRequest<'_>) -> Result<Vec<Segment>> {
     let turns =
         turns::normalize(request.messages, request.args.preserve_thinking).context("`messages`")?;
     let tools = tool_calls::normalize_tools(request.tools).context("`tools`")?;
     render::conversation(&turns, &tools, &request.args).context("`messages`")
 }
 
-/// [`encode`], then [`segments_to_ids`].
-pub fn encode_ids(tok: &Tokenizer, request: &ChatRequest<'_>) -> Result<Vec<u32>> {
-    segments_to_ids(tok, &encode(request)?)
-}
-
-/// Each segment through the tokenizer under its own mode (`to_tokens`).
-pub fn segments_to_ids(tok: &Tokenizer, segments: &[ChatSegment]) -> Result<Vec<u32>> {
-    let view: Vec<Segment<'_>> = segments.iter().map(ChatSegment::as_segment).collect();
-    tok.encode_segments(&view)
-}
-
 /// The segment list under construction. `_sp` and `_dt` both drop an empty text, which is why
 /// "did this content render anything" is `segs.is_empty()` here.
 #[derive(Default)]
 struct Writer {
-    segs: Vec<ChatSegment>,
+    segs: Vec<Segment>,
 }
 
 impl Writer {
@@ -149,7 +121,7 @@ impl Writer {
 
     fn push(&mut self, text: String, specials: SpecialMode) {
         if !text.is_empty() {
-            self.segs.push(ChatSegment { text, specials });
+            self.segs.push(Segment { text, specials });
         }
     }
 }

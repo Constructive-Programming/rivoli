@@ -9,7 +9,8 @@
 # interval must lie inside +/-ln(1.01) and its half-width below that band (an underpowered sample is
 # RED). Exact ids are no predicate there: a different order of summation flips near-ties.
 # Greedy prompts, where the member has them: at the first position the engine leaves the reference, the
-# reference's own top-two margin must be at most 1.125.
+# reference's own top-two margin must be at most 1.125, and where the engine ends its reply first, the
+# reference's runner-up must be a stop id.
 # The counts, the bounds, the fixture census and the header checks are tests/qwen-parity-score.py's.
 #
 # Environment:

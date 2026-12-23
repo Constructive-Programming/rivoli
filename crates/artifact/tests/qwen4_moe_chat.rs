@@ -30,9 +30,7 @@ use common::qwen4_moe::{
     REFERENCE_DIR, REPLY_CASES, case_name as name, d3b_file as file, d3b_results as results,
     expanded, field, reference_tokenizer, score_rows,
 };
-use rivoli_artifact::chatml_segments::{
-    self, ChatArgs, ChatRequest, ChatSegment, Effort, THINKING_MAPPING,
-};
+use rivoli_artifact::chatml_segments::{self, ChatArgs, ChatRequest, Effort, THINKING_MAPPING};
 use rivoli_artifact::tiktoken::SpecialMode;
 use rivoli_artifact::tokenizer::{Tokenizer, segment::Segment};
 use serde_json::{Value, json};
@@ -161,12 +159,12 @@ impl OwnedRequest {
         })
     }
 
-    fn encode(&self) -> anyhow::Result<Vec<ChatSegment>> {
+    fn encode(&self) -> anyhow::Result<Vec<Segment>> {
         chatml_segments::encode(&self.request()?)
     }
 
     fn ids(&self, tok: &Tokenizer) -> anyhow::Result<Vec<u32>> {
-        chatml_segments::encode_ids(tok, &self.request()?)
+        tok.encode_segments(&self.encode()?)
     }
 }
 
@@ -463,7 +461,10 @@ fn segment_wise_encoding_separates_from_a_flat_encode() {
 
 /// Whether `text` holds a special spelling: its specials-on and specials-off ids differ.
 fn holds_control_spelling(tok: &Tokenizer, text: &str) -> bool {
-    let ids = |specials: SpecialMode| tok.encode_segments(&[Segment { text, specials }]).unwrap();
+    let ids = |specials: SpecialMode| {
+        let text = text.to_owned();
+        tok.encode_segments(&[Segment { text, specials }]).unwrap()
+    };
     ids(SpecialMode::Allowed) != ids(SpecialMode::Ordinary)
 }
 
@@ -569,7 +570,7 @@ fn add_generation_prompt_must_be_stated_and_unknown_options_refuse() {
 
 /// One user turn, one assistant turn carrying `calls`, then `results`, with `tools`, at
 /// defaults and a generation prompt.
-fn tool_round(calls: Value, results: Value, tools: Value) -> anyhow::Result<Vec<ChatSegment>> {
+fn tool_round(calls: Value, results: Value, tools: Value) -> anyhow::Result<Vec<Segment>> {
     let mut messages = vec![
         json!({"role": "user", "content": "Go."}),
         json!({"role": "assistant", "content": "", "tool_calls": calls}),

@@ -698,11 +698,6 @@ mod tests {
     /// > re-hand-written (it was a 35-token jscpd clone of `Arch::ALL`); what binds `main`'s
     /// > dispatch is the compiler's exhaustive `match`, which a new variant breaks.
     ///
-    /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** "Every architecture now has a live arm" is
-    /// > false while `Arch::Qwen4Moe`'s `dispatch` arm was a named bail. CORRECTED 2026-12-22: the
-    /// > arm is live, and `dispatch_opens_each_qwen_member_as_itself` holds
-    /// > the two Qwen members apart.
-    ///
     /// The defaults come from PARSING a bare invocation through the same two functions
     /// `main` uses, not from restating clap's `default_value` attributes — a restatement is
     /// free to drift from what the binary actually asks for, which is the whole failure this

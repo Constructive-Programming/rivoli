@@ -6,8 +6,8 @@
 //! `crates/engine/tests/qwen_expert_chain.rs` scores the helpers themselves, through the
 //! launch shapes of the two bodies below. It does not score the bodies' own lines: the buffers,
 //! offsets and widths each call site passes (`moe_routed_experts`, `run_expert_group`) and the
-//! `QwenEngine::expert_quantise` entry are held only by `tests/qwen-parity.sh` (the sibling)
-//! until the member's doors open.
+//! `QwenEngine::expert_quantise` entry are held by the two parity gates,
+//! `tests/qwen-parity.sh` and `tests/qwen4-moe-parity.sh`.
 
 use super::engine::QwenEngine;
 use crate::device::as_le_bytes;

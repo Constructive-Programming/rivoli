@@ -21,6 +21,9 @@ TOKENS = 256
 WINDOW_TEXTS, PROMPT_TEXTS = 40, 8  # the shared texts; a member scores the first `windows` of them
 BAND = math.log(1.01)
 MAX_SPLIT_MARGIN = 1.125
+# Every member with prompts ends a reply on one of these (the checkpoint's own generation config).
+STOP_IDS = json.loads((pathlib.Path(__file__).resolve().parent.parent / 'docs/measurement/qwen4-35b-a3b-reference'
+                       / 'generation_config.json').read_text(encoding='utf-8'))['eos_token_id']
 EXECUTION = 'execution=sequential use_cache=True past_key_values, one input token per forward'
 
 Member = collections.namedtuple('Member', 'name windows prompts revision provenance pipeline arithmetic')
@@ -127,22 +130,22 @@ def check_window(folder, refs, name):
 
 
 def margins(refs, name):
-    """The reference's top-two margin at every position it can be left at. Where it ended its reply, the
-    stop id's own row is in the header, not in the rows."""
+    """(runner-up id, top-two margin) of the reference at every position it can be left at. Where it ended
+    its reply, the stop id's own row is in the header, not in the rows."""
     path = refs / f'{name}.top2'
     ids, rows = ids_of(refs / f'{name}.ids'), split_file(path)[1]
     out = []
     try:
-        for pos, id1, v1, _, v2, margin in rows:
+        for pos, id1, v1, id2, v2, margin in rows:
             v1, v2, margin = float(v1), float(v2), float(margin)
             demand((int(pos), int(id1)) == (len(out), ids[len(out)]) and margin >= 0
                    and math.isclose(margin, v1 - v2, abs_tol=1e-6), f'{path}: row {len(out)} contradicts itself or the ids')
-            out.append(margin)
+            out.append((int(id2), margin))
         for stop in header_values(refs / f'{name}.ids', 'stop='):
             if stop.startswith('{'):
                 stop = json.loads(stop)
                 demand(stop['position'] == len(ids) < TOKENS, f'{path}: stop position {stop["position"]} after {len(ids)} ids')
-                out.append(stop['top2'][1] - stop['top2'][3])
+                out.append((stop['top2'][2], stop['top2'][1] - stop['top2'][3]))
     except (ValueError, IndexError, KeyError, TypeError) as err:
         sys.exit(f'malformed fixture {path}: {err!r}')
     demand(len(out) == min(TOKENS, len(ids) + 1), f'short fixture: {path} covers {len(out)} positions of {len(ids)} ids')
@@ -195,7 +198,9 @@ def pooled_reason(refs, run, windows):
 
 def split_reason(refs, run, name):
     """Print where the engine first leaves the reference; return why that is a defect, or None. The end
-    of a reply is a choice like any other, so an early or late stop is a split at that position."""
+    of a reply is a choice like any other, so an early or late stop is a split at that position, and an
+    early one is a near-tie only if a stop id is what the reference nearly chose. What the engine writes
+    after a split is not judged: the reference has no row for it."""
     ref_path, got_path = refs / f'{name}.ids', run / f'{name}.ids'
     if prompt_ids(ref_path) != prompt_ids(got_path):
         return f'{name}: prompt ids differ from the reference'
@@ -207,10 +212,12 @@ def split_reason(refs, run, name):
         return None
     at = next((i for i, (a, b) in enumerate(zip(ref, got)) if a != b), min(len(ref), len(got)))
     ref_id, got_id = (ids[at] if at < len(ids) else 'end' for ids in (ref, got))
-    margin = margins(refs, name)[at]
+    runner_up, margin = margins(refs, name)[at]
     print(f'   {name}: split at position {at}: reference {ref_id}, engine {got_id}, reference margin {margin:.6f}')
     if margin > MAX_SPLIT_MARGIN:
         return f'{name}: split at position {at} where the reference margin is {margin:.6f} > {MAX_SPLIT_MARGIN}'
+    if got_id == 'end' and runner_up not in STOP_IDS:
+        return f'{name}: the engine ended its reply at position {at}, where the reference runner-up {runner_up} is no stop id'
     return None
 
 

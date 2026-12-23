@@ -61,14 +61,6 @@ pub enum ExpertArith {
     AmaxDivBf16,
 }
 
-/// Routed-expert arithmetic per member, keyed by the text half's `model_type`. Membership is
-/// data in this one table: a member admitted without a row is refused at load by
-/// [`super::QwenTextConfig::expert_arith`] instead of silently inheriting a sibling's rule.
-pub const EXPERT_ARITH: [(&str, ExpertArith); 2] = [
-    (FlashNext::TEXT_MODEL_TYPE, ExpertArith::Pow2Prescaled),
-    (Qwen4Moe::TEXT_MODEL_TYPE, ExpertArith::AmaxDivBf16),
-];
-
 /// How far a member runs, relative to its config's native `max_position_embeddings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContextLimit {
@@ -89,12 +81,15 @@ impl ContextLimit {
     }
 }
 
-/// Context limit per member, keyed as [`EXPERT_ARITH`] is. A table and not a config read: both
-/// shipped configs say `rope_type: "default"`, and the sibling's factor is stated only in its
-/// model card (`docs/reference/qwen-architecture.md` §7).
-pub const CONTEXT_LIMITS: [(&str, ContextLimit); 2] = [
+/// Routed-expert arithmetic and context limit per member, keyed by the text half's
+/// `model_type`. Membership is data in this one table: a member admitted without a row is
+/// refused at load instead of silently inheriting a sibling's rule. The limit is a table entry
+/// and not a config read: both shipped configs say `rope_type: "default"`, and the sibling's
+/// factor is stated only in its model card (`docs/reference/qwen-architecture.md` §7).
+pub const MEMBERS: [(&str, ExpertArith, ContextLimit); 2] = [
     (
         FlashNext::TEXT_MODEL_TYPE,
+        ExpertArith::Pow2Prescaled,
         ContextLimit {
             member: "Qwen3.8-Flash-Next",
             yarn_factor: Some(4),
@@ -102,6 +97,7 @@ pub const CONTEXT_LIMITS: [(&str, ContextLimit); 2] = [
     ),
     (
         Qwen4Moe::TEXT_MODEL_TYPE,
+        ExpertArith::AmaxDivBf16,
         ContextLimit {
             member: "Qwen4-35B-A3B",
             yarn_factor: None,
@@ -111,30 +107,25 @@ pub const CONTEXT_LIMITS: [(&str, ContextLimit); 2] = [
 
 impl super::QwenTextConfig {
     /// The routed-expert arithmetic of the member this text half belongs to, found in
-    /// [`EXPERT_ARITH`] by `model_type`.
+    /// [`MEMBERS`] by `model_type`.
     pub fn expert_arith(&self) -> anyhow::Result<ExpertArith> {
-        self.member_row(&EXPERT_ARITH, "routed-expert arithmetic", "EXPERT_ARITH")
+        Ok(self.member_row("routed-expert arithmetic")?.1)
     }
 
-    /// The context limit of the member this text half belongs to, found in [`CONTEXT_LIMITS`]
-    /// by `model_type`.
+    /// The context limit of the member this text half belongs to, found in [`MEMBERS`] by
+    /// `model_type`.
     pub fn context_limit(&self) -> anyhow::Result<ContextLimit> {
-        self.member_row(&CONTEXT_LIMITS, "context limit", "CONTEXT_LIMITS")
+        Ok(self.member_row("context limit")?.2)
     }
 
-    /// This member's row of `table`; `what` and `name` say what is missing and where to add it.
-    fn member_row<T: Copy>(
-        &self,
-        table: &[(&str, T)],
-        what: &str,
-        name: &str,
-    ) -> anyhow::Result<T> {
-        table
-            .iter()
-            .find_map(|&(ty, row)| (ty == self.model_type).then_some(row))
+    /// This member's row of [`MEMBERS`]; `what` says what the caller found missing.
+    fn member_row(&self, what: &str) -> anyhow::Result<(&'static str, ExpertArith, ContextLimit)> {
+        MEMBERS
+            .into_iter()
+            .find(|&(ty, ..)| ty == self.model_type)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no {what} is declared for text model_type {:?}; add a row to {name} when \
+                    "no {what} is declared for text model_type {:?}; add a row to MEMBERS when \
                      admitting a member",
                     self.model_type
                 )

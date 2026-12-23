@@ -4394,7 +4394,7 @@ The predicates are Round 20's in `qwen4-35b-a3b-port.md`, fixed before any text 
 | another revision, expert arithmetic, pipeline or provenance in one header; a noise-floor control used as reference | red |
 | a text edited after scoring; a reference that names no text hash; a row with a second column | red |
 | the engine leaves the reference, or ends its reply, where the reference's margin is 1.25 | red |
-| the same at a margin of 1.125 or 0.5 | green |
+| the same at a margin of 1.125 or 0.5 | green (CORRECTED 2026-12-23: for a reply that ends, only if the reference's runner-up is a stop id, §43-septies) |
 | the engine goes on where the reference ended at a margin of 2.0; other prompt ids | red |
 | a subset of the cells; no prompt compared | red |
 | a resumed run with another binary or artifact, or with edited evidence | red |
@@ -4444,3 +4444,33 @@ numpy replay made before the gate ran. Plants, on a copy of the tree, by the rev
 
 **Not shown.** On these rows T4 cannot tell a fp32 router weight from a bf16 one, because all 80 are bf16 values, and T5
 cannot tell the three slot orders apart, because each token has two slots. The salted goldens do both.
+
+## 43-septies. What the review of the whole branch added (2026-12-23)
+
+**The parity scorer has a standing test**, `crates/cli/tests/qwen_parity_score.rs`: every case copies the committed
+fixtures, replays the reference as an engine would write it, plants one difference and asks `tests/qwen-parity-score.py`
+for its verdict. Two green cases, one for each member, plant nothing.
+
+**An early stop is a near-tie only against a stop id.** The greedy half passed an engine that ended its reply at any
+position with a small reference margin, whatever the reference nearly chose there. It is now red unless the reference's
+runner-up is a stop id. The rule is stricter than the one fixed in Round 20 and changes no verdict: the 48 arms of Round 22
+are still green, and none of their splits is a stop. Not judged, by design: what the engine writes after a split, because
+the reference has no row for it.
+
+**A converter could pair two checkpoints.** `convert_qwen` reused every file of its output directory when the manifest there
+named the same source. Three ways led to a mix. A run on checkpoint B over A's directory, killed half way, left A's manifest
+beside B's files. A run on B for some layers only, over a full A, wrote a manifest of B beside A's other layers; review of
+the first fix found this one. And the fingerprint covered the config and the index only, which a fine-tune or a new upload
+with the same layout shares; it now covers the name, size and time of every shard. A file is now reused only when the manifest records its layer for this source, and a manifest
+of another source is renamed to `manifest.json.stale` once the source is open and before the first write.
+`a_run_rewrites_the_layers_its_manifest_does_not_record` flips one byte of a layer file, so that the schema still passes,
+and asks which files a second run replaces. Plants: the per-layer condition reduced to "the manifest is this source's"
+reddens the row of the other layer; the rename removed reddens the last assertion.
+The shard stamps left out of the hash redden `a_fingerprint_covers_the_shards_and_not_only_the_index`. Not shown: the n-gram
+shards use the same condition for their host layer, and no test drives that call.
+
+**An overwrite under a queued reader**, two tests in `crates/engine/tests/h2d_ordering.rs`. Chunked prefill reuses one index
+buffer for every expert, with no join between one expert's scatter and the next expert's upload, and nothing showed that
+`copy_in_at` waits for a null-stream kernel that still has to read the old bytes. The red arm runs with it every time: the
+same overwrite under a reader on another stream. On the device (2026-12-23, empty witness), 64 iterations at each of five sizes
+from 8 B to 32 KiB: the null-stream reader lost its input 0 times, the reader on the other stream 64 times of 64.

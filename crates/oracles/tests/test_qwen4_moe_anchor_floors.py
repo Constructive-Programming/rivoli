@@ -40,12 +40,9 @@ class Base:
 
 
 def _outcome(tag, fn):
-    """`({}, "passed")` when `fn()` passes, `({tag: message}, "refused")` when it raises AssertionError."""
-    try:
-        fn()
-    except AssertionError as e:
-        return {tag: str(e)}, "refused"
-    return {}, "passed"
+    """`redproof_lib.outcome` with the evidence column a plant here returns."""
+    failures = redproof_lib.outcome(tag, fn)
+    return failures, "refused" if failures else "passed"
 
 
 @contextlib.contextmanager

@@ -49,38 +49,14 @@ pub(super) fn require_python_repr(v: &Value) -> Result<()> {
 }
 
 fn require_number(n: &Number) -> Result<()> {
-    if is_integer(n) || renders_as_python(n.as_f64().unwrap_or(f64::NAN)) {
+    // Held as `i64` or `u64`: both renderings write its decimal digits.
+    if n.is_i64() || n.is_u64() {
+        return Ok(());
+    }
+    let x = n.as_f64().unwrap_or(f64::NAN);
+    // Positive zero by bits, so `-0.0` refuses; NaN and the infinities are outside the range.
+    if x.to_bits() == 0 || (REPR_EXPONENT_BELOW..EXACT_INTEGER_LIMIT).contains(&x.abs()) {
         return Ok(());
     }
     bail!("refused number {n}: its json.dumps rendering is not reproduced here");
-}
-
-/// Held as `i64` or `u64`: both renderings write its decimal digits.
-fn is_integer(n: &Number) -> bool {
-    n.is_i64() || n.is_u64()
-}
-
-/// A float inside the module rule's bounds.
-fn renders_as_python(x: f64) -> bool {
-    x.is_finite() && !outside_bounds(x)
-}
-
-/// Any of the module rule's three refused regions.
-fn outside_bounds(x: f64) -> bool {
-    is_tiny(x) || past_exact(x) || is_negative_zero(x)
-}
-
-/// Nonzero and below `1e-4`: Python's repr is exponent form there.
-fn is_tiny(x: f64) -> bool {
-    x.abs() > 0.0 && x.abs() < REPR_EXPONENT_BELOW
-}
-
-/// At or past 2^53, where an integer literal may already have been rounded.
-fn past_exact(x: f64) -> bool {
-    x.abs() >= EXACT_INTEGER_LIMIT
-}
-
-/// `-0.0`, compared by bits because `-0.0 == 0.0`.
-fn is_negative_zero(x: f64) -> bool {
-    x.to_bits() == (-0.0_f64).to_bits()
 }

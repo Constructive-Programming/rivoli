@@ -30,16 +30,16 @@ use super::reply::{Generation, ReadBack};
 use super::tool_calls::{Opener, ParsedCall};
 use anyhow::{Result, bail};
 use rivoli_artifact::chatml_reply::{Reply, parse_reply};
-use rivoli_artifact::chatml_segments::{self, ChatArgs, ChatRequest, ChatSegment};
+use rivoli_artifact::chatml_segments::{self, ChatArgs, ChatRequest};
 use rivoli_artifact::qwen_encoding::{IM_END, THINK_CLOSE, THINK_OPEN};
-use rivoli_artifact::tokenizer::Tokenizer;
+use rivoli_artifact::tokenizer::{Tokenizer, segment::Segment};
 use serde_json::{Value, json};
 
 /// The raw `messages` array through the checkpoint's own encoder, generation prompt on, as
 /// segments rather than a string: a control spelling typed by the user must stay text.
 ///
 /// `args.effort` is not read: [`thinking_options`] takes the thinking fields from the body.
-pub fn chatml_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Vec<ChatSegment>> {
+pub fn chatml_prompt(body: &Value, args: TemplateArgs<'_>) -> Result<Vec<Segment>> {
     chatml_segments::encode(&ChatRequest {
         messages: messages(body)?,
         tools: args.tools,

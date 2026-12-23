@@ -277,7 +277,7 @@ CASES = [
     # Jinja's `trim` is Python's `str.strip()`, which strips U+001C-U+001F as well as Unicode
     # whitespace -- Rust's `str::trim()` does NOT, because those four are not in the White_Space
     # property. NBSP, U+2000 and the ideographic space ARE stripped by both; U+200B by neither.
-    # All of that is in this one case, so the port's `jinja_trim` is scored rather than argued.
+    # All of that is in this one case, so the port's `py_str::strip` is scored rather than argued.
     ("whitespace_trim", {"messages": [{"role": "user",
         "content": "\x1c\x1d\x1e\x1f \t\n\xa0 　  Hi​ there  　 \xa0\n\t \x1f\x1e\x1d\x1c"}]}),
     ("whitespace_only_user", {"messages": [{"role": "user", "content": "   \n  "}]}),

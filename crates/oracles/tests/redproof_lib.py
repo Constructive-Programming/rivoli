@@ -14,6 +14,15 @@ def check(condition, message):
         raise AssertionError(message)
 
 
+def outcome(tag, fn):
+    """`{}` when `fn()` passes, `{tag: message}` when it raises AssertionError."""
+    try:
+        fn()
+    except AssertionError as e:
+        return {tag: str(e)}
+    return {}
+
+
 def _fragments(declared):
     return declared if isinstance(declared, tuple) else (declared,)
 

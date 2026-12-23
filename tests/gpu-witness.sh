@@ -102,6 +102,7 @@ arm_guards() { # $1 = arm name
     /usr/bin/flock "$LOCK" true
     local tries=120
     while ARM_GTT=$(gtt_used) && [ "$ARM_GTT" -gt $((1 << 30)) ] && [ "$((tries--))" -gt 0 ]; do sleep 1; done
+    [ "$tries" -eq 120 ] || echo "   arm '$1': waited about $((120 - tries)) s for the last tenant's GTT"
     if [ -z "$ARM_GTT" ]; then
         echo "FAIL: no readable mem_info_gtt_used under /sys/class/drm/card*/device — the ghost-tenant guard is UNARMED, and an unarmed guard reads exactly like a clean box. Find the node (the card index moves) before taking any number." >&2
         exit 2

@@ -3,9 +3,10 @@
 
 use super::thinking::{ChatArgs, Effort};
 use super::turns::{Role, Turn};
-use super::{ChatSegment, Writer, checked_text, string_or_absent, tool_calls};
+use super::{Writer, checked_text, string_or_absent, tool_calls};
 use crate::py_str;
 use crate::qwen_encoding::{IM_END, IM_START, THINK_CLOSE, THINK_OPEN};
+use crate::tokenizer::segment::Segment;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value};
 
@@ -30,7 +31,7 @@ pub(super) fn conversation(
     turns: &[Turn<'_>],
     tools: &[Value],
     args: &ChatArgs,
-) -> Result<Vec<ChatSegment>> {
+) -> Result<Vec<Segment>> {
     let mut w = Writer::default();
     let instruction = Value::String(args.effort.instruction());
     w.system(Some(&instruction), tools)?;
@@ -166,14 +167,14 @@ impl Writer {
 /// history re-encodes to the same prefix. Its stop at a control segment cannot fire here, since
 /// media is refused and content is all data; segments the trim empties are dropped, which
 /// changes no id.
-fn trim_outer(segs: &mut Vec<ChatSegment>) {
+fn trim_outer(segs: &mut Vec<Segment>) {
     trim_until_text(segs.iter_mut(), py_str::lstrip);
     trim_until_text(segs.iter_mut().rev(), py_str::rstrip);
     segs.retain(|s| !s.text.is_empty());
 }
 
 /// Trim each segment in `order` until one keeps text.
-fn trim_until_text<'s>(order: impl Iterator<Item = &'s mut ChatSegment>, trim: fn(&str) -> &str) {
+fn trim_until_text<'s>(order: impl Iterator<Item = &'s mut Segment>, trim: fn(&str) -> &str) {
     for s in order {
         s.text = trim(&s.text).to_owned();
         if !s.text.is_empty() {

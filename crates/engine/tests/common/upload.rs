@@ -477,14 +477,23 @@ impl NullDelay {
 
     /// Enqueue the fold on the null stream and return at once.
     pub fn queue(&mut self) {
+        // SAFETY: the null stream is always live.
+        unsafe { self.queue_on(rivoli_backend::NULL_STREAM) };
+    }
+
+    /// [`NullDelay::queue`] on another stream, to hold back what that stream runs next.
+    ///
+    /// # Safety
+    /// `stream` is a live `hipStream_t`, or null.
+    pub unsafe fn queue_on(&mut self, stream: *mut std::ffi::c_void) {
         // SAFETY: `buf` is BYTES/4 live f32 and `out` one live u64, both owned by `self`; the
-        // fold's value is never read, so `out` needs no zeroing.
+        // fold's value is never read, so `out` needs no zeroing. `stream` is the caller's.
         unsafe {
             hash_fold(
                 self.buf.ptr().cast(),
                 Self::BYTES / 4,
                 self.out.ptr_mut().cast(),
-                rivoli_backend::NULL_STREAM,
+                stream,
             )
         };
     }

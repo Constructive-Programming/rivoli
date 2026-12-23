@@ -41,8 +41,8 @@ const DIR: &str = concat!(
     "/../../docs/measurement/qwen4-35b-a3b-reference"
 );
 
-/// The vocabulary, compiled in as well as walked: the tokenizer door will `include_bytes!` this
-/// file, so the bytes a BUILD captured are pinned as well as the bytes a run finds on disk.
+/// The vocabulary, compiled in as well as walked, so the bytes a BUILD captured are pinned as
+/// well as the bytes a run finds on disk.
 /// 4,579,414 B, base64 rank lines.
 const VOCAB: &[u8] =
     include_bytes!("../../../docs/measurement/qwen4-35b-a3b-reference/tiktoken.model");
@@ -96,10 +96,10 @@ fn upstream() -> impl Iterator<Item = &'static str> {
         .filter(|stored| !GENERATED.contains(stored))
 }
 
-/// The one name the walk does not hold to the table. It will be the Q2 anchor document: prose
-/// that is corrected in place with dated notes, owned by the docs registry gate
+/// The one name the walk does not hold to the table: the Q2 anchor document, prose that is
+/// corrected in place with dated notes and owned by the docs registry gate
 /// (`crates/cli/tests/docs.rs`: front matter and an INDEX row), which a byte pin here would
-/// fight on every correction. It does not exist yet, and its absence is not a failure either.
+/// fight on every correction.
 const EXEMPT: &str = "anchor.md";
 
 fn vendored(name: &str) -> Vec<u8> {

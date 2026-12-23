@@ -12,6 +12,11 @@
 //! asynchronous copy on the null stream that waits behind a long null-stream kernel and is never
 //! waited on, has to see stale reads at every size. Otherwise this check could not detect a
 //! missing ordering, and its green would mean nothing.
+//!
+//! **The other direction** ([`overwritten_under_a_reader`]): a null-stream kernel that is still
+//! queued when `copy_in_at` overwrites its input has to read the OLD bytes. Chunked prefill's
+//! `run_expert_group` (`qwen/expert.rs`) relies on it: it reuses one index buffer for every
+//! expert, with no join between one expert's scatter and the next expert's upload.
 #![cfg(feature = "rocm")]
 // A failed alloc, readback or stream creation in a device test should abort the test loudly;
 // there is no caller to propagate it to.
@@ -19,11 +24,11 @@
 
 use std::ffi::c_void;
 
-use rivoli_backend::{gpustream::HipStream, hiprt};
+use rivoli_backend::{NULL_STREAM, gpustream::HipStream, hiprt};
 use rivoli_engine::device::{DeviceBuf, as_le_bytes};
 
 mod common;
-use common::{NullDelay, StaleRow, count_stale, fold_differs, zeros};
+use common::{NullDelay, StaleRow, count_stale, fold_back, fold_differs, hash_fold, zeros};
 
 /// Bytes per upload. The first three are the uploads `stage_batch` actually makes on GLM:
 /// `wexpert` at one row (9 f32), and `descs` at nrow 1 and nrow 2 (9·48 and 17·48 bytes). All
@@ -144,5 +149,60 @@ fn async_upload_without_a_wait_is_seen_stale() {
         blind.is_empty(),
         "with no ordering, these sizes saw NO stale read, so the tripwire beside this test cannot \
          detect a missing ordering at them: {blind:?}"
+    );
+}
+
+/// Bytes per overwrite: a one-row and a 54-row group of `(u32, u32)` index pairs, the edge of the
+/// CLR's shader-copy path and just past it, and a full 4096-row group.
+const OVERWRITES: [usize; 5] = [8, 432, 16 << 10, (16 << 10) + 4, 32 << 10];
+
+/// Per size: queue a delay and then a fold of `dst` on `stream`, overwrite `dst` with
+/// `copy_in_at` at once, and count the folds that did not see the bytes from before the overwrite.
+fn overwritten_under_a_reader(stream: *mut c_void) -> Vec<StaleRow> {
+    const ITERS: u32 = 64;
+    let mut delay = NullDelay::new();
+    let mut out = zeros(8);
+    OVERWRITES
+        .iter()
+        .map(|&bytes| {
+            let mut dst = DeviceBuf::new(bytes).expect("alloc dst");
+            let next = vec![0xA5u8; bytes];
+            let lost = count_stale(bytes / 4, ITERS, 0x0E44 ^ bytes as u64, |want| {
+                dst.copy_in_at(0, as_le_bytes(want)).expect("first tenant");
+                // SAFETY: `stream` is live or null; `dst` holds `want.len()` f32 and `out` a
+                // zeroed u64, and both outlive the join in `fold_back`.
+                unsafe {
+                    delay.queue_on(stream);
+                    hash_fold(dst.ptr().cast(), want.len(), out.ptr_mut().cast(), stream);
+                }
+                dst.copy_in_at(0, &next).expect("the overwrite");
+                let lost = fold_back(&out) != rivoli_core::hash::xor_fold(want);
+                out.copy_in_at(0, &[0u8; 8]).expect("re-zero the fold");
+                lost
+            });
+            StaleRow::report(bytes, lost, ITERS as usize)
+        })
+        .collect()
+}
+
+/// If this goes red, `run_expert_group` needs one upload of every group's pairs per chunk, or a
+/// join per group.
+#[test]
+fn an_overwrite_waits_for_a_queued_null_stream_reader() {
+    let rows = overwritten_under_a_reader(NULL_STREAM);
+    assert!(rows.iter().all(|r| r.stale == 0), "{rows:?}");
+}
+
+/// The standing red proof: a reader on a non-blocking stream is not ordered against the copy, so
+/// the same overwrite MUST destroy its input at every size, on nearly every iteration: one lost
+/// read could be a slow first launch, with the delay already over in the other iterations.
+/// Measured 2026-12-23: 64 of 64 at every size.
+#[test]
+fn an_overwrite_overtakes_a_queued_reader_on_another_stream() {
+    let stream = reader_stream();
+    let rows = overwritten_under_a_reader(stream.raw());
+    assert!(
+        rows.iter().all(|r| r.stale * 10 >= r.examined * 9),
+        "a size below nine in ten cannot detect a missing order: {rows:?}"
     );
 }
