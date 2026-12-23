@@ -2372,3 +2372,4 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
   - Greedy: all 8 prompts leave the reference, at tokens 10 to 156. The reference's margins there are 0.04 to 0.96, against a bound of 1.125.
   - Owner item 12: the shipped rounding placement passes the scored gate. The alternative was not scored.
   - The reference comes from two processes of one arm (texts 1 to 25, then the rest), because the driver stops itself before its memory limit. The second first refused to start: its launcher had renamed the directory that the kernel cache's index files point into, so the kernels were compiled again, byte-identical. With the old path restored it ran.
+  - Smoke on `66919a83`, 2026-12-23: GREEN, 21 cells, with `load32` 32 of 32 and without the `ngram` cell.
