@@ -402,7 +402,8 @@ module in f32 reproduced the engine's layer-0 MoE input with `1.3497e-7` RMS. Th
 checkpoint declares dynamic block-128 FP8 activations; `act_quant_f8_inplace` is a deliberate
 native-FP8 fidelity step (the GEMV itself multiplies f32 activations by dequantized FP8 weights),
 so removing it to agree with a BF16 eager oracle would change the model's arithmetic rather than
-fix a defect. Exact argmax within one BF16 ULP is not a valid gate across those execution modes,
+fix a defect. (2026-12-23: the family's second member, Qwen4-35B-A3B, uses another activation scale,
+first-party W8A8's amax/448, chosen by member in `qwen_config/member.rs`.) Exact argmax within one BF16 ULP is not a valid gate across those execution modes,
 especially at router and logit near-ties. `tests/qwen-parity.sh` now pools four independent
 256-token sequential windows (1,020 scored positions), records ids/top-2 for diagnosis only, and
 requires the paired dNLL 95% CI to lie inside +/-ln(1.01) with its half-width strictly below the

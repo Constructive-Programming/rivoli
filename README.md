@@ -29,7 +29,8 @@ hot local NVMe under `/var/run/sys-gpu.lock` with an empty KFD contention witnes
 | **GLM-5.2** | 753B / 40B | 256 (8) | MLA + DSA lightning indexer | int3-vq, int4 | **3.03** (115 GiB, 512 tok, mean of 3 arms) | **decoding + serving** (32/32 parity; `smoke-glm.sh` 12/12) |
 | **Muse Glimmer-30B** | 30B dense | — | GQA 32/2, SWA 2048 + full | BF16, FP8 | 2.56 (bf16, pre-framing baseline) | **decoding + serving** (3/3 goldens; DFlash drafter converter + oracle) |
 | **Kimi-K3** | 2.8T / 104B | 896+2 (16) | 69 KDA linear + 24 gated MLA | native MXFP4 (`.f4`) | — (first 16-tok decode verified) | **decode-ready** (KDA 2.3e-7 vs reference) |
-| **Qwen3.8-Flash-Next** | 180B / 6B | 512+1 (10) | 36 GDN linear + 12 sparse | FP8 | — | **under construction** (S0–S5 built; CLI refuses until S6–S8) |
+| **Qwen3.8-Flash-Next** | 180B / 6B | 512+1 (10) | 36 GDN linear + 12 sparse | FP8 | — | **decoding + serving** (first-party paired-dNLL PASS @ 6,120 tok; 1M-token prefill) |
+| **Qwen4-35B-A3B** | 35B / 3B | 256 (8) | 30 GDN linear + 10 sparse | FP8 | **6.26** (100 GiB, all experts resident) · **5.31** (20 GiB streaming) | **decoding + serving** (first-party paired-dNLL PASS @ 10,200 tok; `smoke-qwen4-moe.sh` 21/21) |
 
 See [docs/investigations/inkling2-port.md](docs/investigations/inkling2-port.md) and
 [docs/00-orientation/INDEX.md](docs/00-orientation/INDEX.md) for full paired-dNLL quality
@@ -191,7 +192,7 @@ One converter per architecture lives under `crates/cli/src/bin/`:
   DeepSeek-V4-Flash-0731 support)
 - `convert_glimmer` (`--fp8` optional) + `convert_glimmer_drafter`
 - `convert_k3` (Kimi-K3 `.f4`)
-- `convert_qwen` (Qwen3.8-Flash-Next)
+- `convert_qwen` (Qwen3.8-Flash-Next and Qwen4-35B-A3B)
 - `convert_inkling` (Inkling 2 Mini: default BF16, `--mxfp8`, `--f4`, `--fp8` dense trunk)
 - `convert_inkling_small` (Inkling 2 Small: native `.mxfp8`, `--fp8` dense trunk, `--f4`
   MXFP4 experts, and `--from-mxfp8` to convert an existing `.mxfp8` artifact locally at NVMe

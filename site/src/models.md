@@ -16,6 +16,7 @@ table, not something encoded in code names.
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
 | Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | —[^none] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
+| Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 6.3 / 5.3[^q4-tps] | — |
 
 ## Pipeline and verification
 
@@ -27,7 +28,8 @@ table, not something encoded in code names.
 | Muse Glimmer | ✓ | ✓[^dflash] | ✓ | ✓ | goldens 3/3 | halves[^halves] | — |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ | 8/8 ids | 16/16 | — |
 | Inkling 2 Small | ✓ | ✓ | ✓ | ✓ | logits 1.5e-5[^small-ref] | 17/17 | F4 paired-dNLL bar[^small-f4] |
-| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref] | 14/14 | parity red[^qw-par] |
+| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref], dNLL in band[^qw-par] | 14/14 | — |
+| Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ | dNLL in band[^q4-par] | 21/21 | — |
 
 ✓ built and passing · ✗ refused at startup with the reason · — not built or not measured.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
@@ -130,9 +132,21 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     first-party ids 8/8. The smoke's 32-token bench cell matches ids the tree recorded itself,
     so it is a regression pin, not a parity claim.
 
-[^qw-par]: The first-party parity gate pools four 256-token windows and requires the paired
-    dNLL 95% interval to lie inside ±ln(1.01). It is red: mean +0.0111, interval
-    [+0.0001, +0.0222]. Parity is not claimed.
+[^qw-par]: Paired dNLL against the first-party FP8 path on 24 texts, 6,120 positions: mean
+    −0.00002, 95% interval [−0.0057, +0.0057], inside the ±ln(1.01) band. 2026-12-23.
+
+[^q4-p]: From the model's name, not from Artificial Analysis.
+
+[^q4]: Hybrid: 30 Gated DeltaNet (linear) layers and 10 indexed sparse-attention layers, with a
+    shared expert beside the routed ones.
+
+[^q4-tps]: `--max-mem 100` with every expert resident / `--max-mem 20` streaming them, 64 tokens,
+    default prompt, 2026-12-23.
+
+[^q4-par]: Paired dNLL against the first-party FP8 path on 40 texts, 10,200 positions: mean
+    −0.0001, 95% interval [−0.0065, +0.0063], inside the ±ln(1.01) band. The first 32 greedy ids
+    of the reference prompt are identical; longer replies leave the reference at near-ties.
+    2026-12-23.
 
 [^k3-dec]: Correctness only so far: a first 16-token decode, coherent.
 
