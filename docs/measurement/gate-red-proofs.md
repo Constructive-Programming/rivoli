@@ -4409,6 +4409,12 @@ added noise of 0.6 nats as `underpowered`, a margin of 1.25 at the split of `p8`
 `prompt ids differ`. The first try was refused, because the resume key held the fixture directory's path; it now holds the
 input's hash and the arguments without that path.
 
+**A defect in the model (2026-12-23).** A shadow artifact with the `down_proj` scales of all 256 experts of layer 20 times
+1.25 is red as `outside`: mean +0.0041, interval [-0.0029, +0.0112]. It is a narrow red. Against the clean engine the
+defect costs 0.0042 +- 0.0045 nats, so this is about the smallest mean error the gate can see, and one of its size could pass
+on other texts. The greedy half did not see it: all eight splits stay under the margin bound. Smaller defects are the
+operator and chain suites' to find.
+
 **Not shown.** No device run for the sibling yet: its reference is being made.
 
 ## 37-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
