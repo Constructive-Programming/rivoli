@@ -4110,6 +4110,10 @@ new symbol `silu_mul_bf16`; `identical=157`, with `swiglu` 69 lines before and a
 
 *Standing plant not rerun.* `tests/bit-identity/plants/launch/moe.patch` was retargeted because `silu` left `moe.rs`; its device arm
 (`tests/bit-identity/build-launch-plants.sh`, which builds from `git archive HEAD`) has NOT been rerun in the new form.
+*Corrected 2026-12-23:* it has been rerun. Binary `l2`, built by that script at `d8048968`, reddened exactly the five rows its
+manifest predicts (`gated_delta_recurrent_f32`, `gdn_recurrent_f32`, `moe_expert_range`, `moe_expert_range_i4`,
+`moe_expert_range_f4_situ`) and left the other 61 of 66 bit-identical: `rows=66 of 66 red=5 vacuous=0 rc=101`, judged GREEN by
+`--expect-red`. Log directory `/var/cache/rivoli/scratch/bit-identity/20261223T031009-3378709`.
 
 ## 37. The routed-expert arithmetic dispatch and its chain rows (2026-12-16)
 
@@ -4415,7 +4419,10 @@ defect costs 0.0042 +- 0.0045 nats, so this is about the smallest mean error the
 on other texts. The greedy half did not see it: all eight splits stay under the margin bound. Smaller defects are the
 operator and chain suites' to find.
 
-**Not shown.** No device run for the sibling yet: its reference is being made.
+**The sibling (2026-12-23).** The gate is green for Qwen3.8-Flash-Next: 24 arms, 6,120 positions, every witness empty. The same arms
+judged against changed copies of the reference: an unchanged copy stays green, a shift of 0.01 nats is red as `outside`, added noise
+of 0.6 nats as `underpowered`, two references exchanged and a text edited after scoring are red as `scored on another text`. This
+member has no greedy half, and no defect was planted in its model.
 
 ## 37-sexies. Real-weight rows of the W8A8 anchor (2026-12-22)
 
