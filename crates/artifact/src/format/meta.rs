@@ -224,7 +224,7 @@ pub fn require_aux(src_dir: impl AsRef<Path>, aux: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Write `<out_dir>/manifest.json` and copy `aux` (tokenizer and friends) beside it, so the
+/// Copy `aux` (tokenizer and friends) into `out_dir`, then write `manifest.json` beside it, so the
 /// artifact is self-contained. The last step of every converter.
 ///
 /// > **CORRECTED 2026-08-16.** This doc block said "a missing aux file is a WARNING rather
@@ -249,9 +249,6 @@ pub fn finish_artifact(
         out: out_dir,
         src: src_dir,
     } = dirs;
-    let path = format!("{out_dir}/manifest.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(manifest)?)
-        .with_context(|| format!("write {path}"))?;
     for name in aux {
         std::fs::copy(format!("{src_dir}/{name}"), format!("{out_dir}/{name}"))
             .with_context(|| format!("{tool}: copy {name} into the artifact"))?;
@@ -266,7 +263,10 @@ pub fn finish_artifact(
         );
         eprintln!("{tool}: copied {name}");
     }
-    Ok(())
+    // Last, so that a new directory with a manifest is a whole artifact.
+    let path = format!("{out_dir}/manifest.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(manifest)?)
+        .with_context(|| format!("write {path}"))
 }
 
 /// Provenance of the artifact's `.i4` expert set: which tool produced it, from what,

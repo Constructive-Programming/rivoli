@@ -99,7 +99,8 @@ struct NgramJob<'a> {
     parts: usize,
     head_dim: usize,
     out_dir: &'a str,
-    can_reuse: bool,
+    /// The layers whose files are this source's ([`SourceFingerprint::recorded_layers`]).
+    reusable: Range<usize>,
 }
 
 /// The one PLE layer's ORDINAL within `ple_layer_ids` — not its `layer_idx`, which is 1. At
@@ -107,7 +108,7 @@ struct NgramJob<'a> {
 const PLE_ORDINAL: u64 = 0;
 
 impl<'a> NgramJob<'a> {
-    fn new(plan: &ArtifactPlan<'a>, can_reuse: bool) -> Result<Self> {
+    fn new(plan: &ArtifactPlan<'a>, reusable: Range<usize>) -> Result<Self> {
         let t = plan.cfg;
         Ok(Self {
             host: t.ple_host_layer()?,
@@ -116,8 +117,13 @@ impl<'a> NgramJob<'a> {
             parts: t.split_ngram_parts,
             head_dim: t.ngram_head_dim()?,
             out_dir: plan.out_dir,
-            can_reuse,
+            reusable,
         })
+    }
+
+    /// Whether files holding `layer`'s tensors are this source's, from an earlier run.
+    fn may_reuse(&self, layer: usize) -> bool {
+        self.reusable.contains(&layer)
     }
 }
 
@@ -216,9 +222,9 @@ struct Args {
     /// shards, and the member's tokenizer files copied into the artifact.
     src_dir: String,
 
-    /// Artifact directory to write. Created if absent; an existing per-layer expert file or
-    /// n-gram shard is REUSED rather than rewritten, so a killed run resumes on the same command
-    /// line.
+    /// Artifact directory to write. Created if absent. An existing per-layer expert file or
+    /// n-gram shard is reused only when the directory's manifest.json records its layer as converted
+    /// from this same source; a run killed before it writes the manifest therefore starts over.
     out_dir: String,
 
     #[command(flatten)]
@@ -271,21 +277,21 @@ fn confront_chat_template(src_dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stable FNV-1a fingerprint over the source checkpoint's `config.json` and
-/// `model.safetensors.index.json` bytes. Used to prove an existing expert or n-gram output came
-/// from the SAME source checkpoint before reusing it on resume.
+/// Stable FNV-1a fingerprint of the source checkpoint: the bytes of its `config.json` and
+/// `model.safetensors.index.json`, and the name, size and modification time of every shard. The
+/// two files alone do not name a checkpoint: a fine-tune or a new upload with the same layout has
+/// the same ones. A copy that does not keep the times only costs a rewrite.
 struct SourceFingerprint(String);
 
 impl SourceFingerprint {
     fn compute(src_dir: &str) -> Result<Self> {
-        let cfg = std::fs::read(format!("{src_dir}/config.json"))
-            .with_context(|| format!("read {src_dir}/config.json"))?;
-        let idx = std::fs::read(format!("{src_dir}/{INDEX}"))
-            .with_context(|| format!("read {src_dir}/{INDEX}"))?;
-        let mut buf = Vec::with_capacity(cfg.len() + idx.len() + 1);
-        buf.extend_from_slice(&cfg);
-        buf.push(0);
-        buf.extend_from_slice(&idx);
+        let mut buf = Vec::new();
+        for name in ["config.json", INDEX] {
+            let path = format!("{src_dir}/{name}");
+            buf.extend(std::fs::read(&path).with_context(|| format!("read {path}"))?);
+            buf.push(0);
+        }
+        buf.extend(shard_stamps(src_dir)?.join("\n").into_bytes());
         Ok(Self(format!("{:016x}", rivoli_core::hash::fnv1a(&buf))))
     }
 
@@ -293,18 +299,59 @@ impl SourceFingerprint {
         &self.0
     }
 
-    /// Check whether `out_dir/manifest.json` records this same `qwen_source.fingerprint`.
-    /// Without a matching fingerprint, existing output files cannot be trusted to belong to this
-    /// source checkpoint and must be rewritten rather than paired with new manifest provenance.
-    fn matches_manifest(&self, out_dir: &str) -> bool {
+    /// The layers `out_dir/manifest.json` records as converted from this same source: the only
+    /// ones whose files a run may reuse. Empty when the manifest is missing, unreadable as JSON or
+    /// another source's. A file outside the range can be another checkpoint's, left there by an
+    /// earlier run, with the same names and shapes.
+    fn recorded_layers(&self, out_dir: &str) -> Result<Range<usize>> {
         let path = format!("{out_dir}/manifest.json");
-        let Ok(bytes) = std::fs::read(&path) else {
-            return false;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0..0),
+            Err(e) => return Err(e).with_context(|| format!("read {path}")),
         };
-        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            return false;
-        };
-        doc["qwen_source"]["fingerprint"].as_str() == Some(self.as_str())
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let block = &doc["qwen_source"];
+        let edge = |i: usize| block["layers"][i].as_u64().unwrap_or(0) as usize;
+        Ok(match block["fingerprint"].as_str() == Some(self.as_str()) {
+            true => edge(0)..edge(1),
+            false => 0..0,
+        })
+    }
+}
+
+/// The name, size and modification time of every shard in `src_dir`, sorted by name.
+fn shard_stamps(src_dir: &str) -> Result<Vec<String>> {
+    let mut stamps = Vec::new();
+    for entry in std::fs::read_dir(src_dir).with_context(|| format!("list {src_dir}"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "safetensors") {
+            // Followed, not the entry's own: a Hub cache holds links to its shards.
+            let meta = std::fs::metadata(&path).with_context(|| format!("stat {path:?}"))?;
+            let time = meta.modified()?;
+            stamps.push(format!("{:?} {} {time:?}", path.file_name(), meta.len()));
+        }
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
+/// Set a manifest aside whose files this run is about to overwrite with another source's. Left in
+/// place, it would vouch for the mix if this run is killed before it writes its own.
+fn withdraw_manifest(out_dir: &str) -> Result<()> {
+    let path = format!("{out_dir}/manifest.json");
+    match std::fs::rename(&path, format!("{path}.stale")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("set the stale {path} aside"))
+        }
+        Err(_) => Ok(()),
+        Ok(()) => {
+            eprintln!(
+                "{TOOL}: {path} describes another source or range and is now {path}.stale; do not \
+                 put it back once this run has written a file"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -496,9 +543,12 @@ fn write_artifact(plan: &ArtifactPlan<'_>, names: &[&str]) -> Result<serde_json:
     let consumed = TensorCount(names.iter().filter(|&&n| in_scope(n)).count());
     std::fs::create_dir_all(plan.out_dir)?;
     let fingerprint = SourceFingerprint::compute(plan.src_dir)?;
-    let job = NgramJob::new(plan, fingerprint.matches_manifest(plan.out_dir))?;
+    let job = NgramJob::new(plan, fingerprint.recorded_layers(plan.out_dir)?)?;
     let src = Safetensors::open_indexed(plan.src_dir, &in_scope)?;
     print_plan(plan.cfg, &job);
+    if job.reusable.is_empty() {
+        withdraw_manifest(plan.out_dir)?;
+    }
 
     let mut emitted = write_streamed(&src, &job, plan.cfg, plan.grid)?;
     emitted += write_resident(&src, plan.census, &in_scope, plan.out_dir)?;
@@ -507,7 +557,7 @@ fn write_artifact(plan: &ArtifactPlan<'_>, names: &[&str]) -> Result<serde_json:
 }
 
 /// The `qwen_source` block: the member's chain, the layers covered, and the source fingerprint a
-/// resumed run reads back before it reuses a file (`SourceFingerprint::matches_manifest`).
+/// resumed run reads back before it reuses a file (`SourceFingerprint::recorded_layers`).
 /// `num_hidden_layers` is deliberately left alone — `layer_types`, `ple_layer_ids` and
 /// `full_attention_interval` are all indexed by the REAL layer id, so renumbering a partial
 /// artifact as a small MODEL would mis-key every one of them.
@@ -532,7 +582,7 @@ fn write_streamed(
             cfg,
             layer,
             out_dir: job.out_dir,
-            can_reuse: job.can_reuse,
+            can_reuse: job.may_reuse(layer),
             grid,
         })?;
     }

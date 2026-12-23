@@ -29,7 +29,7 @@ pub(super) fn reusable_ngram_shard(path: &str, row: u64, want_shape: &[usize]) -
 /// says the convention was read correctly.
 fn write_ngram_shards(src: &Safetensors, job: &NgramJob<'_>) -> Result<TensorCount> {
     let (hash, host, parts, head_dim) = (&job.hash, job.host, job.parts, job.head_dim);
-    let (out_dir, can_reuse) = (job.out_dir, job.can_reuse);
+    let (out_dir, can_reuse) = (job.out_dir, job.may_reuse(job.host));
     let mut row = 0u64;
     let mut held = TensorCount::default();
     for s in 0..parts {

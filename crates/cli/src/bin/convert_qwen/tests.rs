@@ -101,10 +101,13 @@ fn assert_zero_ngram_scale_refused(ws: &ScratchDir) {
     );
 }
 
-fn stamp_manifest(ws: &ScratchDir, fp: &str) {
+fn stamp_manifest(dir: &str, fp: &str, layers: std::ops::Range<usize>) {
     std::fs::write(
-        ws.root.join("manifest.json"),
-        serde_json::json!({ "qwen_source": { "fingerprint": fp } }).to_string(),
+        format!("{dir}/manifest.json"),
+        serde_json::json!({
+            "qwen_source": { "fingerprint": fp, "layers": [layers.start, layers.end] }
+        })
+        .to_string(),
     )
     .expect("write manifest");
 }
@@ -174,43 +177,52 @@ fn bf16_typed_loading_preserves_resident_and_ngram_scale_without_widening() {
     assert_zero_ngram_scale_refused(&ws);
 }
 
-/// **F5: Existing expert/ngram outputs are NEVER reused on path existence alone.**
-///
-/// Reuse requires BOTH a matching source fingerprint in `manifest.json` AND a complete,
-/// schema-valid output safetensors file. Stale fingerprints or truncated/schema-mismatched
-/// outputs must be rejected by the reuse predicate so they are overwritten.
-///
-/// RED PROOF: returning `true` when `std::fs::metadata(path).is_ok()` fails the stale-manifest
-/// and wrong-schema assertions below.
+/// Only the layers the manifest records for this source are reused. Checkpoint B converted for
+/// layer 0 alone, over a directory that held all of A, leaves A's later layers on disk.
 #[test]
-fn reuse_requires_matching_source_fingerprint_and_complete_output_schema() {
+fn only_the_layers_recorded_for_this_source_are_reused() {
+    let ws = ScratchDir::new("recorded-layers");
+    let root = ws.root.to_str().expect("utf-8 root path");
+    let recorded = |fp: &str| {
+        let fp = SourceFingerprint(fp.to_string());
+        fp.recorded_layers(root).expect("read the manifest")
+    };
+    assert!(recorded("b").is_empty(), "no manifest");
+    stamp_manifest(root, "b", 0..1);
+    assert_eq!(recorded("b"), 0..1);
+    assert!(recorded("a").is_empty(), "another source");
+    std::fs::write(ws.root.join("manifest.json"), b"{").expect("truncate the manifest");
+    assert!(recorded("b").is_empty(), "a truncated manifest");
+}
+
+/// A run on checkpoint B over checkpoint A's directory, killed half way, must not leave A's
+/// manifest behind: the next run on A would reuse B's files.
+#[test]
+fn a_withdrawn_manifest_vouches_for_nothing() {
+    let ws = ScratchDir::new("stale-manifest");
+    let root = ws.root.to_str().expect("utf-8 root path");
+    withdraw_manifest(root).expect("no manifest is not an error");
+    stamp_manifest(root, "a", 0..2);
+    withdraw_manifest(root).expect("set it aside");
+    let a = SourceFingerprint("a".to_string());
+    assert!(a.recorded_layers(root).expect("read").is_empty());
+    assert!(ws.root.join("manifest.json.stale").exists());
+}
+
+/// An n-gram shard is reused only when it is a complete file of the expected row and shape.
+///
+/// RED PROOF: returning `true` when `std::fs::metadata(path).is_ok()` fails the wrong-schema
+/// assertions below.
+#[test]
+fn an_ngram_shard_is_reused_only_with_the_complete_expected_schema() {
     let ws = ScratchDir::new("reuse-guard");
     let shard_str = ws.file("ngram.000.safetensors");
-    let root_str = ws.root.to_str().expect("utf-8 root path");
-    let fp = SourceFingerprint("deadbeef00000001".to_string());
-
-    // 1. No manifest -> cannot reuse even if file exists with valid schema.
     let payload = vec![0x38u8; 4 * 160];
     let _ = write_and_open(
         &shard_str,
         &[("ngram.rows.0", Dtype::F8E4M3, &[4, 160], &payload)],
     );
     assert!(reusable_ngram_shard(&shard_str, 0, &[4, 160]));
-    assert!(
-        !fp.matches_manifest(root_str),
-        "missing manifest must prevent reuse"
-    );
-
-    // 2. Stale fingerprint in manifest -> cannot reuse.
-    stamp_manifest(&ws, "0000000000000000");
-    assert!(
-        !fp.matches_manifest(root_str),
-        "mismatched source fingerprint must prevent reuse"
-    );
-
-    // 3. Matching fingerprint -> allowed ONLY when schema also matches.
-    stamp_manifest(&ws, fp.as_str());
-    assert!(fp.matches_manifest(root_str));
     assert!(
         !reusable_ngram_shard(&shard_str, 0, &[8, 160]),
         "wrong row count must prevent reuse"
@@ -219,8 +231,6 @@ fn reuse_requires_matching_source_fingerprint_and_complete_output_schema() {
         !reusable_ngram_shard(&shard_str, 4, &[4, 160]),
         "wrong starting row name must prevent reuse"
     );
-
-    // 4. Corrupt/truncated file -> cannot reuse.
     std::fs::write(&shard_str, b"not-a-safetensors").expect("corrupt file");
     assert!(
         !reusable_ngram_shard(&shard_str, 0, &[4, 160]),
@@ -654,5 +664,74 @@ fn a_qwen4_moe_layer_converts_whole_and_its_provenance_names_the_copy() {
         "artifact-qwen4-moe",
         QWEN4_MOE_CONFIG,
         "f32 scale grids copied",
+    );
+}
+
+/// A run rewrites a layer file the manifest does not record for this source, and keeps the one it
+/// does. The file's last byte is flipped first: the schema still passes, so only the record tells
+/// the two apart, and the flip shows which happened.
+///
+/// RED PROOFS (planted): `self.reusable.contains(&layer)` changed to `layer < usize::MAX && !self.reusable.is_empty()`
+/// reddens the row of the other layer; `withdraw_manifest(plan.out_dir)?` removed reddens the
+/// last assertion.
+#[test]
+fn a_run_rewrites_the_layers_its_manifest_does_not_record() {
+    let ws = ScratchDir::new("artifact-reuse");
+    let source = weighted_source::<Qwen4Moe>(&ws, QWEN4_MOE_CONFIG);
+    let census = Census::of::<Qwen4Moe>().expect("the member's census");
+    let out = ws.out_str();
+    let plan = ArtifactPlan {
+        cfg: &source.cfg,
+        census: &census,
+        grid: ScaleGrid::F32Verbatim,
+        range: 0..1,
+        src_dir: &source.dir,
+        out_dir: out,
+    };
+    let names: Vec<&str> = source.names.iter().map(String::as_str).collect();
+    let block = write_artifact(&plan, &names).expect("a complete layer converts");
+    let own = block["fingerprint"].as_str().expect("a fingerprint");
+    let path = format!("{out}/L00.experts.safetensors");
+    let written = std::fs::read(&path).expect("read the layer file");
+    let mut foreign = written.clone();
+    *foreign.last_mut().expect("a payload") ^= 1;
+
+    for (fp, layers, want) in [
+        (own, 0..1, &foreign),
+        (own, 1..2, &written),
+        ("another source", 0..1, &written),
+    ] {
+        std::fs::write(&path, &foreign).expect("plant the foreign file");
+        stamp_manifest(out, fp, layers.clone());
+        write_artifact(&plan, &names).expect("convert again");
+        let kept = std::fs::read(&path).expect("read the layer file");
+        assert!(&kept == want, "{fp}, layers {layers:?} recorded");
+    }
+    assert!(!std::fs::exists(format!("{out}/manifest.json")).expect("look for the manifest"));
+}
+
+/// Two uploads with one config and one index are told apart by their shards.
+#[test]
+fn a_fingerprint_covers_the_shards_and_not_only_the_index() {
+    let ws = ScratchDir::new("fingerprint");
+    let source = weighted_source::<Qwen4Moe>(&ws, QWEN4_MOE_CONFIG);
+    let print = || {
+        SourceFingerprint::compute(&source.dir)
+            .expect("fingerprint")
+            .0
+    };
+    let first = print();
+    assert_eq!(first, print(), "an untouched source");
+    let shard = std::fs::File::options()
+        .write(true)
+        .open(&source.shard)
+        .expect("open the shard");
+    shard
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .expect("set the shard's time");
+    assert_ne!(
+        first,
+        print(),
+        "a shard of the same size written at another time"
     );
 }
