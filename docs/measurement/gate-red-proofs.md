@@ -4474,3 +4474,27 @@ buffer for every expert, with no join between one expert's scatter and the next 
 `copy_in_at` waits for a null-stream kernel that still has to read the old bytes. The red arm runs with it every time: the
 same overwrite under a reader on another stream. On the device (2026-12-23, empty witness), 64 iterations at each of five sizes
 from 8 B to 32 KiB: the null-stream reader lost its input 0 times, the reader on the other stream 64 times of 64.
+
+## 43-octies. The scripts behind the W8A8 references (2026-12-24)
+
+`crates/oracles/tests/w8a8_capture_scripts.rs` reads the hashes stamped in the references and hashes the
+vendored script each one names: 96 parity references of the member with five stamps each, 48 of the
+sibling with one, `load32` with four, and the operator goldens' pin with nine. Clean: 4 of 4 green.
+
+One byte was appended to each of the twelve stamped files in turn, then restored. Every plant reddened,
+and only the tests whose references name that file:
+
+| changed file | red |
+|---|---|
+| `drivers/` (four scripts, one input file) | operator goldens |
+| `t16/w8a8_model.py` | smoke, member parity, operator goldens |
+| `t16/inputs.json` | smoke, operator goldens |
+| `t16/ref/driver.py`, `t16/ref/cells.json` | member parity |
+| `sib13/sib_w8a8_golden.py` | sibling parity |
+| `stack/`, both files | smoke, member parity, operator goldens |
+
+A stamp changed inside one reference (`w09-law.nll`) reddened member parity. A byte appended to
+`drivers/test_w8a8_draws.py` stayed green: no reference stamps the self-tests and their fixtures, the
+launchers or the input makers, so nothing holds them. The first version of the test skipped the member's
+eight `.top2` tables in the belief that they carry no stamps; the review found that they do. A stamp
+changed in one of them (`p1-coding.top2`) now reddens member parity.

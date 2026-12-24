@@ -1,0 +1,592 @@
+{
+ "gauss_table_sha256": "581f6f0e675572607bed081834aa47cbd5acc56ba93a6dd5517eb18bf4380119",
+ "inputs": {
+  "w8a8-anchor-1": {
+   "decode": {
+    "adv.h": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "1fd25f2145b71966be865eb74359b496a51b16ef21138e23126a9417dc4c1041",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "adv.x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "285818dc5a8072c59a165bb38d9d2c51f021cf85c11ba6c5ccfdfacaddcdbcf8",
+     "shape": [
+      14,
+      2048
+     ]
+    },
+    "cancel.down.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "4fdf5d867cce9b4cbe097dd915b313b510a76cc363aea1265cda0b28b7a83195",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.down.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c54d02498c553f6b000c0e8c2c7f90dc2c850358b57f01147f29dd7a5fb04b58",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.up.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c643280c2ef56e03e5c62b2b14ac5ad55ecde192f6bbe17343bbc6df766d3c54",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "cancel.up.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "45f8173add871a2f500ce497f4170fd2d7934b22598da9bb99cfcd07bbcd7011",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "down.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "a2cac1f595c6f8565d8749c91c797eb129e9cd5c123b5f36778662dc0670ddf6",
+     "shape": [
+      16,
+      16,
+      4
+     ]
+    },
+    "down.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "3be8999f2e124c5056d20707b7d62d11c231bce0c001f2060801474276764598",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "down.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "70982e7056728094366d23d11dd1e3cf8a88bdf85c13f258b5a7b14586bbee35",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "route.index": {
+     "dtype": "int64",
+     "kind": "int64",
+     "sha256": "9cde2fbe6227941af6548c3a5b66d62ea885d6cf2e07c8d9a2d1f76a73e76371",
+     "shape": [
+      1,
+      8
+     ]
+    },
+    "route.weight": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "80b46bec2db1c600a14cb189ae66971995d3ae3dd5a2c45134a52b55de427cdd",
+     "shape": [
+      1,
+      8
+     ]
+    },
+    "up.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "16b3b986258b99fc91385f340bef09ca8e07adc1f08bbfa8fbe74a416fed538c",
+     "shape": [
+      16,
+      8,
+      16
+     ]
+    },
+    "up.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "a0a20633cba81ba9b0871579a9273bdd3fad29a15c393793ea899f7ae7935ef1",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "up.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "e3c7698dcf69e23cfaa6c00a579e4e964df416b6c03a5ac4b4caba956334ed63",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "54ccf6738e55b43fb2f4d931fee958423d25bdd5c60e32d2f4eb334dca2c5405",
+     "shape": [
+      1,
+      2048
+     ]
+    }
+   },
+   "prefill": {
+    "adv.h": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "1fd25f2145b71966be865eb74359b496a51b16ef21138e23126a9417dc4c1041",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "adv.x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "285818dc5a8072c59a165bb38d9d2c51f021cf85c11ba6c5ccfdfacaddcdbcf8",
+     "shape": [
+      14,
+      2048
+     ]
+    },
+    "cancel.down.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "4fdf5d867cce9b4cbe097dd915b313b510a76cc363aea1265cda0b28b7a83195",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.down.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c54d02498c553f6b000c0e8c2c7f90dc2c850358b57f01147f29dd7a5fb04b58",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.up.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c643280c2ef56e03e5c62b2b14ac5ad55ecde192f6bbe17343bbc6df766d3c54",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "cancel.up.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "45f8173add871a2f500ce497f4170fd2d7934b22598da9bb99cfcd07bbcd7011",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "down.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "a2cac1f595c6f8565d8749c91c797eb129e9cd5c123b5f36778662dc0670ddf6",
+     "shape": [
+      16,
+      16,
+      4
+     ]
+    },
+    "down.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "3be8999f2e124c5056d20707b7d62d11c231bce0c001f2060801474276764598",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "down.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "70982e7056728094366d23d11dd1e3cf8a88bdf85c13f258b5a7b14586bbee35",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "route.index": {
+     "dtype": "int64",
+     "kind": "int64",
+     "sha256": "e7f7e141a2ef457f69fb3861673bb577158c107bece7fe64c329659e73126c8c",
+     "shape": [
+      5,
+      8
+     ]
+    },
+    "route.weight": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "d186c181e39efce31337f645ad7755f42ee4414d4b8fa43ad7350fc6c226b251",
+     "shape": [
+      5,
+      8
+     ]
+    },
+    "up.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "16b3b986258b99fc91385f340bef09ca8e07adc1f08bbfa8fbe74a416fed538c",
+     "shape": [
+      16,
+      8,
+      16
+     ]
+    },
+    "up.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "a0a20633cba81ba9b0871579a9273bdd3fad29a15c393793ea899f7ae7935ef1",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "up.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "e3c7698dcf69e23cfaa6c00a579e4e964df416b6c03a5ac4b4caba956334ed63",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "e33161ce22ed3375bb7fc6e7f40644947414a73075659d594095ea3b14a0c8a3",
+     "shape": [
+      5,
+      2048
+     ]
+    }
+   }
+  },
+  "w8a8-anchor-2": {
+   "decode": {
+    "adv.h": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "7fcc7c436e95df05070bb8f7f2c49dbe6235f130ec2f758cfbce17d163791e9d",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "adv.x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "5b7fd201e7b9b6b8f31f3bc54189e3afae908b7b7284a76f9294049393a05302",
+     "shape": [
+      14,
+      2048
+     ]
+    },
+    "cancel.down.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "09ba9084f03f345ac820f429ef5ca10863917c9fdf77343e8e4f91e0667c906a",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.down.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "78c2d0dfd1165a120350fd5bff19db13be98f8eb7b0cf58cbb696368e92d840a",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.up.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "0a1aa111d7eada1210e5d5195003701d6a34ccce87451072983b9fd5696f4a42",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "cancel.up.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c4e81aa11a86f1ad389bf223ff8837436483e05dee837a1e0f2ca9c83cb86475",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "down.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "24a8a8a277bc4922f7d31467867c693eaa3987d92c81f57762f097a97354cc6f",
+     "shape": [
+      16,
+      16,
+      4
+     ]
+    },
+    "down.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "d4b22ce40fe3c6928d7bc9f6fb2ec68f5aeaac48a7cb9873aefe0ade58ea6026",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "down.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "01f92ec3d5f624b4ca4439ce0ca216f58036015b725a0eb0e7383dbf481ef41d",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "route.index": {
+     "dtype": "int64",
+     "kind": "int64",
+     "sha256": "89d24c8555fc62628ace8dd9be2eda09a04ba4a311ff078986f31d3afa50785c",
+     "shape": [
+      1,
+      8
+     ]
+    },
+    "route.weight": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "da520c46bc32f5bf2041cecc33092a61ae047d15d68028570ea44750fbcc5ad0",
+     "shape": [
+      1,
+      8
+     ]
+    },
+    "up.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "d3629d56ace780261a05e6e844134ce7bf8626c3c56e103448212801e440c98b",
+     "shape": [
+      16,
+      8,
+      16
+     ]
+    },
+    "up.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "3f5d31ec4ce351615ad7a21027ec319089702ff4eed068d5a37afaa6efad7210",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "up.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "88811a0e78c397b6a366e61b6497231233846203b64a9daf4723dc5ef5a7f310",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "ded452b74d55387a2d7422f3b95a4c9260e08bafcda2b65abb5b6a736bbe8175",
+     "shape": [
+      1,
+      2048
+     ]
+    }
+   },
+   "prefill": {
+    "adv.h": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "7fcc7c436e95df05070bb8f7f2c49dbe6235f130ec2f758cfbce17d163791e9d",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "adv.x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "5b7fd201e7b9b6b8f31f3bc54189e3afae908b7b7284a76f9294049393a05302",
+     "shape": [
+      14,
+      2048
+     ]
+    },
+    "cancel.down.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "09ba9084f03f345ac820f429ef5ca10863917c9fdf77343e8e4f91e0667c906a",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.down.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "78c2d0dfd1165a120350fd5bff19db13be98f8eb7b0cf58cbb696368e92d840a",
+     "shape": [
+      4,
+      512
+     ]
+    },
+    "cancel.up.gauss": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "0a1aa111d7eada1210e5d5195003701d6a34ccce87451072983b9fd5696f4a42",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "cancel.up.uniform": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c4e81aa11a86f1ad389bf223ff8837436483e05dee837a1e0f2ca9c83cb86475",
+     "shape": [
+      4,
+      2048
+     ]
+    },
+    "down.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "24a8a8a277bc4922f7d31467867c693eaa3987d92c81f57762f097a97354cc6f",
+     "shape": [
+      16,
+      16,
+      4
+     ]
+    },
+    "down.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "d4b22ce40fe3c6928d7bc9f6fb2ec68f5aeaac48a7cb9873aefe0ade58ea6026",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "down.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "01f92ec3d5f624b4ca4439ce0ca216f58036015b725a0eb0e7383dbf481ef41d",
+     "shape": [
+      16,
+      2048,
+      512
+     ]
+    },
+    "route.index": {
+     "dtype": "int64",
+     "kind": "int64",
+     "sha256": "6fe6b7f50385c1036fffcdc22060f1d143c1e1f863fa65606d2d960af18574fe",
+     "shape": [
+      5,
+      8
+     ]
+    },
+    "route.weight": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "5b167757e5d556012fd3c366a2028210519d28a599cec3f127c9cf378a3017a3",
+     "shape": [
+      5,
+      8
+     ]
+    },
+    "up.s": {
+     "dtype": "uint32",
+     "kind": "fp32",
+     "sha256": "d3629d56ace780261a05e6e844134ce7bf8626c3c56e103448212801e440c98b",
+     "shape": [
+      16,
+      8,
+      16
+     ]
+    },
+    "up.w.gauss": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "3f5d31ec4ce351615ad7a21027ec319089702ff4eed068d5a37afaa6efad7210",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "up.w.uniform": {
+     "dtype": "uint8",
+     "kind": "e4m3",
+     "sha256": "88811a0e78c397b6a366e61b6497231233846203b64a9daf4723dc5ef5a7f310",
+     "shape": [
+      16,
+      1024,
+      2048
+     ]
+    },
+    "x": {
+     "dtype": "uint16",
+     "kind": "bf16",
+     "sha256": "c3cd854fa201a0b4d14a6a3b0fc489754b1bcd49154295c944f9584cf43c083e",
+     "shape": [
+      5,
+      2048
+     ]
+    }
+   }
+  }
+ },
+ "provenance": "w8a8_draws.py (sha256 34450aecbae3f8b6777f0296fdd19f7dccd13eb9d307cdb08ecae322c17d920f) run 2026-12-16 under system python3 3.14.10 / numpy 2.5.4 with args -13 -8 -13 -8; the scale exponent range is measured from the checkpoint's 1,966,080 routed-expert weight_scale_inv values (agent-scripts/golden/scale_exp.py: up and down both [-13, -8], no zero scale)",
+ "scale_exp": {
+  "down": [
+   -13,
+   -8
+  ],
+  "up": [
+   -13,
+   -8
+  ]
+ }
+}

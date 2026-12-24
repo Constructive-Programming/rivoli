@@ -195,8 +195,29 @@ in `crates/oracles/src/tileq.rs`; armed run 18 passed, 0 failed, 0 ignored in 73
 - T3 holds the activation table twice rounded.
 - Plus fixture, provenance-pin and census tests, with an empty ignore allow-list.
 
-**Owed.** The capture drivers are not vendored (their CodeScene scores are under the bar and their
-hashes are stamped in the bins, so vendoring after a refactor needs a recapture decision); the qdq
-mechanism probe; the capability plant (withheld pending owner item 6); the unexplained post-arm GTT
+**Capturing again (added 2026-12-24).** `w8a8-capture/` beside this file holds the scripts, inputs and
+launchers that made the W8A8 references, byte for byte as they ran. `w8a8_capture_scripts.rs` holds
+them to the hashes the references carry, so they are not to be edited: a changed script is a new
+producer and needs a new capture. They name absolute scratch paths, so restore them there first, with
+`W=/var/cache/rivoli/scratch/qwen4-35b-w8a8` and `M=/var/cache/rivoli/scratch/qwen4-35b-work`:
+
+| from `w8a8-capture/` | to | makes |
+|---|---|---|
+| `drivers/` | `$W/drivers/` | the operator goldens, through `crates/oracles/tests/w8a8-anchor.sh` |
+| `t16/` | `$M/t16/` | `load32` and the real-weight rows (`w8a8-model.sh`); the member's parity cells (`ref/launch.sh`) |
+| `sib13/` | `$M/sib13/` | the sibling's parity cells (`arm.sh`) |
+| `gpu-turn.sh` | `$M/` | the device queue that the `t16/` and `sib13/` launchers source |
+| `stack/t38-freeze.txt` | `$W/venv-build/`, and installed as `$W/venv-t38` | the package versions |
+| `stack/sha256-*.txt` | `$W/hub-kernel/` | the pinned file list of the Hub kernel, whose tree goes in `$W/hub-kernel/<commit>/` |
+
+They also expect this repository at `/home/rhansen/orca/workspaces/rivoli/noddy`: the launchers source
+`tests/gpu-witness.sh` from it, and `sib_w8a8_golden.py` imports `tests/qwen-reference/qwen_ref_runner.py`
+at a pinned hash. The input makers read `crates/artifact/tests/qwen4-moe-d3a/` as `$M/d3a/`, and run on an
+environment at `$M/d3a/venv` made from its `venv-freeze.txt`. The environment `$W/venv-t38` was
+deleted on 2026-12-24 to free disk space. From the vendored place the self-tests of the draws and of
+the preflight pass on the system Python; those of the golden driver and the path gate need the
+environment and were not run again. No capture has been run from a restored copy.
+
+**Owed.** The qdq mechanism probe; the capability plant (withheld pending owner item 6); the unexplained post-arm GTT
 rise (455,827,456 B after a 31 MiB start); the `.so` provenance; the last fix batch of the gate was
 not re-reviewed.

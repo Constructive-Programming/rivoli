@@ -41,7 +41,7 @@
   },
   "record": {
     "note": "A record for readers; fixture.rs reads nothing under any record key. Provenance of the six operator goldens (tests/w8a8-anchor-{decode,prefill,tables}-*.bin; the seventh file is under real_rows), copied byte for byte from arm w8a8-gold3-A's out/. The bins carry their own stamps (hub_commit, kernel_list_sha256, venv_lock_sha256, driver_sha256, inputs_sha256, versions, device, path_gate, preflight, triton_shim); what a bin cannot carry is the run around it, which the checked fields above pin. A re-vendor invalidates every red proof measured against the old bytes.",
-    "generator": "The drivers live in scratch (/var/cache/rivoli/scratch/qwen4-35b-w8a8/drivers), not in the repo; their hashes are the bins' own driver_sha256 stamp. Vendoring them under crates/oracles/tests/ waits on CodeScene 10.0 for w8a8_golden.py and w8a8_preflight.py.",
+    "generator": "The drivers ran from /var/cache/rivoli/scratch/qwen4-35b-w8a8/drivers; the same bytes are vendored in docs/measurement/qwen4-35b-a3b-reference/w8a8-capture/drivers, and w8a8_capture_scripts.rs holds them to the bins' driver_sha256 stamp.",
     "capture_command": "crates/oracles/tests/w8a8-anchor.sh golden <arm>",
     "capture_launcher_sha256": "fa0b8180fe51434dc6a3173bc7cec9c313cdb3be6034b75b87c9ebaea06b94e5",
     "capture_launcher_note": "The launcher as it ran both arms; the pinned capture.launcher_sha256 is the tree's, which adds one comment line (why -e is off) and nothing else.",
