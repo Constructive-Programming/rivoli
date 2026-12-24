@@ -7,7 +7,11 @@
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+
+/// The most bytes one request may take, headers included. A prompt that fills a 1M-token context
+/// is about 5 MB of text, so this refuses only a broken or hostile client.
+const MAX_REQUEST: u64 = 64 << 20;
 
 #[derive(Debug, PartialEq)]
 pub struct Req {
@@ -23,6 +27,9 @@ pub struct Req {
 /// body and answered every routed request 400 (measured 2026-12-09). Either framing
 /// fails on a short read rather than serving a truncated prompt.
 pub fn read_req<R: BufRead>(r: &mut R) -> Result<Option<Req>> {
+    // Past the cap the stream reads as ended, so no header line or run of chunks can grow memory
+    // without limit; `read_n` names the cap for the one case that declares its size.
+    let r = &mut r.take(MAX_REQUEST);
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -54,8 +61,13 @@ enum Framing {
 }
 
 fn read_n<R: BufRead>(r: &mut R, n: usize) -> Result<Vec<u8>> {
+    // Before the allocation: the client chose `n`.
+    ensure!(
+        n as u64 <= MAX_REQUEST,
+        "request body of {n} bytes is over the {MAX_REQUEST}-byte limit"
+    );
     let mut body = vec![0u8; n];
-    std::io::Read::read_exact(r, &mut body).context("short request body")?;
+    r.read_exact(&mut body).context("short request body")?;
     Ok(body)
 }
 
@@ -240,6 +252,32 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    /// A declared size is only a claim. `usize::MAX` used to panic the server and 1 TiB could
+    /// abort it, in either framing, before a single body byte had arrived.
+    #[test]
+    fn an_oversized_declared_length_is_refused_before_it_is_allocated() {
+        for size in [u64::MAX, 1 << 40, MAX_REQUEST + 1] {
+            for framing in [
+                format!("Content-Length: {size}\r\n\r\n"),
+                format!("Transfer-Encoding: chunked\r\n\r\n{size:x}\r\n"),
+            ] {
+                let raw = format!("POST /x HTTP/1.1\r\n{framing}{{}}");
+                let e = read_req(&mut raw.as_bytes()).unwrap_err().to_string();
+                assert!(e.contains("over the"), "{framing:?} gave {e:?}");
+            }
+        }
+    }
+
+    /// Chunks that are each small enough still add up, so the cap is on the whole request.
+    #[test]
+    fn a_request_that_never_ends_stops_at_the_cap() {
+        let head = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk = [b"100000\r\n".as_slice(), &vec![b'a'; 1 << 20], b"\r\n"].concat();
+        let chunks = (MAX_REQUEST >> 20) as usize + 1;
+        let raw = [head.as_slice(), &chunk.repeat(chunks), b"0\r\n\r\n"].concat();
+        assert!(read_req(&mut raw.as_slice()).is_err());
     }
 
     /// The deviceless smoke of the response half: a client parses the framing, so the
