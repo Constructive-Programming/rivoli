@@ -50,7 +50,13 @@ rivoli /path/to/v41-snapshot --dspark /path/to/v41-snapshot --port 8080
 Without `--max-mem`, the memory budget is sized from free memory at startup, minus 16 GiB.
 With it, the number is taken literally as GiB of GPU memory.
 
-Artifacts are built from Hugging Face checkpoints with the per-model `convert_*` binaries.
+Artifacts are built from Hugging Face checkpoints with the per-model `convert_*` binaries:
+
+```bash
+# Qwen4-35B-A3B: the member is read from the checkpoint's own config.json
+convert_qwen /path/to/Qwen4-35B-A3B-FP8 /path/to/artifact
+```
+
 DeepSeek-V4.1 and its DSpark drafter need none: the engine reads the Hugging Face snapshot in
 place.
 

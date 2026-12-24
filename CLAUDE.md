@@ -181,6 +181,15 @@ appears that enum dispatch cannot fill.
   red proof: the classifier reddens (`RED … no scored tests`, exit 1) on a stub binary that
   exits 0 reporting `0 passed` — planted on the box, observed, removed. On-demand (GPU, ~1 min),
   not CI.
+- **qwen family** — `tests/qwen-parity.sh` (Qwen3.8-Flash-Next; `tests/qwen4-moe-parity.sh` runs the
+  same body for Qwen4-35B-A3B): paired dNLL against vendored first-party W8A8 references inside
+  ±ln(1.01), and for the second member a margin check where a greedy reply leaves the reference.
+  `tests/qwen-longctx.sh` (1M by default; `tests/qwen4-moe-longctx.sh` defaults to 32k,
+  `LONGCTX_CTX=1048576` for 1M): prefill count, planted needle, device memory against the K/V floor.
+  `tests/determinism-qwen4-moe.sh`: A-vs-A at 100 and 20 GiB. All flock + witness, never build. On-demand
+  (GPU; the second member's prefill alone took 934 s at 32k and 38,829 s at 1M), not CI. Deviceless,
+  every `cargo test`: `crates/oracles/tests/w8a8_capture_scripts.rs` holds the vendored capture
+  scripts to the hashes the references carry (`docs/measurement/gate-red-proofs.md` §43-octies).
 - **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
   every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts
   and each min-conf (default 0.85 and 0.7); first differing position printed, a 0-id compare is

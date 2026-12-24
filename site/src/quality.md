@@ -27,11 +27,13 @@ silently examine zero items is not a check.
 | line caps | 1200 lines hard, 800 soft |
 | clippy, warnings | denied as errors workspace-wide |
 | feature matrix | each build cell has its pinned feature set, and the deviceless build pulls in no device code |
-| parity | greedy token ids identical to the pinned first-party reference |
+| parity | greedy token ids identical to the pinned first-party reference; for the Qwen models, scored windows inside the equivalence band instead, and for Qwen4-35B-A3B every greedy reply may leave the reference only at a near-tie |
 | perplexity gates | paired per-token NLL inside a pre-registered equivalence band |
 | smoke | per model, the CLI end to end: refusals, pinned decode ids, a live serve round trip with streaming |
+| long context | for the Qwen models, a prompt of a million tokens is prefilled and a planted number returned exactly |
 | lossless speculation | `--dspark` emits exactly the ids of plain greedy decoding |
 | prompt store | a prompt state restored from Postgres continues exactly as the in-memory one |
+| reference provenance | for the W8A8 references of the Qwen models, the scripts that made them are in the tree and match the hashes the references carry |
 | bit-identity | every kernel ported from HIP C++ byte-identical to its predecessor |
 | kernel census | every launcher has an oracle and a production caller |
 | invariant registry | every documented invariant has a test, and the reverse |

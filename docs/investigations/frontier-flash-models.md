@@ -1,7 +1,7 @@
 ---
 status: live
 scope: engine
-verdict: THE KEEP-UP PLAN (owner goal 2026-11-27) — the five open Flash-tier families are tracked at pinned revisions: DeepSeek-V4.1-Flash-1017 (763B, CED + CSA2 + Engram + DSpark, FP8/FP4), GLM-5.3-Flash (320B/18B, KDA + Gated DSA + mHC, FP8, MIT), Kimi K3.1 Pro (2.8T/104B, 69 KDA + 24 Gated DSA, MXFP4), Qwen3.8-Flash-Next (125B/6B + 51B n-gram, GDN + QSA, fp8) and Inkling 2 Small/Mini (594B/17B and 26.4B/3.4B), ALREADY SHIPPED text-only on MXFP8 and FP8+MXFP4 at 7182854 (vision and MTP refused by owner scope). A standard intake ladder I0-I7 (pin, anchor, kernels, artifact, doors, arm, gates, closeout) is the reusable seam; milestones F0-F8 run it in expected-speed order — Qwen first (S0-S5 already landed), then GLM-5.3-Flash, DeepSeek-V4.1-Flash and Kimi K3.1 Pro — with FP8/MXFP4, KDA, Gated DSA, mHC and the sparse-indexer scaffold built once and shared. No model is claimed until greedy ids are token-identical to its first-party reference, every model passes a 1M-context prefill/decode gate, ppl sits inside a pre-registered band, A-vs-A determinism is measured, and every gate has a recorded red proof. Targets: 5/5 at 1M and a measured time-to-first-decode baseline; no tok/s is claimed from a third-party number. UPDATED 2026-12-10 -- owner direction 2026-12-09 makes Qwen4-35B-A3B (qwen4_moe, FP8, Apache-2.0, native 1M) the next model: the Qwen family's second checkpoint, planned as a member of the Qwen3.8 arm under milestone F9; its plan of record is qwen4-35b-a3b-port.md.
+verdict: THE KEEP-UP PLAN (owner goal 2026-11-27) — the five open Flash-tier families are tracked at pinned revisions: DeepSeek-V4.1-Flash-1017 (763B, CED + CSA2 + Engram + DSpark, FP8/FP4), GLM-5.3-Flash (320B/18B, KDA + Gated DSA + mHC, FP8, MIT), Kimi K3.1 Pro (2.8T/104B, 69 KDA + 24 Gated DSA, MXFP4), Qwen3.8-Flash-Next (125B/6B + 51B n-gram, GDN + QSA, fp8) and Inkling 2 Small/Mini (594B/17B and 26.4B/3.4B), ALREADY SHIPPED text-only on MXFP8 and FP8+MXFP4 at 7182854 (vision and MTP refused by owner scope). A standard intake ladder I0-I7 (pin, anchor, kernels, artifact, doors, arm, gates, closeout) is the reusable seam; milestones F0-F8 run it in expected-speed order — Qwen first (S0-S5 already landed), then GLM-5.3-Flash, DeepSeek-V4.1-Flash and Kimi K3.1 Pro — with FP8/MXFP4, KDA, Gated DSA, mHC and the sparse-indexer scaffold built once and shared. No model is claimed until greedy ids are token-identical to its first-party reference, every model passes a 1M-context prefill/decode gate, ppl sits inside a pre-registered band, A-vs-A determinism is measured, and every gate has a recorded red proof. Targets: 5/5 at 1M and a measured time-to-first-decode baseline; no tok/s is claimed from a third-party number. UPDATED 2026-12-10 -- owner direction 2026-12-09 makes Qwen4-35B-A3B (qwen4_moe, FP8, Apache-2.0, native 1M) the next model: the Qwen family's second checkpoint, planned as a member of the Qwen3.8 arm under milestone F9; its plan of record is qwen4-35b-a3b-port.md. SHIPPED 2026-12-24: F9 is closed and the member is on main, its 1M gate green.
 ---
 
 # Frontier flash models: the keep-up plan
@@ -46,7 +46,7 @@ artifact byte count are pinned at each model's I0, never here.
 | GLM | `zai-org/GLM-5.3-Flash` | GLM-5.2 arm; 5.3-Flash not | 2026-08-26 | 320B / 18B | 1M | FP8 e4m3 | 45 layers: 34 KDA linear + 11 Gated DSA, mHC, no RoPE | MIT |
 | Kimi | `moonshotai/Kimi-K3.1-Pro` | K3 arm; K3.1 not | 2026-11-04 | 2.8T / 104B | 1M | MXFP4 weights, MXFP8 activations | 93 layers: 69 KDA + 24 Gated DSA (replaces K3's Gated MLA) | custom |
 | Qwen | `Qwen/Qwen3.8-Flash-Next` | S0–S6 built, the arm included; S7 green, parity since 2026-12-23 (CORRECTED 2026-12-10 from `qwen-flash-next-port.md`'s verdict, which dates S6 2026-12-01: this cell read "S0–S5; no arm") | 2026-08-26 | 125B / 6B, plus 51B n-gram and 4B MTP | 262K native, 1M extended | fp8 (measured 185,502,232,570 B in tree) | 48 layers: 12 × (3 GDN + 1 QSA), gated residual | Qwen community, gated |
-| Qwen | `Qwen/Qwen4-35B-A3B-FP8` (**added 2026-12-10**, owner direction 2026-12-09) | no member; the Qwen3.8 arm's code is reusable, plus new expert-activation kernels (owner decision D2, 2026-12-10) | not recorded; revision pinned 2026-12-09 | 35.0B (32.2B routed experts + 2.8B trunk, from header bytes) / 3B nominal, plus 20.5B n-gram | 1M native, no YaRN | FP8 e4m3 experts and n-gram table, bf16 trunk (60,156,564,986 B from the headers) | 40 layers: 10 × (3 GDN + 1 QSA) | Apache-2.0, ungated |
+| Qwen | `Qwen/Qwen4-35B-A3B-FP8` (**added 2026-12-10**, owner direction 2026-12-09) | no member; the Qwen3.8 arm's code is reusable, plus new expert-activation kernels (owner decision D2, 2026-12-10) (CORRECTED 2026-12-24: shipped, on main) | not recorded; revision pinned 2026-12-09 | 35.0B (32.2B routed experts + 2.8B trunk, from header bytes) / 3B nominal, plus 20.5B n-gram | 1M native, no YaRN | FP8 e4m3 experts and n-gram table, bf16 trunk (60,156,564,986 B from the headers) | 40 layers: 10 × (3 GDN + 1 QSA) | Apache-2.0, ungated |
 | Thinking Machines | `thinkingmachines/Inkling-2-Small` and `Inkling-2-Mini` | **shipped + Waves 1–3 at 16,128; 1M pending (F7)** (text-only; vision/MTP refused) | 2026-11-12 / 2026-11-20 | 594B / 17B and 26.4B / 3.4B | 1M | Small: MXFP8 (first-party). Mini: NVFP4/MXFP8/bf16. Both now support FP8 trunk + MXFP4 experts | Small: 48 layers, 8 of 384 experts, hybrid local/global; Mini: 24 looped layers | Apache 2.0 |
 
 Notes that change the intake:
@@ -412,6 +412,13 @@ becomes the baseline for the cadence target.
 
 ### F9 — Qwen4-35B-A3B (added 2026-12-10; owner direction 2026-12-09, outside the speed order)
 
+**CLOSED 2026-12-24.** The member is on `main`. Its 1M gate is green at native positions (1,035,079
+tokens prefilled in 38,829 s, needle exact, device memory peak 83.3 GiB), and so are smoke, parity,
+determinism and P4. One exit condition was met in another form, by the owner's ruling of 2026-12-22:
+greedy ids equal the first-party reference on the 32-token reference prompt only, and longer text is
+judged by the paired dNLL band and a margin check where a reply leaves the reference. What follows is
+the milestone as planned.
+
 A member admission on the Qwen3.8 arm, not a port of a new architecture. The member shape is
 decided by house rule (code is named for behaviour and ABI, membership is data; the owner is
 informed and may veto): a second `Arch` variant that shares the Qwen legality row, with a
@@ -554,3 +561,5 @@ cannot honour is a defect, not a warning.
   device by the GPU W8A8 path, not on CPU; D7 holds the member back from merge while its dNLL
   parity is red; it does not share the Qwen3.8 parity status; no owner decision of the plan is
   open. Three red proofs added to F9's list.
+- **2026-12-24 (Qwen4-35B-A3B)** — shipped: F9 closed, the target table's cell corrected and the
+  verdict updated. Evidence: `qwen4-35b-a3b-port.md`, Rounds 24 and 25.

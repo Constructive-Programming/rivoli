@@ -28,8 +28,8 @@ table, not something encoded in code names.
 | Muse Glimmer | ✓ | ✓[^dflash] | ✓ | ✓ | goldens 3/3 | halves[^halves] | — |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ | 8/8 ids | 16/16 | — |
 | Inkling 2 Small | ✓ | ✓ | ✓ | ✓ | logits 1.5e-5[^small-ref] | 17/17 | F4 paired-dNLL bar[^small-f4] |
-| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref], dNLL in band[^qw-par] | 14/14 | — |
-| Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ | dNLL in band[^q4-par] | 21/21 | — |
+| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref], dNLL in band[^qw-par], 1M context[^qw-1m] | 14/14 | — |
+| Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ | dNLL in band[^q4-par], 1M context[^q4-1m] | 21/21 | — |
 
 ✓ built and passing · ✗ refused at startup with the reason · — not built or not measured.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
@@ -147,6 +147,13 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     −0.0001, 95% interval [−0.0065, +0.0063], inside the ±ln(1.01) band. The first 32 greedy ids
     of the reference prompt are identical; longer replies leave the reference at near-ties.
     2026-12-23.
+
+[^qw-1m]: A 1,023,568-token prompt prefilled, and a number planted a tenth of the way in
+    returned exactly. The prefill took 22.9 hours, 2026-12-02.
+
+[^q4-1m]: The model's native window. A 1,035,079-token prompt prefilled, and a number planted a
+    tenth of the way in returned exactly. The prefill took 10.8 hours with every expert
+    resident, on a machine shared with other work, 2026-12-24.
 
 [^k3-dec]: Correctness only so far: a first 16-token decode, coherent.
 
