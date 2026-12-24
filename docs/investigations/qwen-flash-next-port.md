@@ -1134,3 +1134,9 @@ commits, 107 behind). Then the list, in its own order:
    verbatim to `qwen_encoding/tool_calls.rs`. The build script's soft-cap warning no longer names it.
 
 Batteries for the round, all on this box: deviceless `cargo test --workspace --no-default-features` exit 0, **494 passed** (493 before the cross-gate); clippy exit 0 on both arms; rocm `cargo build --workspace --all-targets` exit 0 with hipcc re-emitting the kernel objects after the edits; the flock'd GPU battery `cargo test --workspace -- --test-threads=1` rc 0, **699 passed**, witness EMPTY, GTT 17 MiB pre-arm — taken on `/run/sys-gpu.lock` because `/var/run` is dangling on this box since today's reboot (a stray ro bind of `/mnt` over `/`, mount 391; `gate-red-proofs.md` §16c has the mechanism — unmounted the same evening, canonical path back). Red proofs observed left/right, not by exit code: the cross-gate at the primes, the pair swap as E0308.
+
+**First published speed (2026-12-24).** The decode tuning of Qwen4-35B-A3B
+([qwen4-35b-a3b-port.md](qwen4-35b-a3b-port.md), Round 26) runs in the code both members share.
+Release build, 64 tokens, default prompt, `--ctx 4096`, every witness empty, ids identical in all
+six arms: 6.29, 6.28 and 6.19 tok/s at `--max-mem 100` (6,542 misses in 30,240 expert reads); 3.89,
+5.31 and 5.28 at 40 (22,634 misses). The first arm at 40 is slower; why was not examined.

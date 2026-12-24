@@ -15,7 +15,7 @@ table, not something encoded in code names.
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
-| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | —[^none] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
+| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 6.3 / 4.8[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
 | Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 14.9 / 11.3[^q4-tps] | — |
 
 ## Pipeline and verification
@@ -65,8 +65,8 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 [^v41-conv]: No converter needed. The engine reads the Hugging Face snapshot in place, routed experts and Engram
     tables included, and DSpark drafts from the same snapshot's `mtp.*` layers.
 
-[^v41-tps]: Release 1214, greedy, 64 tokens, `--max-mem 100 --ctx 2048`, primary GPU only: 7.31
-    and 7.60 tok/s on a prose prompt, 7.79 and 7.84 on a code prompt, 2026-12-24. DSpark is not
+[^v41-tps]: Release 1214, greedy, 64 tokens, `--max-mem 100 --ctx 2048`, primary GPU only: 7.55
+    and 7.76 tok/s on a prose prompt, 7.89 and 7.99 on a code prompt, 2026-12-24. DSpark is not
     measured on 1214: the test machine has no secondary GPU at present. On the earlier 1017
     release, with the drafter on a secondary GPU, `--dspark` reached 9.0 tok/s on a code prompt
     and 11.7 on the default prompt against 6.4 and 6.3 greedy, 2026-12-08.
@@ -134,6 +134,10 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 
 [^qw-par]: Paired dNLL against the first-party FP8 path on 24 texts, 6,120 positions: mean
     −0.00002, 95% interval [−0.0057, +0.0057], inside the ±ln(1.01) band. 2026-12-23.
+
+[^qw-tps]: `--max-mem 100` / `--max-mem 40`, streaming at both, 64 tokens, default prompt,
+    `--ctx 4096`, 2026-12-24: 6.29, 6.28 and 6.19 tok/s at 100 GiB; 3.89 (first arm after the
+    larger budget), 5.31 and 5.28 at 40.
 
 [^q4-p]: From the model's name, not from Artificial Analysis.
 

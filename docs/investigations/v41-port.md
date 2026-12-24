@@ -678,3 +678,8 @@ Each answer names the artifact that closes it; an answer that is a memory is ope
   present. The parameter total was counted from the snapshot's headers (FP4 experts are packed two
   to a byte): 551.6B text, 196.9B Engram, 14.2B draft layers, 0.5B vision, 763.2B together.
   README.md had said 579B, a figure with no recorded source.
+
+- **2026-12-24, later** — the same arms after the decode tuning of the Qwen port, which shares
+  `act_quant_f8_prefix` and `gemm_bf16` with this model: 7.55 and 7.76 tok/s on the prose prompt,
+  7.89 and 7.99 on the code prompt, ids identical within each pair, witnesses empty. README.md and
+  the site carry these.
