@@ -1,7 +1,7 @@
 ---
 status: live
 scope: v4
-verdict: BUILT AND DECODING ON HOT NVME (updated 2026-12-07; original census 2026-12-05). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. Converter (`convert_v41`), `[32,32]` FP8 kernel tiles, Engram oracle (12/12 + defect matrix), and `V41Engine` decode/serve arm landed in PRs #13-#18; full 468 GiB artifact converted and promoted to `/var/db/rivoli/v41-f4-full`, decoding coherent English at witnessed 4.40 tok/s (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, 227.20 ms/tok, clean KFD witness). Open: device-side HC `pre_mix` blend (currently host round-trip), compressed Engram vocab map (S5), secondary-GPU expert dispatch, and first-party parity/PPL gates. CORRECTED 2026-12-19: the converters and the `.f4` artifact are gone; V4.1 reads its 1214 snapshot in place (standard-formats.md).
+verdict: BUILT AND DECODING ON HOT NVME (updated 2026-12-07; original census 2026-12-05). DeepSeek-V4.1-Flash-1017 is a NEW architecture, not a V4-0731 revision: 40 text layers plus 3 DSpark draft layers, 384 routed FP4 experts top-6, two Engram n-gram tables of 188.8 GiB that stream from NVMe at 12,672 B/token, shared-KV MQA whose compressed KV and index keys come from only 4 and 8 source layers, a two-level candidate-block indexer, FP8 weights at [32,32] blocks against V4-0731's [128,128], and NO hash-routed tid2eid layers. Converter (`convert_v41`), `[32,32]` FP8 kernel tiles, Engram oracle (12/12 + defect matrix), and `V41Engine` decode/serve arm landed in PRs #13-#18; full 468 GiB artifact converted and promoted to `/var/db/rivoli/v41-f4-full`, decoding coherent English at witnessed 4.40 tok/s (`--max-mem 100 --ctx 2048 --no-secondary-gpu --bench 64`, 227.20 ms/tok, clean KFD witness). Open: device-side HC `pre_mix` blend (currently host round-trip), compressed Engram vocab map (S5), secondary-GPU expert dispatch, and first-party parity/PPL gates. CORRECTED 2026-12-19: the converters and the `.f4` artifact are gone; V4.1 reads its 1214 snapshot in place (standard-formats.md). MEASURED 2026-12-24 on 1214, greedy, `--max-mem 100`: 7.45 tok/s on prose and 7.82 on code.
 ---
 
 # DeepSeek-V4.1-Flash-1017: census and port plan
@@ -670,3 +670,11 @@ Each answer names the artifact that closes it; an answer that is a memory is ope
   6). Computed the 48 bucket primes and the two multiplier rows from the reference's own
   algorithms; verified layer-2 and layer-3 shard byte totals against the config-derived model
   to the byte (7,405,694,680 and 7,389,500,888). No GPU, no convert, no artifact.
+
+- **2026-12-24** — first speed figure for 1214 read in place. Release build of `f2b8fa10`, greedy,
+  `--bench 64 --max-mem 100 --ctx 2048`, primary GPU only, KFD witness empty, 17 MiB of GTT before
+  each arm: 7.31 and 7.60 tok/s on the lossless gate's prose prompt, 7.79 and 7.84 on its code
+  prompt, ids identical within each pair. DSpark was not measured: the box has no secondary GPU at
+  present. The parameter total was counted from the snapshot's headers (FP4 experts are packed two
+  to a byte): 551.6B text, 196.9B Engram, 14.2B draft layers, 0.5B vision, 763.2B together.
+  README.md had said 579B, a figure with no recorded source.

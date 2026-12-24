@@ -10,7 +10,7 @@ table, not something encoded in code names.
 | model | params[^aa] | experts[^exp] | attention | formats | tok/s[^box] | Intelligence Index[^aa] |
 |---|---|---|---|---|---|---|
 | GLM-5.2 | 753B / 40B | 256 (8) | MLA[^mla] | VQ3, INT4[^vq] | 3.0[^glm-tps] | [N/A](https://artificialanalysis.ai/models/glm-5-2)[^na] |
-| DeepSeek-V4.1-Flash | 763B / 16B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 6.4 / 11.7[^v41-tps] | — |
+| DeepSeek-V4.1-Flash-1214 | 763B / 16B[^v41-p] | 384+1 (6) | Shared-KV MQA, SWA + 2-level index + Engram[^v41] | FP8 (32×32) + FP4 | 7.5 / 7.8[^v41-tps] | — |
 | Kimi-K3 | 2.8T / 104B | 896+2 (16) | KDA + MLA[^k3] | MXFP4[^mx] | —[^none] | [17](https://artificialanalysis.ai/models/kimi-k3)[^k3-ii] |
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
@@ -23,7 +23,7 @@ table, not something encoded in code names.
 | model | convert | decode | serve | PPL[^ppl] | vs. reference | smoke | open |
 |---|---|---|---|---|---|---|---|
 | GLM-5.2 | ✓ | ✓ | ✓ | ✓ | 32/32 ids | 12/12 | stale-read defect[^det] |
-| DeepSeek-V4.1-Flash | ✓ | ✓[^dspark] | ✓[^v41-serve] | — | Engram 12/12 | 5/5 | first-party parity, PPL |
+| DeepSeek-V4.1-Flash-1214 | —[^v41-conv] | ✓[^dspark] | ✓[^v41-serve] | — | Engram 12/12 | 9/9 | first-party parity, PPL |
 | Kimi-K3 | ✓ | ✓[^k3-dec] | ✗[^k3-serve] | — | KDA 2.3e-7[^k3-ref] | — | context alloc. vs. floor[^k3-ctx] |
 | Muse Glimmer | ✓ | ✓[^dflash] | ✓ | ✓ | goldens 3/3 | halves[^halves] | — |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ | 8/8 ids | 16/16 | — |
@@ -58,20 +58,20 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
 [^glm-tps]: 3.03 tok/s, mean of three arms, 512 tokens, `--max-mem 115`, 3-bit VQ,
     2026-11-20. About 2.1 GB of expert slots streamed per token.
 
-[^v41-p]: Total and decode-active parameters as recorded in the repository's frontier plan
-    from the model card, not from Artificial Analysis. 40 text layers plus 3 DSpark draft
-    layers. The engine reads the Hugging Face snapshot in place, routed experts and Engram
+[^v41-p]: Not from Artificial Analysis. The total is counted from the 1214 snapshot's tensor
+    headers and includes 197B of Engram tables and 14B of DSpark draft layers; the active count
+    is for decode. 40 text layers plus 3 DSpark draft layers.
+
+[^v41-conv]: No converter needed. The engine reads the Hugging Face snapshot in place, routed experts and Engram
     tables included, and DSpark drafts from the same snapshot's `mtp.*` layers.
 
-[^v41-tps]: Greedy: 6.44 tok/s on a code prompt and 6.29 on the default prompt, 64 tokens,
-    2026-12-08. With `--dspark` (drafter on the secondary GPU, `--dspark-min-conf 0.85`):
-    9.01 / 9.03 tok/s on the code prompt and 11.70 / 11.65 on the default prompt, 256 tokens,
-    two arms each, 2026-12-08, ids identical to greedy. All at `--max-mem 108 --ctx 2048`.
-    Speculative speed depends on how many drafts the prompt lets the target accept. The first
-    witnessed figure, 4.40 tok/s on 2026-12-07 (`--max-mem 100 --no-secondary-gpu`), predates
-    the device-side HC blend and the secondary-GPU expert tier.
+[^v41-tps]: Release 1214, greedy, 64 tokens, `--max-mem 100 --ctx 2048`, primary GPU only: 7.31
+    and 7.60 tok/s on a prose prompt, 7.79 and 7.84 on a code prompt, 2026-12-24. DSpark is not
+    measured on 1214: the test machine has no secondary GPU at present. On the earlier 1017
+    release, with the drafter on a secondary GPU, `--dspark` reached 9.0 tok/s on a code prompt
+    and 11.7 on the default prompt against 6.4 and 6.3 greedy, 2026-12-08.
 
-[^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two 188.8 GiB Engram n-gram tables streamed from NVMe via `pread`.
+[^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two Engram n-gram tables, 188.8 GiB together, streamed from NVMe via `pread`.
 
 [^none]: No witnessed decode speed yet.
 

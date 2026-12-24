@@ -51,7 +51,7 @@ released from the host. So a fetch that fails returns an error instead of hangin
 
 ## Prefill overlaps too
 
-A long prompt on DeepSeek-V4 and V4.1 takes a grouped path: every row is routed first,
+A long prompt on DeepSeek-V4.1 takes a grouped path: every row is routed first,
 rows are grouped by expert, and each batch of experts is fetched once for the whole
 prompt. The next batch's NVMe reads are issued before the current batch's kernels run, so
 the reads hide behind compute here as well. On a 7,608-token V4.1 prompt that cut the
@@ -61,6 +61,5 @@ exposed fetch wait from 19.0 s to 1.5 s, with greedy ids unchanged.
 
 DeepSeek-V4.1-Flash adds two n-gram embedding tables (188.8 GiB total) whose lookups are
 uniform across ~16M-row buckets, so caching them has no working set to exploit. Instead of
-pinning or mmap-ing them, rivoli stores each table as a flat row-addressed side file
-(`L01.engram`, `L14.engram`) and fetches the 24 hashed rows per token with direct `pread`
-calls (12,672 B/token), dequantizing `e4m3 × e8m0` on the fly.
+pinning or mmap-ing them, rivoli reads the tables in place from the checkpoint and fetches the
+24 hashed rows per token with `pread` calls (12,672 B/token), dequantizing `e4m3 × e8m0` on the fly.

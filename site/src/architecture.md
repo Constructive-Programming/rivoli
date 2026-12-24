@@ -54,7 +54,7 @@ The primary GPU is always the unified-memory APU. When a second supported ROCm G
 present (such as a discrete RX 5700 `gfx1010` over USB4 beside a `gfx1151` APU), rivoli
 finds it at startup and uses its VRAM as extra pin space. `rivoli-core::secondary::plan_tail`
 places `lm_head` there (and, on dense models, a contiguous tail of trailing layers), with
-one peer transfer per token. On DeepSeek-V4, V4.1 and Inkling 2 Small the remaining VRAM can
+one peer transfer per token. On DeepSeek-V4.1 and Inkling 2 Small the remaining VRAM can
 also pin routed experts, merged back bit-exactly. Both architectures are compiled into the
 same Rust kernel binary and dispatched per device; `--no-secondary-gpu` keeps a run on the
 primary alone.
