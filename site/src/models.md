@@ -16,7 +16,7 @@ table, not something encoded in code names.
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
 | Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | —[^none] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
-| Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 6.3 / 5.3[^q4-tps] | — |
+| Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 14.9 / 11.3[^q4-tps] | — |
 
 ## Pipeline and verification
 
@@ -141,7 +141,8 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     shared expert beside the routed ones.
 
 [^q4-tps]: `--max-mem 100` with every expert resident / `--max-mem 20` streaming them, 64 tokens,
-    default prompt, 2026-12-23.
+    default prompt, 2026-12-24: 13.73, 14.04, 14.42 and 17.26 tok/s resident, 11.27 and 11.40
+    streaming.
 
 [^q4-par]: Paired dNLL against the first-party FP8 path on 40 texts, 10,200 positions: mean
     −0.0001, 95% interval [−0.0065, +0.0063], inside the ±ln(1.01) band. The first 32 greedy ids

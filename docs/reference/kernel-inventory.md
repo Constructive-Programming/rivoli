@@ -160,7 +160,7 @@ column is a query, and a query can be wrong.
 
 | kernel (`launch_…`) | C entry | TU | GLM | V4 | K3 | Glimmer | Qwen | activated at (module :: fn) |
 |---|---|---|---|---|---|---|---|
-| `rmsnorm_centered_single` | `rmsnorm_centered_single` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: branch_add, pre_norm; qwen/forward :: hc_collapse; qwen/qsa/device :: rmsnorm_device_heads |
+| `rmsnorm_centered_single` | `rmsnorm_centered_single` | activation.rs | · | · | · | **✓** | **✓** | glimmer/forward :: branch_add, pre_norm; qwen/qsa/device :: rmsnorm_device_heads |
 | `rmsnorm_single` | `rmsnorm_single` | activation.rs | **✓** | · | **✓** | **✓** | · | glimmer/forward; glm/attn; glm/forward; k3/forward :: cache_and_absorb, embed_rows, qkv_project, rms_vec |
 | `rmsnorm_weightless_batch` | `rmsnorm_weightless_batch` | activation.rs | · | · | · | **✓** | · | glimmer/forward :: attention, embed |
 | `l2_clip` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: k_norm |
@@ -172,7 +172,7 @@ column is a query, and a query can be wrong.
 | `sconv_dynamic` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `sink_attend` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: attend_gqa, block_res_attend |
 | `message_gate` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: message_gate |
-| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | inkling/decode :: moe; qwen/expert :: moe_routed_experts; qwen/forward :: hc_write, moe_shared_and_router |
+| `vaxpy` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | inkling/decode :: moe; qwen/expert :: moe_routed_experts; qwen/forward :: moe_shared_and_router |
 | `kv_scatter` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: kv_path |
 | `rel_bias_gather` | *(no C twin)* | activation.rs | · | · | · | · | · | inkling/forward :: rel_bias_path |
 | `grouped_dyn_conv_f32` | *(no C twin)* | dflash2.rs | · | · | · | **✓** | · | glimmer/drafter :: conv_prepare, conv_finish |
@@ -220,8 +220,8 @@ column is a query, and a query can be wrong.
 | `moe_gather_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: moe_move |
 | `moe_scatter_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/engine :: moe_move |
 | `gated_residual_collapse_rows_f32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | **✓** | qwen/forward :: gr_collapse |
-| `gated_residual_write_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_write |
-| `rmsnorm_centered_cycle_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_norm; qwen/decode :: ple_norm_tile |
+| `gated_residual_write_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_write, hc_write |
+| `rmsnorm_centered_cycle_rows` | *(no C twin)* | prefill_gr.rs | · | · | · | · | **✓** | qwen/forward :: gr_norm, group_norm; qwen/decode :: ple_norm_tile |
 | `rmsnorm_centered_rows_f32` | *(no C twin)* | prefill_ops.rs | · | · | · | · | · | *(no production reference)* |
 | `rope_split_half_rows` | *(no C twin)* | prefill_ops.rs | · | · | · | · | · | *(no production reference)* |
 | `rope_split_half_tile` | *(no C twin)* | prefill_qsa.rs | · | · | · | · | **✓** | qwen/qsa/device :: rope_tile |
