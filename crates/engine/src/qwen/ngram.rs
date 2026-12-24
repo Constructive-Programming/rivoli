@@ -14,6 +14,7 @@ use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_core::num::e4m3_to_f32;
 
 /// Pure host n-gram history and hash calculator — ungated so deviceless CI tests it.
+#[derive(Clone)]
 pub struct NgramHasher {
     hash: NgramHash,
     heads_per_ngram: usize,
@@ -160,6 +161,29 @@ impl NgramTable {
         })
     }
 
+    /// Where `global_row` lives: its shard and its byte range in that shard's tensor.
+    fn locate(&self, global_row: u64) -> Result<(usize, usize)> {
+        ensure!(
+            global_row < self.padded_rows,
+            "ngram row {global_row} >= padded_rows {}",
+            self.padded_rows
+        );
+        let local_row = (global_row % self.rows_per_shard) as usize;
+        Ok((
+            (global_row / self.rows_per_shard) as usize,
+            local_row * self.head_dim,
+        ))
+    }
+
+    /// Ask the kernel for `rows`' pages without waiting: 16 cold rows then cost one read's latency
+    /// together, where [`Self::gather_dequant`] faulting them one by one cost 6-8 ms a token.
+    pub fn prefetch(&self, rows: &[u64]) -> Result<()> {
+        rows.iter().try_for_each(|&row| {
+            let (shard, start) = self.locate(row)?;
+            self.shards[shard].will_need(&self.tensor_names[shard], start..start + self.head_dim)
+        })
+    }
+
     /// Gather `rows.len()` (16) rows of `head_dim` (160) fp8 bytes and dequantize into `out`
     /// (`ple_embed_dim = 2560` f32) using the per-tensor `weight_scale`.
     pub fn gather_dequant(&self, rows: &[u64], out: &mut [f32]) -> Result<()> {
@@ -172,16 +196,9 @@ impl NgramTable {
             self.head_dim
         );
         for (h, &global_row) in rows.iter().enumerate() {
-            ensure!(
-                global_row < self.padded_rows,
-                "ngram row {global_row} >= padded_rows {}",
-                self.padded_rows
-            );
-            let shard_idx = (global_row / self.rows_per_shard) as usize;
-            let local_row = (global_row % self.rows_per_shard) as usize;
+            let (shard_idx, start) = self.locate(global_row)?;
             let (bytes, _) =
                 self.shards[shard_idx].typed(&self.tensor_names[shard_idx], Dtype::F8E4M3)?;
-            let start = local_row * self.head_dim;
             let row_bytes = &bytes[start..start + self.head_dim];
             let dst = &mut out[h * self.head_dim..(h + 1) * self.head_dim];
             for (d, &b) in dst.iter_mut().zip(row_bytes.iter()) {

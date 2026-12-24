@@ -162,7 +162,7 @@ impl IndexerGeom {
         let max_blocks = self.max_blocks();
         let blocks = if max_blocks == 0 { 1 } else { max_blocks };
         let tile = crate::qwen::qsa::QSA_TILE_ROWS_MAX;
-        ((self.compress_ratio + blocks) * self.head_dim
+        ((2 * self.compress_ratio + blocks) * self.head_dim
             + tile * self.n_heads
             + tile * blocks
             + blocks)

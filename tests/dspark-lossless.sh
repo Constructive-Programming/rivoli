@@ -32,9 +32,6 @@ CONFS=("$@")
 DRAFT=${RIVOLI_DSPARK_ART:-$ART}
 [ -f "$DRAFT/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $DRAFT" >&2; exit 2; }
 
-# The prose prompt is v41-arms.sh's PROSE; the code prompt is this gate's second.
-CODE='Write a complete Rust implementation of a lock-free ring buffer with detailed comments explaining memory ordering: #![feature(no_std)] // ... Provide the full implementation.'
-
 reds=() checked=0
 for prompt in prose code; do
     pargs=(--prompt "$PROSE")

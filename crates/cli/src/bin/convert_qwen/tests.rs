@@ -11,6 +11,10 @@ use super::*;
 use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 use std::path::PathBuf;
 
+// The draft layer's cells, over the fixtures below.
+#[path = "draft_tests.rs"]
+mod draft_tests;
+
 const SCALE_NAME: &str =
     "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
 const NORM_NAME: &str = "model.language_model.layers.0.linear_attn.norm.weight";
@@ -66,8 +70,12 @@ fn run_resident(
     src: &Safetensors,
     filter: impl Fn(&str) -> bool,
 ) -> Result<Safetensors> {
-    let census = Census::of::<FlashNext>()?;
-    write_resident(src, &census, &filter, ws.out_str())?;
+    let (cfg, census) = (
+        vendored_text::<FlashNext>(FLASH_NEXT_CONFIG),
+        Census::of::<FlashNext>()?,
+    );
+    let plan = layer_zero_plan::<FlashNext>((&cfg, &census), "", ws.out_str());
+    write_resident(src, &plan, &filter, "")?;
     Safetensors::open_file(
         ws.out
             .join("resident.safetensors")
@@ -122,7 +130,8 @@ fn assert_converted_expert_proj(
     let s_name = format!("{base}.weight_scale_inv");
     let mut ew = SafeWriter::new();
     assert_eq!(
-        add_fp8_scaled(&mut ew, src, base, ScaleGrid::Bf16Widened).expect("convert expert proj"),
+        add_fp8_scaled(&mut ew, src, (base, base), ScaleGrid::Bf16Widened)
+            .expect("convert expert proj"),
         128 * 128
     );
     let exp_path = ws.out.join("L00.experts.safetensors");
@@ -309,11 +318,13 @@ impl GridRow {
 /// A fixture tensor that owns its bytes: name, dtype, shape, payload.
 type OwnedTensor = (String, Dtype, Vec<usize>, Vec<u8>);
 
-/// Each row's fp8 weight followed by its scale grid.
+/// Each row's fp8 weight followed by its scale grid. Every weight is filled with its own byte, so
+/// two rows swapped are two rows seen.
 fn grid_tensors(rows: &[GridRow]) -> Vec<OwnedTensor> {
-    rows.iter()
-        .flat_map(|r| {
-            let fp8 = vec![0x38u8; r.weight[0] * r.weight[1]];
+    (0x38u8..)
+        .zip(rows)
+        .flat_map(|(fill, r)| {
+            let fp8 = vec![fill; r.weight[0] * r.weight[1]];
             let weight = (
                 format!("{}.weight", r.base),
                 Dtype::F8E4M3,
@@ -351,7 +362,7 @@ fn through(
     path: ScaleGrid,
 ) -> Result<Vec<u8>, String> {
     let mut w = SafeWriter::new();
-    add_fp8_scaled(&mut w, src, &row.base, path).map_err(|e| format!("{e:#}"))?;
+    add_fp8_scaled(&mut w, src, (&row.base, &row.base), path).map_err(|e| format!("{e:#}"))?;
     let out = ws.file(&format!("{}.out.safetensors", row.base));
     w.write(&out).expect("write converted projection");
     let st = Safetensors::open_file(&out).expect("open converted projection");
@@ -448,23 +459,52 @@ const QWEN4_MOE_CONFIG: &str =
     include_str!("../../../../../docs/measurement/qwen4-35b-a3b-reference/config.json");
 const SOURCE_SHARD: &str = "model-00001-of-00001.safetensors";
 
-/// Layer 0 of a member's checkpoint at the member's REAL dimensions with two experts, plus one
-/// resident tensor: the smallest source `write_artifact` takes whole. Real dimensions because the
+fn vendored_text<M: CensusMember>(config: &str) -> QwenTextConfig {
+    rivoli_artifact::schema::parse_config::<QwenWrapper<M>>(config)
+        .expect("the vendored config parses")
+        .text
+}
+
+/// Layer 0 alone, through the member's own grid path: `ple_host_layer` refuses a host at 0, so no
+/// n-gram shard is owed.
+fn layer_zero_plan<'a, M: CensusMember>(
+    (cfg, census): (&'a QwenTextConfig, &'a Census),
+    src_dir: &'a str,
+    out_dir: &'a str,
+) -> ArtifactPlan<'a> {
+    ArtifactPlan {
+        cfg,
+        census,
+        grid: ScaleGrid::of(M::TABLE.routed_scale()).expect("the member's grid path"),
+        range: 0..1,
+        src_dir,
+        out_dir,
+    }
+}
+
+/// Layer 0 and the draft layer of a member's checkpoint at the member's REAL dimensions with two
+/// experts each, plus one resident tensor of the decoder's and two of the draft layer's: the
+/// smallest source `write_artifact` takes whole. Real dimensions because the
 /// resident writer confronts every carried tensor's shape with its census row; two experts
 /// because the routed writer's count comes from the config, which is set here.
 struct WeightedSource {
     cfg: QwenTextConfig,
     dir: String,
     shard: String,
-    /// The index's names, in index order: the routed tensors, then the resident norm.
-    names: Vec<String>,
+    /// What the shard holds, in index order: the decoder's routed tensors first.
+    tensors: Vec<OwnedTensor>,
+    /// How many of them are the decoder's routed ones.
     routed: TensorCount,
 }
 
+impl WeightedSource {
+    fn names(&self) -> Vec<&str> {
+        self.tensors.iter().map(|(n, ..)| n.as_str()).collect()
+    }
+}
+
 fn weighted_source<M: CensusMember>(ws: &ScratchDir, config: &str) -> WeightedSource {
-    let mut cfg = rivoli_artifact::schema::parse_config::<QwenWrapper<M>>(config)
-        .expect("the vendored config parses")
-        .text;
+    let mut cfg = vendored_text::<M>(config);
     cfg.num_experts = 2;
     let (h, inter, dtype) = (cfg.hidden, cfg.moe_inter, M::TABLE.routed_scale());
     // The test's own projection list, independent of the writer's, is the oracle for "every
@@ -474,10 +514,12 @@ fn weighted_source<M: CensusMember>(ws: &ScratchDir, config: &str) -> WeightedSo
         ("up_proj", inter, h),
         ("down_proj", h, inter),
     ];
-    let rows: Vec<GridRow> = (0..cfg.num_experts)
-        .flat_map(|e| {
+    let rows: Vec<GridRow> = ["model.language_model.layers.0", "mtp.layers.0"]
+        .into_iter()
+        .flat_map(|layer| (0..cfg.num_experts).map(move |e| (layer, e)))
+        .flat_map(|(layer, e)| {
             projections.map(|(proj, out, inp)| GridRow {
-                base: format!("model.language_model.layers.0.mlp.experts.{e}.{proj}"),
+                base: format!("{layer}.mlp.experts.{e}.{proj}"),
                 dtype,
                 grid: vec![out.div_ceil(FP8_BLOCK), inp.div_ceil(FP8_BLOCK)],
                 weight: [out, inp],
@@ -485,18 +527,23 @@ fn weighted_source<M: CensusMember>(ws: &ScratchDir, config: &str) -> WeightedSo
         })
         .collect();
     let mut tensors = grid_tensors(&rows);
-    let routed = TensorCount(tensors.len());
-    let norm = f32_to_bf16(1.0).to_le_bytes().repeat(128);
-    tensors.push((NORM_NAME.to_string(), Dtype::Bf16, vec![128], norm));
+    let routed = TensorCount(tensors.len() / 2);
+    for (name, value, len) in [
+        (NORM_NAME, 1.0, 128),
+        ("mtp.layers.0.self_attn.k_norm.weight", 2.0, 256),
+        ("mtp.pre_fc_norm_embedding.weight", 3.0, h),
+    ] {
+        let norm = f32_to_bf16(value).to_le_bytes().repeat(len);
+        tensors.push((name.to_string(), Dtype::Bf16, vec![len], norm));
+    }
 
     let dir = ws.file("src");
     std::fs::create_dir_all(&dir).expect("create the source dir");
     let shard = format!("{dir}/{SOURCE_SHARD}");
     write_owned(&shard, &tensors);
-    let names: Vec<String> = tensors.into_iter().map(|(n, ..)| n).collect();
-    let weight_map: serde_json::Map<String, serde_json::Value> = names
+    let weight_map: serde_json::Map<String, serde_json::Value> = tensors
         .iter()
-        .map(|n| (n.clone(), SOURCE_SHARD.into()))
+        .map(|(n, ..)| (n.clone(), SOURCE_SHARD.into()))
         .collect();
     let index = serde_json::json!({ "metadata": { "total_size": 0 }, "weight_map": weight_map });
     std::fs::write(format!("{dir}/{INDEX}"), index.to_string()).expect("write the index");
@@ -505,7 +552,7 @@ fn weighted_source<M: CensusMember>(ws: &ScratchDir, config: &str) -> WeightedSo
         cfg,
         dir,
         shard,
-        names,
+        tensors,
         routed,
     }
 }
@@ -536,8 +583,8 @@ fn layer_job<'a>(
 /// refuse on its first tensor, so an `Ok` there is the proof that nothing was rewritten.
 ///
 /// RED PROOFS (planted, single-line substitutions):
-/// - routed.rs `grid.add(w, src, &sname)?;` → `grid.add(&mut SafeWriter::new(), src, &sname)?;`
-///   (a writer step that drops every grid) reddens the fresh assertion, left `TensorCount(6)`,
+/// - routed.rs `w.add(format!("{written_as}.weight_scale_inv"), Dtype::F32, scale);` deleted (a
+///   writer step that drops every grid) reddens the fresh assertion, left `TensorCount(6)`,
 ///   right `TensorCount(12)`;
 /// - routed.rs `if TensorCount(existing.names().len()) != routed_layer_tensors(cfg) {` → `== …`
 ///   reddens "a complete layer file passes the reuse schema";
@@ -582,7 +629,7 @@ fn every_routed_projection_is_written_counted_and_reused_without_a_rewrite() {
     let reused = write_routed_layer(&resumed).expect("reused, so the bare source is never read");
     assert_eq!(reused, source.routed, "a reused file counts what it holds");
 
-    // The source shard is every routed tensor plus the resident norm: an over-full layer file
+    // The source shard is every routed tensor plus the resident and draft ones: an over-full layer file
     // whose every projection would pass on its own.
     std::fs::copy(&source.shard, &path).expect("plant an over-full layer file");
     assert!(
@@ -616,16 +663,8 @@ fn artifact_cell<M: CensusMember>(tag: &str, config: &str, chain: &str) {
     let ws = ScratchDir::new(tag);
     let source = weighted_source::<M>(&ws, config);
     let census = Census::of::<M>().expect("the member's census");
-    let plan = ArtifactPlan {
-        cfg: &source.cfg,
-        census: &census,
-        grid: ScaleGrid::of(M::TABLE.routed_scale()).expect("the member's grid path"),
-        // Layer 0 only: `ple_host_layer` refuses a host at 0, so no n-gram shard is owed.
-        range: 0..1,
-        src_dir: &source.dir,
-        out_dir: ws.out_str(),
-    };
-    let names: Vec<&str> = source.names.iter().map(String::as_str).collect();
+    let plan = layer_zero_plan::<M>((&source.cfg, &census), &source.dir, ws.out_str());
+    let names = source.names();
     let block = write_artifact(&plan, &names).expect("a complete layer converts");
     assert_eq!(block["chain"].as_str(), Some(plan.grid.chain()));
     assert!(plan.grid.chain().contains(chain), "{}", plan.grid.chain());
@@ -680,15 +719,8 @@ fn a_run_rewrites_the_layers_its_manifest_does_not_record() {
     let source = weighted_source::<Qwen4Moe>(&ws, QWEN4_MOE_CONFIG);
     let census = Census::of::<Qwen4Moe>().expect("the member's census");
     let out = ws.out_str();
-    let plan = ArtifactPlan {
-        cfg: &source.cfg,
-        census: &census,
-        grid: ScaleGrid::F32Verbatim,
-        range: 0..1,
-        src_dir: &source.dir,
-        out_dir: out,
-    };
-    let names: Vec<&str> = source.names.iter().map(String::as_str).collect();
+    let plan = layer_zero_plan::<Qwen4Moe>((&source.cfg, &census), &source.dir, out);
+    let names = source.names();
     let block = write_artifact(&plan, &names).expect("a complete layer converts");
     let own = block["fingerprint"].as_str().expect("a fingerprint");
     let path = format!("{out}/L00.experts.safetensors");

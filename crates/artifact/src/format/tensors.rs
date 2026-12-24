@@ -646,6 +646,19 @@ impl Safetensors {
         Ok((&self.mmaps[l.shard][l.begin..l.begin + l.len], &l.shape))
     }
 
+    /// Ask the kernel to read `range` of `name`'s bytes into the page cache, without waiting.
+    pub fn will_need(&self, name: &str, range: std::ops::Range<usize>) -> Result<()> {
+        let l = self.loc(name)?;
+        ensure!(range.end <= l.len, "{name}: {range:?} of {} bytes", l.len);
+        self.mmaps[l.shard]
+            .advise_range(
+                memmap2::Advice::WillNeed,
+                l.begin + range.start,
+                range.len(),
+            )
+            .with_context(|| format!("madvise {name}"))
+    }
+
     /// [`Self::loc`], refusing a dtype other than `want`.
     fn checked(&self, name: &str, want: Dtype) -> Result<&TensorDesc> {
         let l = self.loc(name)?;

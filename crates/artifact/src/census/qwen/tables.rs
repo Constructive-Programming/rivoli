@@ -93,8 +93,8 @@ impl CensusMember for FlashNext {
 }
 
 /// Qwen4-35B-A3B, pinned whole by `qwen4_moe_pins.rs`. F32 grids, `[4,16]` and `[16,4]`: the
-/// header's `ROLE routed-scale … dtype F32` line and plan §3's second row. F32 also appears on the
-/// three MTP grid rows, which are excluded by name. Its vocabulary is `tiktoken.model`
+/// header's `ROLE routed-scale … dtype F32` line and plan §3's second row. The three
+/// MTP grid rows are F32 too. Its vocabulary is `tiktoken.model`
 /// (`tokenizer_class: Qwen4Tokenizer`, 248,044 ranks + 276 specials; plan
 /// `qwen4-35b-a3b-port.md` §2); the checkpoint's `tokenizer-compat/tokenizer.json` is
 /// compatibility-only and non-reproducing for ids, so it is not listed. Its

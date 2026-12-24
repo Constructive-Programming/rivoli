@@ -33,7 +33,7 @@ pub(crate) use budget::check_context_bounds;
 #[cfg(feature = "rocm")]
 use budget::{device_budget, pin_cfg};
 #[cfg(feature = "rocm")]
-pub(crate) use helpers::{PrefillProgress, prefill_tokens, sync_ffn_phase};
+pub(crate) use helpers::{PrefillProgress, prefill_tokens};
 
 use anyhow::Result;
 use rivoli_artifact::format::RoutedFmt;
@@ -194,7 +194,7 @@ pub struct OpenSpec {
     pub max_ctx: usize,
     /// `--no-secondary-gpu`'s inverse: may a discovered secondary device hold the pinned hot tail + `lm_head`?
     pub secondary_gpu: bool,
-    /// `--mtp`: DFlash/DFlash2 speculative decode; refused without `drafter/manifest.json`.
+    /// `--mtp`: speculative decode with the artifact's `drafter/`; refused without one.
     pub mtp: bool,
     /// `--dspark`: the converted 3-layer DSpark drafter's directory. V4.1 only; `None` keeps
     /// the plain greedy loop, and `Some` also suppresses the target's secondary offload
@@ -732,7 +732,12 @@ fn open_qwen<'a>(
 ) -> Result<Engine<'a>> {
     crate::qwen::geometry::check_context(text, spec.max_ctx)?;
     let pin = pin_cfg(capacity, knobs, spec.secondary_gpu);
-    let pin = crate::qwen::pin::QwenPin::build(dir, text, pin, spec.max_ctx)?;
+    let pin = crate::qwen::pin::QwenPin::build(
+        dir,
+        text,
+        pin,
+        (spec.max_ctx, crate::qwen::geometry::Speculative(spec.mtp)),
+    )?;
     let e = crate::qwen::engine::QwenEngine::new(pin, text, spec.max_ctx)?;
     Ok(Engine::Qwen(e))
 }

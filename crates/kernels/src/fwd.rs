@@ -168,7 +168,28 @@ pub unsafe extern "gpu-kernel" fn argmax(a: Argmax) {
     let sidx = sval.add(ARGMAX_BLOCK as usize).cast::<i32>();
     let t = tid();
     let mut best = (f32::NEG_INFINITY, 0i32);
-    for_i32(t, a.n, ARGMAX_BLOCK, |i| {
+    // One element a step waits out a memory latency per 256 logits (330 us over 248,320 ids,
+    // gfx1151, 2026-12-24); sixteen contiguous ones a step wait out a sixteenth. The combine has no
+    // order.
+    let whole = a.n / (16 * ARGMAX_BLOCK as i32) * (16 * ARGMAX_BLOCK as i32);
+    for_i32(t * 16, whole, 16 * ARGMAX_BLOCK, |i| {
+        let run = |at: usize| (*a.logits.add(i + at).cast::<[f32; 8]>(), (i + at) as i32);
+        let (lo, hi) = (run(0), run(8));
+        let mut fold = |(v, at): ([f32; 8], i32)| {
+            let [v0, v1, v2, v3, v4, v5, v6, v7] = v;
+            best = amax_combine(best, (v0, at));
+            best = amax_combine(best, (v1, at + 1));
+            best = amax_combine(best, (v2, at + 2));
+            best = amax_combine(best, (v3, at + 3));
+            best = amax_combine(best, (v4, at + 4));
+            best = amax_combine(best, (v5, at + 5));
+            best = amax_combine(best, (v6, at + 6));
+            best = amax_combine(best, (v7, at + 7));
+        };
+        fold(lo);
+        fold(hi);
+    });
+    for_i32(whole as u32 + t, a.n, ARGMAX_BLOCK, |i| {
         best = amax_combine(best, (*a.logits.add(i), i as i32));
     });
     let t = t as usize;

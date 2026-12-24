@@ -18,21 +18,10 @@ smoke_setup smoke-qwen4-moe 18178 "$@"
 [ -d "$ARTIFACT" ] || { echo "FAIL: artifact dir missing: $ARTIFACT" >&2; exit 2; }
 
 # --- refusals that run before any weight is placed ---
-qwen_refusal_cells "DRAFT LAYER IS NOT IN THE ARTIFACT" "directly from safetensors shards"
+qwen_refusal_cells "directly from safetensors shards"
 [ -z "$REFUSALS_ONLY" ] || { smoke_done; exit 0; }
 
-# --- refusals the engine gives with the device open, so each is a witnessed GPU arm ---
-refuse_open() { # $1 cell, $2 stderr fragment, rest = rivoli args
-    local name=$1 frag=$2 rc=0
-    shift 2
-    cell "refuse: $name"
-    # The timeout ends a run that wrongly starts serving.
-    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" \
-        timeout 1200 "$BIN" "$ARTIFACT" --max-mem "$MEM" "$@" || rc=$?
-    [ "$rc" -ne 0 ] || red "$name" "expected a refusal, got exit 0"
-    grep -qF -- "$frag" "$SCRATCH/$name.err" || red "$name" "refused (rc=$rc) but without the expected message: '$frag'"
-    ok "refused with the engine's own message"
-}
+# --- refusals the engine gives with the device open (tests/smoke-qwen-lib.sh) ---
 refuse_open ctx-ceiling "exceeds 1048576" --ctx 1048577 --bench 1
 # The URL names no server on purpose: an unreachable store is a warning, not the refusal.
 echo 'postgresql://127.0.0.1:1/none' >"$SCRATCH/store.url"
@@ -115,11 +104,20 @@ ok "prefill of $LONG tokens decoded 8 ids"
 # Both files name their prompt on a `# prompt-ids` line, and the two lines must be equal: the ids of
 # another prompt are no reference.
 REF="$(dirname "$0")/qwen4-moe-reference-load32.ids"
-cell "load32 against its first-party reference"
-pinned_ids_cell load32 "$REF" 32 --max-mem "$MEM" --ctx 512 --bench 32 \
-    --prompt "Write a Python function to merge two sorted linked lists. <think>"
-PROMPT_IDS=$(grep '^# prompt-ids [0-9]' "$REF") || red load32 "$REF names no prompt ids"
-grep -qxF -- "$PROMPT_IDS" "$SCRATCH/load32.ids" || red load32 "the engine ran another prompt than the reference: want [$PROMPT_IDS]"
-ok "32/32 ids match the load32 reference"
+load32_cell() { # $1 cell, rest = extra rivoli args
+    local name=$1 want
+    shift
+    cell "$name against the first-party load32 reference"
+    pinned_ids_cell "$name" "$REF" 32 --max-mem "$MEM" --ctx 512 --bench 32 \
+        --prompt "Write a Python function to merge two sorted linked lists. <think>" "$@"
+    want=$(grep '^# prompt-ids [0-9]' "$REF") || red "$name" "$REF names no prompt ids"
+    grep -qxF -- "$want" "$SCRATCH/$name.ids" || red "$name" "the engine ran another prompt than the reference: want [$want]"
+    ok "32/32 ids match the load32 reference"
+}
+load32_cell load32
+# Speculative decode with the artifact's drafter/ changes no id.
+load32_cell load32-mtp --mtp
+# A run that never drafted has the plain ids and proves nothing.
+grep -q 'SPECULATIVE (MTP): .* [1-9][0-9]* of ' "$SCRATCH/load32-mtp.err" || red load32-mtp "no draft was accepted"
 
 smoke_done

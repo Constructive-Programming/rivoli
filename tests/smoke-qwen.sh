@@ -14,13 +14,14 @@
 # **Missing reference is RED, never a skip.** `tests/qwen-bench32.ids` and `tests/qwen-ngram.ids`
 # are produced by the checkpoint/reference lane (S7). While absent, those cells MUST fail loudly
 # so this script cannot pass vacuously.
-# **Cell ordering is load-bearing.** Refusals run first (no GPU), then the layer-1 n-gram finite
+# **Cell ordering is load-bearing.** Refusals run first (only `--mtp`'s opens the GPU), then the layer-1 n-gram finite
 # decode cell, then the pinned bench32 cell and the paired sparse `--attn` A/B cell, then serve.
-# Refusals exercise the legality door immediately without touching device memory;
-# `--expect-red` red-proofs on refusal fragments therefore complete in seconds.
+# The legality refusals touch no device memory, so `--expect-red` red-proofs on their fragments
+# complete in seconds.
 #
 # **Expected legality contract after S6 flips Qwen's row in `crates/core/src/legality.rs`:**
-#   - `--mtp`: Refuse quoting `QWEN_MTP_NOT_LOADED` ("DRAFT LAYER IS NOT IN THE ARTIFACT")
+#   - `--mtp`: Support; this member's artifact has no drafter/, so the engine refuses it when it
+#     builds the pin ("--mtp needs the artifact's drafter/")
 #   - `--trace`: Refuse quoting `QWEN_TRACE_NOT_AVAILABLE` ("directly from safetensors shards")
 #   - `--mode` (`int3-vq | int4 | hybrid`): FallbackLoudly (checkpoint owns FP8 expert format)
 #   - `--attn` (`dense | streaming | dsa | misa`): FallbackLoudly (QSA indexer is native; flag
@@ -48,20 +49,18 @@ IDS_REF=${QWEN_BENCH32_IDS:-$HERE/qwen-bench32.ids}
 NGRAM_IDS_REF=${QWEN_NGRAM_IDS:-$HERE/qwen-ngram.ids}
 
 # Expected stderr fragments from `crates/core/src/legality/messages.rs` for Qwen's post-S6 row.
-# Default quotes `QWEN_MTP_NOT_LOADED`, `QWEN_TRACE_NOT_AVAILABLE`, and `QWEN_ATTN_IS_GDN_PLUS_QSA`
+# Default quotes `crates/engine/src/qwen/pin.rs`'s `--mtp` error, `QWEN_TRACE_NOT_AVAILABLE`, and `QWEN_ATTN_IS_GDN_PLUS_QSA`
 # ("toggles nothing"). Override via env only if testing a pre-flip or reworded const; a wrong
 # fragment MUST redden the gate.
-MTP_FRAG=${QWEN_MTP_FRAG:-"DRAFT LAYER IS NOT IN THE ARTIFACT"}
+MTP_FRAG=${QWEN_MTP_FRAG:-"--mtp needs the artifact's drafter/"}
 TRACE_FRAG=${QWEN_TRACE_FRAG:-"directly from safetensors shards"}
 ATTN_INERT_FRAG=${QWEN_ATTN_INERT_FRAG:-"toggles nothing"}
 
-# --- refusal cells: the fragments quote `core/src/legality/messages.rs`'s message consts, so a
-# pre-S6 `QWEN_ARM_NOT_BUILT` refusal will NOT match `DRAFT LAYER IS NOT IN THE ARTIFACT`.
-# Qwen's draft layer (`mtp.*`, 2.607 B params) is excluded by name in `tensor-families.tsv` and
-# `convert_qwen`. Post-S6 `--mode` falls back loudly so `--mtp` and `--trace` are reached directly.
-# Qwen streams FP8 experts directly from safetensors shards rather than through the v2 binary pool,
-# so `--trace` refuses quoting `QWEN_TRACE_NOT_AVAILABLE`.
-qwen_refusal_cells "$MTP_FRAG" "$TRACE_FRAG"
+# --- refusal cells. `--mode` falls back loudly, so `--trace` is reached directly: Qwen streams FP8
+# experts from safetensors shards rather than through the v2 binary pool. The `--mtp` refusal
+# comes from the engine with the device open, so it is a witnessed arm.
+qwen_refusal_cells "$TRACE_FRAG"
+refuse_open mtp "$MTP_FRAG" --mtp --bench 1
 # --- layer-1 n-gram injection cell: crosses bigram + trigram + dilated conv taps -----
 # Qwen's PLE hashed n-gram table is hosted at `layer_idx = 1` (`ple_layer_ids: [2]`, one-indexed).
 # Its dilated depthwise conv has kernel_size=4, dilation=3 -> state width (4-1)*3 = 9, reading

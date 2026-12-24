@@ -387,6 +387,9 @@ fn rope_rows_wrong_position_and_head_redden() {
     assert_bits(&want, &got, "rope correct row-wise output");
 }
 fn gated_rows(io: GatedIo<'_>, spec: GatedSpec) -> (Vec<f32>, Vec<f32>) {
+    gated_rows_at(io, spec, spec.n_r)
+}
+fn gated_rows_at(io: GatedIo<'_>, spec: GatedSpec, inject_stride: usize) -> (Vec<f32>, Vec<f32>) {
     let (rb, mb, ib) = gated_buffers(io);
     let mut xb = zeros(spec.rows * spec.dim * 4);
     let mut sb = zeros(spec.rows * spec.n_r * 4);
@@ -396,6 +399,7 @@ fn gated_rows(io: GatedIo<'_>, spec: GatedSpec) -> (Vec<f32>, Vec<f32>) {
                 rb.ptr() as *const f32,
                 mb.ptr() as *const f32,
                 ib.ptr() as *const f32,
+                inject_stride,
                 spec.rows,
                 spec.n_r,
                 spec.dim,
@@ -461,6 +465,39 @@ fn gated_residual_collapse_rows_match_the_single_row_kernel() {
         examined += rows;
     }
     census_cases(examined, 1, "gated_residual_collapse_rows");
+}
+/// The injections of a row start `inject_stride` floats after the last row's: 0 where every row
+/// takes the same ones, past `n_r` where they are a slice of a wider projection.
+#[test]
+fn gated_rows_read_their_injections_at_the_stride() {
+    let spec = GatedSpec {
+        rows: 4,
+        n_r: HC,
+        dim: HIDDEN,
+    };
+    let rhat = adversarial(4 * HC * HIDDEN, 0x91);
+    let mix = adversarial(4 * HC * HIDDEN, 0x92);
+    let wide = adversarial(4 * (HC + 3), 0x93);
+    for stride in [0, HC + 3] {
+        let packed: Vec<f32> = (0..4)
+            .flat_map(|r| &wide[r * stride..][..HC])
+            .copied()
+            .collect();
+        let (want_x, want_s) = gated_rows_reference(gated_io(&rhat, &mix, &packed), spec);
+        let (got_x, got_s) = gated_rows_at(gated_io(&rhat, &mix, &wide), spec, stride);
+        assert_bits(
+            &want_x,
+            &got_x,
+            &format!("gated_residual stride {stride} x"),
+        );
+        assert_bits(
+            &want_s,
+            &got_s,
+            &format!("gated_residual stride {stride} scale"),
+        );
+        let (_, at_n_r) = gated_rows(gated_io(&rhat, &mix, &wide), spec);
+        differs_bits(&at_n_r, &want_s, "injections read n_r apart");
+    }
 }
 #[test]
 fn gated_rows_accumulation_order_and_dropped_row_redden() {

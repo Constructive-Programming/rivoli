@@ -14,6 +14,27 @@ use rivoli_core::residency::{Bytes, Floor};
 /// Bytes per f32 element (device activations, recurrent states, widened norms).
 const F32: usize = 4;
 
+/// The most tokens one decode step carries: the token it owes plus the drafts it verifies. Three
+/// drafts beat two on prose, code, chat and Chinese (Qwen4-35B-A3B, 128 tokens each, 2026-12-24),
+/// at 49-71 % of them accepted; `gemm_bf16` folds four rows for the weight traffic of one.
+pub const STEP_ROWS: usize = 4;
+
+/// Whether the run drafts with the checkpoint's extra sparse-attention + MoE layer (`--mtp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speculative(pub bool);
+
+impl Speculative {
+    /// Layers with routed experts: the decoder's, and the draft layer.
+    pub fn moe_layers(self, cfg: &QwenTextConfig) -> usize {
+        cfg.n_layers + usize::from(self.0)
+    }
+
+    /// The slots one step's routed experts need at once: `top_k` per row it may carry.
+    pub fn streaming_slots(self, cfg: &QwenTextConfig) -> usize {
+        cfg.top_k * if self.0 { STEP_ROWS } else { 1 }
+    }
+}
+
 /// Composed widths derived once from `QwenTextConfig` and validated against kernel ceilings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Dims {
@@ -97,52 +118,59 @@ impl Dims {
         })
     }
 
-    /// Bytes of GDN recurrent state + conv window across all 36 GDN layers plus PLE dilated conv
-    /// state and host conv-weight copy (context-independent).
-    pub fn gdn_state_bytes(&self) -> usize {
-        let per_layer_state = self.gdn_v_heads * self.gdn_dk * self.gdn_dv * F32;
-        let per_layer_conv = self.gdn_qkv_width * self.gdn_conv_taps * F32;
+    /// Bytes of GDN recurrent state, conv window and projected step rows across the GDN layers —
+    /// the first two twice when a rollback needs a saved carry — plus PLE dilated conv state and
+    /// host conv-weight copy (context-independent).
+    pub fn gdn_state_bytes(&self, speculative: Speculative) -> usize {
+        let carry =
+            self.gdn_v_heads * self.gdn_dk * self.gdn_dv + self.gdn_qkv_width * self.gdn_conv_taps;
+        let carries = 1 + usize::from(speculative.0);
+        let proj = STEP_ROWS * (self.gdn_qkv_width + self.gdn_val_width + 2 * self.gdn_v_heads);
         let ple_conv = self.hc_stream * self.ple_conv_state_len * F32;
         let ple_conv_w_host = self.hc_stream * self.ple_conv_taps * F32;
-        self.n_gdn * (per_layer_state + per_layer_conv) + ple_conv + ple_conv_w_host
+        self.n_gdn * (carries * carry + proj) * F32 + ple_conv + ple_conv_w_host
     }
 
     /// Bytes of QSA KV + indexer caches and per-layer scratch at `max_ctx`, delegated to `QsaGeom`.
-    pub fn qsa_bytes(&self, cfg: &QwenTextConfig, max_ctx: usize) -> Result<(usize, usize)> {
+    /// The draft layer is one more such layer.
+    pub fn qsa_bytes(
+        &self,
+        cfg: &QwenTextConfig,
+        (max_ctx, speculative): (usize, Speculative),
+    ) -> Result<(usize, usize)> {
         let qsa = QsaGeom::from_config(cfg, max_ctx)?;
-        let sizing = qsa.sizing(self.n_qsa)?;
+        let n_qsa = self.n_qsa + usize::from(speculative.0);
+        let sizing = qsa.sizing(n_qsa)?;
         Ok((
             sizing.total_kv_and_indexer_bytes,
-            sizing.per_layer_scratch_bytes * self.n_qsa,
+            sizing.per_layer_scratch_bytes * n_qsa,
         ))
     }
 
-    /// Bytes of non-QSA activation scratch (hyper-connections, GDN, MoE, PLE, head logits).
+    /// Bytes of the decode step's non-QSA activation scratch, [`STEP_ROWS`] rows of nearly all of
+    /// it (hyper-connections, GDN, MoE, head logits). PLE runs in the prefill's tile buffers.
     pub fn trunk_scratch_bytes(&self, vocab: usize) -> usize {
-        (
-            // hc stream, rhat, mix_low, mix_up, inject, scale, sub, x_in, tmp_h
-            self.hc_stream * 3
-                + self.hc_lowrank
-                + self.hc_count * 2
-                + self.hidden * 3
-                // GDN scratch: qkv, qkv_conv, z, a, b, o, onorm
-                + self.gdn_qkv_width * 2
-                + self.gdn_val_width * 3
-                + self.gdn_v_heads * 2
-                // MoE scratch: router_logits, shared gate/up and gate scalar, expert gate/up/out
-                + self.n_experts
-                + self.shared_inter * 2
-                + 1
-                + self.moe_inter * 2
-                + self.hidden
-                // PLE scratch: ple_embed + ple_val (hidden*2), plus all 5 hc_stream device buffers
-                // (ple_key, ple_norm_k, ple_norm_q, ple_v, ple_v_norm).
-                + self.hidden * 2
-                + self.hc_stream * 5
-                // Head: logits + argmax
-                + vocab
-                + 2
-        ) * F32
+        let ffn_in = 2 * self.shared_inter + self.n_experts + 1;
+        // hc stream, rhat, mix
+        let row = self.hc_stream * 3
+            // [low | inject], low after its SiLU, scale
+            + self.hc_lowrank * 2
+            + self.hc_count * 2
+            // x_in, sub, tmp_h
+            + self.hidden * 3
+            // GDN onorm
+            + self.gdn_val_width
+            // MoE: the stacked projection and its host copy, shared SwiGLU, expert gate/up/out,
+            // each layer's rank weights
+            + ffn_in * 2
+            + self.shared_inter
+            + self.top_k * (self.moe_inter * 2 + self.hidden)
+            + (self.n_layers + 1) * self.top_k
+            // Head: logits + argmax
+            + vocab
+            + 2;
+        // One of each: the zero injection, GDN's convolved QKV and its heads.
+        (STEP_ROWS * row + self.hc_count + self.gdn_qkv_width + self.gdn_val_width) * F32
     }
 }
 
@@ -158,8 +186,7 @@ pub const PREFILL_CHUNK: usize = 4096;
 
 /// The row tile every batched prefill launch runs over.
 ///
-/// The row-batched GEMMs (`gemm_bf16_rows`, `gemm_fp8_bf16_rows`) put one wave on each
-/// `(row, output)`, so a tile's cost is `rows` launches' worth of waves in ONE dispatch; 512 cuts
+/// The row-batched projections do `rows` launches' worth of work in ONE dispatch; 512 cuts
 /// the QSA/indexer dispatch count 64-fold against the original 8 while keeping tile
 /// scratch small relative to the chunk buffers; recurrent state still advances row by row.
 pub const PREFILL_ROWS: usize = 512;
@@ -342,7 +369,7 @@ pub struct FloorTerms {
     pub trunk_scratch: Bytes,
     pub qsa_scratch: Bytes,
     pub chunk_scratch: Bytes,
-    /// The `top_k` streaming slots one token's routed experts need at once.
+    /// The streaming slots one step's routed experts need at once.
     pub slots: Bytes,
 }
 
@@ -362,19 +389,19 @@ impl FloorTerms {
 /// `resident` tier and one expert `slot`.
 pub fn floor_terms(
     cfg: &QwenTextConfig,
-    max_ctx: usize,
+    (max_ctx, speculative): (usize, Speculative),
     resident: Bytes,
     slot: Bytes,
 ) -> Result<FloorTerms> {
     let d = Dims::from_config(cfg)?;
-    let (qsa_kv, qsa_scratch) = d.qsa_bytes(cfg, max_ctx)?;
+    let (qsa_kv, qsa_scratch) = d.qsa_bytes(cfg, (max_ctx, speculative))?;
     Ok(FloorTerms {
         resident,
-        kv_and_state: Bytes((qsa_kv + d.gdn_state_bytes()) as u64),
+        kv_and_state: Bytes((qsa_kv + d.gdn_state_bytes(speculative)) as u64),
         trunk_scratch: Bytes(d.trunk_scratch_bytes(cfg.vocab) as u64),
         qsa_scratch: Bytes(qsa_scratch as u64),
         chunk_scratch: Bytes(ChunkGeom::new(&d).bytes() as u64),
-        slots: Bytes(d.top_k as u64 * slot.0),
+        slots: Bytes(speculative.streaming_slots(cfg) as u64 * slot.0),
     })
 }
 
@@ -419,21 +446,29 @@ mod tests {
         assert_eq!(d.ple_host, 1, "ple_layer_ids [2] is 1-indexed -> layer 1");
         assert_eq!(d.ple_conv_state_len, 9, "(4-1)*3 = 9");
         // 36 * (48 * 128 * 128 * 4) = 113,246,208 B (~108 MiB) plus conv windows
-        assert!(d.gdn_state_bytes() > 100 << 20);
+        assert!(d.gdn_state_bytes(Speculative(false)) > 100 << 20);
         // QSA KV scales 2x; the indexer cache has constant `compress_ratio` pending rows plus
         // tile-sized `uniform_w`/`scores_dev` alongside `max_blocks` block keys and `scores_host`.
-        let (kv_1k, _) = d.qsa_bytes(&cfg.text, 1024).expect("1k sizing");
-        let (kv_2k, _) = d.qsa_bytes(&cfg.text, 2048).expect("2k sizing");
+        let kv = |ctx, on| {
+            let (kv, _) = d
+                .qsa_bytes(&cfg.text, (ctx, Speculative(on)))
+                .expect("sizing");
+            kv
+        };
+        let kv_1k = kv(1024, false);
+        let kv_2k = kv(2048, false);
         let idx_bytes = |ctx: usize| {
             let max_blocks = (ctx / 4).max(1);
             let tile = crate::qwen::qsa::QSA_TILE_ROWS_MAX;
-            ((4 + max_blocks) * 128 + tile * 4 + (tile + 1) * max_blocks) * 4
+            ((8 + max_blocks) * 128 + tile * 4 + (tile + 1) * max_blocks) * 4
         };
         assert_eq!(kv_1k, 12 * (2 * 1024 * 512 * 4 + idx_bytes(1024)));
         assert_eq!(kv_2k, 12 * (2 * 2048 * 512 * 4 + idx_bytes(2048)));
+        // The draft layer keeps one more cache of the same size.
+        assert_eq!(kv(2048, true), 13 * kv_2k / 12);
         // 1M context: 12 layers * (4 GiB f32 KV + 0.63 GiB indexer) = 55.5 GiB
         // fits inside the 124 GiB box alongside resident trunk weights.
-        let (kv_1m, _) = d.qsa_bytes(&cfg.text, YARN_1M_MAX_CTX).expect("1M sizing");
+        let kv_1m = kv(YARN_1M_MAX_CTX, false);
         assert_eq!(
             kv_1m,
             12 * (2 * YARN_1M_MAX_CTX * 512 * 4 + idx_bytes(YARN_1M_MAX_CTX))
@@ -461,32 +496,42 @@ mod tests {
         (key + key + value, value)
     }
 
-    /// `(QSA, GDN)` layer counts from the interval, not from the `layer_types` production counts.
-    fn layer_split(t: &QwenTextConfig) -> (u64, u64) {
+    /// `(QSA, GDN)` layer counts from the interval, not from the `layer_types` production counts;
+    /// drafting adds one sparse-attention layer.
+    fn layer_split(t: &QwenTextConfig, drafts: bool) -> (u64, u64) {
         let qsa = t.n_layers / t.full_attention_interval;
-        (qsa as u64, (t.n_layers - qsa) as u64)
+        (
+            (qsa + usize::from(drafts)) as u64,
+            (t.n_layers - qsa) as u64,
+        )
     }
 
-    fn state_by_shape(t: &QwenTextConfig, ctx: usize) -> u64 {
-        let (n_qsa, n_gdn) = layer_split(t);
-        let (qkv, _) = gdn_widths(t);
+    fn state_by_shape(t: &QwenTextConfig, ctx: usize, drafts: bool) -> u64 {
+        let (n_qsa, n_gdn) = layer_split(t, drafts);
+        let (qkv, value) = gdn_widths(t);
         let blocks = ctx / 4;
         let qsa = f32s(&[
             &[2, ctx, t.num_key_value_heads, t.head_dim],
-            // The finished block keys, then the open block's four raw keys.
-            &[blocks + 4, t.indexer_head_dim],
+            // The finished block keys, then the raw keys of the open block and of the one before it,
+            // which a rollback can reopen.
+            &[blocks + 8, t.indexer_head_dim],
             // Score weights, device scores, host scores.
             &[512, t.indexer_n_heads],
             &[512, blocks],
             &[blocks],
         ]);
+        // The carry, and its copy from before the drafts.
+        let carries = 1 + usize::from(drafts);
         let gdn = f32s(&[
             &[
+                carries,
                 t.linear_num_value_heads,
                 t.linear_key_head_dim,
                 t.linear_value_head_dim,
             ],
-            &[qkv, t.linear_conv_kernel_dim],
+            &[carries, qkv, t.linear_conv_kernel_dim],
+            // Four step rows of projections: QKV, the output gate, the decay and write gates.
+            &[4, qkv + value + 2 * t.linear_num_value_heads],
         ]);
         // The PLE convolution's dilated history, then its weights.
         let ple_rows = (t.ple_conv_kernel_size - 1) * t.ngram_size + t.ple_conv_kernel_size;
@@ -495,30 +540,31 @@ mod tests {
 
     fn trunk_by_shape(t: &QwenTextConfig) -> u64 {
         let (qkv, value) = gdn_widths(t);
+        let ffn = 2 * t.shared_expert_intermediate_size + t.num_experts + 1;
         f32s(&[
-            // Residual stream, rhat, mix; five PLE rows of the same width.
-            &[3 + 5, t.hc_count, t.hidden],
-            // Inject, scale.
-            &[2, t.hc_count],
-            &[t.hc_lowrank],
-            // x_in, sub, tmp_h; PLE embedding and value; expert out.
-            &[3 + 2 + 1, t.hidden],
-            &[2, qkv],
-            &[3, value],
-            &[2, t.linear_num_value_heads],
-            &[t.num_experts],
-            &[2, t.shared_expert_intermediate_size],
-            // The shared expert's gate scalar.
-            &[1],
-            &[2, t.moe_inter],
+            // Residual stream, rhat, mix.
+            &[4, 3, t.hc_count, t.hidden],
+            // Low beside inject, low after its SiLU, scale; then the draft norm's zero injection.
+            &[4, 2, t.hc_lowrank + t.hc_count],
+            &[t.hc_count],
+            // x_in, sub, tmp_h.
+            &[4, 3, t.hidden],
+            // The normed heads per row, then one row's convolved QKV and its heads.
+            &[5, value],
+            &[qkv],
+            // Shared gate and up, router and shared gate scalar as one projection; its host copy.
+            &[4, 2, ffn],
+            &[4, t.shared_expert_intermediate_size],
+            &[4, t.top_k, 2 * t.moe_inter + t.hidden],
+            // Rank weights of every layer and the draft layer.
+            &[4, t.n_layers + 1, t.top_k],
             // Logits, then the argmax pick.
-            &[t.vocab],
-            &[2],
+            &[4, t.vocab + 2],
         ])
     }
 
-    fn qsa_scratch_by_shape(t: &QwenTextConfig) -> u64 {
-        let (n_qsa, _) = layer_split(t);
+    fn qsa_scratch_by_shape(t: &QwenTextConfig, drafts: bool) -> u64 {
+        let (n_qsa, _) = layer_split(t, drafts);
         let kv = t.num_key_value_heads * t.head_dim;
         let idx_q = t.indexer_n_heads * t.indexer_head_dim;
         // One decode row and a 512-row tile hold the same projections.
@@ -568,16 +614,26 @@ mod tests {
     }
 
     /// Hold every named term of `t`'s floor at `ctx` to the buffer shapes, and return the total.
-    fn checked_floor(t: &QwenTextConfig, ctx: usize, resident: u64) -> u64 {
+    fn checked_floor(t: &QwenTextConfig, (ctx, drafts): (usize, bool), resident: u64) -> u64 {
         let slot = slot_by_shape(t);
-        let f = floor_terms(t, ctx, Bytes(resident), Bytes(slot)).expect("floor terms");
+        let f = floor_terms(t, (ctx, Speculative(drafts)), Bytes(resident), Bytes(slot))
+            .expect("floor terms");
+        let rows = if drafts { 4 } else { 1 };
         let rows = [
             ("resident", f.resident, resident),
-            ("kv_and_state", f.kv_and_state, state_by_shape(t, ctx)),
+            (
+                "kv_and_state",
+                f.kv_and_state,
+                state_by_shape(t, ctx, drafts),
+            ),
             ("trunk_scratch", f.trunk_scratch, trunk_by_shape(t)),
-            ("qsa_scratch", f.qsa_scratch, qsa_scratch_by_shape(t)),
+            (
+                "qsa_scratch",
+                f.qsa_scratch,
+                qsa_scratch_by_shape(t, drafts),
+            ),
             ("chunk_scratch", f.chunk_scratch, chunk_by_shape(t)),
-            ("slots", f.slots, t.top_k as u64 * slot),
+            ("slots", f.slots, (rows * t.top_k) as u64 * slot),
         ];
         for (name, charged, by_shape) in rows {
             assert_ne!(charged.0, 0, "{name} is not charged at ctx {ctx}");
@@ -597,8 +653,10 @@ mod tests {
     fn every_floor_term_is_charged_at_the_size_of_its_buffers() {
         let (moe, flash) = (qwen4_moe_text(), shipped_test_config().text);
         for ctx in [4096, 1_048_576] {
-            checked_floor(&moe, ctx, MOE_RESIDENT);
-            checked_floor(&flash, ctx, FLASH_RESIDENT);
+            for drafts in [false, true] {
+                checked_floor(&moe, (ctx, drafts), MOE_RESIDENT);
+                checked_floor(&flash, (ctx, drafts), FLASH_RESIDENT);
+            }
         }
     }
 
@@ -611,10 +669,10 @@ mod tests {
         for (ctx, planned) in [
             (4096, "37.1"),
             (32_768, "38.3"),
-            (262_144, "48.4"),
+            (262_144, "48.5"),
             (1_048_576, "83.1"),
         ] {
-            let need = checked_floor(&t, ctx, MOE_RESIDENT) + experts;
+            let need = checked_floor(&t, (ctx, false), MOE_RESIDENT) + experts;
             let gib = need as f64 / (1u64 << 30) as f64;
             assert_eq!(format!("{gib:.1}"), planned, "GiB at ctx {ctx}");
         }

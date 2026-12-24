@@ -25,7 +25,9 @@
 #![cfg(feature = "rocm")]
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-use std::mem::{size_of, size_of_val};
+mod common;
+
+use std::mem::size_of;
 
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 use rivoli_artifact::schema::parse_config;
@@ -590,60 +592,165 @@ fn tile_gate_red_proofs() {
     wrong_selection(&want_sels, pos0);
 }
 
-/// Direct launcher coverage: one sparse selected block plus its causal tail equals the old
-/// gather-then-attend sequence byte for byte.
+/// One direct launch: `rows` query rows from `pos0` on, each over its own selected blocks.
+struct Selected {
+    /// Query heads, K/V heads, head width.
+    shape: [usize; 3],
+    /// Rows, the position of the first, blocks selected a row.
+    query: [usize; 3],
+}
+
+const RATIO: usize = 4;
+const SCALE: f32 = 0.125;
+
+fn upload(v: &[u8]) -> DeviceBuf {
+    let mut b = DeviceBuf::new(v.len()).unwrap();
+    b.copy_in_at(0, v).unwrap();
+    b
+}
+
+impl Selected {
+    /// Ascending blocks of the `complete` ones row `r` may read, chosen without a pattern the tiles share.
+    fn blocks(&self, r: usize) -> Vec<u32> {
+        let [_, pos0, topk] = self.query;
+        let complete = (pos0 + r + 1) / RATIO;
+        let mut by_key: Vec<(u32, u32)> = (0..complete as u32)
+            .map(|b| ((b + 1).wrapping_mul(2_654_435_761 + 2 * r as u32), b))
+            .collect();
+        by_key.sort_unstable();
+        by_key.truncate(topk);
+        let mut ids: Vec<u32> = by_key.into_iter().map(|(_, b)| b).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The cache positions row `r` reads: its blocks, then the causal tail.
+    fn positions(&self, r: usize) -> Vec<usize> {
+        let visible = self.query[1] + r + 1;
+        let blocks = self.blocks(r);
+        let covered = blocks
+            .iter()
+            .flat_map(|&b| b as usize * RATIO..(b as usize + 1) * RATIO);
+        covered.chain(visible / RATIO * RATIO..visible).collect()
+    }
+
+    /// # Safety
+    /// The `launch_gqa_selected_attend` contract, for `[q, k, v]`.
+    unsafe fn launch(
+        &self,
+        [q, k, v]: [*const f32; 3],
+        (blocks, out): (*const u32, *mut f32),
+    ) -> anyhow::Result<()> {
+        let ([hq, hkv, d], [rows, pos0, topk]) = (self.shape, self.query);
+        unsafe {
+            launch_gqa_selected_attend(
+                q,
+                k,
+                v,
+                blocks,
+                hq,
+                hkv,
+                d,
+                rows,
+                pos0,
+                RATIO,
+                topk,
+                SCALE,
+                out,
+                NULL_STREAM,
+            )
+        }
+    }
+
+    /// The attention output bytes against `launch_gqa_attend` over the same rows gathered.
+    fn matches_the_gathered_launch(&self) {
+        let ([hq, hkv, d], [rows, pos0, topk]) = (self.shape, self.query);
+        let (slot, qrow) = (hkv * d, hq * d);
+        let kv = (pos0 + rows) * slot;
+        let (q, k, v) = (det(91, rows * qrow), det(92, kv), det(93, kv));
+        let q_dev = upload(as_le_bytes(&q));
+        let (k_dev, v_dev) = (upload(as_le_bytes(&k)), upload(as_le_bytes(&v)));
+        let mut ids = vec![u32::MAX >> 8; rows * topk];
+        let mut want = DeviceBuf::new(rows * qrow * 4).unwrap();
+        let mut got = DeviceBuf::new(rows * qrow * 4).unwrap();
+        for r in 0..rows {
+            let blocks = self.blocks(r);
+            ids[r * topk..][..blocks.len()].copy_from_slice(&blocks);
+            let at = self.positions(r);
+            let gather = |c: &[f32]| -> Vec<f32> {
+                at.iter()
+                    .flat_map(|&p| &c[p * slot..][..slot])
+                    .copied()
+                    .collect()
+            };
+            let (gk, gv) = (
+                upload(as_le_bytes(&gather(&k))),
+                upload(as_le_bytes(&gather(&v))),
+            );
+            unsafe {
+                let (qr, out) = (q_dev.ptr().cast::<f32>(), want.ptr_mut().cast::<f32>());
+                launch_gqa_attend(
+                    qr.add(r * qrow),
+                    gk.ptr().cast(),
+                    gv.ptr().cast(),
+                    hq,
+                    hkv,
+                    d,
+                    1,
+                    at.len() - 1,
+                    0,
+                    0,
+                    SCALE,
+                    out.add(r * qrow),
+                    NULL_STREAM,
+                )
+                .unwrap();
+            }
+            device_sync().unwrap();
+        }
+        let ids_dev = upload(as_le_bytes(&ids));
+        let kvq = [q_dev.ptr().cast(), k_dev.ptr().cast(), v_dev.ptr().cast()];
+        let (ids, out) = (ids_dev.ptr().cast(), got.ptr_mut().cast());
+        unsafe { self.launch(kvq, (ids, out)) }.unwrap();
+        device_sync().unwrap();
+        let (want, got) = (want.copy_out().unwrap(), got.copy_out().unwrap());
+        let case = format!("{hq}/{hkv} heads of {d}, {rows} rows at {pos0}, top {topk}");
+        assert!(want.iter().any(|&b| b != 0), "{case}: nothing attended");
+        check_rows(&want, &got).unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+}
+
+/// Direct launches equal the gather-then-attend sequence byte for byte. The engine's two shapes run
+/// hundreds of tiles with 8 and 12 waves sharing each park; four rows from a multiple of the ratio
+/// give every tail length, none included. A `d` of 96 does not divide the tile, and the last case
+/// has fewer blocks than `topk`.
 #[test]
 fn indexed_attention_launch_matches_gathered_attention() {
-    let d = 256;
-    let q = det(91, d);
-    let k = det(92, 16 * d);
-    let v = det(93, 16 * d);
-    let mut q_dev = DeviceBuf::new(size_of_val(q.as_slice())).unwrap();
-    q_dev.copy_in_at(0, as_le_bytes(&q)).unwrap();
-    let mut k_dev = DeviceBuf::new(size_of_val(k.as_slice())).unwrap();
-    k_dev.copy_in_at(0, as_le_bytes(&k)).unwrap();
-    let mut v_dev = DeviceBuf::new(size_of_val(v.as_slice())).unwrap();
-    v_dev.copy_in_at(0, as_le_bytes(&v)).unwrap();
-    let selected = [2u32];
-    let mut blocks = DeviceBuf::new(size_of_val(selected.as_slice())).unwrap();
-    blocks.copy_in_at(0, as_le_bytes(&selected)).unwrap();
-    let mut want = DeviceBuf::new(d * 4).unwrap();
-    let mut got = DeviceBuf::new(d * 4).unwrap();
-    unsafe {
-        launch_gqa_attend(
-            q_dev.ptr().cast(),
-            k_dev.ptr().add(8 * d * 4).cast(),
-            v_dev.ptr().add(8 * d * 4).cast(),
-            1,
-            1,
-            d,
-            1,
-            6,
-            0,
-            0,
-            0.125,
-            want.ptr_mut().cast(),
-            NULL_STREAM,
-        )
-        .unwrap();
-        launch_gqa_selected_attend(
-            q_dev.ptr().cast(),
-            k_dev.ptr().cast(),
-            v_dev.ptr().cast(),
-            blocks.ptr().cast(),
-            1,
-            1,
-            d,
-            1,
-            14,
-            4,
-            1,
-            0.125,
-            got.ptr_mut().cast(),
-            NULL_STREAM,
-        )
-        .unwrap();
+    for (shape, query) in [
+        ([1, 1, 256], [1, 14, 1]),
+        ([16, 2, 256], [4, 2800, 512]),
+        ([24, 2, 256], [4, 2800, 512]),
+        ([16, 2, 96], [4, 400, 64]),
+        ([16, 2, 256], [4, 40, 512]),
+    ] {
+        Selected { shape, query }.matches_the_gathered_launch();
     }
-    device_sync().unwrap();
-    assert_eq!(want.copy_out().unwrap(), got.copy_out().unwrap());
+}
+
+/// A head width the 16-byte loads do not tile, and more query heads to a K/V head than the LDS holds.
+#[test]
+fn indexed_attention_refuses_what_its_tiles_cannot_hold() {
+    let mut b = DeviceBuf::new(1 << 16).unwrap();
+    let p = b.ptr_mut().cast::<f32>();
+    let launch = |hq: usize, d: usize| unsafe {
+        let one = Selected {
+            shape: [hq, 1, d],
+            query: [1, 3, 1],
+        };
+        one.launch([p.cast_const(); 3], (p.cast(), p.add(1 << 13)))
+    };
+    common::assert_guards([
+        (1002, "d 6", launch(1, 6)),
+        (1004, "17 heads to one", launch(17, 4)),
+    ]);
 }

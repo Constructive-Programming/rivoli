@@ -54,6 +54,7 @@ use std::ffi::c_void;
 pub use crate::hip_activation::*;
 pub use crate::hip_attn::*;
 pub use crate::hip_blocks::*;
+pub use crate::hip_decode_ops::*;
 pub use crate::hip_linalg::*;
 pub use crate::hip_prefill_gemm::*;
 pub use crate::hip_prefill_gr::*;
@@ -63,6 +64,7 @@ pub use crate::hip_prefill_qsa::*;
 // The two expert descriptors live in `rivoli-abi` since the L2 port (the kernels read the same
 // definition the engine writes); re-exported here so `rivoli_backend::hip::ExpertDesc` resolves
 // as it always has.
+pub use rivoli_abi::decode_ops::{FP8_TABLE_MAX, Fp8Table};
 pub use rivoli_abi::{ExpertDesc, ExpertDescF4};
 
 /// **How many attention heads.** A newtype because `(heads, head_dim)` is two bare `usize` in a

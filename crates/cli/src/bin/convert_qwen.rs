@@ -16,7 +16,7 @@
 //! opened, every name in the source index is collapsed to one of the member's
 //! `tensor-families.tsv` patterns, its indices are bounded against the CONFIG (so
 //! `layers.2.ple.*` is refused even though `layers.{L}.ple.*` is a real family — trap T12), and
-//! every pattern's observed count is confronted with the table's. The MTP and vision families are
+//! every pattern's observed count is confronted with the table's. The vision families are
 //! excluded by NAME, from the table's status column, with their tensor and byte totals printed,
 //! never by a prefix glob and never as "everything else". A name matching no pattern is a hard
 //! error, which is how an upstream revision that ADDS a family becomes loud. After the writers,
@@ -37,6 +37,12 @@
 //! * Where a member ships its chat template **in two homes** (`chat_template.jinja` and
 //!   `tokenizer_config.json`'s `chat_template` key), both are pinned equal at convert time —
 //!   a hand-ported template is how GLM's drifted to another family's role framing.
+//!
+//! **The MTP draft layer is one more layer.** The checkpoint ships it as `mtp.layers.0.*` plus a few
+//! `mtp.*` tensors of its own. It is written through the decoder's two writers into
+//! `<out>/drafter/`, as the layer after the decoder's last ([`artifact_name`]), so an engine that
+//! does not draft never opens it. Like the resident set it belongs to every run, whatever the
+//! `--from/--to` range.
 //!
 //! **The manifest keeps `text_config` intact**, like `convert_k3`'s: `QwenWrapper` descends
 //! through it and the document ROOT is the only level that names the architecture, so a
@@ -214,8 +220,8 @@ const INDEX: &str = "model.safetensors.index.json";
 #[command(
     name = "convert_qwen",
     about = "Qwen-arm FP8 checkpoint → a rivoli artifact; the member is read from config.json's \
-             root pair (fp8 experts copied verbatim, scale grids carried as f32, MTP and vision \
-             excluded by name)"
+             root pair (fp8 experts copied verbatim, scale grids carried as f32, the MTP draft \
+             layer into drafter/, vision excluded by name)"
 )]
 struct Args {
     /// The checkpoint directory: config.json, model.safetensors.index.json, the *.safetensors
@@ -312,9 +318,12 @@ impl SourceFingerprint {
         };
         let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         let block = &doc["qwen_source"];
-        let edge = |i: usize| block["layers"][i].as_u64().unwrap_or(0) as usize;
+        let edge = |i: usize| block["layers"][i].as_u64().unwrap_or(0);
+        // The draft layer extends a range that reaches it. A narrower range leaves it out, and it
+        // is written again.
+        let end = edge(1) + u64::from(block["draft_layer"].as_u64() == Some(edge(1)));
         Ok(match block["fingerprint"].as_str() == Some(self.as_str()) {
-            true => edge(0)..edge(1),
+            true => edge(0) as usize..end as usize,
             false => 0..0,
         })
     }
@@ -355,6 +364,32 @@ fn withdraw_manifest(out_dir: &str) -> Result<()> {
     }
 }
 
+/// The source's spelling of the draft layer's own prefix.
+const DRAFT_PREFIX: &str = "mtp.layers.0.";
+
+/// Where the draft layer's two files go, under the artifact directory.
+const DRAFT_DIR: &str = "drafter/";
+
+/// The layer number the draft layer has in the artifact, one past the decoder's last, when the
+/// checkpoint ships one. The config refuses more than one (`QwenTextConfig`'s validation).
+fn draft_layer(cfg: &QwenTextConfig) -> Option<usize> {
+    (cfg.mtp_num_hidden_layers > 0).then_some(cfg.n_layers)
+}
+
+/// The prefix of layer `layer`'s names in the artifact, and in the source for a decoder layer.
+fn layer_prefix(layer: usize) -> String {
+    format!("model.language_model.layers.{layer}.")
+}
+
+/// A source tensor's name in the artifact: its own, except that the draft layer becomes the layer
+/// after the decoder's last, which is where the engine's per-layer code looks for it.
+fn artifact_name(cfg: &QwenTextConfig, name: &str) -> String {
+    match name.strip_prefix(DRAFT_PREFIX) {
+        Some(tail) => layer_prefix(cfg.n_layers) + tail,
+        None => name.to_string(),
+    }
+}
+
 /// Whether the resident writer copied a tensor or left it to the streamed writers.
 enum ResidentDisposition {
     Kept,
@@ -364,22 +399,24 @@ enum ResidentDisposition {
 fn copy_typed_tensor<'a>(
     w: &mut SafeWriter<'a>,
     src: &'a Safetensors,
-    name: &str,
+    (name, written_as): (&str, &str),
     dtype: Dtype,
 ) -> Result<()> {
     let (bytes, shape) = src.typed(name, dtype)?;
-    w.add(name, dtype, TensorData::new(shape.to_vec(), bytes));
+    w.add(written_as, dtype, TensorData::new(shape.to_vec(), bytes));
     Ok(())
 }
 
 fn emit_resident_tensor<'a>(
     w: &mut SafeWriter<'a>,
     src: &'a Safetensors,
-    census: &Census,
+    plan: &ArtifactPlan<'_>,
     name: &str,
 ) -> Result<ResidentDisposition> {
     let (_, dtype, shape) = src.raw(name)?;
-    let f = census.confront_tensor(name, dtype, shape)?;
+    let f = plan.census.confront_tensor(name, dtype, shape)?;
+    let written_as = artifact_name(plan.cfg, name);
+    let names = (name, written_as.as_str());
     // **The excluded arm is a REFUSAL in the match, and it is deliberately not `in_scope`'s
     // question re-asked.** `in_scope` consults the same census, so a broken role predicate
     // would open those shards AND stop filtering them — `convert_k3`'s measured lesson, where
@@ -388,12 +425,12 @@ fn emit_resident_tensor<'a>(
     // put against the role of the tensor actually in hand at the point of writing, and there is
     // no separate `ensure!` above whose deletion would leave an `unreachable!` to abort a
     // converter that must refuse.
-    match f.role {
+    match f.layout_role() {
         Role::RoutedWeight | Role::RoutedScale | Role::NgramShard => {
             Ok(ResidentDisposition::Skipped)
         }
         Role::Resident => {
-            copy_typed_tensor(w, src, name, Dtype::Bf16)?;
+            copy_typed_tensor(w, src, names, Dtype::Bf16)?;
             Ok(ResidentDisposition::Kept)
         }
         Role::NgramScale => {
@@ -403,23 +440,22 @@ fn emit_resident_tensor<'a>(
                 scale.is_finite() && scale > 0.0,
                 "{name}: BF16 ngram weight_scale must be positive finite, got {scale}"
             );
-            copy_typed_tensor(w, src, name, Dtype::Bf16)?;
+            copy_typed_tensor(w, src, names, Dtype::Bf16)?;
             Ok(ResidentDisposition::Kept)
         }
         Role::HashParam => {
-            copy_typed_tensor(w, src, name, Dtype::I64)?;
+            copy_typed_tensor(w, src, names, Dtype::I64)?;
             Ok(ResidentDisposition::Kept)
         }
-        Role::ExcludedMtp | Role::ExcludedVision => bail!(
+        Role::Mtp | Role::ExcludedVision => bail!(
             "{name} reached the resident set with role {} — this converter builds the TEXT \
-             arm only, and the MTP draft layer and the vision tower must never enter the \
-             artifact",
+             arm only, and the vision tower must never enter the artifact",
             f.role.label()
         ),
     }
 }
 
-/// Step 3: the resident set — everything in scope that is neither a routed expert nor an n-gram
+/// Step 3: one resident set, the decoder's or (`dir` [`DRAFT_DIR`]) the draft layer's: everything in scope that is neither a routed expert nor an n-gram
 /// shard, copied VERBATIM as BF16 (plus the I64 hash buffers and the one BF16 per-tensor scale).
 ///
 /// ALWAYS rewritten, never reused, for `convert_v4::write_resident`'s reason: it is one file
@@ -436,9 +472,9 @@ fn emit_resident_tensor<'a>(
 /// dtype mismatch fails loudly rather than reading half the rows at wrong magnitudes.
 fn write_resident(
     src: &Safetensors,
-    census: &Census,
+    plan: &ArtifactPlan<'_>,
     in_scope: &impl Fn(&str) -> bool,
-    out_dir: &str,
+    dir: &str,
 ) -> Result<TensorCount> {
     let mut w = SafeWriter::new();
     let (mut kept, mut skipped) = (0usize, 0usize);
@@ -446,13 +482,13 @@ fn write_resident(
         if !in_scope(name) {
             continue; // a tensor that rode along in an opened shard — see `resident_layers`
         }
-        match emit_resident_tensor(&mut w, src, census, name)? {
+        match emit_resident_tensor(&mut w, src, plan, name)? {
             ResidentDisposition::Kept => kept += 1,
             ResidentDisposition::Skipped => skipped += 1,
         }
     }
     ensure!(kept > 0, "the resident set is empty — nothing was in scope");
-    let path = format!("{out_dir}/resident.safetensors");
+    let path = format!("{}/{dir}resident.safetensors", plan.out_dir);
     w.write(&path)?;
     eprintln!("{TOOL}: wrote {path} — {kept} tensors ({skipped} routed/n-gram written elsewhere)");
     TensorCount::held_in(&path)
@@ -518,40 +554,49 @@ fn convert<M: CensusMember>(args: &Args) -> Result<()> {
     run.finish_from_config(FP8_BLOCK, [("qwen_source", provenance)])
 }
 
-/// Which tensors this run carries: ONE list of layers, driving which shards get opened, what the
+/// Which of the decoder's tensors this run carries: ONE list of layers, driving which shards get opened, what the
 /// resident writer emits, which expert files are written, and the in-scope count — the pairing
-/// `convert_k3`'s comment insists on. Non-layer tensors are always in scope; excluded roles never.
+/// `convert_k3`'s comment insists on. Non-layer tensors are always in scope; excluded roles never, and
+/// the draft layer has its own scope ([`draft_scope`]).
 fn layer_scope<'a>(census: &'a Census, range: &Range<usize>) -> impl Fn(&str) -> bool + 'a {
-    let wanted: Vec<String> = range
-        .clone()
-        .map(|l| format!("model.language_model.layers.{l}."))
-        .collect();
+    let wanted: Vec<String> = range.clone().map(layer_prefix).collect();
     // An unclassifiable name is impossible here — the census closure refused the whole run
     // before this — so `false` is the safe reading of an `Err` rather than a silent drop.
     move |n: &str| {
         census.family_of(n).is_ok_and(|f| {
             !f.role.is_excluded()
+                && f.role != Role::Mtp
                 && (!n.contains(".layers.") || wanted.iter().any(|p| n.starts_with(p.as_str())))
         })
     }
 }
 
+/// The draft layer's tensors: every `mtp.*` one, when the config declares the layer.
+fn draft_scope<'a>(plan: &ArtifactPlan<'a>) -> impl Fn(&str) -> bool + 'a {
+    let (census, shipped) = (plan.census, draft_layer(plan.cfg).is_some());
+    move |n: &str| shipped && census.family_of(n).is_ok_and(|f| f.role == Role::Mtp)
+}
+
 /// Steps 1-3 and the conservation check, over the index's `names`; the `qwen_source` provenance
 /// block the manifest carries.
 fn write_artifact(plan: &ArtifactPlan<'_>, names: &[&str]) -> Result<serde_json::Value> {
-    let in_scope = layer_scope(plan.census, &plan.range);
+    let (decoder, draft) = (layer_scope(plan.census, &plan.range), draft_scope(plan));
+    let in_scope = |n: &str| decoder(n) || draft(n);
     let consumed = TensorCount(names.iter().filter(|&&n| in_scope(n)).count());
     std::fs::create_dir_all(plan.out_dir)?;
     let fingerprint = SourceFingerprint::compute(plan.src_dir)?;
     let job = NgramJob::new(plan, fingerprint.recorded_layers(plan.out_dir)?)?;
-    let src = Safetensors::open_indexed(plan.src_dir, &in_scope)?;
+    let src = Safetensors::open_indexed(plan.src_dir, in_scope)?;
     print_plan(plan.cfg, &job);
     if job.reusable.is_empty() {
         withdraw_manifest(plan.out_dir)?;
     }
 
     let mut emitted = write_streamed(&src, &job, plan.cfg, plan.grid)?;
-    emitted += write_resident(&src, plan.census, &in_scope, plan.out_dir)?;
+    emitted += write_resident(&src, plan, &decoder, "")?;
+    if draft_layer(plan.cfg).is_some() {
+        emitted += write_resident(&src, plan, &draft, DRAFT_DIR)?;
+    }
     ensure_conserved(consumed, emitted)?;
     Ok(provenance(plan, &fingerprint))
 }
@@ -564,11 +609,12 @@ fn write_artifact(plan: &ArtifactPlan<'_>, names: &[&str]) -> Result<serde_json:
 fn provenance(plan: &ArtifactPlan<'_>, fingerprint: &SourceFingerprint) -> serde_json::Value {
     let mut block = qwen_source(plan.src_dir, plan.range.clone(), plan.grid.chain());
     block["fingerprint"] = fingerprint.as_str().into();
+    block["draft_layer"] = draft_layer(plan.cfg).into();
     block
 }
 
-/// Steps 1 and 2: the n-gram shards and every routed layer in the run's range; the tensors their
-/// files hold.
+/// Steps 1 and 2: the n-gram shards, every routed layer in the run's range, and the draft layer;
+/// the tensors their files hold.
 fn write_streamed(
     src: &Safetensors,
     job: &NgramJob<'_>,
@@ -576,7 +622,11 @@ fn write_streamed(
     grid: ScaleGrid,
 ) -> Result<TensorCount> {
     let mut emitted = write_ngram_tables(src, job)?;
-    for layer in job.range.clone() {
+    let draft = draft_layer(cfg);
+    if draft.is_some() {
+        std::fs::create_dir_all(format!("{}/{DRAFT_DIR}", job.out_dir))?;
+    }
+    for layer in job.range.clone().chain(draft) {
         emitted += write_routed_layer(&RoutedLayerWrite {
             src,
             cfg,

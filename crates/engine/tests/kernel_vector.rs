@@ -35,7 +35,7 @@ use rivoli_backend::hip::{
 mod common;
 use common::{
     DeviceBuf, Lcg, assert_bits, assert_bitwise, assert_close, assert_rel, back, dev, f32b, f32v,
-    u16v, zeros,
+    fill, u16v, u32v, zeros,
 };
 
 /// `argmax_reduce` into the two output words, idx then val.
@@ -50,6 +50,90 @@ fn argmax(logits: &DeviceBuf, n: usize, idx: &mut DeviceBuf, val: &mut DeviceBuf
         )
     }
     .expect("launch argmax");
+}
+
+/// The sequential fold `argmax` documents: from `(-inf, 0)`, `v` replaces the best where
+/// `beats(v, best)`.
+fn argmax_fold(logits: &[f32], beats: fn(f32, f32) -> bool) -> (i32, f32) {
+    let start = (0, f32::NEG_INFINITY);
+    logits.iter().zip(0..).fold(
+        start,
+        |best, (&v, i)| if beats(v, best.1) { (i, v) } else { best },
+    )
+}
+
+/// Logits of length `n` that place the maximum, or a tie for it, on both sides of every edge of
+/// the kernel's walk: 16 contiguous logits a thread, 256 threads a step, then a scalar tail.
+fn argmax_cases(n: usize) -> Vec<Vec<f32>> {
+    let mut base = fill(n, 0xa6 + n as u64, 8.0);
+    base.iter_mut()
+        .skip(3)
+        .step_by(97)
+        .for_each(|v| *v = f32::NAN);
+    let whole = n / 4096 * 4096;
+    let edges = [
+        0,
+        7,
+        8,
+        15,
+        16,
+        255,
+        256,
+        4095,
+        4096,
+        whole.wrapping_sub(1),
+        whole,
+        whole + 1,
+        n - 1,
+    ];
+    let at: Vec<usize> = edges.into_iter().filter(|&p| p < n).collect();
+    let plant = |ps: &[usize], v: f32| {
+        let mut l = base.clone();
+        ps.iter().for_each(|&p| l[p] = v);
+        l
+    };
+    let mut lone_finite = vec![f32::NAN; n];
+    lone_finite[n - 1] = -3.0;
+    let uniform = [f32::NEG_INFINITY, f32::NAN, 0.25].map(|v| vec![v; n]);
+    let maxima = at.iter().map(|&p| plant(&[p], 9.0));
+    let ties = at.windows(2).map(|w| plant(w, f32::INFINITY));
+    maxima
+        .chain(ties)
+        .chain(uniform)
+        .chain([lone_finite])
+        .collect()
+}
+
+/// `argmax` against the sequential fold: the maximum wins, a tie takes the FIRST index, NaN never
+/// wins, and a row with nothing above `-inf` answers `(0, -inf)`. A last-tie-wins fold must
+/// disagree with the device on the same rows.
+#[test]
+fn argmax_matches_the_sequential_fold_at_every_edge() {
+    let (mut examined, mut last_wins) = (0usize, 0usize);
+    let (mut idx, mut val) = (zeros(4), zeros(4));
+    let ns = [
+        1, 15, 16, 17, 31, 512, 513, 4095, 4096, 4097, 65536, 248_319, 248_320,
+    ];
+    for n in ns {
+        for (case, logits) in argmax_cases(n).iter().enumerate() {
+            argmax(&dev(&f32b(logits)), n, &mut idx, &mut val);
+            let got = (u32v(&back(&idx))[0] as i32, f32v(&back(&val))[0]);
+            let bits = |(i, v): (i32, f32)| (i, v.to_bits());
+            let want = argmax_fold(logits, |v, best| v > best);
+            assert_eq!(
+                bits(got),
+                bits(want),
+                "argmax n={n} case {case}: {got:?} vs {want:?}"
+            );
+            last_wins += usize::from(argmax_fold(logits, |v, best| v >= best).0 != got.0);
+            examined += 1;
+        }
+    }
+    assert!(
+        last_wins > 0,
+        "the rows cannot tell the first tie from the last"
+    );
+    println!("argmax: {examined} rows; RED last-tie-wins disagrees on {last_wins}");
 }
 
 /// argmax_reduce: max value wins, ties → lowest index, NaN never wins. Plus vadd

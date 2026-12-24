@@ -15,6 +15,7 @@
 //! [`geom`]'s value and the kernel strides by it, so there is no second spelling to drift.
 #![no_std]
 
+pub mod decode_ops;
 mod expert;
 pub mod geom;
 pub mod kernarg;

@@ -65,6 +65,7 @@ macro_rules! kernels {
 mod activation;
 mod attn;
 mod blockindex;
+mod decode_ops;
 mod dflash2;
 mod fwd;
 #[cfg(not(feature = "gfx10"))]

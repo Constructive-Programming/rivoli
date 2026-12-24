@@ -27,7 +27,7 @@
 //! **What is deliberately NOT bound.** `vision_config` (v1 is text-only, owner scope 2026-08-30
 //! — its 21 tensor families are excluded BY NAME in [`crate::census::qwen`], which is a
 //! stronger statement than a schema that cannot see them); the `mtp` sub-dict beyond its layer
-//! count (the 35 MTP families are excluded the same way); `initializer_range`,
+//! count (the census carries its 35 families, which convert into `drafter/`); `initializer_range`,
 //! `attention_dropout`, `router_aux_loss_coef`, `output_router_logits` (training-side, and none
 //! of them changes a decode); `pad_token_id` (`null` in the shipped file). Each absence is a
 //! decision, and none of them is a field this port reads from somewhere else.
@@ -306,7 +306,7 @@ pub struct QwenTextConfig {
     /// the one place the conversion happens.
     pub ple_layer_ids: Vec<usize>,
 
-    // --- token ids, and the MTP head this port excludes.
+    // --- token ids, and the MTP draft layer.
     /// 248044 — and the n-gram history is padded with THIS scalar (MOD:1076), while
     /// `_shift_right_ignore_eos` resets the context at every occurrence, so an n-gram never
     /// spans a document boundary. Note that `generation_config.json`'s `eos_token_id: [248046, 248044]`
@@ -315,11 +315,11 @@ pub struct QwenTextConfig {
     /// 248044 — the same id as the EOS in this checkpoint.
     pub bos_token_id: usize,
     /// One. The census's 35 `mtp.*` families are that one layer's worth (3,101 tensors,
-    /// 2,698,026,496 B) and are excluded BY NAME for v1; a different value means a different
-    /// family set, so this is asserted rather than ignored.
+    /// 2,698,026,496 B on Qwen3.8), and `--mtp` runs exactly one; a different value means a
+    /// different family set, so this is asserted rather than ignored.
     pub mtp_num_hidden_layers: usize,
     /// False — the MTP head shares the trunk's embeddings. Bound with its sibling above so the
-    /// excluded set's shape is stated by the config rather than only by the census.
+    /// draft layer's shape is stated by the config rather than only by the census.
     pub mtp_use_dedicated_embeddings: bool,
 }
 

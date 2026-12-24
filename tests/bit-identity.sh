@@ -299,6 +299,7 @@ fi
 # barrier; `sync_threads` always emits it.
 DIVERGE='argmax_reduce 2 2 9 9
 attn_res 3 3 10 10
+gemm_bf16 0 0 1 1
 hash_rows 2 1 9 9
 kv_compress_decode 9 9 16 16
 kv_compress_prefill 8 8 15 15

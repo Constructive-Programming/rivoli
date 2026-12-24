@@ -30,6 +30,7 @@ pub mod dot_nib;
 pub mod dot_vq;
 pub mod formats;
 pub mod group_scale;
+pub mod hostexp;
 pub mod llvm;
 pub mod reduce;
 pub mod rowview;

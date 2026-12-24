@@ -71,7 +71,11 @@ impl PrefillProbe {
         // SAFETY: this token is inside the current chunk, and `stream` has `hc_stream`
         // floats per row. The stage being captured has synchronized its device writes.
         unsafe {
-            DeviceBuf::copy_out_raw(stream.ptr().add((self.position - base) * bytes), bytes, &mut raw)?;
+            DeviceBuf::copy_out_raw(
+                stream.ptr().add((self.position - base) * bytes),
+                bytes,
+                &mut raw,
+            )?;
         }
         let row = rivoli_core::num::f32s_le(&raw)
             .context("prefill probe row is not f32-aligned")?
@@ -180,11 +184,7 @@ impl QwenEngine<'_> {
 
     /// Run prefill and return `(layer, token-position)` streams in the reference's
     /// `output_hidden_states` layout: embedding plus `n_layers` rows of `hc * hidden` f32.
-    pub fn prefill_probe(
-        &mut self,
-        prompt: &[u32],
-        position: usize,
-    ) -> Result<ProbeRows> {
+    pub fn prefill_probe(&mut self, prompt: &[u32], position: usize) -> Result<ProbeRows> {
         let prompt = prompt
             .get(..=position)
             .context("prefill probe position is outside the prompt")?;

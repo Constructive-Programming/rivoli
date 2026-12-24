@@ -54,7 +54,7 @@ const _: () = assert!(size_of::<RopeSplitHalfRows>() == 32);
 /// `gated_residual_collapse_rows_f32` — `rows` rows of the existing
 /// `gated_residual_collapse_f32`.
 ///
-/// Row `r` owns `rhat`/`mix` at `r · n_r · dim`, `inject` at `r · n_r`, `x` at `r · dim` and
+/// Row `r` owns `rhat`/`mix` at `r · n_r · dim`, `inject` at `r · inject_stride`, `x` at `r · dim` and
 /// `scale` at `r · n_r`. The per-row body is the single-row body: accumulate `i = 0..n_r`
 /// ASCENDING, `x[j] = acc / n_r` (division, not `(1/n_r) · acc` — the single-row kernel
 /// divides), and `scale[i] = 2 / (1 + exp(-inject[i] / n_r))`. `n_r <= 64`, the single-row
@@ -70,6 +70,7 @@ pub struct GatedResidualRows {
     pub rows: i32,
     pub n_r: i32,
     pub dim: i32,
+    pub inject_stride: i32,
 }
 const _: () = assert!(size_of::<GatedResidualRows>() == 56);
 

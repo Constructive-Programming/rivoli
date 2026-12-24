@@ -3,13 +3,24 @@
 # after it, never executed.
 
 # The refusals both members' legality row gives before any weight is placed.
-qwen_refusal_cells() { # $1 = the --mtp message fragment, $2 = the --trace one
-    refuse mtp "$1" --mtp --bench 1
-    refuse trace "$2" --trace "$SCRATCH/trace.bin" --bench 1
+qwen_refusal_cells() { # $1 = the --trace message fragment
+    refuse trace "$1" --trace "$SCRATCH/trace.bin" --bench 1
     refuse_clap_exclusivity
     refuse bench-zero "not in 1.." --bench 0
 }
 
+# A refusal the engine gives with the device open, so a witnessed GPU arm.
+refuse_open() { # $1 cell, $2 stderr fragment, rest = rivoli args
+    local name=$1 frag=$2 rc=0
+    shift 2
+    cell "refuse: $name"
+    # The timeout ends a run that wrongly starts serving.
+    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" \
+        timeout 1200 "$BIN" "$ARTIFACT" --max-mem "$MEM" "$@" || rc=$?
+    [ "$rc" -ne 0 ] || red "$name" "expected a refusal, got exit 0"
+    grep -qF -- "$frag" "$SCRATCH/$name.err" || red "$name" "refused (rc=$rc) but without the expected message: '$frag'"
+    ok "refused with the engine's own message"
+}
 # A decode pinned to a recorded reference: the reference must exist and hold `n` ids (missing is
 # RED — a gate that skips when its oracle is absent cannot fail when the oracle is deleted), the
 # witnessed arm must dump exactly `n`, and they must equal the reference id for id.

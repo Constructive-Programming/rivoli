@@ -22,10 +22,15 @@ use rivoli_backend::hip::{
     launch_index_topk, launch_index_topk_rows, launch_rope_split_half, memcpy_dtod_async,
 };
 
+/// Blocks of raw keys the indexer keeps.
+pub(super) const PENDING_BLOCKS: usize = 2;
+
 /// Device-resident QSA indexer state for one QSA layer (under `rocm`), reusing
 /// `launch_index_pool_norm_f32`, `launch_rope_split_half`, and `launch_index_score_blocks_f32`.
 pub struct DeviceIndexerLayer {
     geom: IndexerGeom,
+    /// The raw keys of the last [`PENDING_BLOCKS`] blocks, a ring: a block that closes on a row
+    /// [`Self::truncate`] then drops is pooled again from here.
     pending_raw: DeviceBuf,
     block_keys: DeviceBuf,
     /// The score matrix, `QSA_TILE_ROWS_MAX * max_blocks` f32 with row stride `n_comp` (the
@@ -92,7 +97,9 @@ impl DeviceIndexerLayer {
         )?;
         Ok(Self {
             geom,
-            pending_raw: DeviceBuf::new(geom.compress_ratio * hd * size_of::<f32>())?,
+            pending_raw: DeviceBuf::new(
+                PENDING_BLOCKS * geom.compress_ratio * hd * size_of::<f32>(),
+            )?,
             block_keys: DeviceBuf::new(max_blocks * hd * size_of::<f32>())?,
             uniform_w,
             scores_dev: DeviceBuf::new(tile * max_blocks * size_of::<f32>())?,
@@ -104,6 +111,23 @@ impl DeviceIndexerLayer {
 
     pub fn reset(&mut self) {
         self.len = 0;
+    }
+
+    /// Drop the rows from `len` on. The raw keys of the block `len` leaves open must still be in the
+    /// ring, so at most one block's rows can go.
+    pub fn truncate(&mut self, len: usize) -> Result<()> {
+        ensure!(
+            len <= self.len && self.len - len <= self.geom.compress_ratio,
+            "QSA device indexer: cannot drop rows {len}..{}",
+            self.len
+        );
+        self.len = len;
+        Ok(())
+    }
+
+    /// Byte offset of position `pos`'s raw key in the ring.
+    fn pending_at(&self, pos: usize) -> usize {
+        pos % (PENDING_BLOCKS * self.geom.compress_ratio) * self.geom.head_dim * size_of::<f32>()
     }
 
     /// Mean-pool + zero-centred RMSNorm `pending_raw` into `block_keys[blk]`.
@@ -119,9 +143,10 @@ impl DeviceIndexerLayer {
     ) -> Result<()> {
         let (ratio, hd) = (self.geom.compress_ratio, self.geom.head_dim);
         let dst_ptr = unsafe { self.block_keys.ptr_mut().cast::<f32>().add(blk * hd) };
+        let src = self.pending_at(blk * ratio);
         unsafe {
             launch_index_pool_norm_f32(
-                self.pending_raw.ptr().cast(),
+                self.pending_raw.ptr().add(src).cast(),
                 k_norm_one_plus_w,
                 1,
                 ratio,
@@ -159,7 +184,7 @@ impl DeviceIndexerLayer {
             raw_key_bytes.len()
         );
         self.pending_raw
-            .copy_in_at((pos % ratio) * row_bytes, raw_key_bytes)?;
+            .copy_in_at(self.pending_at(pos), raw_key_bytes)?;
         self.len += 1;
         if !self.len.is_multiple_of(ratio) {
             return Ok(false);
@@ -228,11 +253,11 @@ impl DeviceIndexerLayer {
         let mut first = usize::MAX;
         for r in 0..rows {
             let pos = pos0 + r;
-            // SAFETY: source row `r` lies inside `rows * k_row_stride`; the destination slot is
-            // `pos % ratio < ratio` rows into a `ratio`-row buffer.
+            let slot = self.pending_at(pos);
+            // SAFETY: source row `r` lies inside `rows * k_row_stride`, `slot` inside the ring.
             unsafe {
                 memcpy_dtod_async(
-                    self.pending_raw.ptr_mut().add((pos % ratio) * row_bytes),
+                    self.pending_raw.ptr_mut().add(slot),
                     k_rows.add(r * k_row_stride).cast::<u8>(),
                     row_bytes,
                     stream,

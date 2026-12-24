@@ -36,6 +36,7 @@ use rivoli_artifact::qwen_config::{Qwen4MoeConfig, QwenConfig, QwenTextConfig};
 use rivoli_engine::device::mem_info;
 use rivoli_engine::qwen::engine::QwenEngine;
 use rivoli_engine::qwen::geometry::PREFILL_CHUNK;
+use rivoli_engine::qwen::geometry::Speculative;
 use rivoli_engine::qwen::indexer::IndexerGeom;
 use rivoli_engine::qwen::pin::QwenPin;
 use rivoli_engine::resident::PinCfg;
@@ -203,7 +204,8 @@ fn score(dir: &str, cfg: &QwenTextConfig, first_ids: Option<[u32; 2]>) {
     // Both members' checkpoints: a budget of 2048 positions in blocks of 4.
     assert_eq!(dense_ceiling, 2051, "indexer dense ceiling");
 
-    let pin = QwenPin::build(dir, cfg, PinCfg::stock(capacity), ctx).expect("qwen pin");
+    let pin = QwenPin::build(dir, cfg, PinCfg::stock(capacity), (ctx, Speculative(false)))
+        .expect("qwen pin");
     let mut engine = QwenEngine::new(pin, cfg, ctx).expect("qwen engine");
 
     let long: Vec<u32> = (0..LONG_ROWS)

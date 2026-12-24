@@ -19,23 +19,21 @@ use crate::hip::{ensure_hip_status, launchers};
 use crate::launch::{rivoli_act_quant_f8_amax_prefix, rivoli_act_quant_f8_prefix};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use anyhow::Result;
-use rivoli_abi::geom::{
-    ELEMENTWISE_BLOCK, FP8_LUT_LDS_BYTES, GEMM_BF16_BLOCK, ROWS_PER_BLOCK, WAVE, WAVE_ROWS_BLOCK,
-};
-use rivoli_abi::kernarg::{ActQuantPrefix, FP8_WMMA_COLS, GemmBf16, GemvFp8Bf16};
+use rivoli_abi::geom::{ELEMENTWISE_BLOCK, FP8_LUT_LDS_BYTES, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK};
+use rivoli_abi::kernarg::{ActQuantPrefix, FP8_WMMA_COLS, GemvFp8Bf16};
 use rivoli_abi::prefill_gemm::MoeCombineRows;
 use std::ffi::c_void;
 
-static GEMM_BF16_ROWS: Kernel<GemmBf16> = Kernel::new(c"gemm_bf16_rows");
+/// The decode projection's kernel: it indexes `m · n` outputs, so a tile is the same launch.
 static GEMM_FP8_BF16_ROWS: Kernel<GemvFp8Bf16> = Kernel::new(c"gemm_fp8_bf16_rows");
 static GEMM_FP8_BF16_W16: Kernel<GemvFp8Bf16> = Kernel::new(c"gemm_fp8_bf16_w16");
 static MOE_COMBINE_ROWS: Kernel<MoeCombineRows> = Kernel::new(c"moe_combine_rows");
 
 /// A guard's verdict: the geometry to launch at, or the POSITIVE code to return.
-type Checked = std::result::Result<Geometry, i32>;
+pub(crate) type Checked = std::result::Result<Geometry, i32>;
 
 /// Every extent positive — the `1001` refusal the three launchers share.
-fn extents_positive(extents: &[i32]) -> bool {
+pub(crate) fn extents_positive(extents: &[i32]) -> bool {
     extents.iter().all(|&e| e > 0)
 }
 
@@ -44,7 +42,7 @@ fn extents_positive(extents: &[i32]) -> bool {
 /// `count` is in the units the kernel strides (waves, output elements, or elements), so
 /// `divisor` and `threads` differ for the wave-per-row family: 8 outputs per 256-thread block.
 /// `count <= 0` is the extent refusal (1001); a grid past HIP's `u32` x axis is 1002.
-fn blocks(count: i64, divisor: u32, threads: u32, lds: u32) -> Checked {
+pub(crate) fn blocks(count: i64, divisor: u32, threads: u32, lds: u32) -> Checked {
     if count <= 0 {
         return Err(1001);
     }
@@ -67,45 +65,26 @@ unsafe fn run<A: Copy>(k: &Kernel<A>, checked: Checked, stream: *mut c_void, arg
     checked.map_or_else(|code| code, |geom| unsafe { k.launch(geom, stream, args) })
 }
 
-/// The fp8 family's shared refusals: every extent positive, `groups` included (1001), and a
+/// The fp8 family's shared refusals: every extent positive, the tile width included (1001), and a
 /// power-of-two scale tile (1003) — the kernels shift by `log2(block)`.
-fn fp8_guard(a: &GemvFp8Bf16) -> Result<(), i32> {
-    if !extents_positive(&[a.m, a.n_out, a.k, a.block, a.groups]) {
+pub(crate) fn fp8_guard(extents: &[i32], block: i32) -> Result<(), i32> {
+    if !extents_positive(extents) || block <= 0 {
         Err(1001)
-    } else if a.block & (a.block - 1) != 0 {
+    } else if block & (block - 1) != 0 {
         Err(1003)
     } else {
         Ok(())
     }
 }
 
-/// `count` waves, `ROWS_PER_BLOCK` per `WAVE_ROWS_BLOCK`-thread block, with the fp8 LUT's LDS.
-fn fp8_waves(count: i64) -> Checked {
-    blocks(count, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK, FP8_LUT_LDS_BYTES)
+/// [`fp8_guard`] over a `gemv_fp8_bf16`-shaped block, `groups` included.
+fn gemv_guard(a: &GemvFp8Bf16) -> Result<(), i32> {
+    fp8_guard(&[a.m, a.n_out, a.k, a.groups], a.block)
 }
 
-/// Extents (1001), then `rows · n · WAVE <= u32::MAX` (1002): the kernel derives its wave index
-/// from the `u32` product `blockIdx · GEMM_BF16_BLOCK + threadIdx`, so a larger output count
-/// would wrap that product before the bound is tested. `rows · n · WAVE` threads in
-/// `GEMM_BF16_BLOCK` blocks, no LDS.
-///
-/// # Safety
-/// The `launch_gemm_bf16_rows` contract.
-pub(crate) unsafe fn rivoli_gemm_bf16_rows(a: GemmBf16, stream: *mut c_void) -> i32 {
-    let outputs = i64::from(a.m) * i64::from(a.n);
-    let checked = if !extents_positive(&[a.m, a.n, a.k]) {
-        Err(1001)
-    } else if outputs > i64::from(u32::MAX / WAVE) {
-        Err(1002)
-    } else {
-        blocks(
-            outputs * i64::from(WAVE),
-            GEMM_BF16_BLOCK,
-            GEMM_BF16_BLOCK,
-            0,
-        )
-    };
-    unsafe { run(&GEMM_BF16_ROWS, checked, stream, &a) }
+/// `count` waves, `ROWS_PER_BLOCK` per `WAVE_ROWS_BLOCK`-thread block, with the fp8 LUT's LDS.
+pub(crate) fn fp8_waves(count: i64) -> Checked {
+    blocks(count, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK, FP8_LUT_LDS_BYTES)
 }
 
 /// Extents and the tile width (1001), a power-of-two tile (1003), then one wave per output in
@@ -114,7 +93,7 @@ pub(crate) unsafe fn rivoli_gemm_bf16_rows(a: GemmBf16, stream: *mut c_void) -> 
 /// # Safety
 /// The `launch_gemm_fp8_bf16_rows` contract.
 pub(crate) unsafe fn rivoli_gemm_fp8_bf16_rows(a: GemvFp8Bf16, stream: *mut c_void) -> i32 {
-    let checked = fp8_guard(&a).and_then(|()| fp8_waves(i64::from(a.m) * i64::from(a.n_out)));
+    let checked = gemv_guard(&a).and_then(|()| fp8_waves(i64::from(a.m) * i64::from(a.n_out)));
     unsafe { run(&GEMM_FP8_BF16_ROWS, checked, stream, &a) }
 }
 
@@ -138,7 +117,7 @@ pub fn gemm_fp8_w16_fits(n_out: usize, k: usize, block: usize, groups: usize) ->
 /// The `launch_gemm_fp8_bf16_w16` contract.
 pub(crate) unsafe fn rivoli_gemm_fp8_bf16_w16(a: GemvFp8Bf16, stream: *mut c_void) -> i32 {
     let (n_out, k) = (a.n_out as usize, a.k as usize);
-    let checked = fp8_guard(&a).and_then(|()| {
+    let checked = gemv_guard(&a).and_then(|()| {
         if a.n_out % a.groups != 0 {
             Err(1004)
         } else if !gemm_fp8_w16_fits(n_out, k, a.block as usize, a.groups as usize) {
@@ -151,7 +130,7 @@ pub(crate) unsafe fn rivoli_gemm_fp8_bf16_w16(a: GemvFp8Bf16, stream: *mut c_voi
 }
 
 /// Extents (1001), then `rows · hidden <= i32::MAX` (1002): the kernel's `elementwise` index is
-/// an `i32`. One thread per output element in `ELEMENTWISE_BLOCK` blocks, no LDS.
+/// an `i32`. One thread per output element in `ELEMENTWISE_BLOCK` blocks.
 ///
 /// # Safety
 /// The `launch_moe_combine_rows` contract.
@@ -217,26 +196,6 @@ launcher_family! {
 }
 
 launchers! {
-    /// `out[r][c] = x[r][:] · w[c][:]` with `w` bf16, for `rows` activation rows — the
-    /// prefill form of `launch_gemm_bf16`, which computes one such row per launch.
-    ///
-    /// Every output element is the shipped kernel's `m = 1` result bit for bit: one wave per
-    /// `(row, output)`, the same lane-strided `fma` chain and `wave_sum` ladder.
-    ///
-    /// # Safety
-    /// `x` is `rows · k` live f32, `w` is `n · k` live u16, `out` is `rows · n` writable f32,
-    /// none aliasing another, all live until `stream` completes. `stream` is a live
-    /// `hipStream_t`, or null for the default stream.
-    launch_gemm_bf16_rows => rivoli_gemm_bf16_rows(GemmBf16 { x, w, out, m: rows as i32, n: n as i32, k: k as i32 }, stream), "gemm_bf16_rows" (
-        x: *const f32,
-        w: *const u16,
-        out: *mut f32,
-        rows: usize as i32,
-        n: usize as i32,
-        k: usize as i32,
-        stream: *mut c_void,
-    );
-
     /// `out[r][j] = bf16(x[r][:] · w[j][:])` with `w` fp8-e4m3 tile-scaled, `groups = 1` —
     /// the prefill form of `launch_gemv_fp8_bf16`, which computes one such row per launch.
     ///

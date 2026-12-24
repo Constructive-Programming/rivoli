@@ -192,6 +192,29 @@ pub struct Bf16Weight {
     pub i_dim: usize,
 }
 
+impl Bf16Weight {
+    /// `parts` as one weight, for matrices that read one activation: placed back to back they are
+    /// the rows of a single matrix, so one launch computes them all, each row's bits its own.
+    pub fn stacked(parts: &[Bf16Weight]) -> Result<Bf16Weight> {
+        let (first, rest) = parts.split_first().context("no bf16 weights to stack")?;
+        rest.iter().try_fold(*first, |all, w| {
+            let end = all.packed.wrapping_add(all.o_dim * all.i_dim);
+            ensure!(
+                end == w.packed && all.i_dim == w.i_dim,
+                "bf16 weights [{}, {}] and [{}, {}] are not placed back to back",
+                all.o_dim,
+                all.i_dim,
+                w.o_dim,
+                w.i_dim
+            );
+            Ok(Bf16Weight {
+                o_dim: all.o_dim + w.o_dim,
+                ..all
+            })
+        })
+    }
+}
+
 /// A weight matrix's `(o_dim, i_dim)`, refusing anything that is not 2-D. Every placer that
 /// carries dims takes them from the tensor's own shape rather than from `cfg`, so this is the
 /// one place the rank is confronted.
@@ -231,12 +254,27 @@ pub fn place_bf16(tier: &mut DeviceTier, st: &Safetensors, name: &str) -> Result
 /// # Safety
 /// `x` holds `w.i_dim` live f32 on device, `out` holds `w.o_dim` writable f32, non-aliasing.
 pub(crate) unsafe fn bproj(x: *const u8, w: Bf16Weight, out: *mut u8) -> Result<()> {
+    // SAFETY: forwarded.
+    unsafe { bproj_rows(x, w, out, 1) }
+}
+
+/// [`bproj`] over `rows` packed activation rows into as many packed output rows, each row's bits
+/// its own.
+///
+/// # Safety
+/// [`bproj`]'s, for every row.
+pub(crate) unsafe fn bproj_rows(
+    x: *const u8,
+    w: Bf16Weight,
+    out: *mut u8,
+    rows: usize,
+) -> Result<()> {
     unsafe {
         rivoli_backend::launch_gemm_bf16(
             x.cast(),
             w.packed,
             out.cast(),
-            1,
+            rows,
             w.o_dim,
             w.i_dim,
             rivoli_backend::NULL_STREAM,

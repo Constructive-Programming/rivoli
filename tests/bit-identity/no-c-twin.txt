@@ -5,7 +5,6 @@ bf16_scale_inplace_f32
 engram_gate_f32
 gated_residual_collapse_rows_f32
 gated_residual_write_rows
-gemm_bf16_rows
 gemm_fp8_bf16_rows
 gemm_fp8_bf16_w16
 gemv_bf16
@@ -18,6 +17,7 @@ gemv_fp8_bf16_r2
 gemv_fp8_bf16_r3
 gemv_fp8_bf16_r4
 gemv_fp8_bf16_r5
+gemv_fp8_bf16_table
 gemv_fp8_r3
 gemv_fp8_r4
 gemv_fp8_r8
@@ -71,7 +71,9 @@ row_topk16_f32
 scaled_l2_clip
 sconv
 sconv_dynamic
+sigmoid_scale_f32
 silu_mul_bf16
+silu_scaled_f32
 sink_attend
 split_q_gate_rows
 topk_rows_i32

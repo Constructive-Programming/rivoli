@@ -86,6 +86,7 @@ fn main() -> anyhow::Result<()> {
     use anyhow::{Context as _, ensure};
     use rivoli_artifact::tokenizer::Tokenizer;
     use rivoli_engine::qwen::engine::QwenEngine;
+    use rivoli_engine::qwen::geometry::Speculative;
     use rivoli_engine::qwen::pin::QwenPin;
     use rivoli_engine::resident::PinCfg;
 
@@ -105,7 +106,8 @@ fn main() -> anyhow::Result<()> {
     let text = std::fs::read_to_string(&prompt_path)?;
     let ids = tok.encode(&text)?;
     ensure!(position < ids.len(), "probe position is past the prompt");
-    let pin = QwenPin::build(&dir, &cfg, PinCfg::stock(capacity), ids.len() + 1)?;
+    let extent = (ids.len() + 1, Speculative(false));
+    let pin = QwenPin::build(&dir, &cfg, PinCfg::stock(capacity), extent)?;
     let mut engine = QwenEngine::new(pin, &cfg, ids.len() + 1)?;
     let rows = engine.prefill_probe(&ids, position)?;
     write_probe(&out, &rows, cfg.n_layers, cfg.top_k)?;

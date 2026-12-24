@@ -29,6 +29,8 @@ mod hip_attn;
 #[cfg(feature = "rocm")]
 mod hip_blocks;
 #[cfg(feature = "rocm")]
+mod hip_decode_ops;
+#[cfg(feature = "rocm")]
 mod hip_linalg;
 #[cfg(feature = "rocm")]
 mod hip_prefill_gemm;

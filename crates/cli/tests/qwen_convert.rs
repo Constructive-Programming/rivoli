@@ -29,9 +29,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
 use common::qwen_fixtures::{
-    BIN, MinimalShardPayloads, NgramGatherFixture, SHARD, a_layer_range_past_the_member_is_refused,
-    a_vanished_routed_weight_is_refused, an_unknown_family_is_refused, assert_census_arms,
-    census_total_arm, confront_live_index, every_aux_file_is_refused_by_name, header_count, pinned,
+    BIN, MinimalShardPayloads, NameEdit, NgramGatherFixture, SHARD,
+    a_layer_range_past_the_member_is_refused, a_vanished_routed_weight_is_refused,
+    an_unknown_family_is_refused, assert_census_arms, census_total_arm, confront_live_index,
+    every_aux_file_is_refused_by_name, header_count, pinned, refused_on_name_edit,
     refused_on_source, run_to_the_shard, source, verify_live_config_pin,
 };
 use rivoli_artifact::census::qwen::Role;
@@ -84,7 +85,7 @@ fn the_synthesized_index_passes_every_check_before_the_weights() {
             "ngram-scale 1/2",
             "hash-param 3/280",
             "resident 1067/9895397120",
-            "excluded-mtp 3101/2698026496",
+            "mtp-draft 3101/2698026496",
             "excluded-vision 333/897862112",
         ]
         .map(String::from),
@@ -115,6 +116,38 @@ fn a_tensor_family_the_census_does_not_know_is_refused() {
 #[test]
 fn a_family_that_partly_vanished_is_refused_by_count() {
     a_vanished_routed_weight_is_refused::<FlashNext>("qwen-convert-vanish", 17, 301);
+}
+
+/// A draft tensor the index does not name is refused by its family's count, like a decoder one: an
+/// artifact whose `drafter/` is short by one tensor would otherwise be found out at its first load.
+///
+/// RED OBSERVED (the per-pattern check relaxed from `got == f.count` to `got <=`): `expected a
+/// refusal naming "mtp.layers.{L}.mlp.experts.{E}.up_proj.weight appears 511 times …", got status
+/// Some(1)`.
+#[test]
+fn a_draft_tensor_missing_from_the_index_is_refused_by_count() {
+    refused_on_name_edit::<FlashNext>(
+        "qwen-convert-nodraft",
+        &NameEdit::Remove("mtp.layers.0.mlp.experts.301.up_proj.weight"),
+        "mtp.layers.{L}.mlp.experts.{E}.up_proj.weight appears 511 times in the source index, but \
+         the census records 512",
+    );
+}
+
+/// The converter writes one draft layer; a checkpoint that declares more is refused by its config.
+#[test]
+fn a_checkpoint_with_two_draft_layers_is_refused() {
+    let (root, src, out) = source::<FlashNext>("qwen-convert-twodraft", |_| {});
+    let path = src.join("config.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read config")).expect("parse config");
+    doc["text_config"]["mtp_num_hidden_layers"] = serde_json::json!(2);
+    std::fs::write(&path, doc.to_string()).expect("write config");
+    BIN.at(&src, &out).refuses(
+        &[],
+        "mtp_num_hidden_layers 2 / mtp_use_dedicated_embeddings",
+    );
+    common::clean(&root);
 }
 
 /// **Trap T12: a `ple` tensor on layer 2 rather than layer 1.** `ple_layer_ids` is `[2]` and
@@ -382,9 +415,9 @@ fn the_per_token_byte_budgets_follow_from_the_shipped_config() {
     );
 }
 
-/// **What the artifact weighs, and the ONE thing the converter adds to the source.** Every weight
-/// byte is copied; the only new bytes are a widened copy of each `weight_scale_inv` grid, so the
-/// artifact is the v1 source plus exactly that much more — stating it as the DELTA is what makes it
+/// **What the artifact weighs outside `drafter/`, and the ONE thing the converter adds to the
+/// source.** Every weight byte is copied; the only new bytes are a widened copy of each
+/// `weight_scale_inv` grid, so those files are the v1 source plus exactly that much more — stating it as the DELTA is what makes it
 /// checkable, where a bare total would be a number nobody can re-derive.
 #[test]
 fn the_artifact_is_the_v1_source_plus_one_widened_copy_of_the_scale_grids() {
@@ -401,16 +434,20 @@ fn the_artifact_is_the_v1_source_plus_one_widened_copy_of_the_scale_grids() {
     let v1: u64 = c
         .families()
         .iter()
-        .filter(|f| !f.role.is_excluded())
+        .filter(|f| !f.role.is_excluded() && f.role != Role::Mtp)
         .map(|f| f.total_bytes)
         .sum();
     // The widened grids are the delta, spelled as the delta.
     assert_eq!(
         weights + scales * 2 + ngram + resident,
         v1 + scales,
-        "the artifact is the v1 source plus one more copy of the scale grids"
+        "outside `drafter/`, the artifact is the v1 source plus one more copy of the scale grids"
     );
-    assert_eq!(v1 + scales, 181_921_089_562, "the artifact's total bytes");
+    assert_eq!(
+        v1 + scales,
+        181_921_089_562,
+        "the artifact's bytes outside `drafter/`"
+    );
     // 112.5 GiB of routed expert on a box with ~124 GiB usable, so P1 binds even before the
     // n-gram table: nothing here is resident-able and the whole design is the stream.
     let routed_gib = weights as f64 / f64::from(1u32 << 30);

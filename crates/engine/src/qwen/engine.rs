@@ -2,22 +2,22 @@
 //! PLE dilated conv state, n-gram hasher, and per-token device scratch.
 
 use super::gdn::{GdnScratch, GdnState};
-use super::geometry::{ChunkGeom, Dims, check_context};
+use super::geometry::{ChunkGeom, Dims, STEP_ROWS, check_context};
 use super::ngram::NgramHasher;
 use super::pin::{AttnWeights, QwenPin};
 use super::qsa::{QsaDeviceState, QsaGeom};
 use crate::device::{DeviceBuf, as_le_bytes};
+use crate::resident::bproj_rows;
 use crate::seam::Fetched;
 use crate::telemetry::Phases;
 use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
-use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
-use rivoli_core::routing::softmax;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
-    device_sync, launch_gemm_bf16_rows, launch_moe_gather_rows, launch_moe_scatter_rows,
-    launch_topk_rows_i32,
+    device_sync, launch_moe_gather_rows, launch_moe_scatter_rows, launch_topk_rows_i32,
 };
+use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
+use rivoli_core::routing::softmax;
 
 /// One expert's selected rows in a chunk: `(row, rank)` pairs, in the order they were routed.
 pub(super) type ExpertRows = Vec<(u32, u32)>;
@@ -51,9 +51,18 @@ struct MoeMove {
 /// the liveness census recognizes that form.
 fn moe_move_with(launch: MoeMoveLaunch, m: MoeMove) -> Result<()> {
     // SAFETY: the caller upholds the selected launcher's buffer and pair-list contract.
-    unsafe { launch(m.src, m.dst, m.pairs, m.shape.n, m.shape.hid, m.shape.top_k, NULL_STREAM) }
+    unsafe {
+        launch(
+            m.src,
+            m.dst,
+            m.pairs,
+            m.shape.n,
+            m.shape.hid,
+            m.shape.top_k,
+            NULL_STREAM,
+        )
+    }
 }
-
 
 /// One layer's persistent decode state — mirrors `pin::AttnWeights` so GDN and QSA cannot be
 /// cross-paired.
@@ -158,12 +167,6 @@ pub(super) struct ChunkHost {
     /// `[chunk][top_k]` i32 — the device top-k readback, then the fold weights as f32.
     pub(super) sel_bytes: Vec<u8>,
     pub(super) weights: Vec<f32>,
-    /// `[chunk]` shared-expert gate logits and their sigmoid.
-    pub(super) sg_bytes: Vec<u8>,
-    pub(super) sg: Vec<f32>,
-    /// `[chunk][hc_lowrank]` — one GR read's raw and host-SiLU low-rank rows.
-    pub(super) low_bytes: Vec<u8>,
-    pub(super) low: Vec<f32>,
     /// `(row, rank)` pairs per expert id, rebuilt for every layer.
     pub(super) groups: Vec<ExpertRows>,
     /// `[rows][n_heads]` n-gram rows of one tile, in token order.
@@ -195,10 +198,6 @@ impl ChunkHost {
             router_bytes: vec![0u8; chunk * n_experts * size_of::<f32>()],
             sel_bytes: vec![0u8; g.sel * size_of::<i32>()],
             weights: vec![0.0f32; g.weights],
-            sg_bytes: vec![0u8; chunk * size_of::<f32>()],
-            sg: vec![0.0f32; chunk],
-            low_bytes: vec![0u8; g.low * size_of::<f32>()],
-            low: vec![0.0f32; g.low],
             groups: vec![Vec::new(); n_experts],
             ngram_rows: Vec::with_capacity(rows * n_heads),
             ngram_one: Vec::with_capacity(n_heads),
@@ -223,45 +222,44 @@ pub struct QwenEngine<'a> {
     pub(super) layers: Vec<LayerState>,
     pub(super) ngram_hasher: NgramHasher,
     pub(super) ngram_rows: Vec<u64>,
-    pub(super) ngram_host: Vec<f32>,
     /// PLE dilated conv rolling state on host: `[ple_conv_state_len][hc_stream]` f32.
     pub(super) ple_conv_hist: Vec<f32>,
     pub(super) ple_conv_w_host: Vec<f32>,
+    /// What [`Self::keep_rows`] restores: the histories before the last multi-row step.
+    pub(super) undo: Option<super::step::StepUndo>,
 
-    // 4-wide hyper-connection residual stream and GR scratch.
+    // The decode step's rows, `STEP_ROWS` of each: 4-wide hyper-connection residual stream and
+    // GR scratch.
     pub(super) hc_stream: DeviceBuf,
     pub(super) hc_rhat: DeviceBuf,
+    /// `[low | inject]`, the stacked down projection's output row.
+    pub(super) hc_down: DeviceBuf,
+    /// `low` through its SiLU.
     pub(super) hc_low: DeviceBuf,
     pub(super) hc_mix: DeviceBuf,
-    pub(super) hc_inject: DeviceBuf,
     pub(super) hc_scale: DeviceBuf,
+    /// One row of zeros: the injection of a mixer that has none.
+    pub(super) hc_none: DeviceBuf,
     pub(super) x_in: DeviceBuf,
     pub(super) sub: DeviceBuf,
     pub(super) tmp_h: DeviceBuf,
 
-    // GDN scratch (shared across all 36 GDN layers).
+    // GDN scratch (shared across all GDN layers).
     pub(super) gdn_sc: GdnScratch,
 
-    // PLE scratch.
-    pub(super) ple_embed: DeviceBuf,
-    pub(super) ple_key: DeviceBuf,
-    pub(super) ple_val: DeviceBuf,
-    pub(super) ple_norm_k: DeviceBuf,
-    pub(super) ple_norm_q: DeviceBuf,
-    pub(super) ple_v: DeviceBuf,
-    pub(super) ple_v_norm: DeviceBuf,
-
     // MoE scratch.
-    pub(super) router_logits: DeviceBuf,
-    pub(super) router_host: Vec<u8>,
-    pub(super) scores: Vec<f32>,
-    pub(super) sel: Vec<usize>,
-    pub(super) sh_gate: DeviceBuf,
-    pub(super) sh_up: DeviceBuf,
-    pub(super) sh_gate_scalar: DeviceBuf,
-    pub(super) exp_gate: DeviceBuf,
-    pub(super) exp_up: DeviceBuf,
+    /// `[shared gate | shared up | router | expert gate]`, the stacked projection's output row.
+    pub(super) ffn_in: DeviceBuf,
+    /// `[shared_inter]`: the shared expert's SwiGLU.
+    pub(super) shared_mid: DeviceBuf,
+    pub(super) router: super::decode_moe::RouterTap,
+    /// `[top_k][moe_inter]` gates per row, then as many ups.
+    pub(super) exp_gate_up: DeviceBuf,
+    /// `[top_k][hidden]` per row.
     pub(super) exp_out: DeviceBuf,
+
+    /// The draft head's loop state, when the pin carries one.
+    pub(super) mtp: Option<super::mtp::Speculator>,
 
     // Head & argmax.
     pub(super) head: crate::greedy::HeadOut,
@@ -277,10 +275,11 @@ pub struct QwenEngine<'a> {
 
 fn validate_pin(pin: &QwenPin, cfg: &QwenTextConfig) -> Result<()> {
     ensure!(
-        pin.layers.len() == cfg.n_layers,
-        "qwen pin has {} layers, config declares {}",
+        pin.layers.len() == cfg.n_layers + usize::from(pin.mtp.is_some()),
+        "qwen pin has {} layers, config declares {} (draft layer: {})",
         pin.layers.len(),
-        cfg.n_layers
+        cfg.n_layers,
+        pin.mtp.is_some()
     );
     ensure!(
         pin.d == Dims::from_config(cfg)?,
@@ -310,7 +309,9 @@ fn build_layers(pin: &QwenPin, d: &Dims, qsa_geom: QsaGeom) -> Result<Vec<LayerS
     let mut layers = Vec::with_capacity(pin.layers.len());
     for lp in &pin.layers {
         match lp.attn {
-            AttnWeights::Gdn(_) => layers.push(LayerState::Gdn(GdnState::new(d)?)),
+            AttnWeights::Gdn(_) => {
+                layers.push(LayerState::Gdn(GdnState::new(d, pin.mtp.is_some())?))
+            }
             AttnWeights::Qsa(_) => {
                 layers.push(LayerState::Qsa(Box::new(QsaDeviceState::new(qsa_geom)?)))
             }
@@ -350,6 +351,10 @@ impl<'a> QwenEngine<'a> {
         let chunk_geom = ChunkGeom::new(&d);
 
         let ple_conv_w_host = ple_conv_host(pin.ple.conv1d, &d);
+        let rows = |width: usize| DeviceBuf::new(STEP_ROWS * width * f);
+        let mut hc_none = DeviceBuf::new(d.hc_count * f)?;
+        hc_none.copy_in_at(0, as_le_bytes(&vec![0.0f32; d.hc_count]))?;
+        let mtp = pin.mtp.is_some().then(super::mtp::Speculator::default);
 
         Ok(Self {
             pin,
@@ -359,42 +364,31 @@ impl<'a> QwenEngine<'a> {
             layers,
             ngram_hasher,
             ngram_rows: Vec::with_capacity(n_heads),
-            ngram_host: vec![0.0f32; cfg.ple_embed_dim],
             ple_conv_hist: vec![0.0f32; d.ple_conv_state_len * d.hc_stream],
             ple_conv_w_host,
+            undo: None,
 
-            hc_stream: DeviceBuf::new(d.hc_stream * f)?,
-            hc_rhat: DeviceBuf::new(d.hc_stream * f)?,
-            hc_low: DeviceBuf::new(d.hc_lowrank * f)?,
-            hc_mix: DeviceBuf::new(d.hc_stream * f)?,
-            hc_inject: DeviceBuf::new(d.hc_count * f)?,
-            hc_scale: DeviceBuf::new(d.hc_count * f)?,
-            x_in: DeviceBuf::new(d.hidden * f)?,
-            sub: DeviceBuf::new(d.hidden * f)?,
-            tmp_h: DeviceBuf::new(d.hidden * f)?,
+            hc_stream: rows(d.hc_stream)?,
+            hc_rhat: rows(d.hc_stream)?,
+            hc_down: rows(d.hc_lowrank + d.hc_count)?,
+            hc_low: rows(d.hc_lowrank)?,
+            hc_mix: rows(d.hc_stream)?,
+            hc_scale: rows(d.hc_count)?,
+            hc_none,
+            x_in: rows(d.hidden)?,
+            sub: rows(d.hidden)?,
+            tmp_h: rows(d.hidden)?,
 
             gdn_sc: GdnScratch::new(&d)?,
 
-            ple_embed: DeviceBuf::new(cfg.ple_embed_dim * f)?,
-            ple_key: DeviceBuf::new(d.hc_stream * f)?,
-            ple_val: DeviceBuf::new(d.hidden * f)?,
-            ple_norm_k: DeviceBuf::new(d.hc_stream * f)?,
-            ple_norm_q: DeviceBuf::new(d.hc_stream * f)?,
-            ple_v: DeviceBuf::new(d.hc_stream * f)?,
-            ple_v_norm: DeviceBuf::new(d.hc_stream * f)?,
+            ffn_in: rows(2 * d.shared_inter + d.n_experts + 1)?,
+            shared_mid: rows(d.shared_inter)?,
+            router: super::decode_moe::RouterTap::new(&d)?,
+            exp_gate_up: rows(2 * d.top_k * d.moe_inter)?,
+            exp_out: rows(d.top_k * d.hidden)?,
+            mtp,
 
-            router_logits: DeviceBuf::new(d.n_experts * f)?,
-            router_host: vec![0u8; d.n_experts * f],
-            scores: vec![0.0f32; d.n_experts],
-            sel: Vec::with_capacity(d.top_k),
-            sh_gate: DeviceBuf::new(d.shared_inter * f)?,
-            sh_up: DeviceBuf::new(d.shared_inter * f)?,
-            sh_gate_scalar: DeviceBuf::new(f)?,
-            exp_gate: DeviceBuf::new(d.moe_inter * f)?,
-            exp_up: DeviceBuf::new(d.moe_inter * f)?,
-            exp_out: DeviceBuf::new(d.hidden * f)?,
-
-            head: crate::greedy::HeadOut::new(cfg.vocab)?,
+            head: crate::greedy::HeadOut::with_rows(cfg.vocab, STEP_ROWS)?,
             stepped: false,
             prof: Phases::default(),
             chunk: PrefillBufs::new(&chunk_geom)?,
@@ -424,6 +418,10 @@ impl<'a> QwenEngine<'a> {
         self.pin.pool.begin_batch();
         self.ngram_hasher.reset();
         self.ple_conv_hist.fill(0.0);
+        self.undo = None;
+        if let Some(spec) = &mut self.mtp {
+            spec.reset();
+        }
         self.stepped = false;
         Ok(())
     }
@@ -447,23 +445,21 @@ impl<'a> QwenEngine<'a> {
     /// them, and a different rounding here would move the last bit of every routed row.
     pub(super) fn route_chunk(&mut self, l: usize, tokens: &[u32]) -> Result<()> {
         let rows = tokens.len();
-        let (n_exp, top_k, hid) = (self.d.n_experts, self.d.top_k, self.d.hidden);
+        let (n_exp, top_k) = (self.d.n_experts, self.d.top_k);
         let router = self.pin.layers[l].moe.router;
         unsafe {
-            launch_gemm_bf16_rows(
-                self.chunk.x_in.ptr().cast(),
-                router.packed,
-                self.chunk.router.ptr_mut().cast(),
+            bproj_rows(
+                self.chunk.x_in.ptr(),
+                router,
+                self.chunk.router.ptr_mut(),
                 rows,
-                n_exp,
-                hid,
-                NULL_STREAM,
             )?;
         }
         device_sync()?;
-        self.chunk
-            .router
-            .copy_out_prefix(&mut self.chunk_host.router_bytes, rows * n_exp * size_of::<f32>())?;
+        self.chunk.router.copy_out_prefix(
+            &mut self.chunk_host.router_bytes,
+            rows * n_exp * size_of::<f32>(),
+        )?;
         let probs = &mut self.chunk_host.probs[..rows * n_exp];
         f32_from_le(&self.chunk_host.router_bytes, probs)?;
         for row in probs.chunks_exact_mut(n_exp) {
@@ -482,7 +478,9 @@ impl<'a> QwenEngine<'a> {
         }
         device_sync()?;
         let sel_bytes = rows * top_k * size_of::<i32>();
-        self.chunk.sel.copy_out_prefix(&mut self.chunk_host.sel_bytes, sel_bytes)?;
+        self.chunk
+            .sel
+            .copy_out_prefix(&mut self.chunk_host.sel_bytes, sel_bytes)?;
 
         let sel = &self.chunk_host.sel_bytes;
         let weights = &mut self.chunk_host.weights[..rows * top_k];
@@ -520,11 +518,14 @@ impl<'a> QwenEngine<'a> {
         group_selections(l, &self.chunk_host.sel_bytes, shape, &mut groups)?;
         let live: Vec<usize> = (0..n_exp).filter(|&e| !groups[e].is_empty()).collect();
         for epoch in live.chunks(top_k) {
-            self.run_epoch(l, EpochInput {
-                base,
-                experts: epoch,
-                groups: &groups,
-            })?;
+            self.run_epoch(
+                l,
+                EpochInput {
+                    base,
+                    experts: epoch,
+                    groups: &groups,
+                },
+            )?;
         }
         self.chunk_host.groups = groups;
         Ok(())
@@ -582,7 +583,12 @@ struct RouteShape {
 }
 
 /// Group the chunk's `(row, rank)` selections by expert id, refusing an out-of-range id.
-fn group_selections(l: usize, sel: &[u8], shape: RouteShape, groups: &mut [Vec<(u32, u32)>]) -> Result<()> {
+fn group_selections(
+    l: usize,
+    sel: &[u8],
+    shape: RouteShape,
+    groups: &mut [Vec<(u32, u32)>],
+) -> Result<()> {
     for r in 0..shape.rows {
         for k in 0..shape.top_k {
             let b = (r * shape.top_k + k) * size_of::<i32>();
@@ -631,12 +637,7 @@ pub(super) fn normalized_weight(prob: f32, sum: f32) -> f32 {
 /// Fold one row's top-k readback into `weights`: `probs[e] / sum`, `sum` in rank order.
 ///
 /// Returns `sum` so the caller can refuse a degenerate router row once, with the layer named.
-fn topk_weight_row(
-    probs: &[f32],
-    sel: &[u8],
-    top_k: usize,
-    weights: &mut [f32],
-) -> Result<f32> {
+fn topk_weight_row(probs: &[f32], sel: &[u8], top_k: usize, weights: &mut [f32]) -> Result<f32> {
     let mut sum = 0.0f32;
     for k in 0..top_k {
         let e = topk_index(sel, k)?;

@@ -186,9 +186,9 @@ fn the_parameter_counts_split_by_v1_status_are_re_derivable() {
 ///
 /// The track rule this cell exists for: a census that sums to the right grand total while one
 /// class silently vanished is the failure mode. So the eight ROLES are tallied independently and
-/// each is required non-empty, and the two excluded roles are required to reproduce the header's
-/// own `EXCLUDED-v1-*` byte figures — which is the statement "MTP and vision are excluded BY NAME,
-/// and here is how many bytes that names".
+/// each is required non-empty, and the two roles outside v1 (the draft layer, the vision tower) are
+/// required to reproduce the header's own `EXCLUDED-v1-*` byte figures: each is named, and here is
+/// how many bytes that names.
 ///
 /// RED OBSERVED (plant P11, the `NgramShard` role predicate spelled `shard_{Z}` so it stops
 /// matching): the census refused to LOAD — `…ngram_embedding.shard_{S}.weight: role resident wants

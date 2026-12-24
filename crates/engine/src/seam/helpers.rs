@@ -87,16 +87,6 @@ pub(crate) fn prefill_tokens(
     })
 }
 
-/// Join the current layer's FFN device work and record its phase span (`v4`, `qwen`).
-pub(crate) fn sync_ffn_phase(
-    prof: &mut crate::telemetry::Phases,
-    t: std::time::Instant,
-) -> Result<()> {
-    rivoli_backend::device_sync()?;
-    prof.lap(crate::telemetry::Phase::Ffn, t);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::PrefillProgress;

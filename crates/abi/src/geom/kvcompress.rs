@@ -2,9 +2,15 @@
 
 use super::{ELEMENTWISE_BLOCK, F32};
 
-/// `gemm_bf16`'s block: one wave per output element, eight per block. IS the elementwise block,
-/// because its launcher sizes the grid with the elementwise helper over `m · n · WAVE` threads.
+/// `gemm_bf16`'s block: a wave per output, eight outputs of [`GEMM_BF16_ROWS`] activation rows.
 pub const GEMM_BF16_BLOCK: u32 = ELEMENTWISE_BLOCK;
+/// Activation rows one `gemm_bf16` block folds against the weight rows it reads.
+pub const GEMM_BF16_ROWS: u32 = 4;
+/// Columns a `gemm_bf16` block parks in LDS before it folds them.
+pub const GEMM_BF16_WINDOW: u32 = 256;
+/// Two windows of the block's activations, one of each wave's bf16 weights.
+pub const GEMM_BF16_LDS_BYTES: u32 =
+    2 * GEMM_BF16_WINDOW * (2 * GEMM_BF16_ROWS * F32 + GEMM_BF16_BLOCK / super::WAVE * F32 / 2);
 /// The compressor kernels' block: the deposit's grid unit, and the one block per pooled row at
 /// prefill and decode (one feature per thread, strided). IS the elementwise block, because the
 /// deposit's launcher sizes its grid with the elementwise helper.

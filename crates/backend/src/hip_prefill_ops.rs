@@ -185,7 +185,7 @@ mod host {
         stream: *mut c_void,
     ) -> i32 {
         // The single-row launcher's order: both extents (1001) before the width cap (1003).
-        let checked = if !extents_positive(&[a.rows, a.n_r, a.dim]) {
+        let checked = if !extents_positive(&[a.rows, a.n_r, a.dim]) || a.inject_stride < 0 {
             Err(1001)
         } else if a.n_r > GATED_RESIDUAL_MAX_NR as i32 {
             Err(1003)
@@ -294,7 +294,8 @@ launchers! {
 
     /// One block per row: the batched `gated_residual_collapse_f32`.
     ///
-    /// Row `r` owns `rhat`/`mix` at `r · n_r · dim`, `inject` at `r · n_r`, `x` at `r · dim`
+    /// Row `r` owns `rhat`/`mix` at `r · n_r · dim`, `inject` at `r · inject_stride` (0: every row
+    /// reads the same scales' inputs), `x` at `r · dim`
     /// and `scale` at `r · n_r`. `rows`/`n_r`/`dim` positive (1001), `n_r <= 64` (1003), and
     /// no parameter may alias another.
     ///
@@ -303,11 +304,12 @@ launchers! {
     /// [`crate::hip::device_sync`]; `stream` is null or a live stream ordering every producer.
     launch_gated_residual_collapse_rows_f32 => rivoli_gated_residual_collapse_rows_f32(
         GatedResidualRows { rhat, mix, inject, x, scale, rows: rows as i32, n_r: n_r as i32,
-            dim: dim as i32 }, stream),
+            dim: dim as i32, inject_stride: inject_stride as i32 }, stream),
     "gated_residual_collapse_rows_f32" (
         rhat: *const f32,
         mix: *const f32,
         inject: *const f32,
+        inject_stride: usize,
         rows: usize,
         n_r: usize,
         dim: usize,

@@ -1,19 +1,20 @@
 # shellcheck shell=bash
-# The V4.1 id-identity gates' shared half (every tests/*.sh that sources it): the setup, knobs and
+# The id-identity gates' shared half, V4.1's by default (every tests/*.sh that sources it): the setup, knobs and
 # refusals, one greedy bench arm under the GPU lock, and the id comparison arms are judged by.
 # Sourced, never executed, before the gate reads its own arguments:
 #
-#   source "$(dirname "$0")/v41-arms.sh" <stem> <ENV_PREFIX> <default tokens>
+#   source "$(dirname "$0")/v41-arms.sh" <stem> <ENV_PREFIX> <default tokens> [index file]
 #
-# Reads <ENV_PREFIX>_BIN (default $CARGO_TARGET_DIR/release/rivoli), <ENV_PREFIX>_TOKENS and
-# <ENV_PREFIX>_MAXMEM (default 108) into BIN, TOKENS and MAXMEM; sets ART (the snapshot), LOCK and
-# SCRATCH; sources gpu-witness.sh (run_arm) and expect-red.sh (expect_red_arg, EXPECT_RED).
+# Reads <ENV_PREFIX>_BIN (default $CARGO_TARGET_DIR/release/rivoli), <ENV_PREFIX>_TOKENS,
+# <ENV_PREFIX>_MAXMEM (default 108) and <ENV_PREFIX>_ART (default the V4.1 snapshot) into BIN,
+# TOKENS, MAXMEM and ART; sets CTX, LOCK and SCRATCH; sources gpu-witness.sh (run_arm) and expect-red.sh (expect_red_arg, EXPECT_RED).
 # shellcheck source=tests/expect-red.sh
 source "$(dirname "${BASH_SOURCE[0]}")/expect-red.sh"
 knob() { printf '%s' "${!1:-$2}"; }  # $1 = variable name, $2 = default
 # shellcheck source=tests/v41-snapshot.sh
 source "$(dirname "${BASH_SOURCE[0]}")/v41-snapshot.sh"
-ART=$V41_SNAPSHOT
+ART=$(knob "$2_ART" "$V41_SNAPSHOT")
+CTX=2048
 LOCK=/var/run/sys-gpu.lock
 source "$(dirname "${BASH_SOURCE[0]}")/scratch.sh"  # never /tmp: tests/scratch.sh
 SCRATCH=$(scratch_dir "$1")
@@ -24,18 +25,20 @@ source "$(dirname "${BASH_SOURCE[0]}")/gpu-witness.sh"  # LOCK + SCRATCH are its
 
 [ -x "$BIN" ] || { echo "FAIL: no release binary at $BIN (build first, outside the lock)" >&2; exit 2; }
 [ -e "$LOCK" ] || { echo "FAIL: GPU lock file missing: $LOCK" >&2; exit 2; }
-[ -f "$ART/model.safetensors.index.json" ] || { echo "FAIL: no snapshot index at $ART" >&2; exit 2; }
+[ -f "$ART/${4:-model.safetensors.index.json}" ] || { echo "FAIL: no artifact index at $ART" >&2; exit 2; }
 
 # Prose replaced the binary's default prompt 2026-12-09: once V4.1 bench honoured EOS (6db369b,
 # tokenizer_config's `eos_token`), "The sky is blue because" ended after 5 ids and the arm
 # refused at setup. A document continuation does not reach a natural stop inside 256 tokens.
 # shellcheck disable=SC2034  # read by the sourcing gate
 PROSE='Chapter One. The history of the lighthouse keepers of the northern coast is long, and most of it was never written down. What follows is'
+# shellcheck disable=SC2034
+CODE='Write a complete Rust implementation of a lock-free ring buffer with detailed comments explaining memory ordering: #![feature(no_std)] // ... Provide the full implementation.'
 
 arm() { # $1 = name, rest = extra args; leaves $SCRATCH/$1.ids (ids only, no header)
     local name=$1; shift
     run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.log" "$BIN" "$ART" \
-        --bench "$TOKENS" --max-mem "$MAXMEM" --ctx 2048 --dump-ids "$SCRATCH/$name.raw" "$@"
+        --bench "$TOKENS" --max-mem "$MAXMEM" --ctx "$CTX" --dump-ids "$SCRATCH/$name.raw" "$@"
     local rc=$?
     [ $rc -eq 0 ] || { echo "arm $name exited $rc (log: $SCRATCH/$name.log)" >&2; exit $(( rc == 3 ? 3 : 2 )); }
     grep -v '^#' "$SCRATCH/$name.raw" > "$SCRATCH/$name.ids"

@@ -114,26 +114,15 @@ fn act_quant_prefix_geometry(a: &ActQuantPrefix) -> Checked {
     }
 }
 
-/// The prefix quantisers' host halves: each launches its own kernel behind
-/// [`act_quant_prefix_geometry`], under one signature.
-macro_rules! act_quant_prefix_hosts {
-    ($($(#[$m:meta])* $name:ident => $kernel:ident;)*) => {$(
-        $(#[$m])*
-        pub(crate) unsafe fn $name(a: ActQuantPrefix, stream: *mut c_void) -> i32 {
-            unsafe { run(&$kernel, act_quant_prefix_geometry(&a), stream, &a) }
-        }
-    )*};
-}
-
-act_quant_prefix_hosts! {
+hosts! {
     /// # Safety
     /// The `launch_act_quant_f8_prefix` contract.
-    rivoli_act_quant_f8_prefix => ACT_QUANT_F8_PREFIX;
+    rivoli_act_quant_f8_prefix(; ActQuantPrefix) => run(ACT_QUANT_F8_PREFIX, act_quant_prefix_geometry);
     /// No C twin (the kernel is new in the rewrite).
     ///
     /// # Safety
     /// The `launch_act_quant_f8_amax_prefix` contract.
-    rivoli_act_quant_f8_amax_prefix => ACT_QUANT_F8_AMAX_PREFIX;
+    rivoli_act_quant_f8_amax_prefix(; ActQuantPrefix) => run(ACT_QUANT_F8_AMAX_PREFIX, act_quant_prefix_geometry);
 }
 
 /// One block of `ROW_BLOCK` per row, `lds` bytes; `rows, d` positive (1001).

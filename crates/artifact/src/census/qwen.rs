@@ -13,10 +13,11 @@
 //!
 //! **The census is the exclusion list.** The track rule is that excluded tensors are excluded
 //! BY NAME, never by prefix glob and never by "everything else" — because a census that sums to
-//! the right grand total while one class silently vanished is the failure mode. So MTP's 35
-//! families and vision's 21 are named rows here, and the closure is stated the other way round
-//! as well: **every tensor in the source index is converted, passed through, or named-excluded,
-//! and a name that matches none of the 109 patterns is a hard error.** That is what makes an
+//! the right grand total while one class silently vanished is the failure mode. So vision's 21
+//! families are named rows here, as are MTP's 35 (carried, whatever their `EXCLUDED-v1-MTP`
+//! status says: [`Role::Mtp`]), and the closure is stated the other way round as well: **every
+//! tensor in the source index is converted, passed through, or named-excluded, and a name that
+//! matches none of the 109 patterns is a hard error.** That is what makes an
 //! upstream revision which ADDS a family loud instead of silently dropped, which the vendored
 //! TSV's own header calls the one thing it cannot see on its own.
 //!
@@ -57,7 +58,9 @@ use super::{
     COL_TOTAL, COLS,
 };
 
-/// The three legal `v1-status` values, as the TSV's COLUMNS block spells them.
+/// The three legal `v1-status` values, as the TSV's COLUMNS block spells them. The MTP one is
+/// older than the converter's draft layer: those rows are outside v1, and they are carried
+/// ([`Role::Mtp`]).
 const STATUS_V1: &str = "v1";
 const STATUS_MTP: &str = "EXCLUDED-v1-MTP";
 const STATUS_VISION: &str = "EXCLUDED-v1-VISION";
@@ -85,8 +88,9 @@ pub enum Role {
     HashParam,
     /// A BF16 tensor the artifact keeps resident and copies verbatim.
     Resident,
-    /// The MTP draft layer — excluded by name for v1.
-    ExcludedMtp,
+    /// The MTP draft layer, written to the artifact's `drafter/` rather than beside the decoder.
+    /// Each row has the layout of the decoder row it mirrors ([`Family::layout_role`]).
+    Mtp,
     /// The vision tower and its merger — excluded by name for v1.
     ExcludedVision,
 }
@@ -100,7 +104,7 @@ impl Role {
         Role::NgramScale,
         Role::HashParam,
         Role::Resident,
-        Role::ExcludedMtp,
+        Role::Mtp,
         Role::ExcludedVision,
     ];
 
@@ -113,14 +117,14 @@ impl Role {
             Role::NgramScale => "ngram-scale",
             Role::HashParam => "hash-param",
             Role::Resident => "resident",
-            Role::ExcludedMtp => "excluded-mtp",
+            Role::Mtp => "mtp-draft",
             Role::ExcludedVision => "excluded-vision",
         }
     }
 
-    /// Is this a family the v1 artifact must NOT contain?
+    /// Is this a family the artifact must NOT contain?
     pub const fn is_excluded(self) -> bool {
-        matches!(self, Role::ExcludedMtp | Role::ExcludedVision)
+        matches!(self, Role::ExcludedVision)
     }
 }
 
@@ -164,6 +168,15 @@ impl Family {
     /// Parameters in this family: the shape's product times the tensor count.
     pub fn params(&self) -> u64 {
         self.shape.iter().product::<u64>() * self.count
+    }
+
+    /// The role this row's bytes are laid out and copied as: its own, or for a draft row the role
+    /// its pattern would have in the decoder.
+    pub fn layout_role(&self) -> Role {
+        match self.role {
+            Role::Mtp => v1_role(&self.pattern),
+            role => role,
+        }
     }
 
     fn layer_domain(&self) -> Option<LayerDomain> {
@@ -304,9 +317,9 @@ fn dtype_of(table: &Table, census: &str) -> Result<Dtype> {
 /// The role a v1 pattern plays, from the pattern alone.
 ///
 /// Suffix and segment tests over the census's OWN patterns, not over arbitrary names: every string
-/// tested here is one of 53 rows in a hash-gated file, so this is a lookup table written as
-/// predicates rather than a heuristic. `Resident` is the fallthrough for v1 ONLY — the excluded
-/// arms are decided by `status` first, so "everything else" never reaches an exclusion.
+/// tested here is one of the 88 `v1` and MTP rows in a hash-gated file, so this is a lookup table
+/// written as predicates rather than a heuristic. `Resident` is the fallthrough for those ONLY —
+/// the excluded arm is decided by `status` first, so "everything else" never reaches an exclusion.
 /// The census's expert-scoped marker, spelled once.
 const EXPERT: &str = ".mlp.experts.{E}.";
 
@@ -343,23 +356,25 @@ fn v1_role(pattern: &str) -> Role {
 /// which the converter's arithmetic rests on — a `RoutedScale` with a 1-D shape would be a
 /// per-tensor scale wearing a grid's name, the exact distinction the n-gram table exists to make.
 fn check_role_layout(f: &Family, routed_scale: Dtype) -> Result<()> {
-    let (want_dtype, want_rank): (Dtype, &[usize]) = match f.role {
+    let role = f.layout_role();
+    let (want_dtype, want_rank): (Dtype, &[usize]) = match role {
         Role::RoutedWeight | Role::NgramShard => (Dtype::F8E4M3, &[2]),
         Role::RoutedScale => (routed_scale, &[2]),
         Role::NgramScale => (Dtype::Bf16, &[1]),
         Role::HashParam => (Dtype::I64, &[1]),
         // Resident carries norms [n], projections [o, i] and the two conv1d [c, 1, k].
         Role::Resident => (Dtype::Bf16, &[1, 2, 3]),
-        // The excluded arms are not this port's arithmetic, and vision ships biases and a
-        // 5-D patch embedding; nothing here reads their layout, so nothing here constrains it.
-        Role::ExcludedMtp | Role::ExcludedVision => return Ok(()),
+        // Vision is not this port's arithmetic, and it ships biases and a 5-D patch embedding;
+        // nothing here reads its layout, so nothing here constrains it. `layout_role` never
+        // answers `Mtp`.
+        Role::Mtp | Role::ExcludedVision => return Ok(()),
     };
     ensure!(
         f.dtype == want_dtype && want_rank.contains(&f.shape.len()),
         "{}: role {} wants {want_dtype:?} at rank {want_rank:?}, but the census row is {:?} \
          {:?}",
         f.pattern,
-        f.role.label(),
+        role.label(),
         f.dtype,
         f.shape
     );
@@ -412,9 +427,9 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// `(tensors, bytes)` over every role that is NOT excluded — what the artifact holds.
+    /// `(tensors, bytes)` over the TSV's `v1` rows: what the artifact holds outside `drafter/`.
     pub fn v1(&self) -> (u64, u64) {
-        self.fold(|r| !r.is_excluded())
+        self.fold(|r| !r.is_excluded() && r != Role::Mtp)
     }
 
     /// `(tensors, bytes)` over every role — the source checkpoint's own totals.
@@ -454,7 +469,7 @@ fn parse_family(table: &Table, row: &Row<'_>) -> Result<Family> {
     let pattern = row.str_at(COL_PATTERN)?.to_string();
     let role = match status.as_str() {
         STATUS_V1 => v1_role(&pattern),
-        STATUS_MTP => Role::ExcludedMtp,
+        STATUS_MTP => Role::Mtp,
         STATUS_VISION => Role::ExcludedVision,
         other => bail!(
             "{}: v1-status {other:?} is not one of {STATUS_V1:?} / {STATUS_MTP:?} / \
@@ -630,7 +645,7 @@ impl Census {
         for w in self
             .families
             .iter()
-            .filter(|f| f.role == Role::RoutedWeight)
+            .filter(|f| f.layout_role() == Role::RoutedWeight)
         {
             let pattern = w
                 .pattern
@@ -665,9 +680,10 @@ impl Census {
         // The examined count, asserted rather than assumed: a role predicate that stopped
         // matching would leave this loop empty and the check vacuously green (P7).
         ensure!(
-            checked == 3,
-            "{checked} routed projections were confronted, not the 3 this checkpoint ships \
-             (gate_proj, up_proj, down_proj) — the RoutedWeight role predicate stopped matching"
+            checked == 6,
+            "{checked} routed projections were confronted, not the 6 this checkpoint ships \
+             (gate_proj, up_proj, down_proj, in the decoder and in the draft layer) — the \
+             RoutedWeight role predicate stopped matching"
         );
         Ok(())
     }

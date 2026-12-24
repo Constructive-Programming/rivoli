@@ -211,10 +211,8 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with_all = ["port", "ppl"])]
     pub(crate) progress: bool,
 
-    /// Speculative decode with the multi-token-prediction head. Refused at startup with
-    /// the reason: the head is not loaded and the verify pass is not built.
-    // Exposed rather than omitted so a command line ported from the reference engine gets
-    // a named deferral instead of clap's "unexpected argument", which reads as a typo.
+    /// Speculative decode with the checkpoint's draft layers: the same text, sooner. Needs the
+    /// artifact's `drafter/`; a model without one is refused at startup with the reason.
     #[arg(long)]
     pub(crate) mtp: bool,
 

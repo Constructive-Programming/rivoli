@@ -17,6 +17,18 @@
 
 #![cfg(feature = "rocm")]
 
+/// The host halves that are nothing but a guard and a launch: `guard` reads the argument block (and
+/// the row count of a launcher whose kernel takes it from the grid), and `run` or `run_2d` launches
+/// what it accepts.
+macro_rules! hosts {
+    ($($(#[$m:meta])* $name:ident($($rows:ident: $r:ty)?; $args:ty) => $run:ident($kernel:ident, $guard:ident);)*) => {$(
+        $(#[$m])*
+        pub(crate) unsafe fn $name($($rows: $r,)? a: $args, stream: *mut c_void) -> i32 {
+            unsafe { $run(&$kernel, $guard($($rows,)? &a), stream, &a) }
+        }
+    )*};
+}
+
 // One family per pair, interleaved: as two plain `mod x;` / `use x::*;` runs this list matches
 // `rivoli_abi::geom`'s line for line and crosses jscpd's 5-line floor (measured 2026-11-19).
 mod activation;
@@ -82,7 +94,12 @@ fn by_rows<T: Copy>(table: &[T], nrow: i32, code: i32) -> Result<T, i32> {
 ///
 /// # Safety
 /// `args` is `k`'s argument block and satisfies its buffer contract; `stream` is live or null.
-unsafe fn run<A: Copy>(k: &Kernel<A>, checked: Checked, stream: *mut c_void, args: &A) -> i32 {
+pub(crate) unsafe fn run<A: Copy>(
+    k: &Kernel<A>,
+    checked: Checked,
+    stream: *mut c_void,
+    args: &A,
+) -> i32 {
     unsafe { run_2d(k, checked.map(|geom| (geom, 1)), stream, args) }
 }
 
@@ -100,6 +117,12 @@ unsafe fn run_2d<A: Copy>(k: &Kernel<A>, checked: Checked2, stream: *mut c_void,
 /// `a <= 0 || b <= 0 || …` — the C guards' extent refusal (1001), one call per launcher.
 fn any_nonpositive(extents: &[i32]) -> bool {
     extents.iter().any(|&x| x <= 0)
+}
+
+/// The first `(bad, code)` that is bad, in the C guards' order.
+fn refuse_first<const N: usize>(checks: [(bool, i32); N]) -> Result<(), i32> {
+    let first = checks.into_iter().find(|&(bad, _)| bad);
+    first.map_or(Ok(()), |(_, code)| Err(code))
 }
 
 /// A row gather's refusal (1001: a negative `token`), then [`elementwise`] over its `hidden`.

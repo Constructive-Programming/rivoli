@@ -18,36 +18,22 @@
 //!   arrives as `Strided::threads`, which the launcher sets to the threads it launched.
 
 use crate::gpu::{bid, fma, for_i32, for_usize, lds, tid};
+use crate::prefill_gemm::gemm_bf16_outputs;
 use crate::prelude::formats::rbf16;
 use crate::prelude::llvm::maxnum;
-use crate::prefill_gemm::bf16_wave_dot;
 use crate::prelude::reduce::{block_sum_lds, sync_threads};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
-use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX, GEMM_BF16_BLOCK, WAVE};
+use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX};
 use rivoli_abi::kernarg::{CompressDecode, CompressPrefill, Deposit, GemmBf16, Strided};
 use rivoli_abi::{CompFinish, CompGeom};
 
 /// `out[m, n] = x[m, k] · w[n, k]ᵀ` with `w` in bf16 — the compressor's (and the trunk's)
 /// un-quantized `F.linear`: NO `act_quant` on the activation and no weight scales, which is why it
-/// is not `gemv_fp8_bf16`; bf16 on device because the checkpoint stores it so. One wave per output
-/// element; `wave_sum`'s fixed ladder re-associates against the oracle's sequential dot.
+/// is not `gemv_fp8_bf16`; bf16 on device because the checkpoint stores it so. The 32-lane
+/// fold and its fixed ladder re-associate against the oracle's sequential dot.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemm_bf16(a: GemmBf16) {
-    let gw = (bid().wrapping_mul(GEMM_BF16_BLOCK).wrapping_add(tid()) / WAVE) as i32;
-    let lane = tid() % WAVE;
-    // `size_t`, as the C: in `int` the product overflows at ~2.1M outputs, every wave returns,
-    // nothing is written and the launch still reports success (`tests/headtail.rs` cites this).
-    if gw as usize >= a.m as usize * a.n as usize {
-        return;
-    }
-    // SAFETY: `n > 0` (1001).
-    let (r, c) = (unchecked_div(gw, a.n), unchecked_rem(gw, a.n));
-    let xr = a.x.add(r as usize * a.k as usize);
-    let wr = a.w.add(c as usize * a.k as usize);
-    let acc = bf16_wave_dot(xr, wr, a.k as usize, lane as usize);
-    if lane == 0 {
-        *a.out.add(gw as usize) = acc;
-    }
+    gemm_bf16_outputs(a);
 }
 
 /// The pooling window's LDS: per-entry pointer tables (`kvp`, `scp`, `apep`; a null `scp[j]` is a

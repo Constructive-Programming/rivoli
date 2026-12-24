@@ -11,7 +11,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // tests: panic-on-failure is the idiom
 
-use rivoli_artifact::census::qwen::{Census, Family};
+use rivoli_artifact::census::qwen::{Census, Family, Role};
 use rivoli_artifact::qwen_config::member::FlashNext;
 use rivoli_artifact::qwen_config::{QwenConfig, QwenTextConfig};
 use rivoli_artifact::schema::parse_config;
@@ -38,6 +38,16 @@ pub fn flash_next() -> (QwenConfig, Census) {
         flash_next_config(FLASH_NEXT_CONFIG).expect("the shipped config must load and validate"),
         flash_next_census().expect("the vendored qwen census must parse"),
     )
+}
+
+/// The start of a table header's line for one role. The headers were derived before the draft layer
+/// was converted, and still call it excluded.
+pub fn role_anchor(role: Role) -> String {
+    let label = match role {
+        Role::Mtp => "excluded-mtp",
+        role => role.label(),
+    };
+    format!("ROLE {label} ")
 }
 
 /// The legal `{L}` values for one pattern, from the CONFIG.

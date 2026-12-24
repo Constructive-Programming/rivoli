@@ -22,19 +22,17 @@ use crate::gpu::{bid, fma, for_i32, lds, ocml, tid};
 use crate::prelude::reduce::{block_sum_lds, sync_threads};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{ELEMENTWISE_BLOCK, ROW_BLOCK};
-use rivoli_abi::prefill_ops::{GatedResidualRows, IndexedRows, RmsNormCenteredRows};
 use rivoli_abi::prefill_ops::RopeSplitHalfRows;
 use rivoli_abi::prefill_ops::SplitQGateRows;
 use rivoli_abi::prefill_ops::TopkRows;
 use rivoli_abi::prefill_ops::VaxpyRows;
+use rivoli_abi::prefill_ops::{GatedResidualRows, IndexedRows, RmsNormCenteredRows};
 
 /// The centered norm's inverse RMS from this thread's leaf sum — the single-row kernel's
 /// expression with the row's `n`/`eps` as parameters, so the two do not share a token run.
 #[inline(always)]
 unsafe fn centered_inv(local: f32, n: i32, eps: f32) -> f32 {
-    1.0 / sqrt(
-        block_sum_lds(local, lds(), tid() as usize, ROW_BLOCK as usize) / n as f32 + eps,
-    )
+    1.0 / sqrt(block_sum_lds(local, lds(), tid() as usize, ROW_BLOCK as usize) / n as f32 + eps)
 }
 
 /// `rmsnorm_centered_rows_f32` — one block per row of `n`, each the existing
@@ -108,11 +106,8 @@ pub unsafe extern "gpu-kernel" fn gated_residual_collapse_rows_f32(a: GatedResid
     let row = bid() as usize;
     let n_r = a.n_r as usize;
     let dim = a.dim as usize;
-    let (rhat, mix) = (
-        a.rhat.add(row * n_r * dim),
-        a.mix.add(row * n_r * dim),
-    );
-    let inject = a.inject.add(row * n_r);
+    let (rhat, mix) = (a.rhat.add(row * n_r * dim), a.mix.add(row * n_r * dim));
+    let inject = a.inject.add(row * a.inject_stride as usize);
     let (x, scale) = (a.x.add(row * dim), a.scale.add(row * n_r));
     for_i32(tid(), a.n_r, ELEMENTWISE_BLOCK, |i| {
         *scale.add(i) = 2.0 / (1.0 + exp(-*inject.add(i) / a.n_r as f32));

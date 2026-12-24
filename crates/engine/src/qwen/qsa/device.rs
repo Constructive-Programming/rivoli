@@ -16,9 +16,9 @@ use anyhow::{Result, ensure};
 use rivoli_artifact::quant::read_f32;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
-    device_sync, launch_gemm_bf16, launch_gemm_bf16_rows, launch_gqa_attend,
-    launch_gqa_selected_attend, launch_rmsnorm_centered_single, launch_rope_split_half_tile,
-    launch_sigmoid_gate, launch_split_q_gate_rows, memcpy_dtod_async,
+    device_sync, launch_gemm_bf16, launch_gqa_attend, launch_gqa_selected_attend,
+    launch_rmsnorm_centered_single, launch_rope_split_half_tile, launch_sigmoid_gate,
+    launch_split_q_gate_rows, memcpy_dtod_async,
 };
 
 /// Resident device weight pointers for one QSA layer (`#[cfg(feature = "rocm")]`).
@@ -92,6 +92,16 @@ struct TileStep {
     pos0: usize,
     rows: usize,
     ctx: QsaStageCtx,
+}
+
+impl TileStep {
+    fn new(pos0: usize, rows: usize, call: &QsaTileCall) -> Self {
+        let ctx = QsaStageCtx {
+            w: call.weights,
+            stream: call.io.stream,
+        };
+        Self { pos0, rows, ctx }
+    }
 }
 
 /// Which per-head tile buffer a batched norm or RoPE stage targets.
@@ -275,6 +285,13 @@ impl QsaDeviceState {
         self.cached_len = 0;
     }
 
+    /// Drop the cached rows from `len` on: the next append overwrites them.
+    pub fn truncate(&mut self, len: usize) -> Result<()> {
+        self.indexer.truncate(len)?;
+        self.cached_len = len;
+        Ok(())
+    }
+
     /// Number of token rows appended to the device K/V caches.
     pub fn cached_len(&self) -> usize {
         self.cached_len
@@ -420,28 +437,43 @@ impl QsaDeviceState {
             "QsaDeviceState::step_tile: the indexer top-k and split-half RoPE launchers run on \
              the null stream; pass NULL_STREAM"
         );
-        self.check_append("QsaDeviceState::step_tile", pos0, rows)?;
-        let step = TileStep {
-            pos0,
-            rows,
-            ctx: QsaStageCtx {
-                w: call.weights,
-                stream: call.io.stream,
-            },
-        };
-        unsafe { self.project_tile(call.io.x_dev, step)? };
+        let step = TileStep::new(pos0, rows, &call);
+        // SAFETY: the caller's contract, with `rows` and the stream checked above.
+        unsafe {
+            let counts = self.run_tile(step, call.io)?;
+            self.read_selections(step, &counts)
+        }
+    }
+
+    /// [`Self::step_tile`] without reading the selections back: the decode step, which has no use
+    /// for them and would stall the device to get them.
+    ///
+    /// # Safety
+    /// [`Self::step_tile`]'s, with `io.stream` null.
+    pub unsafe fn step_rows(&mut self, pos: usize, rows: usize, call: QsaTileCall) -> Result<()> {
+        // SAFETY: forwarded.
+        unsafe {
+            self.run_tile(TileStep::new(pos, rows, &call), call.io)
+                .map(drop)
+        }
+    }
+
+    /// The tile's launches, returning each row's selected-block count.
+    unsafe fn run_tile(&mut self, step: TileStep, io: QsaTileIo) -> Result<Vec<usize>> {
+        self.check_append("QsaDeviceState::step_tile", step.pos0, step.rows)?;
+        unsafe { self.project_tile(io.x_dev, step)? };
         unsafe { self.split_norm_tile(step)? };
         self.rope_tile(step)?;
         unsafe { self.append_tile_kv(step)? };
-        let sels = unsafe { self.select_tile(step)? };
-        unsafe { self.attend_tile(step, call.io.out_dev)? };
-        Ok(sels)
+        let counts = unsafe { self.select_tile(step)? };
+        unsafe { self.attend_tile(step, io.out_dev)? };
+        Ok(counts)
     }
 
     /// The tile's five projections, one row-batched GEMM each.
     ///
     /// The fused indexer weight is `[idx_q rows | idx_k rows]`, so its two halves are two GEMMs
-    /// over the same activation: `launch_gemm_bf16_rows` computes each output row independently,
+    /// over the same activation: `launch_gemm_bf16` computes each output row independently,
     /// so splitting `n` cannot move a bit. Keeping them apart is what lets the q half be normed
     /// and rotated in place while the k half is ingested raw.
     unsafe fn project_tile(&mut self, x_dev: *const f32, step: TileStep) -> Result<()> {
@@ -461,15 +493,7 @@ impl QsaDeviceState {
         ];
         for (weight, dst, out_dim) in projs {
             unsafe {
-                launch_gemm_bf16_rows(
-                    x_dev,
-                    weight,
-                    dst,
-                    step.rows,
-                    out_dim,
-                    hid,
-                    step.ctx.stream,
-                )?;
+                launch_gemm_bf16(x_dev, weight, dst, step.rows, out_dim, hid, step.ctx.stream)?;
             }
         }
         Ok(())
@@ -666,21 +690,25 @@ impl QsaDeviceState {
     }
 
     /// Score the whole tile in ONE launch, select each row's blocks against its OWN
-    /// complete-block count with the device top-k, and read the ascending block ids back once.
-    unsafe fn select_tile(&mut self, step: TileStep) -> Result<Vec<TokenSelection>> {
-        let (g, k) = (self.geom, self.geom.indexer.block_topk);
+    /// complete-block count with the device top-k. Returns the counts.
+    unsafe fn select_tile(&mut self, step: TileStep) -> Result<Vec<usize>> {
         let first = BlockSelect {
             pos: step.pos0,
             q_roped: self.idx_q_tile.ptr().cast(),
             blocks: self.sel_blocks_dev.ptr_mut().cast(),
             stream: step.ctx.stream,
         };
-        let counts = unsafe {
+        unsafe {
             self.indexer.select_blocks_for_tile(TileSelect {
                 first,
                 rows: step.rows,
-            })?
-        };
+            })
+        }
+    }
+
+    /// Join, then read the tile's ascending block ids back once.
+    fn read_selections(&mut self, step: TileStep, counts: &[usize]) -> Result<Vec<TokenSelection>> {
+        let (g, k) = (self.geom, self.geom.indexer.block_topk);
         device_sync()?;
         let bytes = step.rows * k * size_of::<u32>();
         self.sel_blocks_dev
@@ -734,7 +762,7 @@ impl QsaDeviceState {
         }
         let attn = self.attn_tile.ptr();
         unsafe {
-            launch_gemm_bf16_rows(
+            launch_gemm_bf16(
                 attn.cast(),
                 step.ctx.w.o_proj,
                 out_dev,

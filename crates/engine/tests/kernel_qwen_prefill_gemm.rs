@@ -4,7 +4,7 @@
 //!
 //! | kernel | reference | shape |
 //! |---|---|---|
-//! | `gemm_bf16_rows` | `gemm_bf16` at `m = 1` on each row | `rows · n` outputs |
+//! | `gemm_bf16` over a tile | itself at `m = 1` on each row | `rows · n` outputs |
 //! | `gemm_fp8_bf16_rows` | `gemv_fp8_bf16` at `m = 1`, `groups = 1` on each row | `rows · n_out` outputs |
 //! | `moe_combine_rows` | `top_k` sequential `launch_vaxpy` calls per token | `rows · hidden` outputs |
 //!
@@ -37,15 +37,15 @@ use std::ffi::c_void;
 use std::ops::Range;
 
 use rivoli_backend::hip::{
-    launch_gemm_bf16, launch_gemm_bf16_rows, launch_gemm_fp8_bf16_rows, launch_gemv_fp8_bf16,
-    launch_moe_combine_rows, launch_vaxpy,
+    launch_gemm_bf16, launch_gemm_fp8_bf16_rows, launch_gemv_fp8_bf16, launch_moe_combine_rows,
+    launch_vaxpy,
 };
 use rivoli_core::num::{e4m3_to_f32, f32_to_bf16, f32_to_e4m3};
 
 mod common;
 use common::{
-    DeviceBuf, Lcg, back, block_scales, dev, draws, f32b, f32v, fill, nan_class_eq, ok, stream,
-    u16b, zeros,
+    BF16_WAVE, DeviceBuf, Lcg, back, block_scales, dev, draws, f32b, f32v, fill, nan_class_eq, ok,
+    stream, u16b, zeros,
 };
 
 /// The row counts every differential arm walks — see the file header for what each one probes.
@@ -372,9 +372,9 @@ fn batched(case: Case) -> Vec<f32> {
             device_arm(
                 gemm_outputs(c),
                 &[xb.as_slice(), wb.as_slice()],
-                Read::Out("gemm_bf16_rows"),
+                Read::Out("gemm_bf16 tile"),
                 |bufs, out, s| unsafe {
-                    launch_gemm_bf16_rows(
+                    launch_gemm_bf16(
                         bufs[0].ptr() as *const f32,
                         bufs[1].ptr() as *const u16,
                         out,
@@ -526,47 +526,6 @@ fn differential(case: Case, label: Label) -> Vec<f32> {
 
 // ── host models ────────────────────────────────────────────────────────────────────────────
 
-/// The wave ladder the kernel uses: lane-strided `fma`, then `+ shfl_down` over 16, 8, 4, 2, 1
-/// (a lane whose source leaves the wave reads itself).
-const LANES: usize = 32;
-
-struct Wave<'a> {
-    x: &'a [f32],
-    w: &'a [f32],
-    k: usize,
-}
-
-fn wave_dot(wave: Wave) -> f32 {
-    let mut lanes = [0.0f32; LANES];
-    for (lane, slot) in lanes.iter_mut().enumerate() {
-        let mut acc = 0.0f32;
-        let mut i = lane;
-        while i < wave.k {
-            acc = wave.x[i].mul_add(wave.w[i], acc);
-            i += LANES;
-        }
-        *slot = acc;
-    }
-    for &off in &[16usize, 8, 4, 2, 1] {
-        lanes = shuffle(lanes, off);
-    }
-    lanes[0]
-}
-
-/// One `shfl_down` step: lane `l` adds the lane `off` above it, or itself at the wave's edge.
-fn shuffle(lanes: [f32; LANES], off: usize) -> [f32; LANES] {
-    let mut next = lanes;
-    for (lane, slot) in next.iter_mut().enumerate() {
-        let src = if lane + off >= LANES {
-            lane
-        } else {
-            lane + off
-        };
-        *slot = lanes[lane] + lanes[src];
-    }
-    next
-}
-
 /// The pair of rows the host dot models fold.
 #[derive(Clone, Copy, Debug)]
 struct Pair<'a>(&'a [f32], &'a [f32]);
@@ -678,77 +637,77 @@ fn draw_arms(
     report(examined, what.0);
 }
 
-// ── K1: gemm_bf16_rows ──────────────────────────────────────────────────────────────────────
+// ── K1: gemm_bf16 over rows ──────────────────────────────────────────────────────────────────────
 
 #[test]
-fn gemm_bf16_rows_matches_single_row_over_draws() {
+fn gemm_bf16_tile_matches_single_row_over_draws() {
     draw_arms(
         &[(37, 130, 0x51), (37, 130, 0x77), (129, 129, 0x91)],
-        Label("gemm_bf16_rows draws"),
+        Label("gemm_bf16 tile draws"),
         |rows, n, k, seed| {
             let c = gemm(rows, n, k);
             let x = fill(rows * k, seed, 1.0);
             let w = bf16_codes(&fill(n * k, seed ^ 0xbf16, 1.0));
-            let label = format!("gemm_bf16_rows rows={rows} n={n} k={k} seed={seed:#x}");
+            let label = format!("gemm_bf16 tile rows={rows} n={n} k={k} seed={seed:#x}");
             differential(gemm_case(c, &x, &w), Label(&label))
         },
     );
 }
 
 #[test]
-fn gemm_bf16_rows_real_widths() {
+fn gemm_bf16_tile_real_widths() {
     for (n, k) in [(768usize, 2560usize), (2560, 768)] {
         let c = gemm(33, n, k);
         let x = fill(c.rows * k, 0xa1 + n as u64, 1.0);
         let w = bf16_codes(&fill(n * k, 0xb2 + n as u64, 1.0));
         differential(
             gemm_case(c, &x, &w),
-            Label(&format!("gemm_bf16_rows real n={n} k={k} rows=33")),
+            Label(&format!("gemm_bf16 tile real n={n} k={k} rows=33")),
         );
     }
 }
 
 #[test]
-fn gemm_bf16_rows_adversarial() {
+fn gemm_bf16_tile_adversarial() {
     let c = gemm(7, 33, 129);
     for (i, pattern) in [&FINITE[..], &NONFINITE[..]].into_iter().enumerate() {
         let x = cycle(pattern, c.rows * c.k);
         let w = bf16_codes(&cycle(pattern, c.n * c.k));
         differential(
             gemm_case(c, &x, &w),
-            Label(&format!("gemm_bf16_rows adversarial #{i}")),
+            Label(&format!("gemm_bf16 tile adversarial #{i}")),
         );
     }
 }
 
 #[test]
-fn gemm_bf16_rows_red_proof_dropped_row() {
+fn gemm_bf16_tile_red_proof_dropped_row() {
     let c = gemm(7, 17, 130);
     let x = fill(c.rows * c.k, 0x31, 1.0);
     let w = bf16_codes(&fill(c.n * c.k, 0x32, 1.0));
     red_after_zeroing(
         gemm_case(c, &x, &w),
         c.n..2 * c.n,
-        Label("gemm_bf16_rows dropped-row arm"),
-        Label("gemm_bf16_rows dropped row"),
+        Label("gemm_bf16 tile dropped-row arm"),
+        Label("gemm_bf16 tile dropped row"),
     );
 }
 
 #[test]
-fn gemm_bf16_rows_red_proof_accumulation_order() {
+fn gemm_bf16_tile_red_proof_accumulation_order() {
     let k = 130;
     let x = fill(k, 0x41, 1.0);
     let w = fill(k, 0x42, 1.0);
     red_host(
-        wave_dot(Wave { x: &x, w: &w, k }),
+        BF16_WAVE.dot(&x, &w),
         sequential_dot(Pair(&x, &w)),
-        Label("gemm_bf16_rows accumulation order"),
+        Label("gemm_bf16 tile accumulation order"),
         "fixture does not separate the wave ladder from a sequential k-sum",
     );
 }
 
 #[test]
-fn gemm_bf16_rows_red_proof_tail() {
+fn gemm_bf16_tile_red_proof_tail() {
     let c = gemm(7, 5, 130);
     let x = fill(c.rows * c.k, 0x43, 1.0);
     let w = bf16_codes(&fill(c.n * c.k, 0x44, 1.0));
@@ -756,8 +715,8 @@ fn gemm_bf16_rows_red_proof_tail() {
     red_after_zeroing(
         gemm_case(c, &x, &w),
         32..35,
-        Label("gemm_bf16_rows tail arm"),
-        Label("gemm_bf16_rows tail waves"),
+        Label("gemm_bf16 tile tail arm"),
+        Label("gemm_bf16 tile tail waves"),
     );
 }
 

@@ -8,6 +8,7 @@
 //! `rivoli_core::hybrid::policy_for` (`lru|2q|arc`), and cold misses stream into policy-evicted
 //! slots without dequantizing experts to f32.
 
+use super::geometry::Speculative;
 use crate::device::VmmBuf;
 use crate::resident::{Fp8Mlp, Fp8Weight};
 use crate::seam::Fetched;
@@ -67,6 +68,8 @@ pub struct PoolPolicyCfg<'a> {
     pub pinned: &'a [UnitId],
     pub cache_policy: &'a str,
     pub two_q: TwoQSplit,
+    /// Whether the draft layer's experts are part of the pool.
+    pub speculative: Speculative,
 }
 impl SlotLayout {
     fn new(hidden: usize, inter: usize) -> Self {
@@ -97,12 +100,42 @@ impl SlotLayout {
     fn specs(self) -> [(&'static str, Dtype, [usize; 2], Region); 6] {
         let sc = |p: ProjLayout| [p.o_dim.div_ceil(FP8_BLOCK), p.i_dim.div_ceil(FP8_BLOCK)];
         [
-            ("gate_proj.weight", Dtype::F8E4M3, [self.gate.o_dim, self.gate.i_dim], self.gate.weight),
-            ("gate_proj.weight_scale_inv", Dtype::F32, sc(self.gate), self.gate.scale),
-            ("up_proj.weight", Dtype::F8E4M3, [self.up.o_dim, self.up.i_dim], self.up.weight),
-            ("up_proj.weight_scale_inv", Dtype::F32, sc(self.up), self.up.scale),
-            ("down_proj.weight", Dtype::F8E4M3, [self.down.o_dim, self.down.i_dim], self.down.weight),
-            ("down_proj.weight_scale_inv", Dtype::F32, sc(self.down), self.down.scale),
+            (
+                "gate_proj.weight",
+                Dtype::F8E4M3,
+                [self.gate.o_dim, self.gate.i_dim],
+                self.gate.weight,
+            ),
+            (
+                "gate_proj.weight_scale_inv",
+                Dtype::F32,
+                sc(self.gate),
+                self.gate.scale,
+            ),
+            (
+                "up_proj.weight",
+                Dtype::F8E4M3,
+                [self.up.o_dim, self.up.i_dim],
+                self.up.weight,
+            ),
+            (
+                "up_proj.weight_scale_inv",
+                Dtype::F32,
+                sc(self.up),
+                self.up.scale,
+            ),
+            (
+                "down_proj.weight",
+                Dtype::F8E4M3,
+                [self.down.o_dim, self.down.i_dim],
+                self.down.weight,
+            ),
+            (
+                "down_proj.weight_scale_inv",
+                Dtype::F32,
+                sc(self.down),
+                self.down.scale,
+            ),
         ]
     }
 
@@ -158,7 +191,7 @@ pub struct Fp8ExpertPool {
     policy: Box<dyn HybridPolicy>,
     /// Partition-pinned expert IDs that remain protected across sequence resets.
     pinned_ids: HashSet<u32>,
-    /// Non-pinned expert IDs protected in the current batch (bounded by `top_k`).
+    /// Non-pinned expert IDs protected in the current batch (bounded by the streaming slots).
     batch_protected: HashSet<u32>,
     /// Policy key (`layer * n_experts + expert`) -> slot index.
     resident: HashMap<u32, usize>,
@@ -174,32 +207,28 @@ impl Fp8ExpertPool {
         SlotLayout::new(hidden, inter).slot_bytes
     }
 
-    /// Open all `cfg.n_layers` `L{l:02}.experts.safetensors` files, validate every expert's exact
-    /// tensor shapes and byte lengths, allocate `n_slots = cfg.top_k + pinned.len()` device slots,
+    /// Open every layer's `L{l:02}.experts.safetensors`, validate every expert's exact tensor
+    /// shapes and byte lengths, allocate the streaming slots plus `pinned.len()` device slots,
     /// and preload + protect the P6 partition's `pinned` IDs through `policy_for`.
     pub fn open(dir: &str, cfg: &QwenTextConfig, policy_cfg: PoolPolicyCfg<'_>) -> Result<Self> {
-        let total_experts = cfg
-            .n_layers
+        let n_layers = policy_cfg.speculative.moe_layers(cfg);
+        let streaming = policy_cfg.speculative.streaming_slots(cfg);
+        let total_experts = n_layers
             .checked_mul(cfg.num_experts)
             .context("FP8 expert count overflow")?;
         ensure!(
             u32::try_from(total_experts).is_ok(),
             "FP8 expert count {total_experts} exceeds u32 key space"
         );
-        let n_slots = cfg
-            .top_k
+        let n_slots = streaming
             .checked_add(policy_cfg.pinned.len())
             .context("FP8 expert pool slot count overflow")?;
-        ensure!(
-            n_slots >= cfg.top_k,
-            "FP8 expert pool needs at least top_k ({}) slots, got {n_slots}",
-            cfg.top_k
-        );
 
         let layout = SlotLayout::new(cfg.hidden, cfg.moe_inter);
-        let mut files = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
-            let path = format!("{dir}/L{l:02}.experts.safetensors");
+        let mut files = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let sub = if l < cfg.n_layers { "" } else { "drafter/" };
+            let path = format!("{dir}/{sub}L{l:02}.experts.safetensors");
             let st = Safetensors::open_file(&path)
                 .with_context(|| format!("open routed experts {path}"))?;
             for e in 0..cfg.num_experts {
@@ -236,7 +265,7 @@ impl Fp8ExpertPool {
             slab,
             policy,
             pinned_ids: HashSet::with_capacity(policy_cfg.pinned.len()),
-            batch_protected: HashSet::with_capacity(cfg.top_k),
+            batch_protected: HashSet::with_capacity(streaming),
             resident: HashMap::with_capacity(n_slots),
             free,
             hits: 0,
@@ -352,7 +381,12 @@ impl Fp8ExpertPool {
     /// Infallibly copy one pre-validated expert into `slot`, guarded against any overrun by
     /// [`SlotLayout`]'s exact region bounds. Takes the slab separately so the validated slices
     /// may continue borrowing `self.files` while the slot is written.
-    fn load_into_slot(slab: &mut VmmBuf, layout: SlotLayout, expert: &ValidatedExpert<'_>, slot: usize) {
+    fn load_into_slot(
+        slab: &mut VmmBuf,
+        layout: SlotLayout,
+        expert: &ValidatedExpert<'_>,
+        slot: usize,
+    ) {
         let host_base = unsafe { slab.host_mut().add(slot * layout.slot_bytes) };
         for &(bytes, region) in &expert.copies {
             assert_eq!(
@@ -367,7 +401,11 @@ impl Fp8ExpertPool {
             // SAFETY: `host_base + region.off .. + region.len` is inside `slot` of `self.slab`,
             // disjoint from the mmap'd safetensors slice `bytes`.
             unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), host_base.add(region.off), region.len);
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    host_base.add(region.off),
+                    region.len,
+                );
             }
         }
     }

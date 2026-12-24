@@ -61,14 +61,14 @@ pub fn declared_for(tsv: &Tsv, status: &str, keyword: &str) -> u64 {
     header_u64(tsv, &format!("STATUS {status} "), keyword)
 }
 
-/// **Every role arm is populated, the roles partition the table, and the excluded arms are the
+/// **Every role arm is populated, the roles partition the table, and the arms outside v1 are the
 /// header's own** — the track rule that a census summing to the right grand total while one
 /// class silently vanished is the failure mode. Each role must hold a family (a role predicate
 /// that stops matching turns every assertion about its arm vacuous, and the converter would then
 /// write nothing for it); families, tensors and bytes summed over the roles must be the header's
-/// closure lines; and the two excluded roles must reproduce the header's `EXCLUDED-v1-*` byte
-/// figures, which is the statement "MTP and vision are excluded BY NAME, and here is how many
-/// bytes that names".
+/// closure lines; and the two roles outside v1, the draft layer and the excluded vision
+/// tower, must reproduce the header's `EXCLUDED-v1-*` byte figures: each is named, and here is how
+/// many bytes that names.
 pub fn roles_partition_the_table(c: &Census) {
     let tsv = c.table().families();
     let mut sum = (0u64, 0u64, 0u64);
@@ -88,7 +88,7 @@ pub fn roles_partition_the_table(c: &Census) {
         "the eight roles must partition the table: every family in exactly one arm"
     );
     for (role, status) in [
-        (Role::ExcludedMtp, "EXCLUDED-v1-MTP"),
+        (Role::Mtp, "EXCLUDED-v1-MTP"),
         (Role::ExcludedVision, "EXCLUDED-v1-VISION"),
     ] {
         assert_eq!(

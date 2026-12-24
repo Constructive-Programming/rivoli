@@ -986,7 +986,7 @@ fn assert_1m_sizing(cfg: &QwenTextConfig, qsa_1m: QsaGeom) {
     // `scores_dev` (`tile · max_blocks`), and the host `scores_host` (`max_blocks`) — the
     // single-query path shares the tile-sized buffers with `s = 1`.
     let want_idx_per_layer =
-        ((4 + max_blocks_1m) * 128 + tile * 4 + tile * max_blocks_1m + max_blocks_1m)
+        ((8 + max_blocks_1m) * 128 + tile * 4 + tile * max_blocks_1m + max_blocks_1m)
             * size_of::<f32>();
     assert_eq!(sizing.indexer_per_layer_bytes, want_idx_per_layer);
     // Decode scratch plus the tile scratch `QsaSizing` budgets for `step_tile` (`QSA_TILE_ROWS_MAX`

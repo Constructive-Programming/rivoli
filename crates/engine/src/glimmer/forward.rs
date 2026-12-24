@@ -446,11 +446,9 @@ crate::greedy::greedy_arm!(GlimmerEngine<'_> {
     /// **`--mtp` replaces the single-token step, it does not wrap it.** One speculative step
     /// does what one autoregressive iteration does — offer `cur`, advance one position — plus
     /// whatever drafts the target verified beyond it.
-    fn advance(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Advanced {
-        match self.spec {
-            Some(_) => self.spec_step(Anchor { tok: cur, pos }, out.emit, out.sink),
-            None => Ok(Some((pos + 1, self.step(cur, pos)?))),
-        }
+    fn speculate(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Option<Advanced> {
+        let at = Anchor { tok: cur, pos };
+        self.spec.is_some().then(|| self.spec_step(at, out.emit, out.sink))
     }
     fn decode_done(&self) {
         if let Some(state) = &self.spec {

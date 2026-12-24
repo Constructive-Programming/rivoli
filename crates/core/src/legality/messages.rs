@@ -100,14 +100,12 @@ pub(super) const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this ar
      fixtures. There is no draft head loaded either, but the kernels are what would have to \
      arrive first";
 
-/// `--mode` on either Qwen member. The four `QWEN_*` texts are the SHARED row's, so they name no
+/// `--mode` on either Qwen member. The `QWEN_*` texts are the SHARED row's, so they name no
 /// member, no count and no census path: each must stay true of both checkpoints.
 ///
 /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** The four texts named Qwen3.8-Flash-Next, its
 /// > 512 experts, 36-of-48 layer split, draft-layer parameter figure and census path, and called
 /// > its scale grids "widened" — false of Qwen4-35B-A3B, whose grids are F32 at the source.
-/// > `QWEN_MTP_NOT_LOADED` also lost two clauses already false of the sibling ("no converter
-/// > exists yet", "no decode arm at all").
 pub(super) const QWEN_FORMAT_IS_FP8: &str = "--mode names how ROUTED EXPERTS are stored, and on \
      this architecture the checkpoint decides: every routed expert ships as fine-grained \
      block-128 FP8 (F8_E4M3 weights, one weight_scale_inv per 128x128 block) and there is no \
@@ -126,25 +124,6 @@ pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binar
      and this architecture streams its FP8 experts directly from safetensors shards rather than \
      through the v2 binary pool. Accepting it would write an empty file whose emptiness reads as \
      a measurement";
-
-/// Qwen's `--mtp` wording — the FIRST refusal a `--mtp` run prints since S6.
-///
-/// `main`'s `requested_flags` puts [`Flag::Mode`] first, and Qwen's `--mode` cell falls back
-/// loudly rather than refusing, so `check_legality` reaches this cell: `rivoli DIR --mtp …`
-/// prints this text, and `tests/smoke-qwen.sh`'s `--mtp` cell quotes its fragment. Collecting
-/// every refusal and reporting the most specific one was CONSIDERED and declined — it would
-/// change the refusal contract for four shipped architectures to improve one message, and the
-/// ordering is honest: the draft layer's absence is what blocks the run.
-pub(super) const QWEN_MTP_NOT_LOADED: &str = "speculative decode on this architecture is blocked THREE \
-     deep, and which blocker arrives first is the useful half: the DRAFT LAYER IS NOT IN THE \
-     ARTIFACT at all — the `mtp.*` tensors (a draft layer carrying its own full routed-expert MoE \
-     block, the EXCLUDED-v1-MTP rows of the checkpoint's tensor census) are excluded BY NAME \
-     from the conversion under the v1 scope decision. There is no head to load, rather than a \
-     head loaded and left unspent, which is what every other arm's --mtp refusal describes. \
-     Behind that, a verify pass needs a MULTI-TOKEN gated-delta step: three of every four layers \
-     fold their history into a recurrent state, and pushing two rows through a single-token \
-     recurrence is not a batched decode, it is two different states. Behind THAT, a \
-     routed-expert range would be instantiated at one row only, as on every arm here";
 
 /// `--mode` on Small: a loud fallback on [`INKLING_MINI_FORMAT_IS_BF16`]'s argument — the
 /// checkpoint ships MXFP8, repacked byte for byte into `.mxfp8`, and `Refuse` would kill the

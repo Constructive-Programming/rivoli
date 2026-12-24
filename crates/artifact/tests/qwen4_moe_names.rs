@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::qwen_census::qwen_expand::all_names;
+use common::qwen_census::qwen_expand::{all_names, role_anchor};
 use common::qwen_census::{
     QWEN4_MOE_CONFIG, declared, declared_for, families, header_u64, ngram_hash_cell_at_index_zero,
     refused, roles_partition_the_table, second_ple_index_moves,
@@ -48,7 +48,7 @@ fn the_member_census_is_its_own_headers_split_role_by_role() {
     let (_, c) = member();
     roles_partition_the_table(&c);
     for role in Role::ALL {
-        let anchor = format!("ROLE {} ", role.label());
+        let anchor = role_anchor(role);
         let rows = c.families().iter().filter(|f| f.role == role).count() as u64;
         let (tensors, bytes) = c.role_totals(role);
         let field = |keyword| header_u64(tsv(), &anchor, keyword);
@@ -174,15 +174,16 @@ fn one_extra_tensor_name_is_refused_by_name() {
     }
 }
 
-/// **A skipped tensor is refused, by its family, whether it is carried or excluded.** Exclusion
-/// is by name, so an excluded tensor that is absent is a short count too, never an exclusion
-/// that happened to cover it: there is no third bucket between "converted" and "named".
+/// **A skipped tensor is refused, by its family, whether the decoder's, the draft layer's or
+/// excluded.** Exclusion is by name, so an excluded tensor that is absent is a short count too, never
+/// an exclusion that happened to cover it: there is no third bucket between "converted" and "named".
 #[test]
 fn a_skipped_tensor_is_refused_by_its_family() {
     let (_, c) = member();
     for skipped in [
         "model.language_model.layers.39.mlp.experts.255.down_proj.weight_scale_inv",
         "mtp.fc_hidden.weight",
+        "model.visual.merger.norm.weight",
     ] {
         let f = c.family_of(skipped).expect("a family");
         let fragment = format!("{} appears {} times", f.pattern, f.count - 1);

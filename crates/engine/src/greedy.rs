@@ -201,12 +201,31 @@ pub(crate) struct HeadOut {
 #[cfg(feature = "rocm")]
 impl HeadOut {
     pub(crate) fn new(vocab: usize) -> Result<Self> {
+        Self::with_rows(vocab, 1)
+    }
+
+    /// Room for `rows` logit rows and their picks: a head that verifies drafts.
+    pub(crate) fn with_rows(vocab: usize, rows: usize) -> Result<Self> {
         Ok(Self {
-            logits: crate::device::DeviceBuf::new(vocab * size_of::<f32>())?,
+            logits: crate::device::DeviceBuf::new(rows * vocab * size_of::<f32>())?,
             vocab,
-            pick: crate::device::DeviceBuf::new(PICK_BYTES)?,
+            pick: crate::device::DeviceBuf::new(rows * PICK_BYTES)?,
             host: Vec::new(),
         })
+    }
+
+    /// The token each of the first `rows` logit rows, `width` ids wide, picks. The readback is the
+    /// join.
+    pub(crate) fn picks(&mut self, rows: usize, width: usize) -> Result<Vec<u32>> {
+        let bytes = rows * PICK_BYTES;
+        ensure!(
+            bytes <= self.pick.len() && width <= self.vocab,
+            "{rows} picks of {width} ids do not fit the head"
+        );
+        // SAFETY: `logits` and `pick` hold `rows` rows, as just checked for `pick`.
+        unsafe { launch_picks(self.logits.ptr().cast(), rows, width, self.pick.ptr_mut())? };
+        self.pick.copy_out_prefix(&mut self.host, bytes)?;
+        tokens(&self.host, width)
     }
 
     /// The logit row on the host — what teacher forcing scores.
@@ -425,12 +444,19 @@ pub(crate) trait GreedyArm {
     /// Feed `cur` at `pos` and decide the next token — one autoregressive step, the unit the
     /// decode loop and the teacher-forced walk are both built from.
     fn step(&mut self, cur: u32, pos: usize) -> Result<u32>;
-    /// One decode-loop iteration: [`Self::step`] and one position. Overridden only by an arm
-    /// whose step may emit more than one token (Glimmer's `--mtp`, V4.1's DSpark); `None` means
-    /// an accepted draft already ended the run, the stop `offer` would have returned one
-    /// iteration later.
-    fn advance(&mut self, cur: u32, pos: usize, _out: Offer<'_, '_>) -> Advanced {
-        Ok(Some((pos + 1, self.step(cur, pos)?)))
+    /// A step that may emit more than one token (Glimmer's and Qwen's `--mtp`), or `None` when the
+    /// run does not draft.
+    fn speculate(&mut self, _cur: u32, _pos: usize, _out: Offer<'_, '_>) -> Option<Advanced> {
+        None
+    }
+    /// One decode-loop iteration: [`Self::speculate`], or [`Self::step`] and one position.
+    /// Overridden only by an arm that always drafts (V4.1's DSpark); `None` means an accepted draft
+    /// already ended the run, the stop `offer` would have returned one iteration later.
+    fn advance(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Advanced {
+        match self.speculate(cur, pos, out) {
+            Some(advanced) => advanced,
+            None => Ok(Some((pos + 1, self.step(cur, pos)?))),
+        }
     }
     /// Teacher forcing's position 0: the prefill's by default. An arm whose prefill and step
     /// launch different kernels (Qwen's layer-major chunks) scores through its step instead.

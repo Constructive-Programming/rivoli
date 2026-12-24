@@ -1,9 +1,11 @@
 //! The routed-expert step: one fp8 projection copied with its scale grid carried as F32, and the
 //! per-layer expert shard writer with its resume-reuse schema check.
 
-use super::{RoutedLayerWrite, TOOL, TensorCount};
+use super::{
+    DRAFT_DIR, DRAFT_PREFIX, RoutedLayerWrite, TOOL, TensorCount, artifact_name, layer_prefix,
+};
 use anyhow::{Result, bail, ensure};
-use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, TensorData};
+use rivoli_artifact::format::{Dtype, SafeWriter, Safetensors, TensorData, widen_bf16};
 use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_artifact::qwen_config::QwenTextConfig;
 
@@ -38,13 +40,20 @@ impl ScaleGrid {
         }
     }
 
-    /// The source grid's dtype is checked by the read itself (`Safetensors::typed` refuses
-    /// another), so a member table that named the wrong dtype refuses on the first grid.
-    fn add<'a>(self, w: &mut SafeWriter<'a>, src: &'a Safetensors, name: &str) -> Result<()> {
-        match self {
-            Self::Bf16Widened => w.add_widened(src, name),
-            Self::F32Verbatim => w.copy_verbatim(src, name, Dtype::F32),
-        }
+    /// The grid `name` as the F32 the artifact holds. The source grid's dtype is checked by the
+    /// read itself (`Safetensors::typed` refuses another), so a member table that named the wrong
+    /// dtype refuses on the first grid.
+    fn read<'a>(self, src: &'a Safetensors, name: &str) -> Result<TensorData<'a>> {
+        Ok(match self {
+            Self::Bf16Widened => {
+                let (bytes, shape) = src.typed(name, Dtype::Bf16)?;
+                TensorData::new(shape.to_vec(), widen_bf16(bytes))
+            }
+            Self::F32Verbatim => {
+                let (bytes, shape) = src.typed(name, Dtype::F32)?;
+                TensorData::new(shape.to_vec(), bytes)
+            }
+        })
     }
 }
 
@@ -80,12 +89,13 @@ fn ensure_grid_orientation(name: &str, grid: &[usize], weight: &[usize]) -> Resu
 ///
 /// The names are `<base>.weight` / `<base>.weight_scale_inv` — the source's own spelling, which
 /// is also what `SafeWriter::add_fp8_pair` writes for every other model, so nothing downstream
-/// has to learn a fifth convention. `copy_fp8` is not used because it cannot take a BF16 grid,
+/// has to learn a fifth convention. `written_as` is `base` for a decoder layer and the renumbered
+/// one for the draft layer ([`artifact_name`]). `copy_fp8` is not used because it cannot take a BF16 grid,
 /// and one path for both members is what keeps the orientation check in one place.
 pub(super) fn add_fp8_scaled<'a>(
     w: &mut SafeWriter<'a>,
     src: &'a Safetensors,
-    base: &str,
+    (base, written_as): (&str, &str),
     grid: ScaleGrid,
 ) -> Result<usize> {
     let wname = format!("{base}.weight");
@@ -95,8 +105,10 @@ pub(super) fn add_fp8_scaled<'a>(
     ensure_grid_orientation(&sname, src.shape(&sname)?, shape)?;
     // The weight BORROWS the source mmap (this is the path the expert bytes ride); only a
     // widened grid materializes, at 4 B per tile.
-    w.add(wname, Dtype::F8E4M3, TensorData::new(shape.to_vec(), bytes));
-    grid.add(w, src, &sname)?;
+    let weight = TensorData::new(shape.to_vec(), bytes);
+    w.add(format!("{written_as}.weight"), Dtype::F8E4M3, weight);
+    let scale = grid.read(src, &sname)?;
+    w.add(format!("{written_as}.weight_scale_inv"), Dtype::F32, scale);
     Ok(shape.iter().product::<usize>())
 }
 
@@ -126,6 +138,11 @@ fn routed_projection_specs(cfg: &QwenTextConfig) -> [ProjectionSpec; 3] {
     ]
 }
 
+/// One projection's name, less its `.weight` or `.weight_scale_inv`, under a layer's prefix.
+fn projection_base(prefix: &str, expert: usize, spec: &ProjectionSpec) -> String {
+    format!("{prefix}mlp.experts.{expert}.{}", spec.name)
+}
+
 /// Check one routed expert projection in an existing layer shard for exact dtypes and shapes.
 fn projection_matches_schema(
     existing: &Safetensors,
@@ -133,10 +150,7 @@ fn projection_matches_schema(
     expert: usize,
     spec: &ProjectionSpec,
 ) -> bool {
-    let base = format!(
-        "model.language_model.layers.{layer}.mlp.experts.{expert}.{}",
-        spec.name
-    );
+    let base = projection_base(&layer_prefix(layer), expert, spec);
     let weight_ok = existing
         .typed(&format!("{base}.weight"), Dtype::F8E4M3)
         .is_ok_and(|(_, shape)| shape == spec.weight_shape);
@@ -176,8 +190,21 @@ pub(super) fn existing_routed_layer_matches_schema(
 }
 
 impl RoutedLayerWrite<'_> {
+    /// The layer's prefix in the source and the directory its file goes to, under the artifact's.
+    /// The layer past the decoder's last is the draft layer ([`super::draft_layer`]).
+    fn home(&self) -> (String, &'static str) {
+        match self.layer < self.cfg.n_layers {
+            true => (layer_prefix(self.layer), ""),
+            false => (DRAFT_PREFIX.to_string(), DRAFT_DIR),
+        }
+    }
+
     pub(super) fn path(&self) -> String {
-        format!("{}/L{:02}.experts.safetensors", self.out_dir, self.layer)
+        let (_, dir) = self.home();
+        format!(
+            "{}/{dir}L{:02}.experts.safetensors",
+            self.out_dir, self.layer
+        )
     }
 
     /// Reuse decision: requires both a fingerprint-matched manifest (`can_reuse`) and a complete,
@@ -194,13 +221,12 @@ impl RoutedLayerWrite<'_> {
     fn write_fresh(&self, path: &str) -> Result<TensorCount> {
         let mut w = SafeWriter::new();
         let mut weights = 0usize;
+        let (prefix, _) = self.home();
         for e in 0..self.cfg.num_experts {
             for spec in routed_projection_specs(self.cfg) {
-                let base = format!(
-                    "model.language_model.layers.{}.mlp.experts.{e}.{}",
-                    self.layer, spec.name
-                );
-                weights += add_fp8_scaled(&mut w, self.src, &base, self.grid)?;
+                let base = projection_base(&prefix, e, &spec);
+                let names = (base.as_str(), &*artifact_name(self.cfg, &base));
+                weights += add_fp8_scaled(&mut w, self.src, names, self.grid)?;
             }
         }
         // A guard that can actually fire: the loop above is driven by `num_experts` from the

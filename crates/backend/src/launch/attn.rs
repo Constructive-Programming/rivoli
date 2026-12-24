@@ -4,12 +4,13 @@
 //! by) and the LDS the C declared `static` (`red`, `w`), which the Rust kernels carve from the
 //! dynamic allocation and the launcher therefore requests.
 
-use super::{Checked2, Rows, any_nonpositive, run_2d};
+use super::{Checked2, Rows, any_nonpositive, refuse_first, run_2d};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{
-    GATHER_ATTN_ACC, GATHER_ATTN_THREADS, GQA_ACC, GQA_THREADS, GQA_TILE, MHA_THREADS,
-    MLA_ACC_REGS, MLA_ATTEND_THREADS, MLA_COMBINE_LDS_BYTES, MLA_COMBINE_THREADS, MLA_HB,
-    MLA_MAX_SPLITS, MLA_TILE, WAVE,
+    GATHER_ATTN_ACC, GATHER_ATTN_THREADS, GQA_ACC, GQA_SELECTED_GROUP_MAX,
+    GQA_SELECTED_LDS_PER_THREAD, GQA_THREADS, GQA_TILE, MHA_THREADS, MLA_ACC_REGS,
+    MLA_ATTEND_THREADS, MLA_COMBINE_LDS_BYTES, MLA_COMBINE_THREADS, MLA_HB, MLA_MAX_SPLITS,
+    MLA_TILE, WAVE,
 };
 use rivoli_abi::kernarg::{
     GatherAttn, Gqa, GqaBlock, GqaRing, GqaSelected, MhaAttend, MlaAttend, MlaCombine, MlaIo,
@@ -66,16 +67,12 @@ fn plan_splits(h: i32, nr: i32, have_scratch: bool) -> SplitPlan {
 /// past the accumulator registers or not a multiple of 128 (1004, the C argues both) — or
 /// the tile's LDS bytes.
 fn mla_checked(io: &MlaIo) -> Result<u32, i32> {
-    let extents = !any_nonpositive(&[io.h, io.nr, io.kvl, io.rope, io.n_blocks]);
+    let extents = any_nonpositive(&[io.h, io.nr, io.kvl, io.rope, io.n_blocks]);
     // i64: the extents may be negative here, and the C's `size_t` sum only ever met positives.
     let lds = i64::from(MLA_TILE) * (i64::from(io.kvl) + i64::from(io.rope)) * F32;
     let registers = io.kvl <= (MLA_ACC_REGS * WAVE) as i32 && io.kvl % 128 == 0;
-    match () {
-        () if !extents => Err(1001),
-        () if lds > LDS_MAX => Err(1002),
-        () if !registers => Err(1004),
-        () => Ok(lds as u32),
-    }
+    refuse_first([(extents, 1001), (lds > LDS_MAX, 1002), (!registers, 1004)])?;
+    Ok(lds as u32)
 }
 
 /// # Safety
@@ -128,7 +125,7 @@ pub(crate) unsafe fn rivoli_mla_attend(io: MlaIo, partial: *mut f32) -> i32 {
 /// `red[GATHER_ATTN_THREADS]` and `bc[2]` — then a `(h, m)` grid of `GATHER_ATTN_THREADS`.
 /// The Rust kernel carves `qs | lg | red` from the dynamic allocation (no `bc`).
 fn gather_checked(Rows(m): Rows, a: &GatherAttn) -> Checked2 {
-    let extents = !any_nonpositive(&[m, a.h, a.d, a.topk]);
+    let extents = any_nonpositive(&[m, a.h, a.d, a.topk]);
     let lds = (i64::from(a.d) + i64::from(a.topk)) * F32;
     let statics = F32 * (i64::from(GATHER_ATTN_THREADS) + 2);
     let geom = Geometry {
@@ -136,22 +133,12 @@ fn gather_checked(Rows(m): Rows, a: &GatherAttn) -> Checked2 {
         threads: GATHER_ATTN_THREADS,
         lds: LdsBytes((lds + F32 * i64::from(GATHER_ATTN_THREADS)) as u32),
     };
-    match () {
-        () if !extents => Err(1001),
-        () if a.d > (GATHER_ATTN_THREADS * GATHER_ATTN_ACC) as i32 => Err(1002),
-        () if lds + statics > LDS_MAX => Err(1006),
-        () => Ok((geom, m as u32)),
-    }
-}
-
-/// # Safety
-/// The `launch_gather_attn_shared_kv` contract.
-pub(crate) unsafe fn rivoli_gather_attn_shared_kv(
-    m: Rows,
-    a: GatherAttn,
-    stream: *mut c_void,
-) -> i32 {
-    unsafe { run_2d(&GATHER_ATTN_SHARED_KV, gather_checked(m, &a), stream, &a) }
+    refuse_first([
+        (extents, 1001),
+        (a.d > (GATHER_ATTN_THREADS * GATHER_ATTN_ACC) as i32, 1002),
+        (lds + statics > LDS_MAX, 1006),
+    ])?;
+    Ok((geom, m as u32))
 }
 
 /// Both GQA attends' refusals in the C's order — extents and the launcher's own argument
@@ -184,32 +171,25 @@ fn gqa_ring_checked(tq: Rows, a: &GqaRing) -> Checked2 {
     let span = i64::from(g.win) + i64::from(tq.0) - 1;
     let short = a.ring_cap != 0 && i64::from(a.ring_cap) < span;
     let ring_on_global = g.win == 0 && a.ring_cap != 0;
-    let bad_args = a.start_pos < 0 || g.win < 0 || a.ring_cap < 0;
+    let bad_args = [a.start_pos, g.win, a.ring_cap].iter().any(|&x| x < 0);
     gqa_checked(g, tq, [bad_args, ring_on_global || short])
 }
 
-/// # Safety
-/// The `launch_gqa_attend` contract.
-pub(crate) unsafe fn rivoli_gqa_attend(tq: Rows, a: GqaRing, stream: *mut c_void) -> i32 {
-    unsafe { run_2d(&GQA_ATTEND, gqa_ring_checked(tq, &a), stream, &a) }
-}
-
-/// # Safety
-/// The `launch_gqa_selected_attend` contract.
-pub(crate) unsafe fn rivoli_gqa_selected_attend(
-    tq: Rows,
-    a: GqaSelected,
-    stream: *mut c_void,
-) -> i32 {
-    let bad = a.pos0 < 0 || a.ratio <= 0 || a.block_topk <= 0;
-    unsafe {
-        run_2d(
-            &GQA_SELECTED_ATTEND,
-            gqa_checked(&a.gqa, tq, [bad, false]),
-            stream,
-            &a,
-        )
-    }
+/// `gqa_selected_attend`'s own checks after [`gqa_checked`]'s: a `d` its 16-byte loads do not tile
+/// (1002), and more query heads to a KV head than its LDS holds (1004). One block per KV head and
+/// row, a wave per query head of the group.
+fn gqa_selected_checked(tq: Rows, a: &GqaSelected) -> Checked2 {
+    let bad = any_nonpositive(&[a.pos0.saturating_add(1), a.ratio, a.block_topk]);
+    let (mut geom, rows) = gqa_checked(&a.gqa, tq, [bad, false])?;
+    let group = geom.blocks / a.gqa.hkv as u32;
+    geom.blocks = a.gqa.hkv as u32;
+    geom.threads = GQA_THREADS * group.min(GQA_SELECTED_GROUP_MAX);
+    geom.lds = LdsBytes(geom.threads * GQA_SELECTED_LDS_PER_THREAD);
+    refuse_first([
+        (a.gqa.d % 4 != 0, 1002),
+        (group > GQA_SELECTED_GROUP_MAX, 1004),
+    ])?;
+    Ok((geom, rows))
 }
 
 /// `gqa_block_attend`'s own checks: `kv_len ≤ 0`, `q_offset < 0`, and `win ≤ 0` — a
@@ -223,10 +203,19 @@ fn gqa_block_checked(tq: Rows, a: &GqaBlock) -> Checked2 {
     gqa_checked(g, tq, [bad_args, outside])
 }
 
-/// # Safety
-/// The `launch_gqa_block_attend` contract.
-pub(crate) unsafe fn rivoli_gqa_block_attend(tq: Rows, a: GqaBlock, stream: *mut c_void) -> i32 {
-    unsafe { run_2d(&GQA_BLOCK_ATTEND, gqa_block_checked(tq, &a), stream, &a) }
+hosts! {
+    /// # Safety
+    /// The `launch_gather_attn_shared_kv` contract.
+    rivoli_gather_attn_shared_kv(tq: Rows; GatherAttn) => run_2d(GATHER_ATTN_SHARED_KV, gather_checked);
+    /// # Safety
+    /// The `launch_gqa_attend` contract.
+    rivoli_gqa_attend(tq: Rows; GqaRing) => run_2d(GQA_ATTEND, gqa_ring_checked);
+    /// # Safety
+    /// The `launch_gqa_selected_attend` contract.
+    rivoli_gqa_selected_attend(tq: Rows; GqaSelected) => run_2d(GQA_SELECTED_ATTEND, gqa_selected_checked);
+    /// # Safety
+    /// The `launch_gqa_block_attend` contract.
+    rivoli_gqa_block_attend(tq: Rows; GqaBlock) => run_2d(GQA_BLOCK_ATTEND, gqa_block_checked);
 }
 
 /// # Safety

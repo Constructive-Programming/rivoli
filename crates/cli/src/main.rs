@@ -184,7 +184,7 @@ fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -
         }
         // The fifth architecture, arm live since S6. The config is held on this stack for the
         // whole run because the engine borrows it, exactly as the Inkling arms below do; the
-        // legality table falls `--mode`/`--attn` back loudly and refuses `--trace`/`--mtp` on
+        // legality table falls `--mode`/`--attn` back loudly and refuses `--trace` on
         // this row, so no flag a user can type is silently dropped.
         Arch::QwenFlashNext => {
             let cfg = QwenConfig::load(&a.model)?;
@@ -612,13 +612,12 @@ mod tests {
 
     /// **Which refusal a `--mtp` invocation actually PRINTS.**
     ///
-    /// `rivoli_core::legality`'s rows answer `--mtp` with their own wording (qwen's is 964
-    /// characters), and a reader — including whoever writes `tests/smoke-qwen.sh`'s `--mtp`
+    /// `rivoli_core::legality`'s rows answer `--mtp` in their own way, and a reader — including whoever writes `tests/smoke-qwen.sh`'s `--mtp`
     /// cell — could assume the first flag typed is the first flag judged. It is not:
     /// [`requested_flags`] puts `Flag::Mode` first, so the `--mode` cell decides whether a
     /// `--mtp` run ever reaches its own cell. Since S6 every architecture with an arm answers
-    /// `--mode` with a LOUD FALLBACK rather than a refusal, so the `--mtp` cell IS reached and
-    /// the user reads the row's own draft-stack text; while an architecture was armless its
+    /// `--mode` with a LOUD FALLBACK rather than a refusal, so the `--mtp` cell IS reached: the
+    /// Inkling rows refuse it with their draft-stack text, the Qwen row supports it; while an architecture was armless its
     /// `--mode` refusal was what a `--mtp` run printed instead.
     ///
     /// **The name is the S1 claim, kept for the two cross-references in
@@ -626,27 +625,21 @@ mod tests {
     /// structural half of it — `--mode` really is the first cell judged — plus the ordering
     /// consequence on the three armed rows.
     ///
-    /// **Both shapes of the answer, since S5 (2026-11-24), and one shape since S6.** Mini was
-    /// the counter-example the first half existed to make visible; Qwen's arm landed last, so
-    /// all three rows asserted below are armed and the armless half is gone. That is what
-    /// `tests/smoke-qwen.sh`'s and `tests/smoke-inkling.sh`'s `mtp` cells assert, gated here so
-    /// the two cannot drift — asserted as "a refusal on the `--mtp` cell while `--mode` falls
-    /// back", not against the wording, which stays the table's.
-    ///
-    /// > **CORRECTED 2026-12-22.** Four rows now, all armed: `Arch::Qwen4Moe` shares the Qwen
-    /// > row, so its cells are the sibling's.
+    /// **Both shapes of the answer.** On Inkling `--mtp` is the first refusal `check_legality`
+    /// meets; on the Qwen row it is supported, so `--trace` typed beside it is the first. That is
+    /// what `tests/smoke-inkling.sh`'s `mtp` cell and the Qwen smokes' `trace` cell assert.
     ///
     /// Asserted on the ORDER and on the outcome of the first flag, not on a formatted string:
     /// the wording belongs to the table, and re-asserting it here would be the second
     /// authority `check_legality`'s own doc refuses to become.
     #[test]
     fn a_qwen_mtp_invocation_is_refused_by_the_mode_cell_first() {
-        let Ok(a) =
-            <Args as clap::Parser>::try_parse_from(["rivoli", "DIR", "--bench", "1", "--mtp"])
-        else {
-            panic!("`rivoli DIR --bench 1 --mtp` must parse — the invocation contract has moved");
+        let argv = ["rivoli", "DIR", "--bench", "1", "--mtp", "--trace", "t.bin"];
+        let Ok(a) = <Args as clap::Parser>::try_parse_from(argv) else {
+            panic!("`{argv:?}` must parse — the invocation contract has moved");
         };
-        let flags = requested_flags(&a, &Explicit::from(["mtp".to_string()]));
+        let typed = Explicit::from(["mtp".to_string(), "trace".to_string()]);
+        let flags = requested_flags(&a, &typed);
         assert!(
             matches!(flags.first(), Some(Flag::Mode(_))),
             "--mode must be the first flag judged, or the refusal a --mtp run prints is not \
@@ -657,28 +650,38 @@ mod tests {
             "--mtp was typed and must be among the requested flags: {flags:?}"
         );
         let first = *flags.first().expect("at least --mode");
-        // The architectures whose `--mode` cell falls back loudly: that is what makes
-        // `--mtp` the first refusal `check_legality` meets on each, which is the ordering the
-        // smoke scripts quote. A row flipping back to `Refuse` must redden here, because the
-        // cell the CLI prints is `--mode`'s. `Qwen4Moe` shares the Qwen row, so a
-        // `--mtp` run on it meets the same refusal.
-        for arch in [
-            Arch::QwenFlashNext,
-            Arch::Qwen4Moe,
-            Arch::Inkling2Loop,
-            Arch::Inkling2,
-        ] {
+        // These `--mode` cells fall back loudly, so a later cell is the first refusal
+        // `check_legality` meets; a row flipping back to `Refuse` must redden here.
+        let first_refusal = |arch| {
             assert!(
                 matches!(decide(arch, first), Outcome::FallbackLoudly(_)),
                 "{}'s --mode cell must fall back loudly: a refusal here would make the \
-                 smoke script's mtp cell quote the wrong text",
+                 smoke scripts quote the wrong text",
                 arch.name()
             );
+            flags
+                .iter()
+                .copied()
+                .find(|&f| matches!(decide(arch, f), Outcome::Refuse(_)))
+        };
+        for arch in [Arch::QwenFlashNext, Arch::Qwen4Moe] {
+            assert_eq!(decide(arch, Flag::Mtp), Outcome::Support);
+            assert_eq!(first_refusal(arch), Some(Flag::Trace), "{}", arch.name());
+        }
+        for arch in [Arch::Inkling2Loop, Arch::Inkling2] {
             assert!(
                 matches!(decide(arch, Flag::Mtp), Outcome::Refuse(_)),
                 "{}'s --mtp cell must refuse",
                 arch.name()
             );
+        }
+        // Without `--trace`, `--mtp` is what an Inkling run is refused for.
+        let mtp_only = requested_flags(&a, &Explicit::from(["mtp".to_string()]));
+        for arch in [Arch::Inkling2Loop, Arch::Inkling2] {
+            let refused = mtp_only
+                .iter()
+                .find(|&&f| matches!(decide(arch, f), Outcome::Refuse(_)));
+            assert_eq!(refused, Some(&Flag::Mtp), "{}", arch.name());
         }
     }
 

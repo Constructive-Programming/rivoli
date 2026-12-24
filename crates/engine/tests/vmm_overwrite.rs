@@ -25,7 +25,9 @@
 // there is no caller to propagate it to.
 #![allow(clippy::expect_used)]
 
-use rivoli_backend::gpustream::HipStream;
+use rivoli_backend::NULL_STREAM;
+use rivoli_backend::gpustream::{HipStream, Timeline};
+use rivoli_backend::hip::device_sync;
 use rivoli_engine::device::{VmmBuf, as_le_bytes};
 
 mod common;
@@ -80,10 +82,7 @@ fn stale_rewrites(bytes: usize, stream: *mut std::ffi::c_void, store: fn(u32) ->
 /// non-blocking one, from the constructor the engine's compute/miss streams use (split layers).
 fn each_stream(store: fn(u32) -> bool) -> Vec<(&'static str, StaleRow)> {
     let miss = HipStream::miss().expect("non-blocking stream");
-    let streams = [
-        ("null", rivoli_backend::NULL_STREAM),
-        ("non-blocking", miss.raw()),
-    ];
+    let streams = [("null", NULL_STREAM), ("non-blocking", miss.raw())];
     streams
         .iter()
         .flat_map(|&(name, s)| {
@@ -121,4 +120,71 @@ fn a_store_that_never_happens_is_seen_stale() {
         "with the store skipped after iteration 0, these cells did not read stale on every later \
          iteration, so the tripwire beside this test could not see an invisible store: {blind:?}"
     );
+}
+
+/// The Qwen expert pool's order (`qwen/decode_moe.rs`): the host refills a slot while OTHER launches
+/// are queued, having waited only on a timeline value signalled after the slot's last reader. No
+/// join separates the store from that reader or from the next one, so each iteration folds into a
+/// word of its own and one join at the end reads them all. Returns the stale iterations.
+fn stale_refills(bytes: usize, store: fn(u32) -> bool) -> StaleRow {
+    let n = bytes / 4;
+    let (mut table, mut busy) = (VmmBuf::new(bytes).expect("alloc"), common::zeros(BUSY * 4));
+    let mut out = common::zeros((ITERATIONS as usize + 1) * 8);
+    let done = Timeline::new().expect("timeline");
+    let mut r = common::Lcg(0x0B5F ^ bytes as u64);
+    let base: Vec<u32> = (0..n).map(|_| r.f().to_bits()).collect();
+    let mut want = Vec::new();
+    let sink = busy.ptr_mut();
+    for it in 0..ITERATIONS {
+        while done.completed() < u64::from(it) {
+            std::hint::spin_loop();
+        }
+        let src: Vec<f32> = base.iter().map(|&b| f32::from_bits(b ^ (it + 1))).collect();
+        if store(it) {
+            table.write_at(0, as_le_bytes(&src)).expect("write_at");
+        }
+        want.push(rivoli_core::hash::xor_fold(&src));
+        // SAFETY: `table` holds `n` f32, `busy` `BUSY`, and `out` a word for each iteration and one
+        // for the unrelated work; all outlive the join below.
+        unsafe {
+            let word = out.ptr_mut().cast::<u64>();
+            hash_fold(table.ptr().cast(), n, word.add(it as usize), NULL_STREAM);
+            done.signal(NULL_STREAM, u64::from(it) + 1).expect("signal");
+            hash_fold(
+                sink.cast(),
+                BUSY,
+                word.add(ITERATIONS as usize),
+                NULL_STREAM,
+            );
+        }
+    }
+    device_sync().expect("join");
+    let got = out.copy_out().expect("folds");
+    let stale = got
+        .chunks_exact(8)
+        .zip(&want)
+        .filter(|(g, w)| **g != w.to_le_bytes())
+        .count();
+    StaleRow::report(bytes, stale, ITERATIONS as usize)
+}
+
+/// Floats of the unrelated launch: about 100 us of work, so it is still running at the next store.
+const BUSY: usize = 4 << 20;
+
+#[test]
+fn host_refills_behind_a_timeline_reach_the_next_launch() {
+    // An expert's slot is 1.2 MiB and up; the small sizes are the ones other traffic never evicts.
+    for bytes in SIZES.into_iter().chain([1 << 20]) {
+        let fresh = stale_refills(bytes, |_| true);
+        assert_eq!(
+            fresh.stale, 0,
+            "{bytes} B: a refill the next launch did not see"
+        );
+        let blind = stale_refills(bytes, |it| it == 0);
+        assert_eq!(
+            blind.stale,
+            blind.examined - 1,
+            "{bytes} B: a skipped refill went unseen"
+        );
+    }
 }

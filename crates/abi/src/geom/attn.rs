@@ -32,6 +32,13 @@ pub const GQA_TILE: u32 = 16;
 /// GQA: per-lane accumulator/query registers; caps `d` at `GQA_THREADS * GQA_ACC` (1002).
 pub const GQA_ACC: u32 = 8;
 // The C's static_assert: the largest admitted `d` keeps the tile inside gfx1151's 64 KiB.
+/// `gqa_selected_attend`: 16-byte loads of K, and of V, a lane makes for a tile.
+pub const GQA_SELECTED_LOADS: u32 = 2;
+/// `gqa_selected_attend`: LDS per lane — K and V of two tiles.
+pub const GQA_SELECTED_LDS_PER_THREAD: u32 = 2 * 2 * GQA_SELECTED_LOADS * 16;
+/// `gqa_selected_attend`: the most query heads one KV head serves in 64 KiB of LDS.
+pub const GQA_SELECTED_GROUP_MAX: u32 = 65536 / (GQA_SELECTED_LDS_PER_THREAD * GQA_THREADS);
+
 const _: () = assert!(2 * GQA_TILE * GQA_THREADS * GQA_ACC * F32 <= 65536);
 
 /// `mha_attend`'s block, and its LDS tree's leaf count.

@@ -11,15 +11,14 @@
 
 use super::engine::QwenEngine;
 use crate::device::as_le_bytes;
-use crate::resident::{Fp8Weight, Shape};
+use crate::resident::Shape;
 use anyhow::Result;
 use rivoli_artifact::quant::FP8_BLOCK;
 use rivoli_artifact::qwen_config::member::ExpertArith;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
     launch_act_quant_f8_amax_prefix, launch_act_quant_f8_prefix, launch_bf16_scale_inplace_f32,
-    launch_gemm_fp8_bf16_rows, launch_gemv_fp8_bf16, launch_silu_mul_bf16, launch_swiglu,
-    launch_vaxpy,
+    launch_gemm_fp8_bf16_rows, launch_silu_mul_bf16, launch_swiglu,
 };
 use std::ffi::c_void;
 
@@ -46,7 +45,17 @@ pub struct DeviceRows {
 /// `rows` is live readable/writable device memory.
 unsafe fn quantise_by(launch: QuantLaunch, rows: DeviceRows) -> Result<()> {
     let (buf, Shape { i_dim, nrow }) = (rows.buf, rows.shape);
-    unsafe { launch(buf.cast_const().cast(), buf.cast(), nrow, i_dim, i_dim, FP8_BLOCK, NULL_STREAM) }
+    unsafe {
+        launch(
+            buf.cast_const().cast(),
+            buf.cast(),
+            nrow,
+            i_dim,
+            i_dim,
+            FP8_BLOCK,
+            NULL_STREAM,
+        )
+    }
 }
 
 /// `launch` in place over `n` elements, the gate buffer as output, on the null stream.
@@ -121,24 +130,25 @@ pub unsafe fn expert_swiglu(arith: ExpertArith, g: *mut u8, u: *const u8, n: usi
     }
 }
 
-/// Single-row FP8 block-128 GEMV on the null stream: `out = w · x`.
+/// What a routed expert's down projection reads: [`expert_swiglu`] of `n` rows of `inter`, then
+/// [`expert_quantise_on_grid`], in place in `g`.
 ///
 /// # Safety
-/// `x` holds `w.i_dim` live f32, `out` holds `w.o_dim` writable f32, non-aliasing.
-unsafe fn fp8_proj(x: *const u8, w: Fp8Weight, out: *mut u8) -> Result<()> {
+/// `g` holds `n · inter` live readable/writable f32 and `u` as many live f32.
+pub(super) unsafe fn expert_activation(
+    arith: ExpertArith,
+    g: *mut u8,
+    u: *const u8,
+    (n, inter): (usize, usize),
+) -> Result<()> {
+    let shape = Shape {
+        i_dim: inter,
+        nrow: n,
+    };
+    // SAFETY: the caller's contract.
     unsafe {
-        launch_gemv_fp8_bf16(
-            x.cast(),
-            w.packed,
-            w.scale,
-            1,
-            w.o_dim,
-            w.i_dim,
-            w.block,
-            1,
-            out.cast(),
-            NULL_STREAM,
-        )
+        expert_swiglu(arith, g, u, n * inter)?;
+        expert_quantise_on_grid(arith, DeviceRows { buf: g, shape })
     }
 }
 
@@ -149,42 +159,11 @@ impl QwenEngine<'_> {
     /// # Safety
     /// `buf` holds `rows · n` live readable/writable f32 on device.
     pub(super) unsafe fn expert_quantise(&self, buf: *mut u8, rows: usize, n: usize) -> Result<()> {
-        let shape = Shape { i_dim: n, nrow: rows };
+        let shape = Shape {
+            i_dim: n,
+            nrow: rows,
+        };
         unsafe { expert_quantise(self.d.expert_arith, DeviceRows { buf, shape }) }
-    }
-
-    /// Stream & execute each selected FP8 block-128 routed expert.
-    /// `launch_gemv_fp8_bf16` does not quantize its activation; quantize `x_in` once in place
-    /// AFTER the bf16 shared expert and router have finished reading it, and quantize each
-    /// expert's SwiGLU output before `slot.down`.
-    pub(super) fn moe_routed_experts(&mut self, l: usize, sum: f32) -> Result<()> {
-        let (hid, moe_inter, arith) = (self.d.hidden, self.d.moe_inter, self.d.expert_arith);
-        let x_in = self.x_in.ptr_mut();
-        unsafe {
-            self.expert_quantise(x_in, 1, hid)?;
-        }
-        for idx in 0..self.sel.len() {
-            let e = self.sel[idx];
-            let weight = super::engine::normalized_weight(self.scores[e], sum);
-            let slot = self.pin.pool.resolve(l, e)?;
-            let gate_dst = self.exp_gate.ptr_mut();
-            unsafe {
-                fp8_proj(self.x_in.ptr(), slot.gate, self.exp_gate.ptr_mut())?;
-                fp8_proj(self.x_in.ptr(), slot.up, self.exp_up.ptr_mut())?;
-                expert_swiglu(arith, gate_dst, self.exp_up.ptr(), moe_inter)?;
-                let shape = Shape { i_dim: moe_inter, nrow: 1 };
-                expert_quantise_on_grid(arith, DeviceRows { buf: gate_dst, shape })?;
-                fp8_proj(self.exp_gate.ptr(), slot.down, self.exp_out.ptr_mut())?;
-                launch_vaxpy(
-                    self.sub.ptr_mut().cast(),
-                    self.exp_out.ptr().cast(),
-                    weight,
-                    hid,
-                    NULL_STREAM,
-                )?;
-            }
-        }
-        Ok(())
     }
 
     /// One expert's selected rows: gather, quantize, `gate`/`up` SwiGLU, quantize, `down`, scatter.
@@ -234,9 +213,7 @@ impl QwenEngine<'_> {
                     NULL_STREAM,
                 )?;
             }
-            expert_swiglu(arith, gate_dst, self.chunk.sel_up.ptr(), n * inter)?;
-            let shape = Shape { i_dim: inter, nrow: n };
-            expert_quantise_on_grid(arith, DeviceRows { buf: gate_dst, shape })?;
+            expert_activation(arith, gate_dst, self.chunk.sel_up.ptr(), (n, inter))?;
             launch_gemm_fp8_bf16_rows(
                 gate_src.cast(),
                 slot.down.packed,

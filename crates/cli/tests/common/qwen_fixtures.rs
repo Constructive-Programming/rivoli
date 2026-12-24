@@ -34,7 +34,7 @@ const TEMPLATE: &str = "{%- for m in messages %}{{ m.content }}{%- endfor %}";
 /// the config rather than from the census's own layer check.
 #[path = "../../../artifact/tests/common/qwen_expand.rs"]
 mod qwen_expand;
-use qwen_expand::all_names;
+use qwen_expand::{all_names, role_anchor};
 
 /// What a synthesized source needs from one member beyond its census table: its vendored
 /// `config.json`. The aux files come from the table's own list (`Table::aux_files`), so the
@@ -227,7 +227,7 @@ pub fn census_arms_from_header<M: CensusMember>() -> Vec<String> {
     let mut arms = vec![census_total_arm::<M>(), v1];
     let mut summed = 0u64;
     for role in Role::ALL {
-        let anchor = format!("ROLE {} ", role.label());
+        let anchor = role_anchor(role);
         let tensors = header_count::<M>(&anchor, "tensors ");
         assert!(
             tensors > 0,

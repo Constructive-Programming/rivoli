@@ -298,8 +298,8 @@ fn the_shared_qwen_texts_name_no_member() {
     texts.dedup();
     assert_eq!(
         texts.len(),
-        6,
-        "the shared Qwen row quotes six texts (format, attention, trace, mtp, expert source, fetch \
+        5,
+        "the shared Qwen row quotes five texts (format, attention, trace, expert source, fetch \
          ring); got {texts:?}"
     );
     for text in &texts {
@@ -405,7 +405,8 @@ fn kimi_k3_row_is_the_m9_truth() {
 /// The four `--attn` values and every `--mode` fall back loudly (the checkpoint owns both the
 /// attention schedule and the FP8 block-128 expert format), `--cache-policy`/`--max-mem`/`--ctx`
 /// are supported, `--trace` refuses because the arm streams FP8 experts from safetensors rather
-/// than through the v2 binary pool, and `--mtp` refuses with the draft layer's own wording.
+/// than through the v2 binary pool, and `--mtp` is supported (an artifact without `drafter/` is
+/// refused when the pin is built, with `--mtp needs the artifact's drafter/`).
 ///
 /// Pinned to the CONSTS, so a cell moving without this test moving is a red diff rather than
 /// a silently accepted flag; and the fragments are pinned too, because `tests/smoke-qwen.sh`
@@ -414,11 +415,8 @@ fn kimi_k3_row_is_the_m9_truth() {
 ///
 /// > **CORRECTED 2026-12-01 (qwen S6).** This test was
 /// > `qwen_flash_next_row_refuses_every_flag_as_of_s1` and asserted that EVERY cell refused;
-/// > the arm flips all but `--trace` and `--mtp`, so it is a change-detector like the four
-/// > other rows' tests now. The note it carried — "the ONLY reader of [`QWEN_MTP_NOT_LOADED`]
-/// > until the row flips" — is obsolete: `--mode` no longer refuses, so the CLI's `--mtp` cell
-/// > is reached, and `main.rs`'s `a_qwen_mtp_invocation_is_refused_by_the_mode_cell_first`
-/// > still gates the ordering.
+/// > the arm flips all but `--trace`, so it is a change-detector like the four other rows' tests
+/// > now.
 #[test]
 fn qwen_flash_next_row_is_the_s6_truth() {
     let q = |f| decide(Arch::QwenFlashNext, f);
@@ -444,14 +442,12 @@ fn qwen_flash_next_row_is_the_s6_truth() {
         );
     }
     assert_eq!(q(Flag::Trace), Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE));
-    assert_eq!(q(Flag::Mtp), Outcome::Refuse(QWEN_MTP_NOT_LOADED));
+    assert_eq!(q(Flag::Mtp), Outcome::Support);
     assert_fragments(&[
         (QWEN_FORMAT_IS_FP8, "FP8"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "GatedDeltaNet"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "toggles nothing"),
         (QWEN_TRACE_NOT_AVAILABLE, "directly from safetensors shards"),
-        (QWEN_MTP_NOT_LOADED, "DRAFT LAYER IS NOT IN THE ARTIFACT"),
-        (QWEN_MTP_NOT_LOADED, "gated-delta"),
     ]);
 }
 

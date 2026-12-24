@@ -79,7 +79,11 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // real widths, adversarial inputs and explicit red proofs.
     ("index_topk_rows", "kernel_qwen_indexer_topk_rows.rs"),
     ("gqa_selected_attend", "qwen_qsa_tile.rs"),
-    ("gemm_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
+    // The member's decode-step kernels (2026-12-24): no C twin; `kernel_decode_ops.rs` compares each
+    // bit for bit with the host arithmetic or the shipped kernels it replaces.
+    ("gemv_fp8_bf16_table", "kernel_decode_ops.rs"),
+    ("sigmoid_scale_f32", "kernel_decode_ops.rs"),
+    ("silu_scaled_f32", "kernel_decode_ops.rs"),
     ("gemm_fp8_bf16_rows", "kernel_qwen_prefill_gemm.rs"),
     ("moe_combine_rows", "kernel_qwen_prefill_gemm.rs"),
     // The V4/V4.1 prefill fp8 GEMM on the matrix cores (2026-12-10): bf16 WMMA, so not bitwise

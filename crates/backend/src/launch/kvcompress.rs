@@ -3,10 +3,13 @@
 //! (1000); the wrappers take references, so that refusal has no Rust spelling and the guards start
 //! at the geometry.
 
-use super::{Rows, any_nonpositive, elementwise, run};
+use super::{Rows, any_nonpositive, elementwise, refuse_first, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::CompGeom;
-use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX, COMPRESS_LDS_BYTES, WAVE};
+use rivoli_abi::geom::{
+    COMPRESS_BLOCK, COMPRESS_ENTS_MAX, COMPRESS_LDS_BYTES, GEMM_BF16_BLOCK, GEMM_BF16_LDS_BYTES,
+    GEMM_BF16_ROWS, WAVE,
+};
 use rivoli_abi::kernarg::{CompressDecode, CompressPrefill, Deposit, GemmBf16, Strided};
 use std::ffi::c_void;
 
@@ -15,7 +18,15 @@ static KV_COMPRESS_DEPOSIT: Kernel<Strided<Deposit>> = Kernel::new(c"kv_compress
 static KV_COMPRESS_PREFILL: Kernel<CompressPrefill> = Kernel::new(c"kv_compress_prefill");
 static KV_COMPRESS_DECODE: Kernel<CompressDecode> = Kernel::new(c"kv_compress_decode");
 
-/// `m · n` waves of `WAVE` lanes, in elementwise blocks (`GEMM_BF16_BLOCK` = `ELEMENTWISE_BLOCK`).
+/// The threads of a `gemm_bf16` launch: a block per eight outputs and [`GEMM_BF16_ROWS`] rows.
+pub(crate) fn gemm_bf16_threads(a: &GemmBf16) -> i64 {
+    let rows = a.m.cast_unsigned().div_ceil(GEMM_BF16_ROWS);
+    let outputs = a.n.cast_unsigned().div_ceil(GEMM_BF16_BLOCK / WAVE);
+    i64::from(rows) * i64::from(outputs) * i64::from(GEMM_BF16_BLOCK)
+}
+
+/// [`gemm_bf16_threads`] in elementwise blocks (`GEMM_BF16_BLOCK` = `ELEMENTWISE_BLOCK`), refused
+/// where the C's one wave per output is.
 ///
 /// # Safety
 /// The `launch_gemm_bf16` contract.
@@ -24,6 +35,11 @@ pub(crate) unsafe fn rivoli_gemm_bf16(a: GemmBf16, stream: *mut c_void) -> i32 {
         Err(1001)
     } else {
         elementwise(i64::from(a.m) * i64::from(a.n) * i64::from(WAVE))
+            .and_then(|_| elementwise(gemm_bf16_threads(&a)))
+            .map(|g| Geometry {
+                lds: LdsBytes(GEMM_BF16_LDS_BYTES),
+                ..g
+            })
     };
     unsafe { run(&GEMM_BF16, checked, stream, &a) }
 }
@@ -35,7 +51,7 @@ pub(crate) unsafe fn rivoli_gemm_bf16(a: GemmBf16, stream: *mut c_void) -> i32 {
 /// arithmetic did in practice: a debug build's overflow check would panic where the C returned a
 /// code (correctness review, 2026-11-19).
 fn compress_guard(p: &CompGeom) -> Result<(), i32> {
-    let checks = [
+    refuse_first([
         (
             p.ratio <= 1 || any_nonpositive(&[p.d, p.rd]) || !(1..=2).contains(&p.coff),
             1001,
@@ -47,11 +63,7 @@ fn compress_guard(p: &CompGeom) -> Result<(), i32> {
         ),
         (p.ents > COMPRESS_ENTS_MAX as i32, 1004),
         ((p.coff == 2) != (p.ratio == 4), 1010),
-    ];
-    checks
-        .into_iter()
-        .find_map(|(bad, code)| bad.then_some(code))
-        .map_or(Ok(()), Err)
+    ])
 }
 
 /// One pooling block per row of `COMPRESS_BLOCK` threads with the window's LDS.
