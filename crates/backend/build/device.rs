@@ -82,7 +82,10 @@ fn device_rustflags(arch: &str, libs: &Path) -> Vec<String> {
 
 /// `crates/kernels` itself: the one crate both device objects are built from.
 fn kernels_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernels")
+    // Read at run time, not with `env!`: under one target dir cargo hands a second scratch copy
+    // the first one's script binary, whose baked path names the wrong tree.
+    let dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
+    Path::new(&dir).join("../kernels")
 }
 
 /// Everything the nested build reads, so a kernel edit rebuilds every code object. Both

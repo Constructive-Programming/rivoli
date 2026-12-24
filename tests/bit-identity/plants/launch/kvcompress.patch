@@ -5,7 +5,7 @@
      let mut acc = 0.0f32;
      for_strided::<BF16_DOT_UNROLL>(lane, k, WAVE, |i| {
 -        acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
-+        acc += *xr.add(i) * bf16f(*wr.add(i)) // PLANT: the dot's fma split
++        acc = fma(*xr.add(i) * bf16f(*wr.add(i)), 1.0, acc) // PLANT: the dot's fma split
      });
      wave_sum(acc)
  }
