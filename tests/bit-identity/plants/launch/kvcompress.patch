@@ -1,11 +1,11 @@
---- a/crates/kernels/src/kvcompress.rs
-+++ b/crates/kernels/src/kvcompress.rs
-@@ -38,7 +38,7 @@
-     let wr = a.w.add(c as usize * a.k as usize);
+--- a/crates/kernels/src/prefill_gemm.rs
++++ b/crates/kernels/src/prefill_gemm.rs
+@@ -39,7 +39,7 @@
+ pub(crate) unsafe fn bf16_wave_dot(xr: *const f32, wr: *const u16, k: usize, lane: usize) -> f32 {
      let mut acc = 0.0f32;
-     for_i32(lane, a.k, WAVE, |i| {
+     for_strided::<BF16_DOT_UNROLL>(lane, k, WAVE, |i| {
 -        acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
 +        acc += *xr.add(i) * bf16f(*wr.add(i)) // PLANT: the dot's fma split
      });
-     acc = wave_sum(acc);
-     if lane == 0 {
+     wave_sum(acc)
+ }

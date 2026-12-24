@@ -9,7 +9,7 @@ use super::geometry::{Dims, PREFILL_ROWS};
 use super::pin::{AttnWeights, FinalMixerWeights, GatedResidualWeights};
 use super::qsa::{QsaTileCall, QsaTileIo, QsaTokenIo};
 use crate::device::as_le_bytes;
-use crate::resident::{Bf16Weight, CenteredRows, bproj};
+use crate::resident::{Bf16Weight, bproj};
 use anyhow::{Context as _, Result, bail, ensure};
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
@@ -186,7 +186,7 @@ impl QwenEngine<'_> {
         }
         let t = std::time::Instant::now();
         let attn_hc = self.pin.layers[l].attn_hc;
-        let attn_scales = self.hc_read(attn_hc)?;
+        self.hc_collapse(mixer_of(attn_hc), Some(attn_hc.block_inject))?;
         let attn_w = self.pin.layers[l].attn;
         match (attn_w, &mut self.layers[l]) {
             (AttnWeights::Gdn(w), LayerState::Gdn(st)) => {
@@ -213,24 +213,25 @@ impl QwenEngine<'_> {
             }
             _ => bail!("layer {l}: mismatched attention weights and LayerState"),
         }
-        self.hc_write(&attn_scales)?;
+        self.hc_write()?;
         let t = self.prof.lap(crate::telemetry::Phase::Attend, t);
 
         let mlp_hc = self.pin.layers[l].mlp_hc;
-        let mlp_scales = self.hc_read(mlp_hc)?;
+        self.hc_collapse(mixer_of(mlp_hc), Some(mlp_hc.block_inject))?;
         self.moe_sublayer(l)?;
-        self.hc_write(&mlp_scales)?;
+        self.hc_write()?;
         crate::seam::sync_ffn_phase(&mut self.prof, t)
     }
 
-    /// Group zero-centred RMSNorm over the `hc_count` branches of `hidden` floats, each branch
-    /// with its own weights — the Gated Residual collapse's and the PLE injection's norm.
-    fn group_norm(&self) -> CenteredRows {
-        CenteredRows {
-            rows: self.d.hc_count,
-            dim: self.d.hidden,
-            w_stride: self.d.hidden,
-            eps: self.cfg.rms_norm_eps as f32,
+    /// Group zero-centred RMSNorm `(src, w, dst)` over the `hc_count` branches of `hidden` floats,
+    /// each branch with its own weights: the Gated Residual collapse's and the PLE injection's
+    /// norm, in one launch. Each buffer holds `hc_stream` live f32; `dst` may be `src`.
+    fn group_norm(&self) -> impl Fn(*const f32, *const f32, *mut f32) -> Result<()> + use<> {
+        let (rows, n) = (self.d.hc_count, self.d.hidden);
+        let eps = self.cfg.rms_norm_eps as f32;
+        move |x, w, y| {
+            let bufs = CycleRows { x, w, y, stream: NULL_STREAM };
+            CycleNorm::new(bufs, CycleShape { rows, n, n_r: rows, eps }).run()
         }
     }
 
@@ -246,7 +247,7 @@ impl QwenEngine<'_> {
         let norm = self.group_norm();
         // SAFETY: `hc_stream`/`hc_rhat` and `hc_norm` each hold `n_r * dim` f32 on device.
         unsafe {
-            norm.run(
+            norm(
                 self.hc_stream.ptr().cast(),
                 mixer.hc_norm,
                 self.hc_rhat.ptr_mut().cast(),
@@ -286,30 +287,22 @@ impl QwenEngine<'_> {
         }
     }
 
-    /// Gated Residual read stage (TR Eq. 30-33, MOD:941-969).
-    fn hc_read(&mut self, w: GatedResidualWeights) -> Result<Vec<f32>> {
-        self.hc_collapse(mixer_of(w), Some(w.block_inject))?;
-        device_sync()?;
-        let sc_bytes = self.hc_scale.copy_out()?;
-        f32s_le(&sc_bytes).context("ragged hc_scale readback")
-    }
-
-    /// Gated Residual write stage (TR Eq. 34): `R'_i = R_i + s_i * sub` on the pre-norm stream.
-    fn hc_write(&mut self, scales: &[f32]) -> Result<()> {
-        let (n_r, dim) = (self.d.hc_count, self.d.hidden);
-        let stride = dim * size_of::<f32>();
-        for (b, &s) in scales.iter().take(n_r).enumerate() {
-            unsafe {
-                launch_vaxpy(
-                    self.hc_stream.ptr_mut().add(b * stride).cast(),
-                    self.sub.ptr().cast(),
-                    s,
-                    dim,
-                    NULL_STREAM,
-                )?;
-            }
+    /// Gated Residual write stage (TR Eq. 34): `R'_i = R_i + s_i * sub` on the pre-norm stream,
+    /// with the scales [`Self::hc_collapse`] left on the device.
+    fn hc_write(&mut self) -> Result<()> {
+        // SAFETY: one token row: `hc_stream` holds `hc_count · hidden` f32, `sub` `hidden` and
+        // `hc_scale` `hc_count`, and the null stream runs this after the collapse that wrote them.
+        unsafe {
+            launch_gated_residual_write_rows(
+                self.hc_stream.ptr_mut().cast(),
+                self.sub.ptr().cast(),
+                self.hc_scale.ptr().cast(),
+                1,
+                self.d.hc_count,
+                self.d.hidden,
+                NULL_STREAM,
+            )
         }
-        Ok(())
     }
 
     /// PLE hashed n-gram injection at layer 1 (`qwen-architecture.md` §5, MOD:1150-1220).
@@ -335,7 +328,7 @@ impl QwenEngine<'_> {
                     self.ple_norm_q.ptr_mut(),
                 ),
             ] {
-                norm.run(src.cast(), w, dst.cast())?;
+                norm(src.cast(), w, dst.cast())?;
             }
         }
         device_sync()?;
@@ -345,9 +338,7 @@ impl QwenEngine<'_> {
         let val = f32s_le(&self.ple_val.copy_out()?).context("ple val readback")?;
         let v_host = ple_gate_values(PleGate { nk: &nk, nq: &nq, val: &val }, n_r);
         self.ple_v.copy_in_at(0, as_le_bytes(&v_host))?;
-        unsafe {
-            norm.run(self.ple_v.ptr().cast(), ple.norm_conv, self.ple_v_norm.ptr_mut().cast())?;
-        }
+        norm(self.ple_v.ptr().cast(), ple.norm_conv, self.ple_v_norm.ptr_mut().cast())?;
         device_sync()?;
         let v_norm = f32s_le(&self.ple_v_norm.copy_out()?).context("ple v_norm readback")?;
         let out_host = self.ple_dilated_conv(&v_host, &v_norm);

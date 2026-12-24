@@ -5,7 +5,8 @@
 use super::{Checked, Rows, any_nonpositive, elementwise, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{
-    FP8_LUT_LDS_BYTES, ROW_BLOCK, ROW_LDS_BYTES, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK, absorb_nquad,
+    FP8_LUT_LDS_BYTES, ROW_BLOCK, ROW_LDS_BYTES, ROWS_PER_BLOCK, WAVE, WAVE_ROWS_BLOCK,
+    absorb_nquad,
 };
 use rivoli_abi::kernarg::{
     ActQuantPrefix, Fp8KvB, GemvFp8Bf16, MlaAbsorb, MlaValue, QkNorm, RmsNormRows, RopeAdjacent,
@@ -100,7 +101,7 @@ pub(crate) unsafe fn rivoli_mla_value_fp8(nrow: i32, a: MlaValue) -> i32 {
 }
 
 /// The prefix quantisers' one guard: extents and `row_stride >= n` (1001), a strided copy (1002:
-/// `src != dst` needs contiguous rows), whole groups (1004). One thread per group.
+/// `src != dst` needs contiguous rows), whole groups (1004). One wave per group.
 fn act_quant_prefix_geometry(a: &ActQuantPrefix) -> Checked {
     if any_nonpositive(&[a.rows, a.n, a.block]) || a.row_stride < a.n {
         Err(1001)
@@ -109,7 +110,7 @@ fn act_quant_prefix_geometry(a: &ActQuantPrefix) -> Checked {
     } else if a.n % a.block != 0 {
         Err(1004)
     } else {
-        elementwise(i64::from(a.rows) * i64::from(a.n / a.block))
+        elementwise(i64::from(a.rows) * i64::from(a.n / a.block) * i64::from(WAVE))
     }
 }
 

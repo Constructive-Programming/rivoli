@@ -18,9 +18,10 @@
 //!   arrives as `Strided::threads`, which the launcher sets to the threads it launched.
 
 use crate::gpu::{bid, fma, for_i32, for_usize, lds, tid};
-use crate::prelude::formats::{bf16f, rbf16};
+use crate::prelude::formats::rbf16;
 use crate::prelude::llvm::maxnum;
-use crate::prelude::reduce::{block_sum_lds, sync_threads, wave_sum};
+use crate::prefill_gemm::bf16_wave_dot;
+use crate::prelude::reduce::{block_sum_lds, sync_threads};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX, GEMM_BF16_BLOCK, WAVE};
 use rivoli_abi::kernarg::{CompressDecode, CompressPrefill, Deposit, GemmBf16, Strided};
@@ -43,11 +44,7 @@ pub unsafe extern "gpu-kernel" fn gemm_bf16(a: GemmBf16) {
     let (r, c) = (unchecked_div(gw, a.n), unchecked_rem(gw, a.n));
     let xr = a.x.add(r as usize * a.k as usize);
     let wr = a.w.add(c as usize * a.k as usize);
-    let mut acc = 0.0f32;
-    for_i32(lane, a.k, WAVE, |i| {
-        acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
-    });
-    acc = wave_sum(acc);
+    let acc = bf16_wave_dot(xr, wr, a.k as usize, lane as usize);
     if lane == 0 {
         *a.out.add(gw as usize) = acc;
     }

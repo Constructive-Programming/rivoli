@@ -47,6 +47,14 @@ pub trait HybridPolicy {
     fn protect(&mut self, k: u32) {
         self.geom().pinned.insert(k);
     }
+    /// Undo [`Self::protect`] for `keys`, for a caller whose other keys stay protected across
+    /// batches: [`Self::begin_batch`] would make it protect every one of them again.
+    fn unprotect(&mut self, keys: &HashSet<u32>) {
+        let pinned = &mut self.geom().pinned;
+        for k in keys {
+            pinned.remove(k);
+        }
+    }
 }
 
 /// Byte geometry + the per-batch pin set: the state every policy carries identically.
@@ -543,6 +551,24 @@ mod tests {
                 self.budget
             );
             Some(tier)
+        }
+    }
+
+    /// An unprotected key is evictable again, and the keys still protected are not.
+    #[test]
+    fn unprotect_frees_one_key_and_leaves_the_rest() {
+        for name in ["lru", "2q", "arc"] {
+            let strides = TierStrides { cold: 1, hot: 1 };
+            let mut p = policy_for(name, 2, strides, TwoQSplit::default()).unwrap();
+            for k in [1, 2] {
+                p.admit(k);
+            }
+            assert!(
+                p.admit(3).evicted.is_empty(),
+                "{name}: both keys are protected"
+            );
+            p.unprotect(&HashSet::from([2]));
+            assert_eq!(p.admit(4).evicted, [2], "{name}");
         }
     }
 

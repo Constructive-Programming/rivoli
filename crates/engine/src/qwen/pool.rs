@@ -246,23 +246,13 @@ impl Fp8ExpertPool {
         Ok(pool)
     }
 
-    /// Reset per-sequence / per-batch protection while keeping the P6 partition's pinned experts
-    /// protected from eviction.
+    /// End the last batch's protection. The P6 partition's pinned experts keep theirs from the
+    /// preload, so this touches only the batch's own keys: decode calls it once per layer, and
+    /// protecting all 10,240 pinned experts again each time idled the device for 30 ms per token
+    /// (Qwen4-35B-A3B fully resident, 2026-12-24).
     pub fn begin_batch(&mut self) {
-        Self::rotate_batch(&mut self.policy, &self.pinned_ids, &mut self.batch_protected);
-    }
-
-    /// Field-level form used by `resolve`, whose validated mmap slices still borrow `self.files`.
-    fn rotate_batch(
-        policy: &mut Box<dyn HybridPolicy>,
-        pinned_ids: &HashSet<u32>,
-        batch_protected: &mut HashSet<u32>,
-    ) {
-        policy.begin_batch();
-        for &id in pinned_ids {
-            policy.protect(id);
-        }
-        batch_protected.clear();
+        self.policy.unprotect(&self.batch_protected);
+        self.batch_protected.clear();
     }
 
     /// Resolve one `(layer, expert)` into a resident device slot, streaming from mmap on miss.

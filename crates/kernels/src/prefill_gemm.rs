@@ -19,21 +19,26 @@
 //!   A fused fold rounds once where the shipped pair rounds twice, and the differential gate
 //!   would redden on the last bit — the red proof in the test file measures exactly that.
 
-use crate::gpu::{bid, elementwise, fma, for_i32, fp8_lut, tid};
+use crate::gpu::{bid, elementwise, fma, fp8_lut, tid};
 use crate::prelude::dot_fp8::{FP8_SINGLE_ROW_UNROLL, Fp8Row, dot_fp8_wave_r};
 use crate::prelude::formats::{bf16f, rbf16};
 use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, wave_sum};
-use crate::prelude::rowview::{RowsView, blk_shift};
+use crate::prelude::rowview::{RowsView, blk_shift, for_strided};
 use core::intrinsics::unchecked_div;
 use rivoli_abi::geom::{GEMM_BF16_BLOCK, WAVE as WAVE32};
 use rivoli_abi::kernarg::{GemmBf16, GemvFp8Bf16};
 use rivoli_abi::prefill_gemm::MoeCombineRows;
 
-/// The wave's answer on one bf16 dot: lane-strided `fma` over `k`, then the fixed ladder.
+/// How many of a lane's loads [`bf16_wave_dot`] keeps in flight. One at a time, as the C wrote
+/// it, each wave waits out a memory round trip per 32 columns.
+const BF16_DOT_UNROLL: usize = 8;
+
+/// The wave's answer on one bf16 dot: lane-strided `fma` over `k`, then the fixed ladder. The
+/// unroll moves the loads, never the fold order, so the bits are the C's.
 #[inline(always)]
-unsafe fn bf16_wave_dot(xr: *const f32, wr: *const u16, k: i32, lane: u32) -> f32 {
+pub(crate) unsafe fn bf16_wave_dot(xr: *const f32, wr: *const u16, k: usize, lane: usize) -> f32 {
     let mut acc = 0.0f32;
-    for_i32(lane, k, WAVE32, |i| {
+    for_strided::<BF16_DOT_UNROLL>(lane, k, WAVE, |i| {
         acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
     });
     wave_sum(acc)
@@ -48,14 +53,14 @@ unsafe fn bf16_wave_dot(xr: *const f32, wr: *const u16, k: i32, lane: u32) -> f3
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemm_bf16_rows(a: GemmBf16) {
     let gw = (bid().wrapping_mul(GEMM_BF16_BLOCK).wrapping_add(tid()) / WAVE32) as usize;
-    let lane = tid() % WAVE32;
+    let lane = tid() as usize % WAVE;
     let n = a.n as usize;
     if gw >= a.m as usize * n {
         return;
     }
     let xr = a.x.add((gw / n) * a.k as usize);
     let wr = a.w.add((gw % n) * a.k as usize);
-    let acc = bf16_wave_dot(xr, wr, a.k, lane);
+    let acc = bf16_wave_dot(xr, wr, a.k as usize, lane);
     if lane == 0 {
         *a.out.add(gw) = acc;
     }

@@ -20,13 +20,13 @@
 //!
 //! blockDim is never read: each block size is a `geom` constant its launcher launches with.
 
-use crate::gpu::{bid, elementwise_id, fma, for_i32, fp8_lut, lds, tid};
+use crate::gpu::{bid, elementwise_id, fma, for_i32, for_usize, fp8_lut, lds, tid};
 use crate::prelude::actquant::{ACT_QUANT_AMAX_FLOOR, act_quant_roundtrip_by};
 use crate::prelude::dot_fp8::{FP8_SINGLE_ROW_UNROLL, Fp8Row, dot_fp8_wave_r};
 use crate::prelude::formats::rbf16;
 use crate::prelude::group_scale::{self, GroupScale};
 use crate::prelude::llvm::maxnum;
-use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, block_sum_lds, sync_threads};
+use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, block_sum_lds, sync_threads, wave_max};
 use crate::prelude::rowview::{RowsView, blk_shift};
 use core::intrinsics::{sqrt, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{ROW_BLOCK, absorb_nquad, fp8_tiles};
@@ -213,31 +213,32 @@ kernels! {
     mla_value_fp8_r2(a: MlaValue) => value::<2>(a);
 }
 
-/// One thread per `block`-wide group of a row's first `n`; `src` may be `dst`: each thread reads
-/// its whole group (the amax pass, then each element once more) before writing that element, and
-/// no other thread touches the group. Generic over the scale rule: the group's amax starts at
-/// `seed`, and `scales(amax)` gives the divisor and multiplier of the round trip.
+/// One WAVE per `block`-wide group of a row's first `n`; `src` may be `dst`: every lane's amax
+/// reads are done before `wave_max` hands any lane the group's amax, and after it a lane touches
+/// only its own elements. Generic over the scale rule: the group's amax starts at `seed`, and
+/// `scales(amax)` gives the divisor and multiplier of the round trip.
+///
+/// The C and this kernel until 2026-12-24 ran one THREAD per group, `2 · block` loads one after
+/// another: 44 us for one 512-wide row. `maxnum` is exactly associative and commutative over
+/// these magnitudes, so the wave's reduction gives the same amax bit for bit.
 #[inline(always)]
 unsafe fn act_quant_prefix(a: ActQuantPrefix, seed: f32, scales: impl Fn(f32) -> GroupScale) {
     // SAFETY: `block > 0`, `n > 0` and `n % block == 0` (1001, 1004), so `nb >= 1`.
     let nb = unchecked_div(a.n, a.block) as usize;
     // `as u32 as usize`: the unsigned 32-bit index widened, which equals the C's `size_t` product
     // for every grid under 2^32 threads (the launcher's `dim3` is 32-bit too).
-    let id = elementwise_id() as u32 as usize;
+    let t = elementwise_id() as u32 as usize;
+    let (id, lane) = (t / WAVE, t % WAVE);
     if id >= a.rows as usize * nb {
         return;
     }
     let off =
         unchecked_div(id, nb) * a.row_stride as usize + unchecked_rem(id, nb) * a.block as usize;
     let (seg, out) = (a.src.add(off), a.dst.add(off));
-    let mut amax = seed;
-    for i in 0..a.block as usize {
-        amax = maxnum(amax, (*seg.add(i)).abs());
-    }
-    let g = scales(amax);
-    for i in 0..a.block as usize {
-        *out.add(i) = act_quant_roundtrip_by(*seg.add(i), g);
-    }
+    let (mut amax, block) = (seed, a.block as usize);
+    for_usize(lane, block, WAVE, |i| amax = maxnum(amax, (*seg.add(i)).abs()));
+    let g = scales(wave_max(amax));
+    for_usize(lane, block, WAVE, |i| *out.add(i) = act_quant_roundtrip_by(*seg.add(i), g));
 }
 
 kernels! {
