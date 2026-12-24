@@ -96,11 +96,12 @@ fn upstream() -> impl Iterator<Item = &'static str> {
         .filter(|stored| !GENERATED.contains(stored))
 }
 
-/// The one name the walk does not hold to the table: the Q2 anchor document, prose that is
-/// corrected in place with dated notes and owned by the docs registry gate
+/// The two names the walk does not hold to the table, each held elsewhere. `anchor.md` is prose
+/// that is corrected in place with dated notes and owned by the docs registry gate
 /// (`crates/cli/tests/docs.rs`: front matter and an INDEX row), which a byte pin here would
-/// fight on every correction.
-const EXEMPT: &str = "anchor.md";
+/// fight on every correction. `w8a8-capture` is the directory of our own capture scripts, held to
+/// the hashes the references carry by `crates/oracles/tests/w8a8_capture_scripts.rs`.
+const EXEMPT: [&str; 2] = ["anchor.md", "w8a8-capture"];
 
 fn vendored(name: &str) -> Vec<u8> {
     let path = Path::new(DIR).join(name);
@@ -113,7 +114,7 @@ fn the_directory_holds_exactly_the_pinned_files_and_they_hash_as_pinned() {
     let mut on_disk: Vec<String> = std::fs::read_dir(DIR)
         .unwrap_or_else(|e| panic!("{DIR}: {e}"))
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name != EXEMPT)
+        .filter(|name| !EXEMPT.contains(&name.as_str()))
         .collect();
     on_disk.sort();
     // The walk's count, not the table's: with the equality below it is what makes an emptied
