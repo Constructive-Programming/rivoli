@@ -4524,4 +4524,5 @@ timeline wait, with other launches queued and no join. 0 of 256 refills stale at
 store skipped, 255 of 255 stale, asserted on every run.
 
 **Barrier census:** `gemm_bf16` now has one barrier against hipcc's none, pinned in `DIVERGE`. The `kvcompress` launcher
-plant unfuses all eight folds and the tail.
+plant unfuses all eight folds and the tail. Judged on the device from commit `33b3231b`: exactly `gemm_bf16` red, the other
+65 rows identical; the clean run after it 66 of 66.
