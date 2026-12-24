@@ -190,6 +190,10 @@ appears that enum dispatch cannot fill.
   (GPU; the second member's prefill alone took 934 s at 32k and 38,829 s at 1M), not CI. Deviceless,
   every `cargo test`: `crates/oracles/tests/w8a8_capture_scripts.rs` holds the vendored capture
   scripts to the hashes the references carry (`docs/measurement/gate-red-proofs.md` §43-octies).
+- **qwen4 mtp lossless** — `tests/qwen4-moe-mtp-lossless.sh [--expect-red[=PROMPT]]`: `--mtp` ids equal
+  to plain greedy at 256 tokens on five prompts, two of them past or crossing the indexer's 2,048-token
+  budget, at 100 and 20 GiB; an arm that accepted no draft is a setup failure. Flock + witness, never
+  builds. Red proofs `docs/measurement/gate-red-proofs.md` §43-nonies. On-demand (GPU, ~10 min), not CI.
 - **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
   every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts
   and each min-conf (default 0.85 and 0.7); first differing position printed, a 0-id compare is

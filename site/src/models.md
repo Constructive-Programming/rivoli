@@ -15,8 +15,8 @@ table, not something encoded in code names.
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
-| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 6.3 / 4.8[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
-| Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 14.9 / 11.3[^q4-tps] | — |
+| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 7.7 / 4.8[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
+| Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 33.8 / 24.5 / 13.8[^q4-tps] | — |
 
 ## Pipeline and verification
 
@@ -136,17 +136,19 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     −0.00002, 95% interval [−0.0057, +0.0057], inside the ±ln(1.01) band. 2026-12-23.
 
 [^qw-tps]: `--max-mem 100` / `--max-mem 40`, streaming at both, 64 tokens, default prompt,
-    `--ctx 4096`, 2026-12-24: 6.29, 6.28 and 6.19 tok/s at 100 GiB; 3.89 (first arm after the
-    larger budget), 5.31 and 5.28 at 40.
+    `--ctx 4096`, 2026-12-24: mean 7.66 tok/s of ten arms, 6.86 to 7.92, at 100 GiB; 3.89 (first arm after the
+    larger budget), 5.31 and 5.28 at 40, measured before that day's last tuning.
 
 [^q4-p]: From the model's name, not from Artificial Analysis.
 
 [^q4]: Hybrid: 30 Gated DeltaNet (linear) layers and 10 indexed sparse-attention layers, with a
     shared expert beside the routed ones.
 
-[^q4-tps]: `--max-mem 100` with every expert resident / `--max-mem 20` streaming them, 64 tokens,
-    default prompt, 2026-12-24: 13.73, 14.04, 14.42 and 17.26 tok/s resident, 11.27 and 11.40
-    streaming.
+[^q4-tps]: `--max-mem 100`, every expert resident, with speculative decoding (`--mtp`) / the same
+    without it / `--max-mem 20`, streaming the experts, without it. 64 tokens, default prompt,
+    2026-12-24: 33.09, 33.92 and 34.31 tok/s; 22.63, 25.12 and 25.85; 13.91 and 13.66. The ids are
+    identical in all arms. The gain from drafting depends on the text: 40 tok/s on English prose and
+    code, 30 on Chinese prose. Streaming at 20 GiB it gains nothing on this prompt.
 
 [^q4-par]: Paired dNLL against the first-party FP8 path on 40 texts, 10,200 positions: mean
     −0.0001, 95% interval [−0.0065, +0.0063], inside the ±ln(1.01) band. The first 32 greedy ids

@@ -61,4 +61,5 @@ primary alone.
 
 The secondary card also hosts speculative drafters: Muse Glimmer's DFlash drafter
 (`--mtp`) and DeepSeek-V4.1's DSpark drafter (`--dspark`). A DSpark run reserves the card's
-memory for the drafter, so the target's own secondary offload is off for that run.
+memory for the drafter, so the target's own secondary offload is off for that run. Qwen4-35B-A3B drafts with its
+checkpoint's own extra layer (`--mtp`) on the primary.

@@ -318,6 +318,10 @@ waits for a **GO**.
 prints `QWEN_MTP_NOT_LOADED` — `QWEN_ARM_NOT_BUILT` no longer exists in the tree. The smoke
 script EXISTS (`tests/smoke-qwen.sh`), its layer-1 n-gram cell reproduces the first-party ids
 8/8, and the bench32 reference is now vendored as `tests/qwen-bench32.ids`. **CORRECTED
+2026-12-24:** `QWEN_MTP_NOT_LOADED` is deleted. `--mtp` is `Support` on this row and drafts with the
+artifact's `drafter/`; the artifact on this box was converted before the converter wrote one, so the
+engine refuses it at open (`--mtp needs the artifact's drafter/`), which is what the smoke's cell
+asks for. **CORRECTED
 2026-12-03:** the 1M engine acceptance is green (1,023,568 tokens, exact needle, 9 finite ids,
 memory witnessed), although the post-arm script broke after a live edit and script exit 0 is
 not claimed. The full smoke run, S7's parity/ppl/determinism battery and S8's closeout remain
@@ -528,7 +532,8 @@ is `crates/engine/src/qwen/`: `engine.rs` (load, per-sequence reset, the routed 
 `indexer.rs`/`qsa/`, `ngram.rs` (PLE), `pool.rs` (safetensors shard mmap and the hybrid policy),
 `pin.rs` and `geometry.rs`. The legality cutover is
 `crates/core/src/legality.rs::qwen_flash_next`: `--mode` and `--attn` fall back loudly with their
-own fragments, `--cache-policy`/`--max-mem`/`--ctx` are `Support`, `--trace` and `--mtp` refuse.
+own fragments, `--cache-policy`/`--max-mem`/`--ctx` are `Support`, `--trace` and `--mtp` refuse (since
+2026-12-24 `--mtp` is `Support`).
 `--prompt-file` is in `crates/cli/src/args.rs`; the Qwen serve framing and tool parser are
 `crates/cli/src/serve/oai.rs` plus `serve/tool_calls.rs`; `tests/smoke-qwen.sh` is the exit-gate
 script, and its reference-id cells await S7.

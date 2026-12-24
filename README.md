@@ -29,8 +29,8 @@ hot local NVMe under `/var/run/sys-gpu.lock` with an empty KFD contention witnes
 | **GLM-5.2** | 753B / 40B | 256 (8) | MLA + DSA lightning indexer | int3-vq, int4 | **3.03** (115 GiB, 512 tok, mean of 3 arms) | **decoding + serving** (32/32 parity; `smoke-glm.sh` 12/12) |
 | **Muse Glimmer-30B** | 30B dense | — | GQA 32/2, SWA 2048 + full | BF16, FP8 | 2.56 (bf16, pre-framing baseline) | **decoding + serving** (3/3 goldens; DFlash drafter converter + oracle) |
 | **Kimi-K3** | 2.8T / 104B | 896+2 (16) | 69 KDA linear + 24 gated MLA | native MXFP4 (`.f4`) | — (first 16-tok decode verified) | **decode-ready** (KDA 2.3e-7 vs reference) |
-| **Qwen3.8-Flash-Next** | 180B / 6B | 512+1 (10) | 36 GDN linear + 12 sparse | FP8 | **6.25** (100 GiB) · **4.83** (40 GiB), 64 tok, mean of 3 arms each | **decoding + serving** (first-party paired-dNLL PASS @ 6,120 tok; 1M-token prefill) |
-| **Qwen4-35B-A3B** | 35B / 3B | 256 (8) | 30 GDN linear + 10 sparse | FP8 | **14.9** (100 GiB, all experts resident, mean of 4 arms) · **11.3** (20 GiB streaming, mean of 2) | **decoding + serving** (first-party paired-dNLL PASS @ 10,200 tok; 1M-token prefill; `smoke-qwen4-moe.sh` 21/21) |
+| **Qwen3.8-Flash-Next** | 180B / 6B | 512+1 (10) | 36 GDN linear + 12 sparse | FP8 | **7.7** (100 GiB, mean of 10 arms, 6.9 to 7.9) · **4.83** (40 GiB, mean of 3, measured before the 2026-12-24 tuning), 64 tok | **decoding + serving** (first-party paired-dNLL PASS @ 6,120 tok; 1M-token prefill) |
+| **Qwen4-35B-A3B** | 35B / 3B | 256 (8) | 30 GDN linear + 10 sparse | FP8 | **33.8** (`--mtp`) · **24.5** plain (100 GiB, all experts resident, 64 tok, mean of 3 arms each) · **13.8** plain (20 GiB streaming, mean of 2) | **decoding + serving** (first-party paired-dNLL PASS @ 10,200 tok; 1M-token prefill; `smoke-qwen4-moe.sh` 21/21; `--mtp` ids identical to plain on 5 prompts) |
 
 See [docs/investigations/inkling2-port.md](docs/investigations/inkling2-port.md) and
 [docs/00-orientation/INDEX.md](docs/00-orientation/INDEX.md) for full paired-dNLL quality

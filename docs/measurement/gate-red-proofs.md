@@ -4498,3 +4498,30 @@ A stamp changed inside one reference (`w09-law.nll`) reddened member parity. A b
 launchers or the input makers, so nothing holds them. The first version of the test skipped the member's
 eight `.top2` tables in the belief that they carry no stamps; the review found that they do. A stamp
 changed in one of them (`p1-coding.top2`) now reddens member parity.
+
+## 43-nonies. Drafting, the decode-step kernels and the shared attention tile (2026-12-24)
+
+**`tests/qwen4-moe-mtp-lossless.sh`.** Three planted binaries, each judged by the script under `--expect-red`:
+
+| plant | result |
+|---|---|
+| a wrong draft stays in the gated-delta carry (`GdnState::keep` skipped) | red on every arm, from token 6 (`long`) to 42 (`prose`) |
+| the indexer keeps the raw keys of one block, not two, so a wrong draft overwrites keys the open block still needs | `long` red at token 133 at both budgets; `prose`, `code` and `zh` identical, as they must be |
+| the indexer is not told of the rollback | not a red: the engine refuses the next step (`range 52..+2 invalid for len 54`), and the script stops with exit 2 |
+
+The fifth prompt, `cross`, was added after these runs; the clean gate scores it. An arm that accepted no draft
+stopped being a red the same day: it had let a plant that stops all acceptance pass as a red proof with no id compared.
+
+**The kernels.** `kernel_decode_ops.rs` compares each with the host's arithmetic or the kernel it replaces, and four wrong
+models must differ on the same operands: an unfused fold, a fold without its leading `0.0 +`, outputs in wave order, and a
+maximum that takes the last tie. `qwen_qsa_tile` holds `gqa_selected_attend` to `gqa_attend` over the gathered rows, byte for
+byte, at the engine's two shapes (16 and 24 query heads over 2, 2,800 positions). With the barrier kept before the first tile only, the 16-head case differs
+from byte 0 and the four other tests of the suite stay green, so before that case nothing held the barrier. An earlier draft of the kernel
+numbered columns by the thread of the group, not of the wave; `qwen_qsa_tile` and `kernel_qwen_qsa_group` both went red.
+
+**`host_refills_behind_a_timeline_reach_the_next_launch`** (`vmm_overwrite.rs`): the expert pool now refills a slot after a
+timeline wait, with other launches queued and no join. 0 of 256 refills stale at six sizes from 32 B to 1 MiB; with the
+store skipped, 255 of 255 stale, asserted on every run.
+
+**Barrier census:** `gemm_bf16` now has one barrier against hipcc's none, pinned in `DIVERGE`. The `kvcompress` launcher
+plant unfuses all eight folds and the tail.
