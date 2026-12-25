@@ -1,8 +1,8 @@
 //! The routed pool's side of `--divergence-log`: folds over slot bytes, and the CPU-side check
 //! `--divergence-folds ex` runs on a slot whose hash changed between two uses.
 
-use super::geom::PoolKind;
 use super::{RoutedPool, expert_key};
+use crate::pool_slot::PoolKind;
 use anyhow::{Context, Result};
 use rivoli_artifact::format::read_regions_into;
 

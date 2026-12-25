@@ -45,7 +45,8 @@ pub struct OpenSpec {
     /// `--dspark-min-conf`: minimum top-16 softmax confidence (`0.0..=1.0`) for keeping a
     /// DSpark draft row; `0.0` disables confidence truncation.
     pub dspark_min_conf: f32,
-    /// `--scales-in-ram` / `--expert-copy`: where a V4.1 miss's bytes come from. V4.1 only.
+    /// `--scales-in-ram` (V4.1 only) / `--expert-copy` (V4.1 and GLM-5.3-Flash): where a miss's
+    /// bytes come from.
     pub expert_source: ExpertSource,
     /// `--fetch-ring N`: the routed pool's fetch ring exactly (a power of two, refused below the
     /// one the batch needs), so an arm with one read per miss can be run at the two-read arm's
@@ -69,7 +70,7 @@ impl OpenSpec {
     }
 }
 
-/// Where a V4.1 routed miss reads its expert from (`standard-formats.md` §5 D6).
+/// Where a snapshot arm's routed miss reads its expert from (`standard-formats.md` §5 D6).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExpertSource {
     /// The snapshot as converted: two raw reads per miss, scales then weights.
@@ -78,7 +79,8 @@ pub enum ExpertSource {
     /// Every expert's scale run rANS-packed into host RAM at load (charged to the budget, P6):
     /// a miss reads only the weight run and the GPU inflates the scales beside it.
     ScalesInRam,
-    /// A rANS-head copy directory written by `pack_snapshot`: one contiguous record per miss.
+    /// A copy directory written by `pack_snapshot`, one contiguous record per miss: V4.1's
+    /// rANS-head records, GLM-5.3-Flash's fused ones, which the pool keeps as they are.
     Copy(String),
 }
 

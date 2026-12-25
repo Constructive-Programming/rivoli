@@ -1,25 +1,11 @@
-//! The pool-kind decision and the open-time slot checks, on hand-built tables: both are the
-//! precondition every unchecked device copy into a pool slot leans on.
+//! The open-time slot checks, on hand-built tables: the precondition every unchecked device copy
+//! into a pool slot leans on.
 
 use super::*;
+use crate::pool_slot::tests::{RAW, STRIDE, region};
 use rivoli_artifact::format::DiskSpan;
 
 const A: usize = crate::fetch::stream::ALIGN;
-const STRIDE: usize = 16 * A;
-const RAW: usize = 15 * A;
-
-fn region(begin: usize, len: usize, codec: BlockCodec) -> ReadRegion {
-    ReadRegion {
-        fd: -1,
-        span: DiskSpan {
-            begin,
-            len,
-            raw_len: RAW,
-            codec,
-        },
-        slot_off: 0,
-    }
-}
 
 fn raw(begin: usize) -> ReadRegion {
     ReadRegion {
@@ -43,44 +29,6 @@ fn geom(table: Vec<ReadRegion>) -> RoutedGeom {
         first_layer: 0,
         ram: None,
     }
-}
-
-#[test]
-fn pool_kind_keeps_records_only_when_every_block_is_one_rans_codec_and_smaller() {
-    let rans = |len| region(0, len, BlockCodec::Rans);
-    let fmx8 = |len| region(0, len, BlockCodec::RansMxfp8);
-    // Every block rANS, largest aligned record 3 blocks: kept, at that stride.
-    assert_eq!(
-        pool_kind(&[rans(A + 1), rans(3 * A - 5)], STRIDE),
-        (PoolKind::Rans, 3 * A)
-    );
-    assert_eq!(
-        pool_kind(&[fmx8(2 * A), fmx8(A)], STRIDE),
-        (PoolKind::Fused, 2 * A)
-    );
-    // The FP8 record is kept the same way, its slot the largest aligned record.
-    let ffp8 = |len| region(0, len, BlockCodec::RansFp8);
-    assert_eq!(
-        pool_kind(&[ffp8(A - 4), ffp8(2 * A + 4)], STRIDE),
-        (PoolKind::Fused, 3 * A)
-    );
-    // One raw (incompressible) block among them: the pool holds raw experts.
-    assert_eq!(
-        pool_kind(&[rans(A), raw(0)], STRIDE),
-        (PoolKind::Raw, STRIDE)
-    );
-    // Mixed rANS codecs: neither kind holds for every block.
-    assert_eq!(
-        pool_kind(&[rans(A), fmx8(A)], STRIDE),
-        (PoolKind::Raw, STRIDE)
-    );
-    // A record whose aligned superset is the whole stride saves nothing.
-    assert_eq!(pool_kind(&[rans(STRIDE)], STRIDE), (PoolKind::Raw, STRIDE));
-    // Zstd decodes on the CPU into a raw slot.
-    assert_eq!(
-        pool_kind(&[region(0, A, BlockCodec::Zstd(4))], STRIDE),
-        (PoolKind::Raw, STRIDE)
-    );
 }
 
 #[test]

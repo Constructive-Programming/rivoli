@@ -3,11 +3,12 @@
 //! arithmetic between the projections ([`arith`]), and the grouping below.
 //!
 //! An expert arrives as [`crate::resident::Fp8Mlp`]: pointers, dims and block, so nothing here
-//! knows which pool holds it. Ungated at the module so the grouping is tested without a device.
+//! knows which pool holds it. A table launch also takes one compressed expert as it is (`record`),
+//! which a tile's caller unpacks into a raw slot first. Ungated at the module so the grouping is tested without a device.
 
 use anyhow::{Result, ensure};
 
-rocm_mods!(arith, decode, tile);
+rocm_mods!(arith, decode, record, tile);
 
 /// One expert's selected rows in a chunk: `(row, rank)` pairs, in the order they were routed.
 pub type ExpertRows = Vec<(u32, u32)>;

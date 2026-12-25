@@ -12,6 +12,10 @@
 //! same bits. The small pools must have split a submit between hits and misses, or the comparison
 //! proved nothing.
 //!
+//! **Records.** The same steps from a packed copy of the snapshot give the raw pool's bits, from the
+//! records themselves in a table launch and through the unpack slot in a tile. Two defects are
+//! planted in the operands: another expert's record, and an unpack slot left as the expert before.
+//!
 //! The tiny vendored snapshot is not used: it holds four experts at a hidden width of one fp8 block
 //! and its goldens have no activation quantisation.
 //!
@@ -26,13 +30,14 @@ use common::{
     BF16_WAVE, DeviceBuf, Gemv, Lcg, assert_bits, back, dev, draws, f32b, f32v, glm53_dims,
     lru_pool, rbf16, scratch_dir, serial_fold, u16b, w8a8_qdq, zeros,
 };
+use rivoli_artifact::format::copy::{stamp_revision, write_copy_layer};
 use rivoli_artifact::format::{
     ExpertSet, FP8_NAMING, SafeWriter, Safetensors, SetDims, TensorData,
 };
 use rivoli_core::num::{Scoring, bf16_to_f32, f32_to_bf16, silu};
 use rivoli_engine::glm53::geometry::{Dims, FP8_BLOCK};
-use rivoli_engine::glm53::moe::MoeExtents;
 use rivoli_engine::glm53::moe::run::{MoeScratch, Rows};
+use rivoli_engine::glm53::moe::{Held, MoeExtents};
 use rivoli_engine::glm53::weights::MoePin;
 use rivoli_engine::resident::{Bf16Weight, Fp8Mlp, Fp8Weight};
 use rivoli_engine::routed::{RoutedGeom, RoutedPool};
@@ -63,6 +68,7 @@ fn dims() -> Dims {
 }
 
 /// One fp8 matrix on the host.
+#[derive(Clone)]
 struct Matrix {
     codes: Vec<u8>,
     scales: Vec<f32>,
@@ -98,6 +104,7 @@ impl Matrix {
 }
 
 /// An mlp on the host: gate, up, down.
+#[derive(Clone)]
 struct Mlp([Matrix; 3]);
 
 impl Mlp {
@@ -167,6 +174,7 @@ const RIGHT: Model<'static> = Model {
 
 /// The host side: every expert of every layer, one router, bias and shared expert for all layers,
 /// and the input rows, off the bf16 grid.
+#[derive(Clone)]
 struct World {
     experts: Vec<Mlp>,
     shared: Mlp,
@@ -193,8 +201,24 @@ impl World {
         }
     }
 
+    /// [`Self::draw`] with every expert code cut to its sign and three exponent bits: 4 bits of
+    /// entropy, so a record is smaller than its slot in spite of 133 KB of decoder states.
+    fn draw_packable() -> Self {
+        let mut world = Self::draw();
+        let matrices = world.experts.iter_mut().flat_map(|e| &mut e.0);
+        matrices.for_each(|m| m.codes.iter_mut().for_each(|c| *c &= 0xf0));
+        world
+    }
+
     fn row(&self, r: usize) -> &[f32] {
         &self.x[r * HIDDEN..][..HIDDEN]
+    }
+
+    /// Put expert `with` of every layer in the favourite's place as well.
+    fn replace_favourite(&mut self, with: usize) {
+        for layer in self.experts.chunks_mut(EXPERTS) {
+            layer[FAVOURITE] = layer[with].clone();
+        }
     }
 
     /// A row's `(expert, weight)` in rank order.
@@ -269,12 +293,27 @@ struct Snapshot(ExpertSet);
 
 impl Snapshot {
     fn write(world: &World, tag: &str) -> Self {
+        Self::write_as(world, tag, Held::Raw)
+    }
+
+    /// The world's snapshot, or the packed copy of it.
+    fn write_as(world: &World, tag: &str, held: Held) -> Self {
         let root = scratch_dir(tag);
         let dir = root.to_str().unwrap();
         world.write(dir);
         let st = Safetensors::open_dir(dir).unwrap();
-        let dims = SetDims::new(0..LAYERS, EXPERTS, HIDDEN, INTER);
-        let set = ExpertSet::open_snapshot_as(&st, &base, &FP8_NAMING, dims).unwrap();
+        let dims = || SetDims::new(0..LAYERS, EXPERTS, HIDDEN, INTER);
+        let mut set = ExpertSet::open_snapshot_as(&st, &base, &FP8_NAMING, dims()).unwrap();
+        if held == Held::Records {
+            let copy = format!("{dir}/copy");
+            std::fs::create_dir(&copy).unwrap();
+            std::fs::write(format!("{dir}/REVISION"), "abc123").unwrap();
+            for layer in 0..LAYERS {
+                write_copy_layer(&copy, &set, dims(), layer).unwrap();
+            }
+            stamp_revision(dir, &copy).unwrap();
+            set = ExpertSet::open_copy(&copy, dir, &set, dims()).unwrap();
+        }
         std::fs::remove_dir_all(&root).unwrap();
         Self(set)
     }
@@ -282,7 +321,8 @@ impl Snapshot {
     /// A pool of `slots` experts.
     fn pool(&self, slots: usize) -> RoutedPool {
         let geom = RoutedGeom::new(&self.0).unwrap();
-        lru_pool(geom, slots * self.0.expert_slot(), BATCH)
+        let budget = slots * geom.pool_stride();
+        lru_pool(geom, budget, BATCH)
     }
 }
 
@@ -296,7 +336,12 @@ struct Rig {
 
 impl Rig {
     fn new(world: &World) -> Self {
-        let (shared, mut held) = world.shared.upload();
+        Self::over(world, Held::Raw)
+    }
+
+    /// The rig for pools whose slots hold `held`.
+    fn over(world: &World, held: Held) -> Self {
+        let (shared, mut buffers) = world.shared.upload();
         let router = dev(&u16b(&world.router));
         let pin = MoePin {
             router: Bf16Weight {
@@ -307,12 +352,12 @@ impl Rig {
             bias: world.bias.clone(),
             shared,
         };
-        held.push(router);
+        buffers.push(router);
         Self {
             pin,
             x: dev(&f32b(&world.x)),
-            scratch: MoeScratch::new(&dims()).unwrap(),
-            _held: held,
+            scratch: MoeScratch::new(&dims(), held).unwrap(),
+            _held: buffers,
         }
     }
 
@@ -380,15 +425,27 @@ fn the_output_does_not_depend_on_what_the_pool_holds() {
     let world = World::draw();
     let disk = Snapshot::write(&world, "glm53-moe-pools");
     let mut rig = Rig::new(&world);
-    let (all, warm, _) = play(&mut rig, &disk, LAYERS * EXPERTS);
+    let all = play_whole(&mut rig, &disk);
+    small_pools_give(&all, &mut rig, &disk);
+    assert_bits(&world.x, &f32v(&back(&rig.x)), "the input rows");
+}
+
+/// [`play`] over a pool of every expert, whose second round must not miss.
+fn play_whole(rig: &mut Rig, disk: &Snapshot) -> Vec<Vec<f32>> {
+    let (all, warm, _) = play(rig, disk, LAYERS * EXPERTS);
     assert_eq!(warm, 0, "a pool of every expert missed on its second round");
     assert!(
         all.iter().flatten().any(|&v| v != 0.0),
         "nothing was written"
     );
+    all
+}
+
+/// [`play`] over a pool of one batch and of two gives `all`, with misses in both kinds of pass.
+fn small_pools_give(all: &[Vec<f32>], rig: &mut Rig, disk: &Snapshot) {
     for (slots, ahead) in [(BATCH, false), (2 * BATCH, true)] {
         assert_eq!(disk.pool(slots).holds_two(BATCH), ahead, "{slots} slots");
-        let (got, warm, mixed) = play(&mut rig, &disk, slots);
+        let (got, warm, mixed) = play(rig, disk, slots);
         println!("{slots} slots: {warm} warm misses, {mixed:?} passes with hits and misses");
         assert!(
             warm > 0 && mixed.iter().all(|&m| m > 0),
@@ -398,7 +455,68 @@ fn the_output_does_not_depend_on_what_the_pool_holds() {
             assert_bits(want, got, &format!("{slots} slots, pass {i}"));
         }
     }
-    assert_bits(&world.x, &f32v(&back(&rig.x)), "the input rows");
+}
+
+/// A pool of records gives the raw pool's bits at every size, and the two planted defects do not.
+/// Every row picks [`FAVOURITE`], so each defect must reach every pass it is about.
+#[test]
+fn a_packed_copy_gives_the_raw_pools_bits() {
+    let world = World::draw_packable();
+    let raw = Snapshot::write(&world, "glm53-moe-raw");
+    let packed = Snapshot::write_as(&world, "glm53-moe-packed", Held::Records);
+    assert!(packed.pool(BATCH).is_fused_rans() && !raw.pool(BATCH).is_fused_rans());
+    let want = play_whole(&mut Rig::new(&world), &raw);
+    let mut rig = Rig::over(&world, Held::Records);
+    let got = play_whole(&mut rig, &packed);
+    for (i, (want, got)) in want.iter().zip(&got).enumerate() {
+        assert_bits(want, got, &format!("records, pass {i}"));
+    }
+    small_pools_give(&want, &mut rig, &packed);
+
+    // Another expert's record in the favourite's place, table and tile alike.
+    let mut swapped = world.clone();
+    swapped.replace_favourite(FAVOURITE + 1);
+    let disk = Snapshot::write_as(&swapped, "glm53-moe-swapped", Held::Records);
+    let (bad, ..) = play(&mut rig, &disk, 2 * BATCH);
+    leaves(&want, &bad, "another expert's record", |_| true);
+
+    // The unpack slot as the expert before the favourite left it, which only a tile reads.
+    let mut stale = world.clone();
+    stale.replace_favourite(FAVOURITE - 1);
+    let disk = Snapshot::write(&stale, "glm53-moe-stale");
+    let (bad, ..) = play(&mut Rig::new(&world), &disk, 2 * BATCH);
+    leaves(&got, &bad, "a stale unpack slot", |rows| rows > 2);
+}
+
+/// The planted run `bad` must differ from `good` in every pass whose row count `sees` the defect.
+fn leaves(good: &[Vec<f32>], bad: &[Vec<f32>], defect: &str, sees: fn(usize) -> bool) {
+    let passes = good.iter().zip(bad).filter(|(g, _)| sees(g.len() / HIDDEN));
+    let differ: Vec<usize> = passes.map(|(good, bad)| bits_differ(good, bad)).collect();
+    println!("RED {defect}: {differ:?} words a pass");
+    assert!(
+        !differ.is_empty() && differ.iter().all(|&n| n > 0),
+        "cannot see: {defect}"
+    );
+}
+
+/// A scratch built for raw slots refuses a pool of records, whose bytes it would read as weights.
+#[test]
+fn a_scratch_of_the_other_kind_refuses_the_pool() {
+    let world = World::draw_packable();
+    let disk = Snapshot::write_as(&world, "glm53-moe-kind", Held::Records);
+    let (mut rig, mut pool) = (Rig::new(&world), disk.pool(BATCH));
+    let mut out = zeros(HIDDEN * size_of::<f32>());
+    let rows = Rows {
+        x: rig.x.ptr().cast(),
+        n: 1,
+        out: out.ptr_mut().cast(),
+    };
+    // SAFETY: one live row in and one out.
+    let refused = unsafe { rig.scratch.forward((&rig.pin, 0), &mut pool, rows) };
+    let err = refused
+        .expect_err("a pool of records over a raw scratch")
+        .to_string();
+    assert!(err.contains("whether a slot holds a record"), "{err}");
 }
 
 #[test]
@@ -500,6 +618,8 @@ fn a_dense_layer_is_the_host_model_row_by_row() {
 #[test]
 fn the_scratch_holds_the_bytes_the_budget_is_charged() {
     let d = dims();
-    let held = MoeScratch::new(&d).unwrap().device_bytes();
-    assert_eq!(held, MoeExtents::new(&d).bytes());
+    for held in [Held::Raw, Held::Records] {
+        let bytes = MoeScratch::new(&d, held).unwrap().device_bytes();
+        assert_eq!(bytes, MoeExtents::new(&d, held).bytes(), "{held:?}");
+    }
 }

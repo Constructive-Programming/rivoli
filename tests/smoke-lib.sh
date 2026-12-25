@@ -6,7 +6,7 @@
 #   smoke_setup <scratch-stem> <port|''> "$@"   # sets ARTIFACT, MEM, BIN, LOCK, SCRATCH, PORT,
 #                                               # EXPECT_RED, EXPECT_FRAG, pass
 #   refuse <cell> <stderr-fragment> <rivoli args…> ; refuse_witnessed (same, under the lock) ;
-#   refuse_clap_exclusivity
+#   refuse_clap_exclusivity ; refuse_other_copy
 #   decode <stem> <rivoli args…> || red <cell> "…"   # witnessed arm; returns the arm's rc
 #   GOT=$(ids_of <dump-file>) ; N=$(count_ids <dump-file>) ; bench_hi4 <rivoli args…>   # the pinned 4-id cell; sets GOT
 #   smoke_serve_up <rivoli args…>                # sets SPID
@@ -85,6 +85,12 @@ refuse() { refuse_by run_unlocked "$@"; } # $1 cell name, $2 expected stderr fra
 # The same cell for a refusal the engine reaches only after opening the device (budget discovery,
 # the pin's geometry): run through `decode`, so under the flock and the contention witness.
 refuse_witnessed() { refuse_by decode "$@"; }
+refuse_other_copy() { # a packed copy of another revision, by copy.rs's COPY_OF_ANOTHER_REVISION
+    mkdir -p "$SCRATCH/other-copy"
+    echo "not-this-snapshot" > "$SCRATCH/other-copy/REVISION"
+    refuse_witnessed copy-revision "streams another model's experts" \
+        --max-mem "$MEM" --expert-copy "$SCRATCH/other-copy" --bench 1
+}
 run_unlocked() { # $1 evidence stem, rest = rivoli args after the artifact
     local stem=$1; shift
     "$BIN" "$ARTIFACT" "$@" >"$SCRATCH/$stem.out" 2>"$SCRATCH/$stem.err"
@@ -407,7 +413,8 @@ smoke_bad_effort() { # $1 = the refused word, $2 = fragment the 400 body must ca
 determinism_member() { # $1 gate name, $2 default artifact, $3 default budgets, rest = the wrapper's "$@"
     local gate=$1 artifact=$2 budgets=$3 body mem
     shift 3
-    export DETERMINISM_GATE=$gate DETERMINISM_ARM_FLAGS='--ctx 4096'
+    export DETERMINISM_GATE=$gate
+    export DETERMINISM_ARM_FLAGS="--ctx 4096${EXPERT_COPY:+ --expert-copy $EXPERT_COPY}"
     body=$(dirname "${BASH_SOURCE[0]}")/determinism-glm.sh
     [ "${1:-}" != --self-test ] || exec "$body" --self-test
     for mem in ${3:-$budgets}; do

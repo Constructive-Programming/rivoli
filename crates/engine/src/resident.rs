@@ -32,7 +32,8 @@ use crate::routed::{PoolCfg, RoutedGeom, pool_budget};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors};
 use rivoli_backend::{NULL_STREAM, launch_gemv_bf16, launch_gemv_fp8};
-use rivoli_core::residency::{Bytes, FetchCharge, Partition, StreamedFloor, Unit, UnitId};
+pub use rivoli_core::residency::stream_units;
+use rivoli_core::residency::{Bytes, FetchCharge, Partition, StreamedFloor, Unit};
 
 /// An fp8-e4m3 block-scaled weight resolved to device addresses, with the dims the launch
 /// site needs. Dims ride the weight (taken from the tensor's own shape at place time) rather
@@ -470,27 +471,6 @@ fn weights_only_floor(tier_cap: usize, slot_bytes: usize, fetch: FetchCharge) ->
     }
 }
 
-/// `count` equal-sized streamable units with dense ascending ids — the priority list
-/// `partition()` pins a PREFIX of.
-///
-/// The ORDER is the caller's claim and stays documented at the caller ([`PoolPlan::for_set`]
-/// for a set streamed whole). What is here is only the construction, which is where the
-/// saturating conversions live and is identical wherever the units are equal.
-///
-/// `saturating` rather than `?` on both casts: a `usize` that does not fit a `u32` id means
-/// four billion experts, and a partition over a truncated list would be a wrong answer where
-/// a clamped one is merely a refusal downstream.
-pub fn stream_units(count: usize, unit: usize) -> Vec<Unit> {
-    let unit = u64::try_from(unit).unwrap_or(u64::MAX);
-    let bytes = std::num::NonZeroU64::new(unit).unwrap_or(std::num::NonZeroU64::MIN);
-    (0..count)
-        .map(|i| Unit {
-            id: UnitId(u32::try_from(i).unwrap_or(u32::MAX)),
-            bytes,
-        })
-        .collect()
-}
-
 /// Every expert of every layer in `layers`, layer-major — [`PoolPlan::for_set`]'s list, split
 /// out so the span (the set's own range, never the model's) is testable without a set on disk.
 fn units_over(layers: std::ops::Range<usize>, n_experts: usize, slot: usize) -> Vec<Unit> {
@@ -523,7 +503,7 @@ pub struct PinCfg<'a> {
     /// Token rows one routed submit may carry: 1, unless `--verify-probe K` asks Inkling's k-row
     /// verify for `K` — so a build carrying the probe places experts as stock until the flag.
     pub batch_rows: usize,
-    /// Where a routed miss reads from; only V4.1's pin spends anything but `Snapshot`.
+    /// Where a routed miss reads from; the two snapshot pins alone spend anything but `Snapshot`.
     pub expert_source: &'a crate::seam::ExpertSource,
     /// `--fetch-ring`: the exact ring asked for, or `None` for the one the batch needs
     /// ([`rivoli_core::residency::FetchShape::charge`]).
@@ -571,7 +551,8 @@ pub struct Batch {
     pub top_k: usize,
     /// The largest `submit` batch this arm will send.
     pub max_batch: usize,
-    /// One streamed expert's slot stride.
+    /// Bytes one streamed expert takes in the pool: the raw slot, or on a pool that keeps fused
+    /// records the largest aligned one ([`RoutedGeom::pool_stride`]).
     pub unit_bytes: usize,
 }
 
@@ -653,7 +634,7 @@ impl<'a> PoolPlan<'a> {
     }
 
     /// The plan for one routed set streamed whole: every expert of every layer the SET holds,
-    /// layer-major, at the set's own slot size.
+    /// layer-major, at the batch's unit size.
     ///
     /// Layer-major because decode's access is cyclic over layers: pinning a prefix of it is
     /// the static partition that cyclic access makes optimal (the Belady degenerate), and any
@@ -663,7 +644,7 @@ impl<'a> PoolPlan<'a> {
     /// pool for experts the set does not contain — and a set opened over `dense..n_layers`
     /// skips the dense layers by construction.
     pub fn for_set(arm: &'static str, set: &ExpertSet, tier_cap: usize, batch: Batch) -> Self {
-        let units = units_over(set.layers(), set.n_experts(), set.expert_slot());
+        let units = units_over(set.layers(), set.n_experts(), batch.unit_bytes);
         Self::new(arm, units, tier_cap, batch)
     }
 
@@ -741,12 +722,12 @@ impl<'a> PoolPlan<'a> {
 
 /// The residency line a streamed arm owes after [`PoolPlan::decide`]: the resident tier as
 /// allocated (`tier_cap`: after any head offload, slack included), the set's layer range, the
-/// routed set's size, and the FRACTION of it pinned.
+/// routed set's size at the pool's `unit` bytes an expert, and the FRACTION of it pinned.
 ///
 /// The fraction is the number that explains every later measurement of a set that cannot fit
 /// (V4's 43-layer `.f4` is 137 GiB against ~115 GiB of budget), so a run whose fraction is not
 /// in its log never happened. A log line and not a check: the streaming is the point.
-pub fn log_residency(arm: &str, tier_cap: usize, set: &ExpertSet, pinned: usize) {
+pub fn log_residency(arm: &str, tier_cap: usize, set: &ExpertSet, (pinned, unit): (usize, usize)) {
     let layers = set.layers();
     let gib = |b: f64| b / (1u64 << 30) as f64;
     let units = layers.len() * set.n_experts();
@@ -755,7 +736,7 @@ pub fn log_residency(arm: &str, tier_cap: usize, set: &ExpertSet, pinned: usize)
         gib(tier_cap as f64),
         layers.start,
         layers.end,
-        gib(units as f64 * set.expert_slot() as f64),
+        gib(units as f64 * unit as f64),
         100.0 * pinned as f64 / units.max(1) as f64,
     );
 }

@@ -9,11 +9,11 @@
 //! into the same scratch, returning a ticket that gates the consumer on the decode:
 //! hits signal on the scratch stream, misses on the reaper's fetch stream.
 
-use super::geom::PoolKind;
 use super::{PoolCfg, RoutedGeom};
 use crate::device::VmmBuf;
 use crate::fetch::asyncfetch::Ticket;
 use crate::fetch::stream::{ALIGN, rans_decode_record};
+use crate::pool_slot::PoolKind;
 use anyhow::{Result, ensure};
 use rivoli_backend::Stream;
 

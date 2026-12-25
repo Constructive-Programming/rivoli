@@ -218,7 +218,7 @@ column is a query, and a query can be wrong.
 | `kv_compress_deposit` | `kv_compress_deposit` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: deposit |
 | `kv_compress_prefill` | `kv_compress_prefill` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: finish_prefill |
 | `gemv_bf16` | *(no C twin)* | linalg.rs | · | · | · | · | · | inkling/forward :: proj |
-| `gemv_fp8_bf16_table` | *(no C twin)* | decode_ops.rs | · | · | · | · | **✓** | moe_table/decode :: launch |
+| `gemv_fp8_bf16_table` | *(no C twin)* | decode_ops.rs | · | · | · | · | **✓** | moe_table/decode :: gate_up, down |
 | `sigmoid_scale_f32` | *(no C twin)* | decode_ops.rs | · | · | · | · | **✓** | qwen/decode_moe :: moe_shared_and_router; qwen/forward :: moe_tail |
 | `silu_scaled_f32` | *(no C twin)* | decode_ops.rs | · | · | · | · | **✓** | qwen/step :: hc_collapse; qwen/forward :: gr_read |
 | `gemm_fp8_bf16_rows` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | **✓** | moe_table/tile :: project |
@@ -282,11 +282,11 @@ column is a query, and a query can be wrong.
 | `engram_gate_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | · | v41/forward :: apply_engram |
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | **✓** | v41/attn :: fold_weight_scale; moe_table/arith :: expert_quantise; glm53/project :: project |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
-| `gemv_fp8_rans_table_gateup` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
-| `gemv_fp8_rans_table_down` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
-| `fp8_rans_unpack` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
+| `gemv_fp8_rans_table_gateup` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | moe_table/record :: gate_up |
+| `gemv_fp8_rans_table_down` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | moe_table/record :: down |
+| `fp8_rans_unpack` | *(no C twin)* | rans_fp8.rs | · | · | · | · | · | moe_table/record :: unpack |
 
-## The 17 that no production code calls
+## The 14 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -318,9 +318,6 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `gated_residual_collapse_f32` | residual.rs | **superseded** | decode collapses its one to four rows with `gated_residual_collapse_rows_f32` (`qwen/step.rs::hc_collapse`), the kernel prefill already used; this one has the C twin, and `kernel_qwen_prefill_ops.rs` compares the row kernel with it bit for bit |
 | `vaxpy_rows` | prefill_ops.rs | **superseded** | the prefill residual write is `gated_residual_write_rows` (`qwen/forward.rs::gr_write`) and the MoE tail `moe_combine_rows`; `kernel_qwen_prefill_gr.rs` compares the first with this kernel bit for bit |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
-| `gemv_fp8_rans_table_gateup` | rans_fp8.rs | **wired, ahead of GLM-5.3-Flash's compressed pool** | gate and up of up to 40 routed experts straight from their `FFP8` records; replaces `moe_table/decode.rs::TableRun`'s first launch once the pool holds records. Scored bit for bit against `gemv_fp8_bf16_table` (`kernel_fp8_rans.rs`) |
-| `gemv_fp8_rans_table_down` | rans_fp8.rs | **wired, ahead of GLM-5.3-Flash's compressed pool** | as above, `TableRun`'s down launch |
-| `fp8_rans_unpack` | rans_fp8.rs | **wired, ahead of GLM-5.3-Flash's compressed pool** | one record into a raw slot, for the prefill tiles whose WMMA kernel reads raw weights (`moe_table/tile.rs`); scored against the slot's bytes (`kernel_fp8_rans.rs`) |
 
 **Two near-misses worth recording, because they were classified wrong before being checked.**
 `hash_rows` and `vq_encode` both look uncalled to a scan that only looks at `crates/engine/src`:

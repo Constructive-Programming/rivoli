@@ -72,6 +72,7 @@ pub mod routed;
 #[cfg(feature = "rocm")]
 pub(crate) mod moe_shared;
 pub mod moe_table;
+pub mod pool_slot;
 pub mod prompt_store;
 pub mod score;
 pub mod seam;

@@ -117,11 +117,58 @@ fn table(entries: &[(Fp8Weight, *const f32)], out: *mut u8) -> Result<Fp8Table> 
     Ok(t)
 }
 
+/// One launch over a batch of experts: `out` takes the rows in the experts' order.
+pub(crate) struct Projection<'a, E> {
+    /// Each expert and the activation row its projection reads; one shape for all.
+    pub experts: &'a [(E, *const f32)],
+    pub out: *mut u8,
+    pub stream: *mut c_void,
+}
+
+/// How a table launch reads its experts: from raw matrices, or straight from compressed records.
+pub(crate) trait TableExpert: Copy {
+    /// The inner width, and the fp8 block of the down projection's input.
+    fn inner(self) -> (usize, usize);
+
+    /// Every gate, then every up, `[2 · experts][inter]`, over `[hidden]` rows.
+    ///
+    /// # Safety
+    /// The experts and their rows are live, and `p.out` holds the output apart from them, until
+    /// `p.stream` has run this.
+    unsafe fn gate_up(p: Projection<'_, Self>) -> Result<()>;
+
+    /// Every down, `[experts][hidden]`, over `[inter]` rows.
+    ///
+    /// # Safety
+    /// [`Self::gate_up`]'s.
+    unsafe fn down(p: Projection<'_, Self>) -> Result<()>;
+}
+
+impl TableExpert for Fp8Mlp {
+    fn inner(self) -> (usize, usize) {
+        (self.gate.o_dim, self.gate.block)
+    }
+
+    unsafe fn gate_up(p: Projection<'_, Self>) -> Result<()> {
+        let gate = p.experts.iter().map(|&(w, x)| (w.gate, x));
+        let up = p.experts.iter().map(|&(w, x)| (w.up, x));
+        let sides: Vec<_> = gate.chain(up).collect();
+        // SAFETY: the caller's contract.
+        unsafe { launch_gemv_fp8_bf16_table(table(&sides, p.out)?, p.stream) }
+    }
+
+    unsafe fn down(p: Projection<'_, Self>) -> Result<()> {
+        let downs: Vec<_> = p.experts.iter().map(|&(w, x)| (w.down, x)).collect();
+        // SAFETY: the caller's contract.
+        unsafe { launch_gemv_fp8_bf16_table(table(&downs, p.out)?, p.stream) }
+    }
+}
+
 /// One batch of routed experts: `[gates | ups]`, the activation, then the downs, every expert
 /// reading the activation row it is paired with.
-pub(crate) struct TableRun<'a> {
-    /// Each expert's three matrices and the quantised `[hidden]` row it reads; one shape for all.
-    pub experts: &'a [(Fp8Mlp, *const f32)],
+pub(crate) struct TableRun<'a, E> {
+    /// Each expert and the quantised `[hidden]` row it reads; one shape for all.
+    pub experts: &'a [(E, *const f32)],
     /// `[2 · experts][inter]`: the gates, then the ups.
     pub gate_up: *mut u8,
     /// `[experts][hidden]`, in the order of `experts`.
@@ -129,7 +176,7 @@ pub(crate) struct TableRun<'a> {
     pub stream: *mut c_void,
 }
 
-impl TableRun<'_> {
+impl<E: TableExpert> TableRun<'_, E> {
     /// # Safety
     /// Every pointer is live at the shape its field names until `stream` has run the batch, and
     /// neither output overlaps the other or an input.
@@ -142,17 +189,10 @@ impl TableRun<'_> {
         } = self;
         let n = experts.len();
         ensure!(n > 0, "no routed expert in the batch");
-        let Fp8Weight {
-            o_dim: inter,
-            block,
-            ..
-        } = experts[0].0.gate;
-        let gate = experts.iter().map(|&(w, x)| (w.gate, x));
-        let up = experts.iter().map(|&(w, x)| (w.up, x));
-        let sides: Vec<_> = gate.chain(up).collect();
+        let (inter, block) = experts[0].0.inner();
         let mid = |i: usize| gate_up.cast_const().cast::<f32>().wrapping_add(i * inter);
         let downs = experts.iter().enumerate();
-        let downs: Vec<_> = downs.map(|(i, &(w, _))| (w.down, mid(i))).collect();
+        let downs: Vec<_> = downs.map(|(i, &(e, _))| (e, mid(i))).collect();
         let shape = Shape {
             i_dim: inter,
             nrow: n,
@@ -166,9 +206,17 @@ impl TableRun<'_> {
         // SAFETY: `gate_up` is `2 · n` rows of `inter`; the rest is the caller's contract.
         unsafe {
             let ups = gate_up.add(n * inter * size_of::<f32>());
-            launch_gemv_fp8_bf16_table(table(&sides, gate_up)?, stream)?;
+            E::gate_up(Projection {
+                experts,
+                out: gate_up,
+                stream,
+            })?;
             expert_activation(arith, gates, ups)?;
-            launch_gemv_fp8_bf16_table(table(&downs, down)?, stream)
+            E::down(Projection {
+                experts: &downs,
+                out: down,
+                stream,
+            })
         }
     }
 }

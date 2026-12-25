@@ -5,7 +5,9 @@
 //! device; [`run`] launches.
 
 use super::geometry::{Dims, MoeGeom};
+use crate::seam::ExpertSource;
 use anyhow::Result;
+use rivoli_artifact::format::RoutedFmt;
 use rivoli_core::num::Scoring;
 use rivoli_core::routing::{RoutePolicy, RouteScale, RowRouter};
 
@@ -18,6 +20,24 @@ pub const MLP_ROWS: usize = 256;
 
 /// The most `(row, rank)` picks one table launch carries: a step of four rows.
 pub const TABLE_PICKS: usize = 32;
+
+/// What the pool's slots hold, which is all the feed-forward half needs to know of the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// An expert's three matrices.
+    Raw,
+    /// An expert's compressed record, from a packed copy of the snapshot.
+    Records,
+}
+
+impl Held {
+    pub fn of(source: &ExpertSource) -> Self {
+        match source {
+            ExpertSource::Copy(_) => Self::Records,
+            ExpertSource::Snapshot | ExpertSource::ScalesInRam => Self::Raw,
+        }
+    }
+}
 
 /// The device buffers of one pass, in f32.
 #[derive(Clone, Copy, Debug)]
@@ -38,10 +58,13 @@ pub struct MoeExtents {
     pub table_inner: usize,
     /// `[MLP_ROWS or TABLE_PICKS][hidden]`: outputs on their way to `ranks`.
     pub down: usize,
+    /// One raw expert slot, the record of the expert a tile is on; none over raw slots.
+    pub unpacked: usize,
 }
 
 impl MoeExtents {
-    pub fn new(d: &Dims) -> Self {
+    pub fn new(d: &Dims, held: Held) -> Self {
+        let slot = RoutedFmt::Fp8.geometry(d.hidden, d.moe.inter).0;
         let (tile, picks) = (d.rows.min(MLP_ROWS), d.rows * d.moe.top_k);
         let table = picks.min(TABLE_PICKS);
         Self {
@@ -53,13 +76,17 @@ impl MoeExtents {
             inner: tile * d.dense_inter.max(d.moe.inter),
             table_inner: 2 * table * d.moe.inter,
             down: tile.max(table) * d.hidden,
+            unpacked: match held {
+                Held::Raw => 0,
+                Held::Records => slot / size_of::<f32>(),
+            },
         }
     }
 
     /// Device bytes of the whole scratch.
     pub const fn bytes(&self) -> usize {
         let rows = self.xq + self.logits + self.shared + self.ranks;
-        let tiles = self.gathered + 2 * self.inner + self.table_inner + self.down;
+        let tiles = self.gathered + 2 * self.inner + self.table_inner + self.down + self.unpacked;
         (rows + tiles) * size_of::<f32>()
     }
 }
@@ -115,16 +142,22 @@ mod tests {
     use super::*;
     use crate::glm53::geometry::tests::shipped;
 
-    /// The scratch against the shapes written out: a decode step, and the widest tile.
+    /// The scratch against the shapes written out: a decode step, and the widest tile, over raw slots
+    /// and over records.
     #[test]
     fn the_scratch_is_its_shapes() {
         let cfg = shipped();
-        let bytes = |rows| MoeExtents::new(&Dims::new(&cfg, 4096, rows).unwrap()).bytes();
+        let held = |rows, h| MoeExtents::new(&Dims::new(&cfg, 4096, rows).unwrap(), h).bytes();
+        let bytes = |rows| held(rows, Held::Raw);
         let step = 4096 + 288 + 4096 + 8 * 4096 + 4096 + 2 * 12_288 + 16 * 2048 + 8 * 4096;
         assert_eq!(bytes(1), step * 4);
         let rows = 2048 * (4096 + 288 + 4096 + 8 * 4096);
         let tile = 256 * (4096 + 2 * 12_288 + 4096);
         assert_eq!(bytes(2048), (rows + tile + 64 * 2048) * 4);
+        // A pool of records adds the one raw slot a tile unpacks into.
+        for rows in [1, 2048] {
+            assert_eq!(held(rows, Held::Records) - bytes(rows), 25_174_016);
+        }
     }
 
     /// Four experts, two picks. The bias puts expert 0 first though it scores lowest, and its

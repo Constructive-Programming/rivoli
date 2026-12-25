@@ -136,7 +136,12 @@ mod placed {
 
     fn open_pin(dims: &Dims, scratch: usize, capacity: usize) -> anyhow::Result<Pin> {
         let cfg = &config(TINY);
-        let spec = PinSpec { cfg, dims, scratch };
+        let spec = PinSpec {
+            cfg,
+            dims,
+            submit_rows: 1,
+            scratch,
+        };
         Pin::open(TINY, spec, PinCfg::stock(capacity))
     }
 

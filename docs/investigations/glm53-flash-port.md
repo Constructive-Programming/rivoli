@@ -27,6 +27,10 @@ was decided, and what is measured. Identity, tensor families and the shard heade
 ## 2. Decisions
 
 - **No converter.** The routed experts are read from the Hugging Face shards, two reads each, as DeepSeek V4.1's are.
+- **`--expert-copy DIR` streams a packed copy** (`pack_snapshot`, one lossless record an expert, one read a miss). The
+  pool keeps the records, so its slot is the largest aligned record and the partition counts those. A decode step
+  multiplies straight from them; a wide pass unpacks each expert into one scratch slot before its tiles. The device
+  run that holds its bits to the raw pool's is owed (`crates/engine/tests/glm53_moe.rs`).
 - **The sparse layers keep the 512-wide latent, not keys and values**: 1,024 bytes a token and layer, and the attention
   kernel takes the absorbed form. At 32k this state is 396 MiB with the index.
 - **A pass is 1 to 2,048 consecutive tokens** for every operator, decode being the pass of one. A prompt is cut in passes,

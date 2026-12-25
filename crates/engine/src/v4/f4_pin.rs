@@ -152,11 +152,12 @@ impl<L> SnapshotPin<L> {
         let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         // ZERO shared blocks: the shared expert is fp8 e4m3 and RESIDENT, so the routed set
         // holds the model's experts with none folded in.
-        let batch = Batch::union(d.top_k, d.rows, 0, set.expert_slot())?;
+        let batch = Batch::union(d.top_k, d.rows, 0, geom.pool_stride())?;
         let (placement, pool) = PoolPlan::for_set(d.label, &set, tier_cap, batch)
             .with_state(d.state)
             .decide(pin, &geom)?;
-        log_residency(d.label, tier_cap, &set, placement.pinned.len());
+        let pinned = (placement.pinned.len(), batch.unit_bytes);
+        log_residency(d.label, tier_cap, &set, pinned);
         let mut tier = DeviceTier::new(tier_cap)?;
         let embed = place_bf16(&mut tier, &st, d.names.embed)?;
         let head = match secondary_head {

@@ -10,29 +10,41 @@
 //! **The sum does not see residency.** Every pick's output goes to its rank slot and one fold adds
 //! them in rank order, so a row's bits are the same whatever the pool held.
 //!
-//! **Why no slot is evicted under a launch.** The pool overwrites a slot only inside a submit, and
-//! at every submit here all earlier launches that read an evictable slot have retired:
+//! **Raw slots or records.** Over a packed copy the pool's slots hold compressed records
+//! ([`Held::Records`]). A table launch multiplies straight from them; a tile's kernel reads raw
+//! matrices, so each expert's record is first unpacked into the one scratch slot. The schedule and
+//! the bits are the same.
+//!
+//! **Why no slot is evicted under a launch.** The launches that read a pool slot are the table's,
+//! a tile's over a raw slot, and the unpack of a record, which stands for all the launches of its
+//! tile. The pool overwrites a slot only for a submit, and at every submit here all earlier
+//! launches that read an evictable slot have retired:
 //! - the first submit of a pass follows [`RouterTap::wait`]. The tap's signal is on the null
 //!   stream behind the previous pass's fold, and that fold waited for the missing picks' stream;
 //! - a later batch of a tile is submitted either after a join of the whole device, or while the
 //!   current batch is held. A held expert may still MOVE. Its reads have landed by then (joined),
 //!   the launches that already read its old slot are on the null stream, where the move is queued
 //!   behind them, and the launches still to come take the new slot from `reslot`.
+//!
+//! **Why the unpack slot is never stale or torn.** Only a tile uses it, and the unpack, its
+//! expert's launches and the next expert's unpack are all on the null stream in that order. The
+//! missing picks' stream never touches it, and no submit writes it: it is scratch, not a pool slot.
 
-use super::{MLP_ROWS, MoeExtents, Routes, TABLE_PICKS, place};
+use super::{Held, MLP_ROWS, MoeExtents, Routes, TABLE_PICKS, place};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::glm53::geometry::{Dims, FP8_BLOCK};
-use crate::glm53::pin::expert_mlp;
+use crate::glm53::pin::{expert_mlp, expert_record};
 use crate::glm53::weights::MoePin;
 use crate::moe_shared::SharedMlp;
 use crate::moe_table::arith::{DeviceRows, expert_quantise};
-use crate::moe_table::decode::{RankFold, RouterTap, TableRun, TapShape};
+use crate::moe_table::decode::{RankFold, RouterTap, TableExpert, TableRun, TapShape};
 use crate::moe_table::tile::ExpertTile;
 use crate::moe_table::{ExpertRows, group_by_expert};
 use crate::resident::{Fp8Mlp, Shape, bproj_rows};
-use crate::routed::{MAX_BATCH, ResolvedBatch, RoutedPool};
+use crate::routed::{ExpertSlot, MAX_BATCH, ResolvedBatch, RoutedPool, slot_at};
 use crate::v4::engine::Fp8Bf16Gemv;
 use anyhow::{Context, Result, ensure};
+use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::quant::ExpertArith;
 use rivoli_backend::gpustream::{HipStream, Timeline, stream_signal};
 use rivoli_backend::hip::{
@@ -71,6 +83,8 @@ pub struct MoeScratch {
     up: DeviceBuf,
     table_inner: DeviceBuf,
     down: DeviceBuf,
+    /// Over a pool of records, the raw slot a tile's expert is unpacked into; `None` over raw slots.
+    unpacked: Option<DeviceBuf>,
     tap: RouterTap,
     /// `(row, rank)` u32 pairs the movers read, rewritten once per pass after the tap has landed.
     pairs: PinnedHostBuf,
@@ -96,8 +110,9 @@ struct Batch<'a> {
 }
 
 impl MoeScratch {
-    pub fn new(d: &Dims) -> Result<Self> {
-        let e = MoeExtents::new(d);
+    /// The buffers over a pool whose slots hold `held`.
+    pub fn new(d: &Dims, held: Held) -> Result<Self> {
+        let e = MoeExtents::new(d, held);
         let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
         let picks = d.rows * d.moe.top_k;
         Ok(Self {
@@ -114,6 +129,10 @@ impl MoeScratch {
             up: f32s(e.inner)?,
             table_inner: f32s(e.table_inner)?,
             down: f32s(e.down)?,
+            unpacked: match held {
+                Held::Raw => None,
+                Held::Records => Some(f32s(e.unpacked)?),
+            },
             tap: RouterTap::new(TapShape {
                 logits: e.logits,
                 // One row for every layer: a pass publishes after its tap has landed, when the
@@ -139,6 +158,7 @@ impl MoeScratch {
         let rows = [&self.xq, &self.logits, &self.shared, &self.ranks];
         let tiles = [&self.gathered, &self.gate, &self.up, &self.table_inner];
         let all = rows.into_iter().chain(tiles).chain([&self.down]);
+        let all = all.chain(&self.unpacked);
         all.map(DeviceBuf::len).sum()
     }
 
@@ -160,12 +180,18 @@ impl MoeScratch {
     /// # Safety
     /// [`Self::dense`]'s for `rows` and `pin`; `pool` holds this model's experts, and only this
     /// function launches on its slots.
+    ///
+    /// A pool that does not hold what the scratch was built for is refused.
     pub unsafe fn forward(
         &mut self,
         (pin, layer): (&MoePin, usize),
         pool: &mut RoutedPool,
         rows: Rows,
     ) -> Result<()> {
+        ensure!(
+            pool.is_fused_rans() == self.unpacked.is_some(),
+            "the pool and the scratch disagree on whether a slot holds a record"
+        );
         let (n, logits) = (rows.n, self.logits.ptr_mut());
         let mut src = Source { pool, layer };
         // SAFETY: the caller's contract, and buffers of `d.rows >= n` rows (`quantise` checks). The
@@ -186,10 +212,11 @@ impl MoeScratch {
         }
         // SAFETY: as above; `ranks` is whichever buffer now holds every pick at its rank.
         unsafe {
-            let ranks = if (1..=src.pool.max_batch()).contains(&union.len()) {
-                self.table(&mut src, &union)?
-            } else {
-                self.tile(&mut src)?
+            let one_table = (1..=src.pool.max_batch()).contains(&union.len());
+            let ranks = match (one_table, &self.unpacked) {
+                (false, _) => self.tile(&mut src)?,
+                (true, None) => self.table((&mut src, &union), expert_mlp)?,
+                (true, Some(_)) => self.table((&mut src, &union), expert_record)?,
             };
             let fold = RankFold {
                 shared: self.shared.ptr().cast(),
@@ -284,12 +311,17 @@ impl MoeScratch {
     }
 
     /// Every pick as one of two table launches: the resident ones on the null stream at once, the
-    /// missing ones on their own stream behind their tickets. Returns the picks at their ranks.
+    /// missing ones on their own stream behind their tickets. `read` is a slot as its launches take
+    /// it, between `hidden` and `inter`. Returns the picks at their ranks.
     ///
     /// # Safety
     /// `xq` is quantised and has landed; no launch still reads a slot the submit may evict (module
     /// header).
-    unsafe fn table(&mut self, src: &mut Source<'_>, union: &[usize]) -> Result<*const f32> {
+    unsafe fn table<E: TableExpert>(
+        &mut self,
+        (src, union): (&mut Source<'_>, &[usize]),
+        read: fn(ExpertSlot, usize, usize) -> E,
+    ) -> Result<*const f32> {
         let (hidden, top_k) = (self.d.hidden, self.d.moe.top_k);
         let batch = (src.layer, union, &[][..]);
         src.pool.submit_batch(batch, self.routes.choice(), &mut self.now)?;
@@ -301,7 +333,7 @@ impl MoeScratch {
         let (hits, misses): (Vec<usize>, Vec<usize>) = (0..at.len()).partition(resident);
         let x = |i: usize| (self.xq.ptr().cast::<f32>()).wrapping_add(i / top_k * hidden);
         let inter = self.d.moe.inter;
-        let expert = |&i: &usize| (expert_mlp(self.now.slots[at[i]], hidden, inter), x(i));
+        let expert = |&i: &usize| (read(self.now.slots[at[i]], hidden, inter), x(i));
         let [on_hand, late] = [&hits, &misses].map(|s| s.iter().map(expert).collect::<Vec<_>>());
         let n_hits = hits.len();
         // SAFETY: the picks are at most `TABLE_PICKS`, so both runs lie in the two buffers and
@@ -330,9 +362,9 @@ impl MoeScratch {
     ///
     /// # Safety
     /// [`TableRun::launch`]'s, with `at + experts.len() <= TABLE_PICKS`.
-    unsafe fn table_run(
+    unsafe fn table_run<E: TableExpert>(
         &mut self,
-        experts: &[(Fp8Mlp, *const f32)],
+        experts: &[(E, *const f32)],
         at: usize,
         stream: *mut std::ffi::c_void,
     ) -> Result<()> {
@@ -454,13 +486,32 @@ impl MoeScratch {
                 continue;
             }
             src.pool.wait_on(ticket, NULL_STREAM)?;
-            let w = expert_mlp(self.now.slots[i], self.d.hidden, self.d.moe.inter);
+            // SAFETY: the caller's contract; the ticket's wait is queued.
+            let w = unsafe { self.raw(self.now.slots[i])? };
             for at in pairs.clone().step_by(MLP_ROWS) {
                 // SAFETY: the caller's contract; at most `MLP_ROWS` pairs from `at`.
                 unsafe { self.expert(w, at, MLP_ROWS.min(pairs.end - at))? };
             }
         }
         Ok(())
+    }
+
+    /// The expert in `slot` as the matrices a tile reads: the slot's own, or its record unpacked
+    /// into the scratch slot, where it stays until the next call.
+    ///
+    /// # Safety
+    /// `slot` stays until the null stream has run this, behind its bytes' landing.
+    unsafe fn raw(&mut self, slot: ExpertSlot) -> Result<Fp8Mlp> {
+        let (hidden, inter) = (self.d.hidden, self.d.moe.inter);
+        let Some(to) = &mut self.unpacked else {
+            return Ok(expert_mlp(slot, hidden, inter));
+        };
+        let (to, runs) = (to.ptr_mut(), RoutedFmt::Fp8.slot_offsets(hidden, inter));
+        // SAFETY: the scratch slot is a raw slot of this format, so every run lies inside it.
+        unsafe {
+            expert_record(slot, hidden, inter).unpack(to, runs)?;
+            Ok(expert_mlp(slot_at(to, &runs), hidden, inter))
+        }
     }
 
     /// One expert over the `n` pairs from `at`, each output to its rank slot.

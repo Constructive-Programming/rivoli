@@ -6,7 +6,7 @@
 
 use super::geometry::Dims;
 use super::linear::{self, LinearRows, LinearScratch, LinearState};
-use super::moe::MoeExtents;
+use super::moe::{Held, MoeExtents};
 use super::moe::run::{MoeScratch, Rows};
 use super::pin::{Pin, PinSpec};
 use super::sparse::{self, SparseScratch, SparseState, SparseStep};
@@ -26,6 +26,9 @@ use std::time::Instant;
 
 /// The most tokens of a prompt one pass carries.
 pub const PASS_ROWS: usize = 2048;
+
+/// The token rows one submit carries: a decode step's.
+const SUBMIT_ROWS: usize = 1;
 
 /// One layer's attention state, of its pin's kind.
 enum AttnState {
@@ -128,11 +131,11 @@ impl Streams {
 }
 
 /// Device bytes an engine allocates beside the weights, the pool and `Dims::state_bytes`.
-pub fn scratch_bytes(d: &Dims) -> usize {
+pub fn scratch_bytes(d: &Dims, held: Held) -> usize {
     let [h, x, sub, post, comb, even] = stream_floats(d);
     let own = (2 * h + x + sub + post + comb + even + d.vocab) * size_of::<f32>();
     let sparse = d.sparse.scratch(d.hidden, d.rows).total();
-    own + linear::scratch_bytes(d) + sparse + MoeExtents::new(d).bytes()
+    own + linear::scratch_bytes(d) + sparse + MoeExtents::new(d, held).bytes()
 }
 
 /// A loaded model and one sequence.
@@ -157,10 +160,12 @@ impl Glm53Engine {
         max_ctx: usize,
     ) -> Result<Self> {
         let d = Dims::new(cfg, max_ctx, PASS_ROWS.min(max_ctx))?;
+        let held = Held::of(pin.expert_source);
         let spec = PinSpec {
             cfg,
             dims: &d,
-            scratch: scratch_bytes(&d),
+            submit_rows: SUBMIT_ROWS,
+            scratch: scratch_bytes(&d, held),
         };
         let pin = Pin::open(dir, spec, pin)?;
         let attn = (0..d.layers)
@@ -176,7 +181,7 @@ impl Glm53Engine {
             parts: Sublayers {
                 linear: LinearScratch::new(&d)?,
                 sparse: SparseScratch::new(&d)?,
-                moe: MoeScratch::new(&d)?,
+                moe: MoeScratch::new(&d, held)?,
             },
             streams: Streams::new(&d)?,
             head: HeadOut::new(d.vocab)?,

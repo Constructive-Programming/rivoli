@@ -22,6 +22,7 @@ refuse mtp "DRAFT LAYER" --mtp --bench 1
 refuse scales-in-ram "streams no V4.1 snapshot" --scales-in-ram --bench 1
 refuse fetch-ring "wired into the DeepSeek V4.1 pin only" --fetch-ring 8 --bench 1
 refuse dspark "3-layer drafter" --dspark "$SCRATCH" --bench 1
+refuse scales-vs-copy "cannot be used with" --scales-in-ram --expert-copy "$SCRATCH" --bench 1
 refuse_clap_exclusivity
 refuse bench-zero "not in 1.." --bench 0
 [ -z "$REFUSALS_ONLY" ] || { smoke_done; exit 0; }
@@ -30,6 +31,7 @@ refuse bench-zero "not in 1.." --bench 0
 # The URL names no server on purpose: an unreachable store is a warning, not the refusal.
 echo 'postgresql://127.0.0.1:1/none' >"$SCRATCH/store.url"
 refuse_open ctx-ceiling "exceeds 1048576" --ctx 1048577 --bench 1
+refuse_other_copy
 refuse_open prompt-store "needs a V4.1 run with --dspark" --ctx 512 --port "$PORT" --prompt-store "$SCRATCH/store.url"
 
 end_of_reply_cell

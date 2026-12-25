@@ -21,10 +21,14 @@ const WIDENED: [&str; 5] = [
     "_compress_ape",
 ];
 
-/// Every routed expert of the decoder, read in place.
+/// The routed experts of the decoder.
+pub fn expert_dims(d: &Dims) -> SetDims {
+    SetDims::new(d.dense..d.layers, d.moe.experts, d.hidden, d.moe.inter)
+}
+
+/// Every one of them, read in place.
 pub fn open_experts(st: &Safetensors, d: &Dims) -> Result<ExpertSet> {
-    let dims = SetDims::new(d.dense..d.layers, d.moe.experts, d.hidden, d.moe.inter);
-    ExpertSet::open_fp8_snapshot(st, dims)
+    ExpertSet::open_fp8_snapshot(st, expert_dims(d))
 }
 
 /// Is `name` placed? Not the experts, the router bias (host-side), the draft layers stored after

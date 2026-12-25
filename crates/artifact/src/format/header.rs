@@ -418,7 +418,7 @@ impl RoutedFmt {
     /// all `i_dim` (`ceil(i/32) == 4·ceil(i/128)`, i.e. `i mod 128 ∈ {0} ∪ {97..127}`), both
     /// models' dimensions included; `quant::f4_slot_offsets` has the arithmetic. Derived here,
     /// so the pairing is unrepresentable rather than merely warned about.
-    pub(super) fn slot_offsets(self, expert_in: usize, moe_inter: usize) -> [usize; 6] {
+    pub fn slot_offsets(self, expert_in: usize, moe_inter: usize) -> [usize; 6] {
         use crate::quant::{
             f4_slot_offsets, i4_slot_offsets, mxfp8_slot_offsets, nvfp4_slot_offsets,
             vq_slot_offsets,

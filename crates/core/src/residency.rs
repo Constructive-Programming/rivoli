@@ -203,6 +203,27 @@ pub struct Partition {
     pub streamed: Vec<UnitId>,
 }
 
+/// `count` equal-sized streamable units with dense ascending ids — the priority list
+/// `partition()` pins a PREFIX of.
+///
+/// The ORDER is the caller's claim and stays documented at the caller (the engine's
+/// `PoolPlan::for_set` for a set streamed whole). What is here is only the construction, which is where the
+/// saturating conversions live and is identical wherever the units are equal.
+///
+/// `saturating` rather than `?` on both casts: a `usize` that does not fit a `u32` id means
+/// four billion experts, and a partition over a truncated list would be a wrong answer where
+/// a clamped one is merely a refusal downstream.
+pub fn stream_units(count: usize, unit: usize) -> Vec<Unit> {
+    let unit = u64::try_from(unit).unwrap_or(u64::MAX);
+    let bytes = NonZeroU64::new(unit).unwrap_or(NonZeroU64::MIN);
+    (0..count)
+        .map(|i| Unit {
+            id: UnitId(u32::try_from(i).unwrap_or(u32::MAX)),
+            bytes,
+        })
+        .collect()
+}
+
 /// THE P6 function. `ordered` is the caller's priority order (highest value first — for a
 /// cyclic dense model, layer order; for MoE, whatever the residency evidence says);
 /// `free` is what the machine has at run time; `floor` is what must be paid first.
@@ -256,13 +277,8 @@ mod tests {
     #[test]
     fn a_chain_of_pools_pins_one_prefix_whatever_the_unit_sizes() {
         let (a, b) = (4_481_024u64, 4_231_168u64);
-        let pinned = |unit: u64, n: u32, free: u64, charged: u64| {
-            let us: Vec<Unit> = (0..n)
-                .map(|i| Unit {
-                    id: UnitId(i),
-                    bytes: std::num::NonZeroU64::new(unit).unwrap(),
-                })
-                .collect();
+        let pinned = |unit: u64, n: usize, free: u64, charged: u64| {
+            let us = stream_units(n, unit as usize);
             let floor = Floor {
                 always_resident: Bytes(charged),
                 kv_at_max_ctx: Bytes(0),

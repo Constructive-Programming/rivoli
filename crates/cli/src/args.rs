@@ -305,9 +305,10 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with = "expert_copy")]
     pub(crate) scales_in_ram: bool,
 
-    /// V4.1 only: stream routed experts from this rANS-head copy of the snapshot (written by
-    /// `pack_snapshot`), one contiguous read per miss. Refused unless the copy was written from
-    /// this snapshot's revision.
+    /// V4.1 and GLM-5.3-Flash only: stream routed experts from this packed copy of the snapshot
+    /// (written by `pack_snapshot`), one contiguous read per miss. GLM-5.3-Flash also keeps the
+    /// experts packed in memory, so the same budget holds more of them. Refused unless the copy
+    /// was written from this snapshot's revision.
     #[arg(long, value_name = "DIR")]
     pub(crate) expert_copy: Option<String>,
 

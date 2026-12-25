@@ -451,11 +451,11 @@ fn qwen_flash_next_row_is_the_s6_truth() {
     ]);
 }
 
-/// **The four snapshot knobs belong to V4.1 alone**, every architecture checked: V4.1 supports them,
-/// every other row refuses each with its own reason, and the reasons carry the fragments
+/// **The four snapshot knobs belong to V4.1**, every architecture checked: V4.1 supports them,
+/// GLM-5.3-Flash `--expert-copy` alone, every other cell refuses with the knob's own reason, and the reasons carry the fragments
 /// `tests/smoke-glm.sh` asserts the CLI's stderr against.
 #[test]
-fn v41_knobs_are_v41s_alone() {
+fn v41_knobs_are_v41s_but_for_the_copy_glm5_next_reads() {
     use super::v41_knob::{
         DSPARK_DRAFTS_FOR_V41_ONLY, EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
         FETCH_RING_IS_WIRED_INTO_V41,
@@ -481,7 +481,8 @@ fn v41_knobs_are_v41s_alone() {
     assert_eq!(knobs.len(), 4, "the four knobs, from Flag::ALL");
     for arch in Arch::ALL {
         for &k in &knobs {
-            let want = if arch == Arch::V41 {
+            let copied = (arch, k) == (Arch::Glm5Next, V41Knob::ExpertCopy);
+            let want = if arch == Arch::V41 || copied {
                 Outcome::Support
             } else {
                 Outcome::Refuse(refusal(k))
@@ -508,7 +509,7 @@ fn v41_knobs_are_v41s_alone() {
 }
 
 /// GLM-5.3-Flash's row, cell by cell. The V4.1 knobs are pinned over every architecture
-/// by [`v41_knobs_are_v41s_alone`].
+/// by [`v41_knobs_are_v41s_but_for_the_copy_glm5_next_reads`].
 #[test]
 fn glm5_next_row_cell_by_cell() {
     let g = |f| decide(Arch::Glm5Next, f);

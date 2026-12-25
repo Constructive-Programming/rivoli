@@ -11,6 +11,7 @@
 use crate::device::VmmBuf;
 use crate::fetch::asyncfetch::RamDecode;
 use crate::fetch::stream::{ALIGN, slot_span};
+use crate::pool_slot::{PoolKind, pool_kind};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::scale_head::{PackedHeads, split_at_head};
 use rivoli_artifact::format::{BlockCodec, ExpertSet, ReadRegion, RoutedFmt, check_slot_fit};
@@ -34,6 +35,8 @@ pub struct ProjSlot {
 /// gate, up, down.
 #[derive(Clone, Copy)]
 pub struct ExpertSlot {
+    /// The block's first byte: where a record the pool keeps compressed starts.
+    pub base: *const u8,
     pub gate: ProjSlot,
     pub up: ProjSlot,
     pub down: ProjSlot,
@@ -65,6 +68,7 @@ pub unsafe fn slot_at(base: *const u8, off: &[usize; 6]) -> ExpertSlot {
     // SAFETY: forwarded from this function's own contract.
     unsafe {
         ExpertSlot {
+            base,
             gate: proj_at(base, off[0], off[1]),
             up: proj_at(base, off[2], off[3]),
             down: proj_at(base, off[4], off[5]),
@@ -80,38 +84,6 @@ pub fn expert_key(layer: usize, expert: usize) -> u32 {
         "layer {layer}/expert {expert} exceed the 16-bit pool key packing"
     );
     ((layer as u32) << 16) | expert as u32
-}
-
-/// What one resident pool slot holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PoolKind {
-    /// Raw (or CPU-decoded zstd) experts, `stride` bytes each.
-    Raw,
-    /// Every block is rANS and the records are smaller than the raw slot: the pool stores
-    /// compressed records and decodes into a per-layer scratch slot on demand.
-    Rans,
-    /// Every block is one fused rANS record (`FMX8` or `FFP8`) and the records are smaller than
-    /// the raw slot: the pool stores compressed records with ZERO decode scratch VMM and the fused
-    /// MoE kernel consumes them straight from the slot.
-    Fused,
-}
-
-/// What a pool slot holds, and the bytes it occupies, from the table. A set whose every block
-/// is rANS (or every block a fused rANS record) with records smaller than the raw slot keeps them
-/// compressed in a slot sized to the largest aligned record; any other set holds raw experts at
-/// `stride`.
-fn pool_kind(table: &[ReadRegion], stride: usize) -> (PoolKind, usize) {
-    let max_disk = table
-        .iter()
-        .map(|r| r.span.window().nbytes)
-        .max()
-        .unwrap_or(stride);
-    let all = |f: fn(BlockCodec) -> bool| table.iter().all(|r| f(r.span.codec));
-    match (all(BlockCodec::is_rans), all(BlockCodec::is_fused_rans)) {
-        (true, _) if max_disk < stride => (PoolKind::Rans, max_disk),
-        (_, true) if max_disk < stride => (PoolKind::Fused, max_disk),
-        _ => (PoolKind::Raw, stride),
-    }
 }
 
 /// The routed set's geometry: the projection offsets, which format decodes it, the slot
@@ -387,7 +359,7 @@ impl RoutedGeom {
     }
 
     /// Bytes one resident pool slot occupies — see [`PoolKind`].
-    pub(super) fn pool_stride(&self) -> usize {
+    pub fn pool_stride(&self) -> usize {
         self.pool_stride
     }
 

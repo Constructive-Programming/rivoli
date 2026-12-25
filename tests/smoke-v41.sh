@@ -37,10 +37,7 @@ refuse scales-vs-copy "cannot be used with" --scales-in-ram --expert-copy "$SCRA
 refuse ring-not-pow2 "is not a power of two" --fetch-ring 48 --bench 1
 refuse_witnessed ring-below-batch "at or above the reads one layer" \
     --max-mem "$MEM" --fetch-ring 32 --bench 1
-mkdir -p "$SCRATCH/other-copy"
-echo "not-this-snapshot" > "$SCRATCH/other-copy/REVISION"
-refuse_witnessed copy-revision "streams another model's experts" \
-    --max-mem "$MEM" --expert-copy "$SCRATCH/other-copy" --bench 1
+refuse_other_copy
 
 # --- bench cell: the one decode cell, witnessed, ids non-empty ----------------------
 # run_arm owns the flock and samples the KFD witness every 5 s for the arm's duration; it

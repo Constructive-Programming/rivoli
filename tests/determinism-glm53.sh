@@ -7,7 +7,8 @@
 #   red-proof:  tests/determinism-glm53.sh --self-test   (deviceless)
 #               tests/determinism-glm.sh --compare <a.ids> <b.ids>   (the cross-budget predicate)
 #
-# A given budget runs alone, with no cross-budget claim.
+# A given budget runs alone, with no cross-budget claim. EXPERT_COPY=<dir> (no spaces) runs every arm
+# from that packed copy of the snapshot (`--expert-copy`).
 set -euo pipefail
 
 source "$(dirname "$0")/smoke-lib.sh"

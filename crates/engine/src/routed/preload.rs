@@ -29,8 +29,8 @@
 //!    goes through `alloc` (policy + arena), never through `submit`, so both counters
 //!    stay 0.
 
-use super::geom::PoolKind;
 use super::{RoutedGeom, RoutedPool, expert_key};
+use crate::pool_slot::PoolKind;
 use anyhow::{Context, Result, bail, ensure};
 use rivoli_artifact::format::{ReadRegion, read_regions_into};
 use std::time::Instant;
