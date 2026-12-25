@@ -4543,3 +4543,36 @@ CLEAN). Each reddens `every_case_is_inside_its_bar_of_the_f64_oracle` and only t
 
 The unplanted kernel's worst cases are 4.3e-6 (spread logits, bar 1.4e-4), 1.3e-5 (sharp, 7.2e-4) and 1.0e-3 (offset by
 4096, 5.8e-2). `qwen_qsa_tile` and `kernel_qwen_qsa_group` stay green over the shared tile loop.
+
+**The first-party anchor, `glm53_flash_anchor.rs` and its regeneration script** (deviceless, each planted, seen, restored):
+
+| plant | failure |
+|---|---|
+| one bit of `glm53-flash-anchor-bf16-1.bin` | `every_file_is_the_one_the_table_pins` names the file |
+| one bit of the fp8 shard | the same test: `fp8-1: model-00001-of-00001.safetensors` |
+| the stream-mixing matrix not transposed | `ffn_hc.hidden_streams: 5.2362615e-1 off, tolerance 2.204e-5` |
+| the driver does not widen the convolution weight | `floors too wide for fp32 rounding: {'attn_hc.hidden_streams': 0.0247...` |
+| a defect declared at the wrong tap | `hc_sinkhorn_order: first moved layers.0.attn_hc.comb, declared attn_hc.post` |
+
+Two were red unplanted while it was built: `dense.gate` and `dense.up` had been measured and were in no golden, and the
+script reported a stale golden as `DIFFERS`.
+
+**The architecture's doors** (deviceless, each exit 101, then restored):
+
+| plant | failure |
+|---|---|
+| the nested `glm5_next_text`, then `glm5_next_vision`, accepted | `must not resolve` |
+| the root identity not checked | `/architectures was mutated to a wrong value and the config still parsed` |
+| `--mtp` answered as supported | the row test: `left: Support, right: Refuse("--mtp needs...` |
+| `--dspark` supported on every architecture | `v41_knobs_are_v41s_alone` |
+| `--dspark` never put to the table | `--dspark is never put to the legality table` |
+| the context ceiling doubled | the refusal no longer names 1048576 |
+| GLM-5.2's framing used for `--port` | `--port must be refused: Glm5Next` |
+| another architecture's anchor magic | `two architectures share a magic` |
+
+Three names cited in earlier sections changed the same day: `QWEN_FORMAT_IS_FP8` is `EXPERT_FORMAT_IS_FP8_BLOCK128`,
+`expert_read_knobs_are_v41s_alone` is `v41_knobs_are_v41s_alone`, and `dispatch_opens_each_qwen_member_as_itself` is
+`dispatch_opens_each_vendored_checkpoint_as_itself`.
+
+**The recurrent carry, `recurrent_carry/tests.rs`** (deviceless): the save removed gives `1 of 2 rows` wrong; a replay from
+row 0 gives `2 of 3 rows` wrong; a second rollback allowed fails on `unwrap_err()`.

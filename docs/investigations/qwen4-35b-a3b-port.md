@@ -982,7 +982,7 @@ split; an edit to `indexer.rs` or `qsa/device.rs` shrinks it (§8).
   `bench.rs:314`.
   *Done 2026-12-22:* the three bails and their constant are gone (Q1 item 4 describes them as they
   stood). The renderer is `serve/chatml.rs::chatml_prompt`, called by both doors. What asserts the
-  dispatch now is `dispatch_opens_each_qwen_member_as_itself` in `main.rs`.
+  dispatch now is `dispatch_opens_each_qwen_member_as_itself` in `main.rs`. (Named `dispatch_opens_each_vendored_checkpoint_as_itself` since 2026-12-25.)
 - **Gate scripts** (lane E). The smoke gates are cell lists over `tests/smoke-lib.sh`, and
   bash is under the duplication gate, so no member script may carry a copy of a sibling cell.
   A member wrapper is one of two shapes and nothing else: (1) where the member runs the
