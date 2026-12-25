@@ -4648,3 +4648,22 @@ under `--compare`; a missing `glm53-reference-load32.ids` gives exit 1, never a 
 
 On the device (`kernel_fp8_rans.rs`, `glm53_moe.rs`) the wrong models are planted in the tests, which fail if one of them
 agrees: another expert's record, and an unpack slot that still holds its neighbour.
+
+**Drafting with the extra layer** (deviceless, each planted, seen, restored). Left is the defect:
+
+| plant | failure |
+|---|---|
+| the draft layer not placed | `left: (0, 1728) right: (31, 1728)` |
+| the rollback's bytes not charged | `4726784` against `161816576` |
+| one saved carry not charged | `11648` against `22912` |
+| drafts accepted without the prefix rule | `2` against `1` |
+| the unread position one late | `([1, 9], 11)` against `([1, 9], 10)` |
+| the flag refused for this member | `("glm5-next", "--mtp") must decode` |
+| `pack_snapshot` leaves layer 45 out | `3..45` against `3..46` |
+| a copy without a layer the run holds | `L00.fp8 header` |
+| the pieces of an expert split over two shards merged | `len: 24576` against `len: 16384` |
+| a split at an unaligned block accepted | `mixed layouts open` |
+| the split reads not charged to the ring | `[64, 64]` against `[64, 128]` |
+
+`tests/glm53-mtp-lossless.sh` against a stub binary: 0 when equal, 2 when no draft was accepted, 1 when ids differ, and 0 for
+`--expect-red=zh` on a planted difference in that prompt.

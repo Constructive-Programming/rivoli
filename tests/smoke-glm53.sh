@@ -18,7 +18,6 @@ smoke_setup smoke-glm53 18179 "$@"
 [ -d "$ARTIFACT" ] || { echo "FAIL: snapshot dir missing: $ARTIFACT" >&2; exit 2; }
 
 # --- refusals that run before any weight is placed ---
-refuse mtp "DRAFT LAYER" --mtp --bench 1
 refuse scales-in-ram "streams no V4.1 snapshot" --scales-in-ram --bench 1
 refuse fetch-ring "wired into the DeepSeek V4.1 pin only" --fetch-ring 8 --bench 1
 refuse dspark "3-layer drafter" --dspark "$SCRATCH" --bench 1

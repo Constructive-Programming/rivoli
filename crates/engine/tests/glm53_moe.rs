@@ -530,6 +530,13 @@ fn a_tile_is_its_rows_one_at_a_time() {
         let one = rig.mixture(&mut pool, 0, r..r + 1);
         assert_bits(want, &one, &format!("row {r}"));
     }
+    // A verified step's widths, over a pool of one batch: its rows take turns in it.
+    let mut pool = disk.pool(BATCH);
+    for rows in [0..2, 2..5, 5..9] {
+        let step = rig.mixture(&mut pool, 0, rows.clone());
+        let want = &tile[rows.start * HIDDEN..rows.end * HIDDEN];
+        assert_bits(want, &step, &format!("rows {rows:?} in one step"));
+    }
 }
 
 /// The device against the host model, and every wrong model against the device. The order plant

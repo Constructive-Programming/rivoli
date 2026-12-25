@@ -98,9 +98,11 @@ pub struct RoutedGeom {
     /// compressed record's aligned superset for a compressed one ([`PoolKind`]).
     pool_stride: usize,
     kind: PoolKind,
-    /// `per_expert` regions per `(layer - first_layer) * n_experts + expert`, flattened.
+    /// Every expert's regions, `(layer - first_layer) * n_experts + expert` major, flattened.
     table: Vec<ReadRegion>,
-    per_expert: usize,
+    /// Where each expert's regions start in `table`, and its end. Not a fixed count: a snapshot
+    /// expert that a shard boundary splits is more reads than its neighbours.
+    at: Vec<usize>,
     /// The row basis of `table`, kept WITH the table rather than beside it in
     /// [`RoutedPool`](super::RoutedPool): `(layer - first_layer) * n_experts + expert`
     /// indexed with a `first_layer` from somewhere else reads a different layer's expert
@@ -153,7 +155,8 @@ impl RoutedGeom {
         let n_experts = src.n_experts();
         let first_layer = layers.start;
         let rows = layers.len() * n_experts;
-        let mut table = Vec::with_capacity(rows * src.regions_per_expert());
+        let mut table = Vec::new();
+        let mut at = vec![0];
         for l in layers {
             for e in 0..n_experts {
                 let regions = src.read_regions(l, e)?;
@@ -161,18 +164,10 @@ impl RoutedGeom {
                     Some(h) => split_at_head(&regions, h.head).1,
                     None => regions,
                 });
+                at.push(table.len());
             }
         }
         ensure!(!table.is_empty(), "an empty routed set");
-        // Uniform by construction (a snapshot refuses an expert laid out unlike the first, and
-        // `scale_head` puts each of its regions wholly on one side), re-asserted where the row
-        // arithmetic below spends it.
-        ensure!(
-            table.len().is_multiple_of(rows),
-            "{} read regions do not split evenly over {rows} experts",
-            table.len()
-        );
-        let per_expert = table.len() / rows;
         if let Some(h) = &ram {
             // The RAM decode writes `[0, head)` of every slot, which the table no longer reads:
             // the head must be this set's own, or the slot keeps bytes neither path wrote.
@@ -193,7 +188,7 @@ impl RoutedGeom {
             pool_stride,
             kind,
             table,
-            per_expert,
+            at,
             first_layer,
             n_experts,
             ram,
@@ -202,9 +197,16 @@ impl RoutedGeom {
         Ok(me)
     }
 
-    /// Regions per expert — how many reads (and staging slots) one miss costs.
-    pub(super) fn per_expert(&self) -> usize {
-        self.per_expert
+    /// The reads (and staging slots) a miss costs: the fewest any expert takes, and the most that
+    /// one layer's experts take beyond that together. A batch is of one layer, so the two bound it.
+    fn reads(&self) -> (usize, usize) {
+        let counts: Vec<usize> = self.at.windows(2).map(|w| w[1] - w[0]).collect();
+        let least = counts.iter().copied().min().unwrap_or(0);
+        let extra = |layer: &[usize]| layer.iter().map(|n| n - least).sum();
+        (
+            least,
+            counts.chunks(self.n_experts).map(extra).max().unwrap_or(0),
+        )
     }
 
     /// The longest single read, which sizes a bounce slot.
@@ -220,10 +222,9 @@ impl RoutedGeom {
     /// **Every region must land inside one slot, and every compressed record must start
     /// block-aligned, fit a pool slot as its aligned superset, and shrink.**
     ///
-    /// Every expert is checked, not expert 0 as a representative: a set's layout is uniform
-    /// today (a layer file's one region sits at offset 0 with the expert's raw length, and
-    /// `ExpertSet::open_snapshot` refuses an expert whose lengths or offsets differ from the
-    /// first), but the device copies this licenses are unchecked, so the fact they rest on is
+    /// Every expert is checked, not expert 0 as a representative: a set's slot layout is uniform
+    /// (a layer file's one region sits at offset 0 with the expert's raw length, and
+    /// `ExpertSet::open_snapshot` places every expert in the first one's), but the device copies this licenses are unchecked, so the fact they rest on is
     /// proven here rather than borrowed from another crate. The record conditions likewise
     /// re-assert what an indexed file's open already validated (`parse_and_check_entry`: an
     /// aligned offset, `disk_len <= stride`, `disk_len < expert_bytes`), at the boundary that
@@ -235,7 +236,8 @@ impl RoutedGeom {
             "routed .{fmt} slot stride {} is not a multiple of the {ALIGN}-byte O_DIRECT block",
             self.stride,
         );
-        for (row, regions) in self.table.chunks(self.per_expert).enumerate() {
+        for (row, ends) in self.at.windows(2).enumerate() {
+            let regions = &self.table[ends[0]..ends[1]];
             let (layer, expert) = (
                 self.first_layer + row / self.n_experts,
                 row % self.n_experts,
@@ -315,8 +317,10 @@ impl RoutedGeom {
     /// occupy, 0 without them.
     pub fn fetch_shape(&self, max_batch: usize) -> FetchShape {
         let ram_heads = self.ram.as_ref().map_or(0, |h| h.buf.mapped());
+        let (reads_per_expert, split_reads) = self.reads();
         FetchShape {
-            reads_per_expert: self.per_expert(),
+            reads_per_expert,
+            split_reads,
             max_batch,
             slot_span: Bytes(slot_span(self.max_read()) as u64),
             ram_resident: Bytes(ram_heads as u64),
@@ -352,7 +356,7 @@ impl RoutedGeom {
         tracing::info!(
             "expert source applied: {mode}: {} read(s)/miss, {:.0} B/miss from disk, {:.0} B/miss \
              from RAM; ring {ring}",
-            self.per_expert,
+            self.reads().0,
             disk as f64 / experts,
             ram as f64 / experts,
         );
@@ -374,9 +378,10 @@ impl RoutedGeom {
     /// indexing the table with its own basis removes the disagreement instead of
     /// checking for it.
     pub(super) fn regions(&self, layer: usize, expert: usize) -> Result<&[ReadRegion]> {
-        let i = (self.row(layer)? * self.n_experts + expert) * self.per_expert;
-        self.table
-            .get(i..i + self.per_expert)
+        let row = self.row(layer)? * self.n_experts + expert;
+        self.at
+            .get(row..row + 2)
+            .and_then(|ends| self.table.get(ends[0]..ends[1]))
             .context("unreachable: `row` bounds both indices")
     }
 
@@ -419,7 +424,7 @@ impl RoutedGeom {
 
     /// How many layer rows the table holds — the row basis [`Self::row`] bounds against.
     fn rows(&self) -> usize {
-        self.table.len() / (self.n_experts * self.per_expert)
+        self.total_experts() / self.n_experts
     }
 
     /// The stored layer ids this set covers, in table order.
@@ -439,7 +444,7 @@ impl RoutedGeom {
     /// Every `(layer, expert)` this set can hold, `rows · n_experts` — the population a
     /// preload must place to call itself complete.
     pub(super) fn total_experts(&self) -> usize {
-        self.table.len() / self.per_expert
+        self.at.len() - 1
     }
 }
 

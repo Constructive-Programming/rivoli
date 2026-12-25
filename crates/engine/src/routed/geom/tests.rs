@@ -1,6 +1,8 @@
 //! The open-time slot checks, on hand-built tables: the precondition every unchecked device copy
 //! into a pool slot leans on.
 
+#![allow(clippy::unwrap_used)] // a panic here is the report
+
 use super::*;
 use crate::pool_slot::tests::{RAW, STRIDE, region};
 use rivoli_artifact::format::DiskSpan;
@@ -24,8 +26,8 @@ fn geom(table: Vec<ReadRegion>) -> RoutedGeom {
         pool_stride,
         kind,
         n_experts: table.len(),
+        at: (0..=table.len()).collect(),
         table,
-        per_expert: 1,
         first_layer: 0,
         ram: None,
     }
@@ -64,6 +66,7 @@ fn every_broken_slot_precondition_is_refused() {
         ("record past the pool slot", {
             let mut g = geom(vec![region(0, A, BlockCodec::Rans)]);
             g.table.push(region(A, 2 * A, BlockCodec::Rans));
+            g.at.push(2);
             g.n_experts = 2;
             g
         }),
@@ -91,4 +94,23 @@ fn every_broken_slot_precondition_is_refused() {
     for (name, g) in cases {
         assert!(g.check_reads_fit_their_slots().is_err(), "{name} accepted");
     }
+}
+
+/// Two layers of two experts, the last in three pieces: every lookup returns its own expert's
+/// regions, and the ring is charged the two extra reads once, not for every expert.
+#[test]
+fn an_expert_in_more_pieces_keeps_every_row_and_adds_its_reads_once() {
+    let mut g = geom((0..6).map(|k| raw(k * A)).collect());
+    g.at = vec![0, 1, 2, 3, 6];
+    g.n_experts = 2;
+    let begins = |layer, expert| -> Vec<usize> {
+        let regions = g.regions(layer, expert).unwrap();
+        regions.iter().map(|r| r.span.begin / A).collect()
+    };
+    assert_eq!(begins(0, 1), [1]);
+    assert_eq!(begins(1, 0), [2]);
+    assert_eq!(begins(1, 1), [3, 4, 5]);
+    assert_eq!((g.layer_range(), g.total_experts()), (0..2, 4));
+    let shape = g.fetch_shape(8);
+    assert_eq!((shape.reads_per_expert, shape.split_reads), (1, 2));
 }

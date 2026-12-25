@@ -138,10 +138,6 @@ pub(super) const GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR: &str = "--trace still c
      the layer id descending, so each prefill tile lands as a single pseudo-token. The DECODE \
      half is faithful";
 
-pub(super) const GLM5_NEXT_MTP_NOT_BUILT: &str = "--mtp needs this checkpoint's DRAFT LAYER (stored \
-     after the 45 decoder layers), which this build neither loads nor runs: there is no draft \
-     step and no verify pass on this architecture yet. Run without --mtp for the same text";
-
 /// `--mode` on Small: a loud fallback on [`INKLING_MINI_FORMAT_IS_BF16`]'s argument — the
 /// checkpoint ships MXFP8, repacked byte for byte into `.mxfp8`, and `Refuse` would kill the
 /// no-flags invocation on a clap default. Residency moves with `--max-mem`.

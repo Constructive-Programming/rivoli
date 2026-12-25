@@ -109,6 +109,7 @@ pub(crate) mod tests {
             let longest = table.iter().map(|r| r.span.window().nbytes).max().unwrap();
             let shape = FetchShape {
                 reads_per_expert,
+                split_reads: 0,
                 max_batch: 8,
                 slot_span: Bytes(longest as u64),
                 ram_resident: Bytes(0),

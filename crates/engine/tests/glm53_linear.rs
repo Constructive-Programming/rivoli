@@ -43,7 +43,8 @@ fn the_buffers_are_the_extents_written_out() {
     assert_eq!(scratch_bytes(&d), 23 * (194 + 32 + 2 * 64 + 5 * 64) * 4);
     let carry = (64 * 32 + 3 * 64 * 4) * 4;
     assert_eq!(state_bytes(&d, false), carry);
-    assert_eq!(state_bytes(&d, true), 2 * carry);
+    // And the inputs of two rows of 48.
+    assert_eq!(state_bytes(&d, true), 2 * carry + 2 * 48 * 4);
 }
 
 #[cfg(feature = "rocm")]
@@ -61,7 +62,7 @@ mod device {
     use rivoli_engine::device::{DeviceBuf, DeviceTier};
     use rivoli_engine::glm53::geometry::{Dims, FP8_BLOCK};
     use rivoli_engine::glm53::linear::{
-        LinearRows, LinearScratch, LinearState, forward, scratch_bytes, state_bytes,
+        LinearRows, LinearScratch, LinearState, forward, rollback, scratch_bytes, state_bytes,
     };
     use rivoli_engine::glm53::weights::LinearPin;
     use rivoli_engine::resident::Fp8Source;
@@ -109,30 +110,54 @@ mod device {
         }
     }
 
+    /// The layer with a state of its own, zeroed at first.
+    struct Fed<'a> {
+        t: &'a Tiny,
+        state: LinearState,
+        sc: LinearScratch,
+    }
+
+    impl<'a> Fed<'a> {
+        fn new(t: &'a Tiny, rollback: bool) -> Self {
+            let mut state = ok(LinearState::new(&t.d, rollback), "state");
+            let sc = ok(LinearScratch::new(&t.d), "scratch");
+            assert_eq!(sc.bytes(), scratch_bytes(&t.d));
+            assert_eq!(state.live_bytes(), state_bytes(&t.d, false));
+            Self { t, state, sc }
+        }
+
+        /// The rows of `x` in one call.
+        fn call(&mut self, x: &[f32]) -> Vec<f32> {
+            let input: DeviceBuf = dev(&f32b(x));
+            let mut out = zeros(size_of_val(x));
+            let rows = LinearRows {
+                x: input.ptr().cast(),
+                n: x.len() / self.t.d.hidden,
+                out: out.ptr_mut().cast(),
+            };
+            // SAFETY: `input` and `out` hold the rows, and `t` holds the weights.
+            ok(
+                unsafe { forward(&self.t.pin, &mut self.state, &mut self.sc, rows) },
+                "forward",
+            );
+            f32v(&back(&out))
+        }
+
+        /// Keep the first `kept` rows of the last call.
+        fn keep(&mut self, kept: usize) -> anyhow::Result<()> {
+            // SAFETY: the weights of that call, still held.
+            unsafe { rollback(&self.t.pin, &mut self.state, &mut self.sc, kept) }
+        }
+    }
+
     /// `x` through the layer from a zeroed state, in consecutive calls of `calls` rows.
     fn run(t: &Tiny, x: &[f32], calls: &[usize], rollback: bool) -> Vec<f32> {
-        let hidden = t.d.hidden;
-        let mut state = ok(LinearState::new(&t.d, rollback), "state");
-        let mut sc = ok(LinearScratch::new(&t.d), "scratch");
-        assert_eq!(sc.bytes(), scratch_bytes(&t.d));
-        assert_eq!(state.live_bytes(), state_bytes(&t.d, false));
+        let mut fed = Fed::new(t, rollback);
         let mut got = Vec::with_capacity(x.len());
         let mut rest = x;
         for &n in calls {
-            let (now, later) = rest.split_at(n * hidden);
-            let input: DeviceBuf = dev(&f32b(now));
-            let mut out = zeros(size_of_val(now));
-            let rows = LinearRows {
-                x: input.ptr().cast(),
-                n,
-                out: out.ptr_mut().cast(),
-            };
-            // SAFETY: `input` and `out` hold `n` rows of `hidden` f32, and `t` holds the weights.
-            ok(
-                unsafe { forward(&t.pin, &mut state, &mut sc, rows) },
-                "forward",
-            );
-            got.extend(f32v(&back(&out)));
+            let (now, later) = rest.split_at(n * t.d.hidden);
+            got.extend(fed.call(now));
             rest = later;
         }
         assert!(rest.is_empty(), "calls of {calls:?} rows leave input over");
@@ -213,6 +238,40 @@ mod device {
         let bias = first_heads_bias(&t);
         t.pin.chain.dt_bias = bias.ptr().cast();
         caught("one head's dt_bias", score(&run(&t, &x, &calls, false)));
+    }
+
+    /// Steps of two to four rows after a prompt: each row is a one-row call's, and dropping any
+    /// tail of them leaves the state of never having run it.
+    #[test]
+    fn a_cut_step_goes_on_as_if_its_tail_never_ran() {
+        const PROMPT: usize = 9;
+        let (x, _) = tap("attn.in");
+        let t = load("bf16-1");
+        let rows = |r: std::ops::Range<usize>| &x[r.start * t.d.hidden..r.end * t.d.hidden];
+        let after = PROMPT + 8;
+        let fresh = run(&t, rows(0..after), &[1; PROMPT + 8], false);
+        let want = |r: std::ops::Range<usize>| &fresh[r.start * t.d.hidden..r.end * t.d.hidden];
+        let off = |got: &[f32], r| nan_class_diff(Want(want(r)), Got(got)).differing;
+        for (n, kept) in (2..=4).flat_map(|n| (1..=n).map(move |kept| (n, kept))) {
+            let mut fed = Fed::new(&t, true);
+            fed.call(rows(0..PROMPT));
+            let step = fed.call(rows(PROMPT..PROMPT + n));
+            assert_eq!(off(&step, PROMPT..PROMPT + n), 0, "{n} rows in one step");
+            ok(fed.keep(kept), "rollback");
+            let on = PROMPT + kept..after;
+            let went_on = fed.call(rows(on.clone()));
+            assert_eq!(off(&went_on, on.clone()), 0, "{kept} of {n} rows kept");
+            // The kept rows' state is what the next rows read: one row more or less moves them.
+            if kept < n {
+                let mut uncut = Fed::new(&t, true);
+                uncut.call(rows(0..PROMPT + n));
+                assert!(off(&uncut.call(rows(on.clone())), on) > 0, "{kept} of {n}");
+            }
+        }
+        let mut long = Fed::new(&t, true);
+        long.call(rows(0..PROMPT));
+        let refused = long.keep(2).expect_err("a prompt's inputs are not kept");
+        assert!(refused.to_string().contains("were not kept"), "{refused}");
     }
 
     /// One call per run, rows one at a time, and rows one at a time under a saved carry leave the

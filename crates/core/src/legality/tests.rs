@@ -159,9 +159,7 @@ fn glm_row_is_the_m6_truth() {
     assert!(refused(Flag::Mtp), "speculative decode must refuse");
     // --trace is the one degrade-and-say-so cell.
     assert!(matches!(glm(Flag::Trace), Outcome::FallbackLoudly(_)));
-    for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(glm(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    supports(Arch::GlmMoeDsa, &POOL_KNOBS);
 }
 
 /// Muse Glimmer's row, cell by cell, as of M7 — the same change-detector as
@@ -196,9 +194,7 @@ fn muse_glimmer_row_is_the_m7_truth() {
         "a Glimmer artifact with a drafter must decode speculatively"
     );
     // The two numbers the partition is a function of.
-    for f in [Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(g(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    supports(Arch::MuseGlimmer, &[Flag::MaxMem, Flag::Ctx]);
 }
 
 /// The claim the row above rests on, stated as the property rather than as cell
@@ -361,9 +357,7 @@ fn deepseek_v41_row_cell_by_cell() {
     // half is faithful.
     assert!(matches!(v4(Flag::Trace), Outcome::FallbackLoudly(_)));
     // The three knobs that are MORE real here than on GLM — the routed set cannot fit.
-    for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(v4(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    supports(Arch::V41, &POOL_KNOBS);
 }
 
 /// Kimi-K3's row, cell by cell, as of M9 — the same change-detector as the three above
@@ -394,9 +388,7 @@ fn kimi_k3_row_is_the_m9_truth() {
     assert_eq!(k3(Flag::Trace), Outcome::Support);
     // The three knobs, of which --ctx is the header's own example of per-arch variance:
     // it sizes the 24 MLA caches and the KDA state not at all.
-    for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(k3(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    supports(Arch::KimiK3, &POOL_KNOBS);
 }
 
 /// Qwen3.8-Flash-Next's row, cell by cell, as of S6 — the change-detector that replaced the
@@ -521,19 +513,27 @@ fn glm5_next_row_cell_by_cell() {
         let want = Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS);
         assert_eq!(g(Flag::Attn(a)), want, "{a:?}");
     }
-    for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(g(f), Outcome::Support, "{}", f.spelling());
-    }
+    supports(Arch::Glm5Next, &POOL_KNOBS);
+    supports(Arch::Glm5Next, &[Flag::Mtp]);
     assert_eq!(
         g(Flag::Trace),
         Outcome::FallbackLoudly(GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR)
     );
-    assert_eq!(g(Flag::Mtp), Outcome::Refuse(GLM5_NEXT_MTP_NOT_BUILT));
     assert_fragments(&[
         (GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS, "KDA recurrences"),
         (GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR, "LAYER-MAJOR"),
-        (GLM5_NEXT_MTP_NOT_BUILT, "DRAFT LAYER"),
     ]);
+}
+
+/// What sizes and orders a routed pool, and the context its caches are sized for.
+const POOL_KNOBS: [Flag; 3] = [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx];
+
+/// `arch` accepts each of `flags` without a word.
+fn supports(arch: Arch, flags: &[Flag]) {
+    for &f in flags {
+        let what = (arch.name(), f.spelling());
+        assert_eq!(decide(arch, f), Outcome::Support, "{what:?} must decode");
+    }
 }
 
 /// Pin a row's consts against the fragments its smoke script greps. ONE author for both Inkling
@@ -560,14 +560,15 @@ fn inkling2_loop_row_is_the_s5_truth() {
     let mini = |f| decide(Arch::Inkling2Loop, f);
     every_mode_falls_back_loudly(Arch::Inkling2Loop);
     sparse_selections_refuse(Arch::Inkling2Loop);
-    for f in [
-        Flag::Attn(AttnKind::Dense),
-        Flag::MaxMem,
-        Flag::Ctx,
-        Flag::Trace,
-    ] {
-        assert_eq!(mini(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    supports(
+        Arch::Inkling2Loop,
+        &[
+            Flag::Attn(AttnKind::Dense),
+            Flag::MaxMem,
+            Flag::Ctx,
+            Flag::Trace,
+        ],
+    );
     for (flag, want) in [
         (Flag::Attn(AttnKind::Dsa), INKLING_SPARSE_ATTN_UNSUPPORTED),
         (Flag::CachePolicy, INKLING_MINI_CACHE_POLICY_IS_PREFIX),
@@ -598,11 +599,10 @@ fn inkling2_row_is_the_s6_truth() {
     let small = |f| decide(Arch::Inkling2, f);
     every_mode_falls_back_loudly(Arch::Inkling2);
     sparse_selections_refuse(Arch::Inkling2);
-    // The knobs a routed pool spends — the capture first, so this list is not a suffix of
-    // `Flag::ALL` (token-sequential prefill makes the trace faithful, K3's argument).
-    for f in [Flag::Trace, Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
-        assert_eq!(small(f), Outcome::Support, "{} must decode", f.spelling());
-    }
+    // The knobs a routed pool spends, and the capture: token-sequential prefill makes the trace
+    // faithful, K3's argument.
+    supports(Arch::Inkling2, &POOL_KNOBS);
+    supports(Arch::Inkling2, &[Flag::Trace]);
     assert_eq!(small(Flag::Attn(AttnKind::Dense)), Outcome::Support);
     // The shared refusals are `SMALL`'s and are pinned to their consts in Mini's test —
     // the same arm — so this one carries only what differs plus the MXFP8 wording.

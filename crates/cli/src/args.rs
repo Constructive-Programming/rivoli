@@ -211,8 +211,9 @@ pub(crate) struct Args {
     #[arg(long, conflicts_with_all = ["port", "ppl"])]
     pub(crate) progress: bool,
 
-    /// Speculative decode with the checkpoint's draft layers: the same text, sooner. Needs the
-    /// artifact's `drafter/`; a model without one is refused at startup with the reason.
+    /// Speculative decode with the checkpoint's draft layers: the same text, sooner. Needs those
+    /// layers in the snapshot or the artifact's `drafter/`; a model without them is refused at
+    /// startup with the reason.
     #[arg(long)]
     pub(crate) mtp: bool,
 

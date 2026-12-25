@@ -36,7 +36,8 @@ pub struct OpenSpec {
     pub max_ctx: usize,
     /// `--no-secondary-gpu`'s inverse: may a discovered secondary device hold the pinned hot tail + `lm_head`?
     pub secondary_gpu: bool,
-    /// `--mtp`: speculative decode with the artifact's `drafter/`; refused without one.
+    /// `--mtp`: speculative decode with the checkpoint's draft layers, which a converted artifact
+    /// holds in its `drafter/`; refused without them.
     pub mtp: bool,
     /// `--dspark`: the converted 3-layer DSpark drafter's directory. V4.1 only; `None` keeps
     /// the plain greedy loop, and `Some` also suppresses the target's secondary offload
@@ -326,7 +327,9 @@ impl<'a> Engine<'a> {
                     fetch_ring: spec.fetch_ring,
                     ..pin_cfg(capacity, knobs, spec.secondary_gpu)
                 };
-                let e = crate::glm53::engine::Glm53Engine::open(dir, &cfg.text, pin, spec.max_ctx)?;
+                use crate::glm53::engine::{DRAFTS, Glm53Engine};
+                let run = (spec.max_ctx, if spec.mtp { DRAFTS } else { 0 });
+                let e = Glm53Engine::open(dir, &cfg.text, pin, run)?;
                 Ok(Engine::Glm53(e))
             }
         }

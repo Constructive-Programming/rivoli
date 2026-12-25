@@ -213,7 +213,7 @@ pub struct QwenEngine<'a> {
     pub(super) exp_out: DeviceBuf,
 
     /// The draft head's loop state, when the pin carries one.
-    pub(super) mtp: Option<super::mtp::Speculator>,
+    pub(super) mtp: Option<crate::speculative::Speculator>,
 
     // Head & argmax.
     pub(super) head: crate::greedy::HeadOut,
@@ -308,7 +308,7 @@ impl<'a> QwenEngine<'a> {
         let rows = |width: usize| DeviceBuf::new(STEP_ROWS * width * f);
         let mut hc_none = DeviceBuf::new(d.hc_count * f)?;
         hc_none.copy_in_at(0, as_le_bytes(&vec![0.0f32; d.hc_count]))?;
-        let mtp = pin.mtp.is_some().then(super::mtp::Speculator::default);
+        let mtp = pin.mtp.is_some().then(crate::speculative::Speculator::default);
 
         Ok(Self {
             pin,

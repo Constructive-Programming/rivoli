@@ -187,6 +187,15 @@ fn a_copy_of_another_revision_is_refused() {
     assert!(COPY_OF_ANOTHER_REVISION.contains("streams another model's experts"));
 }
 
+/// A copy may hold layers the run does not open, whatever is in them: one copy serves runs with
+/// and without the draft layer.
+#[test]
+fn a_copy_opens_beside_a_layer_that_is_not_asked_for() {
+    let c = fp8_snapshot_and_copy("copy_extra_layer", None);
+    std::fs::write(format!("{}/L01.fp8", c.copy_dir), b"not read").unwrap();
+    assert_reads_back(&c, BlockCodec::RansFp8);
+}
+
 /// The copy's files are `.f4`-named; opened as a plain `.f4` set they would be read in `.f4`'s
 /// slot layout, which is not the snapshot's — refused, not streamed.
 #[test]

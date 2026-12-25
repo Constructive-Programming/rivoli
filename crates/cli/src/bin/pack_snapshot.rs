@@ -80,7 +80,8 @@ impl Model {
             Arch::Glm5Next => {
                 let t = Glm53Config::load(dir)?.text;
                 Self {
-                    layers: t.first_k_dense_replace..t.num_hidden_layers,
+                    // The draft layer's too: one copy serves runs with and without `--mtp`.
+                    layers: t.first_k_dense_replace..t.stored_layers(),
                     experts: t.n_routed_experts,
                     expert_in: t.hidden_size,
                     moe_inter: t.moe_intermediate_size,
@@ -155,4 +156,23 @@ fn verify(a: &Args, snap: &ExpertSet, d: SetDims) -> Result<()> {
     ensure!(checked > 0, "verify: the range held no experts");
     println!("verify: {checked} experts byte-identical to the snapshot");
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
+mod tests {
+    use super::*;
+
+    /// The shipped GLM-5.3-Flash config: the decoder's 42 routed layers and the draft layer, all
+    /// by default and the draft layer alone when asked for.
+    #[test]
+    fn the_draft_layer_is_packed_too() {
+        let docs = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/measurement");
+        let dir = &format!("{docs}/glm53-flash-reference");
+        let all = Model::load(dir).unwrap().layers;
+        assert_eq!(all, 3..46);
+        let argv = ["pack_snapshot", dir, "out", "--from", "45"];
+        let a = <Args as clap::Parser>::try_parse_from(argv).unwrap();
+        assert_eq!(a.flags.range.layers(all).unwrap(), 45..46);
+    }
 }

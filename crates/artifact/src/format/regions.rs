@@ -15,9 +15,9 @@
 //! `slot + slot_off` — copied, or decoded where the span is a compressed block of an indexed
 //! layer file ([`super::compressed`]); the six kernel pointers then address the useful bytes wherever the
 //! regions put them. An FP8 expert ([`super::expert::FP8_NAMING`]) is the same two-run shape,
-//! slot layout at `super::expert::fp8_slot`. The slot layout is derived per expert and must be the SAME for every
-//! expert of a set ([`ExpertSet::open_snapshot`] refuses otherwise), because a routed pool
-//! carries one set of six projection offsets.
+//! slot layout at `super::expert::fp8_slot`. The slot layout is the first expert's and holds for every
+//! expert of a set, because a routed pool carries one set of six projection offsets; an expert a
+//! shard boundary splits is read into it in more pieces.
 
 use anyhow::{Context, Result, ensure};
 use std::os::fd::{AsRawFd, RawFd};
@@ -27,7 +27,7 @@ use super::compressed::BlockCodec;
 use super::expert::{ExpertNaming, F4_NAMING_V4, FP8_NAMING};
 use super::header::RoutedFmt;
 use super::set::{Blocks, ExpertSet, SetDims};
-use super::tensors::Safetensors;
+use super::tensors::{Safetensors, TensorLoc};
 use crate::quant::VQ_ALIGN;
 
 /// O_DIRECT block alignment: offset, length and buffer must all be multiples of it.
@@ -266,50 +266,38 @@ fn pread_full(fd: RawFd, buf: &mut [u8], at: usize) -> Result<usize> {
     Ok(done)
 }
 
-/// Where one region lands in the slot: what every expert of a set must share.
+/// One contiguous run of an expert's tensors in one shard, and where it lands in the slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RegionShape {
+struct Run {
+    shard: usize,
+    begin: usize,
     len: usize,
     slot_off: usize,
 }
 
-/// One contiguous run of an expert's tensors in one shard.
-#[derive(Clone, Copy, Debug)]
-struct Run {
-    shard: usize,
-    begin: usize,
-    shape: RegionShape,
-}
+/// One tensor's place on disk, and its slot in descriptor order: gate weights, gate scale, up
+/// weights, up scale, down weights, down scale.
+type Placed = (TensorLoc, usize);
 
-/// One expert's runs, in file order, and the six projection offsets they imply in descriptor
-/// order: gate weights, gate scale, up weights, up scale, down weights, down scale.
-#[derive(Clone, Debug)]
-struct ExpertLayout {
-    runs: Vec<Run>,
+/// The slot every expert of a set is laid out in, taken from its first expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotLayout {
+    /// The six projection offsets in descriptor order.
     proj: [usize; 6],
+    /// Which projections start a run of the first expert. No expert's region crosses such a start,
+    /// so what holds of the first expert's regions (each on one side of the
+    /// scale head) holds of all.
+    starts: [bool; 6],
+    stride: usize,
 }
 
-impl ExpertLayout {
-    /// The part every expert of a set must share: lengths and offsets, never file positions.
-    fn shape(&self) -> (Vec<RegionShape>, [usize; 6]) {
-        (self.runs.iter().map(|r| r.shape).collect(), self.proj)
-    }
-
-    /// The slot bytes the layout spans, rounded up to the O_DIRECT block.
-    fn stride(&self) -> usize {
-        let end = self.runs.iter().map(|r| r.shape.slot_off + r.shape.len);
-        end.max().unwrap_or(0).next_multiple_of(ALIGN)
-    }
-}
-
-/// Locate expert `base`'s six tensors, check each dtype and shape against `d`, and coalesce
-/// the ones adjacent in one shard into runs placed at block-aligned slot offsets.
-fn expert_layout(
+/// Locate expert `base`'s six tensors in file order, checking each dtype and shape against `d`.
+fn expert_tensors(
     st: &Safetensors,
     base: &str,
     naming: &ExpertNaming,
     d: &SetDims,
-) -> Result<ExpertLayout> {
+) -> Result<Vec<Placed>> {
     let (expert_in, moe_inter) = (d.expert_in, d.moe_inter);
     let mut tensors = Vec::with_capacity(6);
     let wanted = naming.tensors(expert_in, moe_inter);
@@ -324,53 +312,82 @@ fn expert_layout(
         tensors.push((at, slot));
     }
     tensors.sort_by_key(|(at, _)| (at.shard, at.begin));
-    let mut runs: Vec<Run> = Vec::new();
-    let mut proj = [0; 6];
-    for (at, slot) in tensors {
-        let end = runs.last().map_or(0, |r| r.shape.slot_off + r.shape.len);
-        proj[slot] = match runs
-            .last_mut()
-            .filter(|r| r.shard == at.shard && r.begin + r.shape.len == at.begin)
-        {
-            Some(run) => {
-                run.shape.len += at.len;
-                run.shape.slot_off + run.shape.len - at.len
-            }
-            None => {
-                let slot_off = end.next_multiple_of(ALIGN);
-                let shape = RegionShape {
-                    len: at.len,
-                    slot_off,
-                };
-                runs.push(Run {
-                    shard: at.shard,
-                    begin: at.begin,
-                    shape,
-                });
-                slot_off
-            }
-        };
-    }
-    // Scales and weights: more runs means the tensors are scattered, as when a shard boundary
-    // falls inside an expert.
-    ensure!(
-        runs.len() <= 2,
-        "{base}: its tensors sit in {} separate runs (an expert split across shards), a routed \
-         slot is read as a scale run and a weight run",
-        runs.len()
-    );
-    Ok(ExpertLayout { runs, proj })
+    Ok(tensors)
 }
 
-/// A snapshot-backed set's read table: one O_DIRECT fd per shard, and per expert the
-/// `(shard, file offset)` of each region. Shapes are the set's, shared by every expert.
+impl SlotLayout {
+    /// The layout a set's first expert implies: tensors adjacent in one shard stay adjacent, and
+    /// each run of them starts at the next block boundary.
+    fn of_first(base: &str, tensors: &[Placed]) -> Result<Self> {
+        let (mut proj, mut starts) = ([0; 6], [false; 6]);
+        let mut end = 0;
+        let mut disk_end = None;
+        for &(at, slot) in tensors {
+            starts[slot] = disk_end != Some((at.shard, at.begin));
+            if starts[slot] {
+                end = usize::next_multiple_of(end, ALIGN);
+            }
+            proj[slot] = end;
+            end += at.len;
+            disk_end = Some((at.shard, at.begin + at.len));
+        }
+        // Scales and weights: more runs means the tensors are scattered, as when a shard boundary
+        // falls inside this expert, and the others' layout cannot be read off it.
+        let runs = starts.iter().filter(|s| **s).count();
+        ensure!(
+            runs <= 2,
+            "{base}: its tensors sit in {runs} separate runs (an expert split across shards), and a \
+             set's slot layout is its first expert's scale run and weight run"
+        );
+        Ok(Self {
+            proj,
+            starts,
+            stride: end.next_multiple_of(ALIGN),
+        })
+    }
+
+    /// Expert `base`'s reads into this layout: tensors adjacent on disk AND in the slot are one.
+    /// An expert a shard boundary splits costs more reads than the others (GLM-5.3-Flash has one,
+    /// layer 45's expert 197, at four) and holds the same slot. A read that would start off the
+    /// slot's block boundary is refused: [`check_slot_fit`] says what it could overwrite.
+    fn runs(&self, base: &str, tensors: &[Placed]) -> Result<Vec<Run>> {
+        let mut runs: Vec<Run> = Vec::with_capacity(2);
+        for &(at, slot) in tensors {
+            let slot_off = self.proj[slot];
+            let joins = |r: &&mut Run| {
+                !self.starts[slot]
+                    && (r.shard, r.begin + r.len, r.slot_off + r.len)
+                        == (at.shard, at.begin, slot_off)
+            };
+            if let Some(run) = runs.last_mut().filter(joins) {
+                run.len += at.len;
+                continue;
+            }
+            ensure!(
+                slot_off.is_multiple_of(ALIGN),
+                "{base}: a tensor run would land at byte {slot_off} of the set's slot {:?}, off the \
+                 {ALIGN}-byte block; a routed pool carries one slot layout",
+                self.proj
+            );
+            runs.push(Run {
+                shard: at.shard,
+                begin: at.begin,
+                len: at.len,
+                slot_off,
+            });
+        }
+        Ok(runs)
+    }
+}
+
+/// A snapshot-backed set's read table: one O_DIRECT fd per shard, and each expert's runs. The
+/// slot layout is the set's, shared by every expert.
 pub(super) struct SnapshotTable {
     pub(super) fmt: RoutedFmt,
     files: Vec<std::fs::File>,
-    /// `regions_per_expert` entries per expert, experts layer-major from the set's first.
-    starts: Vec<(usize, usize)>,
-    shape: Vec<RegionShape>,
-    /// The slot the shape spans, and the six projection offsets inside it.
+    /// Layer-major from the set's first expert.
+    experts: Vec<Vec<Run>>,
+    /// The slot the layout spans, and the six projection offsets inside it.
     pub(super) stride: usize,
     pub(super) proj: [usize; 6],
 }
@@ -378,24 +395,18 @@ pub(super) struct SnapshotTable {
 impl SnapshotTable {
     /// Expert `row`'s regions, where `row` counts experts from the set's first.
     pub(super) fn regions(&self, row: usize) -> Result<Vec<ReadRegion>> {
-        let k = self.shape.len();
-        let starts = self
-            .starts
-            .get(row * k..(row + 1) * k)
+        let runs = self
+            .experts
+            .get(row)
             .with_context(|| format!("expert row {row} is outside the snapshot table"))?;
-        Ok(starts
+        Ok(runs
             .iter()
-            .zip(&self.shape)
-            .map(|(&(shard, begin), s)| ReadRegion {
-                fd: self.files[shard].as_raw_fd(),
-                span: DiskSpan::raw(begin, s.len),
-                slot_off: s.slot_off,
+            .map(|r| ReadRegion {
+                fd: self.files[r.shard].as_raw_fd(),
+                span: DiskSpan::raw(r.begin, r.len),
+                slot_off: r.slot_off,
             })
             .collect())
-    }
-
-    pub(super) fn regions_per_expert(&self) -> usize {
-        self.shape.len()
     }
 }
 
@@ -432,9 +443,9 @@ impl ExpertSet {
     /// names, dtypes and format.
     ///
     /// Every expert in `d`'s layers is located through `st`'s index, shape-checked, and
-    /// coalesced into regions; the set's slot layout is expert 0's, and an expert whose
-    /// layout differs is refused by name, as is one split into more than two runs. The format is
-    /// `naming.fmt`: the bytes are the ones that format's kernel reads.
+    /// coalesced into regions of the slot layout the set's first expert has. An expert that does
+    /// not fall on it at block-aligned offsets is refused by name, as is a first expert in more
+    /// than two runs. The format is `naming.fmt`: the bytes are the ones that format's kernel reads.
     pub fn open_snapshot_as(
         st: &Safetensors,
         name: &dyn Fn(usize, usize) -> String,
@@ -447,22 +458,18 @@ impl ExpertSet {
             !layers.is_empty() && n_experts > 0,
             "empty snapshot expert set: layers {layers:?}, {n_experts} experts"
         );
-        let mut starts = Vec::new();
-        let mut first: Option<ExpertLayout> = None;
+        let mut experts = Vec::new();
+        let mut layout: Option<SlotLayout> = None;
         for (l, e) in layers.flat_map(|l| (0..n_experts).map(move |e| (l, e))) {
             let base = name(l, e);
-            let lay = expert_layout(st, &base, naming, &d)?;
-            let set = first.get_or_insert_with(|| lay.clone());
-            ensure!(
-                set.shape() == lay.shape(),
-                "{base}: region layout {:?} differs from the set's {:?}; a routed pool carries \
-                 one slot layout",
-                lay.shape(),
-                set.shape()
-            );
-            starts.extend(lay.runs.iter().map(|r| (r.shard, r.begin)));
+            let tensors = expert_tensors(st, &base, naming, &d)?;
+            let set = match layout {
+                Some(set) => set,
+                None => *layout.insert(SlotLayout::of_first(&base, &tensors)?),
+            };
+            experts.push(set.runs(&base, &tensors)?);
         }
-        let lay = first.context("no expert was located")?;
+        let SlotLayout { proj, stride, .. } = layout.context("no expert was located")?;
         let files = st
             .shard_paths()
             .iter()
@@ -471,10 +478,9 @@ impl ExpertSet {
         let table = SnapshotTable {
             fmt: naming.fmt,
             files,
-            starts,
-            shape: lay.shape().0,
-            stride: lay.stride(),
-            proj: lay.proj,
+            experts,
+            stride,
+            proj,
         };
         Ok(Self::from_blocks(d, Blocks::Snapshot(table)))
     }

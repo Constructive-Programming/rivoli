@@ -73,12 +73,30 @@ pub enum FfnPin {
     Moe(MoePin),
 }
 
-/// One decoder layer.
+/// What the draft layer adds to a decoder layer's sublayers.
+pub struct DraftPin {
+    /// The input norms of the next token's embedding and of the hidden row, `[hidden]` each.
+    pub fuse_norm: [*const f32; 2],
+    /// The halves of the projection of `[embedding | hidden]`, `[hidden][hidden]` each: the sum of
+    /// the two products is the one over the concatenated row.
+    pub fuse: [Bf16Weight; 2],
+    /// The norm before the model's head, `[hidden]`.
+    pub head_norm: *const f32,
+}
+
+/// How a layer's sublayers meet the residual.
+pub enum Residual {
+    /// A decoder layer: the stream mixing before attention, then before the mlp.
+    Streams([HyperConn; 2]),
+    /// The draft layer: one residual, added to.
+    Plain(DraftPin),
+}
+
+/// One decoder layer, or the draft layer after them.
 pub struct LayerPin {
     pub attn: AttnPin,
     pub ffn: FfnPin,
-    /// The stream mixing before attention, then before the mlp.
-    pub mix: [HyperConn; 2],
+    pub residual: Residual,
     /// Each half's input norm, `[hidden]`.
     pub norm: [*const f32; 2],
 }
@@ -101,17 +119,69 @@ impl LayerPin {
         } else {
             FfnPin::Dense(place_mlp(src, &format!("{base}mlp"))?)
         };
-        let mut mix = |half: &str| place_hc(src.tier, src.st, &format!("{base}hc_{half}"));
-        let mix = [mix("attn")?, mix("ffn")?];
+        let residual = if l < d.layers {
+            let mut mix = |half: &str| place_hc(src.tier, src.st, &format!("{base}hc_{half}"));
+            Residual::Streams([mix("attn")?, mix("ffn")?])
+        } else {
+            Residual::Plain(DraftPin::place(src, &base, d.hidden)?)
+        };
         let mut norm = |n: &str| place_f32(src.tier, src.st, &format!("{base}{n}.weight"));
         let norm = [norm("input_layernorm")?, norm("post_attention_layernorm")?];
         Ok(Self {
             attn,
             ffn,
-            mix,
+            residual,
             norm,
         })
     }
+}
+
+impl DraftPin {
+    fn place(src: &mut Fp8Source<'_>, layer: &str, hidden: usize) -> Result<Self> {
+        let mut norm = |n: &str| place_f32(src.tier, src.st, &format!("{layer}{n}.weight"));
+        let fuse_norm = [norm("enorm")?, norm("hnorm")?];
+        let head_norm = norm("shared_head.norm")?;
+        let name = format!("{layer}eh_proj.weight");
+        let bytes = bf16_of_shape(src, &name, [hidden, 2 * hidden])?;
+        let [embedding, state] = split_columns(bytes, 2 * hidden * size_of::<u16>());
+        Ok(Self {
+            fuse_norm,
+            fuse: [
+                place_rows(src, &embedding, [hidden, hidden])?,
+                place_rows(src, &state, [hidden, hidden])?,
+            ],
+            head_norm,
+        })
+    }
+}
+
+/// The left and the right half of every `row`-byte row.
+fn split_columns(bytes: &[u8], row: usize) -> [Vec<u8>; 2] {
+    let halves = |at: usize| {
+        let rows = bytes.chunks_exact(row);
+        rows.flat_map(|r| &r[at..at + row / 2]).copied().collect()
+    };
+    [halves(0), halves(row / 2)]
+}
+
+/// The bytes of a bf16 tensor that must have `want`'s shape.
+fn bf16_of_shape<'a>(src: &Fp8Source<'a>, name: &str, want: [usize; 2]) -> Result<&'a [u8]> {
+    let (bytes, shape) = src.st.typed(name, Dtype::Bf16)?;
+    ensure!(shape == want, "{name} is {shape:?}, not {want:?}");
+    Ok(bytes)
+}
+
+/// bf16 rows that are not a tensor as stored.
+fn place_rows(
+    src: &mut Fp8Source<'_>,
+    bytes: &[u8],
+    [o_dim, i_dim]: [usize; 2],
+) -> Result<Bf16Weight> {
+    Ok(Bf16Weight {
+        packed: src.tier.place(bytes)? as *const u16,
+        o_dim,
+        i_dim,
+    })
 }
 
 /// `{base}.{gate,up,down}_proj`.
@@ -190,24 +260,12 @@ impl SparsePin {
 /// `kv_b`, `[heads · 2 head_dim][kv_rank]` with a head's key rows before its value rows, split
 /// into the two matrices [`SparsePin`] runs.
 fn place_kv_b(src: &mut Fp8Source<'_>, name: &str, g: &SparseGeom) -> Result<[Bf16Weight; 2]> {
-    let (bytes, shape) = src.st.typed(name, Dtype::Bf16)?;
     let (channels, rank) = (g.channels(), g.kv_rank);
-    ensure!(
-        shape == [2 * channels, rank],
-        "{name} is {shape:?}, not [{}, {rank}]",
-        2 * channels
-    );
+    let bytes = bf16_of_shape(src, name, [2 * channels, rank])?;
     let (absorb, value) = split_kv_b(bytes, rank, g.head_dim);
-    let mut place = |bytes: &[u8], o_dim, i_dim| -> Result<Bf16Weight> {
-        Ok(Bf16Weight {
-            packed: src.tier.place(bytes)? as *const u16,
-            o_dim,
-            i_dim,
-        })
-    };
     Ok([
-        place(&absorb, g.heads * rank, g.head_dim)?,
-        place(&value, channels, rank)?,
+        place_rows(src, &absorb, [g.heads * rank, g.head_dim])?,
+        place_rows(src, &value, [channels, rank])?,
     ])
 }
 
@@ -269,6 +327,15 @@ impl MoePin {
 #[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 mod tests {
     use super::*;
+
+    /// Three rows of two bf16 columns a side.
+    #[test]
+    fn the_fused_projection_splits_down_its_middle() {
+        let bytes: Vec<u8> = (0..24).collect();
+        let [left, right] = split_columns(&bytes, 8);
+        assert_eq!(left, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19]);
+        assert_eq!(right, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23]);
+    }
 
     /// Two heads of two keys and two values over a latent of three, every element its own index.
     #[test]

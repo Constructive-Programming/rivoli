@@ -21,9 +21,10 @@ const WIDENED: [&str; 5] = [
     "_compress_ape",
 ];
 
-/// The routed experts of the decoder.
+/// The routed experts of the held layers.
 pub fn expert_dims(d: &Dims) -> SetDims {
-    SetDims::new(d.dense..d.layers, d.moe.experts, d.hidden, d.moe.inter)
+    let layers = d.dense..d.held_layers();
+    SetDims::new(layers, d.moe.experts, d.hidden, d.moe.inter)
 }
 
 /// Every one of them, read in place.
@@ -31,8 +32,8 @@ pub fn open_experts(st: &Safetensors, d: &Dims) -> Result<ExpertSet> {
     ExpertSet::open_fp8_snapshot(st, expert_dims(d))
 }
 
-/// Is `name` placed? Not the experts, the router bias (host-side), the draft layers stored after
-/// the decoder's, or the vision tower.
+/// Is `name` placed? Not the experts, the router bias (host-side), a draft layer the run does
+/// not hold (it is stored after the decoder's), or the vision tower.
 fn is_placed(d: &Dims, name: &str) -> bool {
     let Some(rest) = name.strip_prefix(TRUNK) else {
         return name == HEAD;
@@ -41,7 +42,7 @@ fn is_placed(d: &Dims, name: &str) -> bool {
         .strip_prefix("layers.")
         .and_then(|r| r.split_once('.'))
         .and_then(|(l, _)| l.parse::<usize>().ok());
-    layer.is_none_or(|l| l < d.layers)
+    layer.is_none_or(|l| l < d.held_layers())
         && !rest.contains(".mlp.experts.")
         && !rest.ends_with(".e_score_correction_bias")
 }

@@ -240,8 +240,8 @@ impl ExpertSet {
     /// **A list of regions**: one, at slot offset 0, for a rivoli layer file (stored raw or as
     /// an indexed file's compressed record — see
     /// [`DiskSpan::codec`](super::regions::DiskSpan::codec)); one per contiguous run of the
-    /// expert's tensors for an upstream snapshot ([`super::regions`]). Every expert of a set
-    /// has the same count ([`Self::regions_per_expert`]) and slot offsets.
+    /// expert's tensors for an upstream snapshot ([`super::regions`]), so more for an expert a
+    /// shard boundary splits. Every expert of a set has the same slot offsets.
     pub fn read_regions(&self, layer: usize, expert: usize) -> Result<Vec<ReadRegion>> {
         ensure!(
             (self.first_layer..self.n_layers).contains(&layer),
@@ -258,14 +258,6 @@ impl ExpertSet {
                 Ok(vec![layers[row].region(expert)?])
             }
             Blocks::Snapshot(t) => t.regions(row * self.n_experts + expert),
-        }
-    }
-
-    /// Regions per expert, the same for every expert of the set.
-    pub fn regions_per_expert(&self) -> usize {
-        match &self.blocks {
-            Blocks::Layered { .. } | Blocks::Copy { .. } => 1,
-            Blocks::Snapshot(t) => t.regions_per_expert(),
         }
     }
 

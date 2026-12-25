@@ -64,7 +64,7 @@ impl Pin {
                 final_norm: FINAL_NORM,
                 head: HEAD,
             },
-            n_layers: d.layers,
+            n_layers: d.held_layers(),
             hidden: d.hidden,
             moe_inter: d.moe.inter,
             vocab: d.vocab,

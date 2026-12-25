@@ -215,8 +215,13 @@ impl HeadOut {
     }
 
     /// The token each of the first `rows` logit rows, `width` ids wide, picks. The readback is the
-    /// join.
-    pub(crate) fn picks(&mut self, rows: usize, width: usize) -> Result<Vec<u32>> {
+    /// join, lapped as `Head`.
+    pub(crate) fn picks(
+        &mut self,
+        prof: &mut crate::telemetry::Phases,
+        (rows, width): (usize, usize),
+    ) -> Result<Vec<u32>> {
+        let t = std::time::Instant::now();
         let bytes = rows * PICK_BYTES;
         ensure!(
             bytes <= self.pick.len() && width <= self.vocab,
@@ -225,6 +230,7 @@ impl HeadOut {
         // SAFETY: `logits` and `pick` hold `rows` rows, as just checked for `pick`.
         unsafe { launch_picks(self.logits.ptr().cast(), rows, width, self.pick.ptr_mut())? };
         self.pick.copy_out_prefix(&mut self.host, bytes)?;
+        prof.lap(crate::telemetry::Phase::Head, t);
         tokens(&self.host, width)
     }
 

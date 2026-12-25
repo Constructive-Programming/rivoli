@@ -82,6 +82,9 @@ impl std::fmt::Display for Refusal {
 pub struct FetchShape {
     /// Demand reads one expert costs: one per region of its slot.
     pub reads_per_expert: usize,
+    /// Reads beyond that which one layer's experts can add to a batch: a shard boundary inside an
+    /// expert splits its regions.
+    pub split_reads: usize,
     /// The largest batch one submit sends.
     pub max_batch: usize,
     /// One bounce slot: the widest aligned read the ring can carry.
@@ -128,8 +131,8 @@ impl std::error::Error for RingRefusal {}
 const RING_SLACK: usize = 4;
 
 impl FetchShape {
-    /// The ring is one demand read per region of every expert in the largest batch, plus
-    /// [`RING_SLACK`], rounded up to a power of two: io_uring rounds its SQ that way and the
+    /// The ring is one demand read per region of every expert in the largest batch, split ones
+    /// included, plus [`RING_SLACK`], rounded up to a power of two: io_uring rounds its SQ that way and the
     /// bounce arena mirrors the SQ slot for slot. An asked ring is honoured exactly when it holds
     /// that, refused otherwise — a floor that silently became a larger ring would be a knob the
     /// run did not spend.
@@ -140,7 +143,8 @@ impl FetchShape {
     /// 108). The snapshot's two regions per expert make max_batch 24 ring 64 again
     /// (`standard-formats.md` §3.2).
     pub fn charge(self, asked: Option<usize>) -> Result<FetchCharge, RingRefusal> {
-        let need = (self.max_batch * self.reads_per_expert + RING_SLACK).next_power_of_two();
+        let reads = self.max_batch * self.reads_per_expert + self.split_reads;
+        let need = (reads + RING_SLACK).next_power_of_two();
         let ring = match asked {
             None => need,
             Some(n) if n >= need && n.is_power_of_two() => n,
@@ -367,6 +371,7 @@ mod tests {
     /// one block of straddle).
     const SNAPSHOT: FetchShape = FetchShape {
         reads_per_expert: 2,
+        split_reads: 0,
         max_batch: 24,
         slot_span: Bytes(17_698_816),
         ram_resident: Bytes(0),
@@ -383,6 +388,17 @@ mod tests {
             ..SNAPSHOT
         };
         assert_eq!(one_read.charge(None).unwrap().ring, 32, "24 + 4 = 28");
+        // The extra reads of experts a shard boundary splits are ring slots too.
+        let ring = |split_reads| {
+            FetchShape {
+                split_reads,
+                ..SNAPSHOT
+            }
+            .charge(None)
+            .unwrap()
+            .ring
+        };
+        assert_eq!([12, 13].map(ring), [64, 128], "52 + 12 = 64");
         for asked in [32, 48, 96] {
             let err = SNAPSHOT.charge(Some(asked)).unwrap_err();
             assert_eq!(err, RingRefusal { asked, need: 64 });
@@ -400,6 +416,7 @@ mod tests {
     fn the_fetch_charge_comes_out_of_the_budget_before_any_unit_is_pinned() {
         let shape = FetchShape {
             reads_per_expert: 1,
+            split_reads: 0,
             max_batch: 2,
             slot_span: Bytes(10),
             ram_resident: Bytes(7),

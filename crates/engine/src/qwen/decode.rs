@@ -142,7 +142,9 @@ crate::greedy::greedy_arm!(QwenEngine<'_> {
     }
     /// `--mtp` replaces the one-token step: a speculative step emits at least as much.
     fn speculate(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Option<Advanced> {
-        self.mtp.is_some().then(|| self.spec_step(cur, pos, out))
+        self.mtp
+            .is_some()
+            .then(|| crate::speculative::step(self, cur, pos, out))
     }
     fn decode_done(&self) {
         if let Some(spec) = &self.mtp {

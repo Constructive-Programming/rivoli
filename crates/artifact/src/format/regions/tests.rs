@@ -49,8 +49,8 @@ fn snapshot_regions_place_the_converters_projection_bytes() {
     assert!(w.start + w.nbytes > eof);
 }
 
-/// An expert whose tensors are ordered differently has a different slot layout, and a pool
-/// holds one layout — refused, by name, at open.
+/// A pool holds one slot layout. An expert whose tensors are ordered differently would need reads
+/// that start inside a block of it: refused, by name, at open.
 #[test]
 fn a_set_with_two_slot_layouts_is_refused() {
     let dir = tmpdir("regions_mixed");
@@ -62,7 +62,10 @@ fn a_set_with_two_slot_layouts_is_refused() {
             .err()
             .expect("mixed layouts open")
     );
-    assert!(err.contains("x.0.1: region layout"), "{err}");
+    assert!(
+        err.contains("x.0.1: a tensor run would land at byte"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -226,8 +229,75 @@ fn fp8_snapshot_slots_hold_every_tensor() {
     );
 }
 
-/// A split expert, a wrong dtype and a wrong shape are each refused by the expert's name —
-/// the split one also when it is the first, which would otherwise set the layout.
+/// Six tensors in GLM-5.3-Flash's file order, `scale` and `weight` bytes each, of which the up
+/// projection's of the kinds in `split` (0 the weight, 1 the scale) sit in the next shard.
+fn located(scale: usize, weight: usize, split: &[usize]) -> Vec<Placed> {
+    let mut tensors = Vec::new();
+    let mut ends = [100, 0];
+    for (kind, len) in [(1, scale), (0, weight)] {
+        for proj in [2, 0, 1] {
+            let shard = usize::from(proj == 1 && split.contains(&kind));
+            let begin = ends[shard];
+            ends[shard] += len;
+            tensors.push((TensorLoc { shard, begin, len }, 2 * proj + kind));
+        }
+        ends = ends.map(|e| e + 7);
+    }
+    tensors.sort_by_key(|(at, _)| (at.shard, at.begin));
+    tensors
+}
+
+/// An expert a shard boundary splits is read into the slot its neighbours have, in four pieces
+/// where they take two; a scale grid too small to end on a block leaves no aligned place for it.
+#[test]
+fn a_split_expert_is_read_into_the_sets_slot() {
+    let (scale, weight) = (2048, 2 * ALIGN);
+    let whole = located(scale, weight, &[]);
+    let set = SlotLayout::of_first("whole", &whole).unwrap();
+    assert_eq!(set.stride, 8 * ALIGN);
+    assert_eq!(set.proj, [4 * ALIGN, 2048, 6 * ALIGN, ALIGN, 2 * ALIGN, 0]);
+    let run = |shard, begin, len, slot_off| Run {
+        shard,
+        begin,
+        len,
+        slot_off,
+    };
+    let weights = 3 * scale + 107;
+    let two = [
+        run(0, 100, 3 * scale, 0),
+        run(0, weights, 3 * weight, 2 * ALIGN),
+    ];
+    assert_eq!(set.runs("whole", &whole).unwrap(), two);
+    let four = [
+        run(0, 100, 2 * scale, 0),
+        run(0, 2 * scale + 107, 2 * weight, 2 * ALIGN),
+        run(1, 0, scale, ALIGN),
+        run(1, scale + 7, weight, 6 * ALIGN),
+    ];
+    let split = located(scale, weight, &[0, 1]);
+    assert_eq!(set.runs("split", &split).unwrap(), four);
+    // The boundary before the last weight: adjacent in the slot, not on disk, so not one read.
+    let three = [
+        two[0],
+        run(0, weights, 2 * weight, 2 * ALIGN),
+        run(1, 7, weight, 6 * ALIGN),
+    ];
+    let split = located(scale, weight, &[0]);
+    assert_eq!(set.runs("split", &split).unwrap(), three);
+    let small = SlotLayout::of_first("small", &located(24, weight, &[])).unwrap();
+    let err = small
+        .runs("split", &located(24, weight, &[0, 1]))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("split: a tensor run would land at byte 48"),
+        "{err}"
+    );
+}
+
+/// A split expert whose pieces do not fit the slot, a wrong dtype and a wrong shape are each
+/// refused by the expert's name — the split one also when it is the first, which would otherwise
+/// set the layout.
 #[test]
 fn fp8_snapshot_refuses_split_dtype_and_shape() {
     let split = |e| Fp8Plant {
@@ -235,11 +305,7 @@ fn fp8_snapshot_refuses_split_dtype_and_shape() {
         ..Fp8Plant::default()
     };
     let cases = [
-        (
-            "split1",
-            split(1),
-            "x.0.1: its tensors sit in 3 separate runs",
-        ),
+        ("split1", split(1), "x.0.1: a tensor run would land at byte"),
         (
             "split0",
             split(0),
@@ -271,8 +337,8 @@ fn fp8_snapshot_refuses_split_dtype_and_shape() {
 }
 
 /// The real snapshot: a few experts of one trunk layer through the reader against direct tensor
-/// reads, and the split expert of layer 45 refused by name. Only the complete `*.safetensors`
-/// shards are indexed, so a partial download serves if it holds these two layers.
+/// reads, and those of layer 45, whose expert 197 two shards hold. Only the complete
+/// `*.safetensors` shards are indexed, so a partial download serves if it holds these two layers.
 #[test]
 #[ignore = "reads the FP8 snapshot named by RIVOLI_FP8_SNAPSHOT"]
 fn fp8_live_snapshot_slots_hold_their_tensors() {
@@ -282,18 +348,16 @@ fn fp8_live_snapshot_slots_hold_their_tensors() {
     let name = |l: usize, e: usize| format!("model.language_model.layers.{l}.mlp.experts.{e}");
     let (expert_in, moe_inter) = (4096, 2048);
     let dims = |l: usize| SetDims::new(l..l + 1, 288, expert_in, moe_inter);
-    let set = ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, dims(layer)).unwrap();
-    assert_eq!(
-        set.slot_offsets(),
-        RoutedFmt::Fp8.slot_offsets(expert_in, moe_inter)
-    );
-    let picks = [0, 1, 143, 286, 287].map(|e| (layer, e, name(layer, e)));
-    let n = fp8_slots_agree(&st, &set, (expert_in, moe_inter), &picks);
-    let err = ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, dims(45)).err();
-    let err = format!("{:#}", err.expect("layer 45 opened"));
-    assert!(
-        err.contains("layers.45.mlp.experts.197: its tensors"),
-        "{err}"
-    );
-    println!("layer {layer}: {n} tensors equal; layer 45 refused: {err}");
+    for (l, split) in [(layer, 287), (45, 197)] {
+        let set = ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, dims(l)).unwrap();
+        assert_eq!(
+            set.slot_offsets(),
+            RoutedFmt::Fp8.slot_offsets(expert_in, moe_inter)
+        );
+        let reads = set.read_regions(l, split).unwrap().len();
+        assert_eq!(reads, if split == 197 { 4 } else { 2 });
+        let picks = [0, 1, 143, 286, split].map(|e| (l, e, name(l, e)));
+        let n = fp8_slots_agree(&st, &set, (expert_in, moe_inter), &picks);
+        println!("layer {l}: {n} tensors equal");
+    }
 }

@@ -558,14 +558,14 @@ const QWEN: RoutedCells = RoutedCells {
 /// (`Refuse` would kill the no-flags invocation, [`muse_glimmer`]'s argument); the pool's knobs
 /// and `--ctx` are real, and the engine bounds `--ctx` by the native 1,048,576 positions.
 /// `--trace` degrades because the experts stream through the pool that writes it while prefill
-/// is layer-major. Everything else has no implementation on this architecture and refuses.
+/// is layer-major. `--mtp` drafts with the layer the checkpoint stores after the decoder's.
+/// Everything else has no implementation on this architecture and refuses.
 fn glm5_next(flag: Flag) -> Outcome {
     let own = RoutedCells {
         arch: Arch::Glm5Next,
         dense: Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS),
         sparse: Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS),
         trace: Outcome::FallbackLoudly(GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR),
-        mtp: Outcome::Refuse(GLM5_NEXT_MTP_NOT_BUILT),
         ..QWEN
     };
     routed_row(flag, own)

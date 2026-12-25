@@ -147,6 +147,9 @@ pub struct SparseStep {
     pub rows: usize,
     /// f32 `[rows][hidden]`.
     pub out: *mut f32,
+    /// For a step of one row that follows row `r` of the last [`forward`], on this scratch:
+    /// `Some(r)` attends the blocks that row selected instead of scoring the index again.
+    pub reuse: Option<usize>,
 }
 
 /// Append the step's rows to `state` and attend for each of them.
@@ -185,6 +188,10 @@ pub unsafe fn forward(
         // First: it is what refuses rows past the context, before the latents are written.
         pass.index_rows()?;
         pass.cache_rows()?;
+        if let Some(row) = pass.reusable()? {
+            pass.copy_blocks(row)?;
+            return pass.attend(0..1);
+        }
         let tile = d.sparse.index.tile_rows;
         for first in (0..rows).step_by(tile) {
             let rows = first..rows.min(first + tile);
@@ -267,6 +274,35 @@ impl Pass<'_> {
             let cache = self.state.latents.ptr_mut().cast::<u16>().add(pos0 * rank);
             launch_index_append(latent, cache, 0, rows * rank)
         }
+    }
+
+    /// The row whose blocks this step attends, if it asked for one's. A step that closes a block
+    /// selects its own: it sees one complete block more than the row before it.
+    fn reusable(&self) -> Result<Option<usize>> {
+        let Some(row) = self.step.reuse else {
+            return Ok(None);
+        };
+        ensure!(
+            self.step.rows == 1 && row < self.d.rows,
+            "{} rows cannot attend the blocks of row {row}",
+            self.step.rows
+        );
+        let closes = self.state.len().is_multiple_of(self.g.index.rule.group);
+        Ok((!closes).then_some(row))
+    }
+
+    /// Row `row`'s selected blocks to row 0.
+    ///
+    /// # Safety
+    /// `row` is one of the last pass's.
+    unsafe fn copy_blocks(&mut self, row: usize) -> Result<()> {
+        if row == 0 {
+            return Ok(());
+        }
+        let bytes = self.g.index.rule.budget * size_of::<u32>();
+        let (to, from) = (self.row_blocks(0).cast(), self.row_blocks(row).cast());
+        // SAFETY: two rows of one buffer, apart because `row > 0`.
+        unsafe { memcpy_dtod_async(to, from, bytes, NULL_STREAM) }
     }
 
     /// One tile's queries into the index, and the blocks each selects.

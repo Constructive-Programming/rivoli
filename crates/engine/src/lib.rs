@@ -87,6 +87,8 @@ pub mod secondary;
 /// decision itself is ungated in `rivoli_core::secondary::plan_expert_tier`.
 #[cfg(feature = "rocm")]
 pub mod secondary_moe;
+/// `--mtp`'s bookkeeping and step, shared by the arms whose checkpoint ships a draft layer.
+pub mod speculative;
 pub mod telemetry;
 // Ungated at the module and gated inside it, unlike `glm`: this arm's layer classes, rotary
 // tables and row selection are arithmetic over a config that touches no device, and they are

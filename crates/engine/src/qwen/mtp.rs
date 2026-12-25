@@ -16,8 +16,8 @@ use super::geometry::STEP_ROWS;
 use super::ngram::NgramHasher;
 use super::pin::{FinalMixerWeights, MtpWeights};
 use super::step::Span;
-use crate::greedy::{Advanced, Offer};
 use crate::resident::bproj_rows;
+use crate::speculative::{Drafts, Speculator, Unread, chain};
 use anyhow::{Context as _, Result};
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
@@ -27,32 +27,6 @@ use rivoli_backend::hip::{
 /// The ids a draft is picked among: the tokenizer numbers its merges by how often they occur, so
 /// the first ones carry nearly all text, and a draft outside them only costs the draft.
 const DRAFT_IDS: usize = 65536;
-
-/// The loop state between two speculative steps, and what the run accepted.
-#[derive(Default)]
-pub(super) struct Speculator {
-    /// The drafts the last step accepted: the tokens after all but the last residual row it kept.
-    accepted: Vec<u32>,
-    steps: u64,
-    n_accepted: u64,
-    n_drafted: u64,
-}
-
-impl Speculator {
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(super) fn report(&self) {
-        let (steps, ok, all) = (self.steps, self.n_accepted, self.n_drafted);
-        if all > 0 {
-            let pct = 100.0 * ok as f64 / all as f64;
-            tracing::info!(
-                "SPECULATIVE (MTP): {steps} steps, {ok} of {all} drafts accepted ({pct:.1} %)"
-            );
-        }
-    }
-}
 
 /// Where [`QwenEngine::fuse`] works: the decode step's buffers or a prefill chunk's.
 struct FuseBufs {
@@ -140,69 +114,7 @@ impl QwenEngine<'_> {
         self.head_rows(mixer, 1, width)?;
         // While the device drafts: the verify step will read this token's rows.
         self.prefetch_ngrams(ahead, next[rows - 1])?;
-        let t = std::time::Instant::now();
-        let tok = self.head.picks(1, width)?[0];
-        self.prof.lap(crate::telemetry::Phase::Head, t);
-        Ok(tok)
-    }
-
-    /// Draft `depth` tokens after `cur`, the token at `pos`.
-    fn draft(&mut self, cur: u32, pos: usize, depth: usize) -> Result<Vec<u32>> {
-        let spec = self.mtp.as_mut().context("no draft state")?;
-        let mut next = std::mem::take(&mut spec.accepted);
-        next.push(cur);
-        let mut at = pos - next.len();
-        // Whatever the last step drafted past here was speculation.
-        self.truncate_attention(self.d.n_layers, at)?;
-        let mut ahead = self.ngram_hasher.clone();
-        let mut drafts = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let tok = self.draft_one(&next, at, &mut ahead)?;
-            at += next.len();
-            drafts.push(tok);
-            next = vec![tok];
-        }
-        // The last draft, or `cur` when there is no room for one.
-        self.prefetch_ngrams(&mut ahead, next[next.len() - 1])?;
-        Ok(drafts)
-    }
-
-    /// One speculative step from `cur` at `pos`: draft, verify in one pass, keep the longest prefix
-    /// of drafts the model itself picks, and return its pick after them.
-    pub(super) fn spec_step(&mut self, cur: u32, pos: usize, out: Offer<'_, '_>) -> Advanced {
-        let room = (self.max_ctx - pos - 1).min(out.emit.remaining().saturating_sub(1));
-        let depth = (STEP_ROWS - 1).min(room);
-        let drafts = self.draft(cur, pos, depth)?;
-        let mut toks = vec![cur];
-        toks.extend_from_slice(&drafts);
-        self.forward_rows(&toks, pos)?;
-        let t = std::time::Instant::now();
-        // Every row is judged, so a non-finite one ends the request even behind a wrong draft.
-        let picks = self.head.picks(toks.len(), self.cfg.vocab)?;
-        self.prof.lap(crate::telemetry::Phase::Head, t);
-        let kept = drafts
-            .iter()
-            .zip(&picks)
-            .take_while(|(d, p)| d == p)
-            .count();
-        self.keep_rows(
-            kept + 1,
-            Span {
-                pos,
-                rows: toks.len(),
-            },
-        )?;
-        let spec = self.mtp.as_mut().context("no draft state")?;
-        spec.steps += 1;
-        spec.n_accepted += kept as u64;
-        spec.n_drafted += depth as u64;
-        spec.accepted = drafts[..kept].to_vec();
-        for &tok in &drafts[..kept] {
-            if !out.emit.offer(tok, out.sink) {
-                return Ok(None);
-            }
-        }
-        Ok(Some((pos + kept + 1, picks[kept])))
+        Ok(self.head.picks(&mut self.prof, (1, width))?[0])
     }
 
     /// Feed the draft layer, `call.l`, the chunk the model has just walked: `rows` residual rows
@@ -234,5 +146,38 @@ impl QwenEngine<'_> {
         };
         self.fuse(bufs, next)?;
         self.prefill_layer(&mut call)
+    }
+}
+
+impl Drafts for QwenEngine<'_> {
+    const DRAFTS: usize = STEP_ROWS - 1;
+
+    fn speculator(&mut self) -> Result<&mut Speculator> {
+        self.mtp.as_mut().context("no draft state")
+    }
+
+    fn forget_drafts(&mut self, at: usize) -> Result<()> {
+        self.truncate_attention(self.d.n_layers, at)
+    }
+
+    fn draft(&mut self, unread: Unread, depth: usize) -> Result<Vec<u32>> {
+        let cur = unread.0.last().copied();
+        let mut ahead = self.ngram_hasher.clone();
+        let drafts = chain(depth, unread, |next, at| self.draft_one(next, at, &mut ahead))?;
+        // The last draft, or `cur` when there is no room for one.
+        if let Some(last) = drafts.last().copied().or(cur) {
+            self.prefetch_ngrams(&mut ahead, last)?;
+        }
+        Ok(drafts)
+    }
+
+    fn verify(&mut self, toks: &[u32], pos: usize) -> Result<Vec<u32>> {
+        self.forward_rows(toks, pos)?;
+        self.head
+            .picks(&mut self.prof, (toks.len(), self.cfg.vocab))
+    }
+
+    fn keep(&mut self, kept: usize, pos: usize, rows: usize) -> Result<()> {
+        self.keep_rows(kept, Span { pos, rows })
     }
 }

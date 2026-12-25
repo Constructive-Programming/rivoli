@@ -194,6 +194,10 @@ appears that enum dispatch cannot fill.
   to plain greedy at 256 tokens on five prompts, two of them past or crossing the indexer's 2,048-token
   budget, at 100 and 20 GiB; an arm that accepted no draft is a setup failure. Flock + witness, never
   builds. Red proofs `docs/measurement/gate-red-proofs.md` §43-nonies. On-demand (GPU, ~10 min), not CI.
+- **glm53 mtp lossless** — `tests/glm53-mtp-lossless.sh [--expect-red[=PROMPT]]`: the same gate
+  (`tests/mtp-lossless-lib.sh`) for GLM-5.3-Flash at 100 and 40 GiB. Its other gates are
+  `tests/determinism-glm53.sh` (`EXPERT_COPY=<dir>` for the packed experts), `tests/glm53-longctx.sh` and
+  `tests/smoke-glm53.sh`. Red proofs §44. On-demand (GPU), not CI.
 - **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
   every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts
   and each min-conf (default 0.85 and 0.7); first differing position printed, a 0-id compare is

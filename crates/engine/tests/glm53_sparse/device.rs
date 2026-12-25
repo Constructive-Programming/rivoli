@@ -148,6 +148,8 @@ struct Engine<'a> {
     x: DeviceBuf,
     state: SparseState,
     scratch: SparseScratch,
+    /// What the next steps pass as [`SparseStep::reuse`].
+    reuse: Option<usize>,
     /// Per position: the blocks the row selected, and its output.
     selected: Vec<Vec<u32>>,
     out: Vec<Vec<f32>>,
@@ -177,6 +179,7 @@ impl<'a> Engine<'a> {
             x: dev(&f32b(&x)),
             state: SparseState::new(&d).unwrap(),
             scratch: SparseScratch::new(&d).unwrap(),
+            reuse: None,
             selected: Vec::new(),
             out: Vec::new(),
         }
@@ -198,6 +201,7 @@ impl<'a> Engine<'a> {
             pos0,
             rows,
             out: out.ptr_mut().cast(),
+            reuse: self.reuse,
         };
         let on = (&mut self.state, &mut self.scratch);
         // SAFETY: the pin was placed at `d`'s widths, and `x` and `out` hold the rows.
@@ -225,6 +229,19 @@ impl<'a> Engine<'a> {
         for &rows in tiles {
             self.pass(self.state.len(), rows);
         }
+    }
+
+    /// Start over.
+    fn reset(&mut self) {
+        self.state.reset();
+        (self.selected, self.out) = (Vec::new(), Vec::new());
+    }
+
+    /// Drop the rows from `len` on.
+    fn cut(&mut self, len: usize) {
+        self.state.truncate(len).unwrap();
+        self.selected.truncate(len);
+        self.out.truncate(len);
     }
 
     fn keys(&self) -> Vec<f32> {
@@ -303,17 +320,78 @@ fn a_truncated_run_goes_on_as_a_fresh_one() {
         let mut on = Engine::new(&s, ROWS);
         on.feed(&[ROWS]);
         let fresh = on.left();
-        on.state.reset();
-        (on.selected, on.out) = (Vec::new(), Vec::new());
+        on.reset();
         on.feed(&[21]);
         on.pass(0, GROUP);
         assert_eq!(on.state.len() / GROUP, 6, "the dropped rows closed a block");
-        on.state.truncate(21).unwrap();
-        on.selected.truncate(21);
-        on.out.truncate(21);
+        on.cut(21);
         on.feed(&[1, 7]);
         assert!(on.left() == fresh, "{}", s.case.name);
     }
+}
+
+/// A verified step: `kept` of `rows` rows are the text's and the rest wrong ones. Every width, cut
+/// and place in a block leaves the bits of one row at a time.
+#[test]
+fn a_step_with_rejected_rows_goes_on_as_rows_one_at_a_time() {
+    let s = &scored()[0];
+    let mut on = Engine::new(s, ROWS);
+    on.feed(&[1; ROWS]);
+    let ones = on.left();
+    let steps = (2..=4).flat_map(|rows| (1..=rows).map(move |kept| (rows, kept)));
+    for ((rows, kept), at) in steps.flat_map(|s| (16..16 + GROUP).map(move |at| (s, at))) {
+        on.reset();
+        on.feed(&[at, rows]);
+        on.cut(at + kept);
+        if kept < rows {
+            // Wrong rows where the dropped ones were, dropped in turn.
+            on.pass(0, rows - kept);
+            on.cut(at + kept);
+        }
+        on.feed(&[1, ROWS - at - kept - 1]);
+        assert!(on.left() == ones, "{kept} of {rows} rows kept at {at}");
+    }
+}
+
+/// A row that reuses another's blocks attends exactly those, and one that closes a block scores the
+/// index itself. Reusing changes the selection of some row, or this proves nothing.
+#[test]
+fn a_reused_selection_is_the_row_befores_until_a_block_closes() {
+    let mut moved = 0;
+    for s in scored() {
+        let mut on = Engine::new(&s, ROWS);
+        on.feed(&[1; ROWS]);
+        let own = on.left();
+        for at in 1..ROWS {
+            on.reset();
+            on.feed(&[at]);
+            on.reuse = Some(at - 1);
+            on.feed(&[1]);
+            on.reuse = None;
+            let got = on.left();
+            let from = if (at + 1).is_multiple_of(GROUP) {
+                at
+            } else {
+                at - 1
+            };
+            assert_eq!(
+                got.selected[at], own.selected[from],
+                "{} at {at}",
+                s.case.name
+            );
+            let same = own.selected[at] == own.selected[from];
+            assert!(
+                !same || got.out[at] == own.out[at],
+                "{} at {at}",
+                s.case.name
+            );
+            moved += usize::from(!same && got.out[at] != own.out[at]);
+        }
+    }
+    assert!(
+        moved > 0,
+        "no row's selection differs from the row before it"
+    );
 }
 
 /// The byte counts the budget is charged from are the buffers'.

@@ -17,6 +17,10 @@ pub const FP8_BLOCK: usize = 128;
 /// holds the scores to 256 MiB.
 const ATTEND_ROWS: usize = 256;
 
+/// The most drafts one step may verify: the head takes four rows in one launch, and a rejected
+/// draft's rows must fit in the one block an index can drop.
+pub const MAX_DRAFTS: usize = 3;
+
 /// Sparse attention: latent q and kv projections with no rotary, over the blocks the index picks.
 #[derive(Clone, Copy, Debug)]
 pub struct SparseGeom {
@@ -125,6 +129,8 @@ pub struct Dims {
     pub moe: MoeGeom,
     /// The most rows one pass carries.
     pub rows: usize,
+    /// Drafts a speculative step verifies; 0 in a run that loads no draft layer.
+    pub drafts: usize,
 }
 
 impl Dims {
@@ -150,9 +156,24 @@ impl Dims {
                 route_scale: cfg.routed_scaling_factor as f32,
             },
             rows,
+            drafts: 0,
         };
         d.validate(cfg)?;
         Ok(d)
+    }
+
+    /// The same run drafting `drafts` tokens a step with the checkpoint's extra layer.
+    pub fn drafting(self, drafts: usize) -> Result<Self> {
+        ensure!(
+            (1..=MAX_DRAFTS).contains(&drafts),
+            "{drafts} drafts a step outside 1..={MAX_DRAFTS}"
+        );
+        Ok(Self { drafts, ..self })
+    }
+
+    /// Layers the run holds: the decoder's, then the draft layer when it drafts.
+    pub const fn held_layers(&self) -> usize {
+        self.layers + (self.drafts > 0) as usize
     }
 
     fn validate(&self, cfg: &Glm53TextConfig) -> Result<()> {
@@ -178,15 +199,16 @@ impl Dims {
         Ok(())
     }
 
-    /// Bytes of recurrent and cached state over the whole stack, which grows with the context
-    /// and is charged to the budget before any expert is pinned. The scratch the layers share is
+    /// Bytes of recurrent and cached state over every held layer, which grows with the context
+    /// and is charged to the budget before any expert is pinned: a drafting run's linear layers
+    /// also hold what a rejected draft is rolled back from. The scratch the layers share is
     /// apart: [`SparseGeom::scratch`].
     pub fn state_bytes(&self, cfg: &Glm53TextConfig) -> usize {
-        let sparse = (0..self.layers)
+        let sparse = (0..self.held_layers())
             .filter(|&l| cfg.is_sparse_attention(l))
             .count();
-        let linear = self.linear.state_bytes() + self.linear.window_bytes();
-        (self.layers - sparse) * linear + sparse * self.sparse.state_bytes()
+        let linear = super::linear::state_bytes(self, self.drafts > 0);
+        (self.held_layers() - sparse) * linear + sparse * self.sparse.state_bytes()
     }
 }
 
@@ -247,6 +269,23 @@ pub(super) mod tests {
         let sparse = |ctx: usize| 11 * (ctx * 1024 + (ctx / 4 * 128 + 8 * 256) * 4);
         for ctx in [4096, 262_144] {
             assert_eq!(at(ctx).state_bytes(&cfg), linear + sparse(ctx));
+        }
+    }
+
+    /// A drafting run holds one sparse layer more, and each linear layer twice, with the inputs of
+    /// the two rows a rollback may replay.
+    #[test]
+    fn drafting_charges_the_extra_layer_and_the_rollback() {
+        let cfg = shipped();
+        let plain = Dims::new(&cfg, 4096, 1).unwrap();
+        let on = plain.drafting(1).unwrap();
+        assert_eq!((plain.held_layers(), on.held_layers()), (45, 46));
+        let sparse = 4096 * 1024 + (4096 / 4 * 128 + 8 * 256) * 4;
+        let saved = (64 * 128 * 128 + 3 * 8192 * 4 + 2 * 4096) * 4;
+        let more = on.state_bytes(&cfg) - plain.state_bytes(&cfg);
+        assert_eq!(more, sparse + 34 * saved);
+        for refused in [0, MAX_DRAFTS + 1] {
+            assert!(plain.drafting(refused).is_err());
         }
     }
 
