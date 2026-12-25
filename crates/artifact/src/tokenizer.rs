@@ -34,6 +34,7 @@
 //! > this function's own doc was written against. The prediction that two ports would otherwise
 //! > get Python's truth table right independently is now a fact with three witnesses.
 
+use crate::tool_call_markup::{ARG_KEY, ARG_VALUE};
 use anyhow::{Result, anyhow, bail};
 use eos::stop_ids;
 use serde_json::Value;
@@ -214,8 +215,10 @@ pub fn tool_call_markup(name: &str, arguments: &Value) -> String {
     if let Some(args) = arguments.as_object() {
         for (k, v) in args {
             let rendered = crate::py_str::str_or_dumps(v);
+            let (key, value) = (ARG_KEY, ARG_VALUE);
             s.push_str(&format!(
-                "<arg_key>{k}</arg_key><arg_value>{rendered}</arg_value>"
+                "{}{k}{}{}{rendered}{}",
+                key.open, key.close, value.open, value.close
             ));
         }
     }
@@ -234,22 +237,15 @@ pub fn tool_response_markup(content: &str) -> String {
 ///
 /// The Jinja is rendered with `trim_blocks`/`lstrip_blocks` (what transformers sets), so the
 /// block tags around the loop contribute nothing and each schema lands on its own line.
-/// `defer_loading` and `strict` are dropped per the template's own macro.
-fn tools_system_turn(tools: &Value) -> String {
+/// `functions` are the bare function objects to list: the caller unwraps the
+/// `{"type","function"}` envelope, and leaves out what its template leaves out.
+pub(crate) fn tools_system_turn<'v>(functions: impl Iterator<Item = &'v Value>) -> String {
     let mut s = String::from(
         "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
          You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
     );
-    for tool in tools.as_array().into_iter().flatten() {
-        let f = tool.get("function").unwrap_or(tool);
-        let cleaned: serde_json::Map<_, _> = f
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| k.as_str() != "defer_loading" && k.as_str() != "strict")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        s.push_str(&python_json(&Value::Object(cleaned)));
+    for f in functions {
+        s.push_str(&tool_json(f));
         s.push('\n');
     }
     s.push_str(
@@ -259,6 +255,19 @@ fn tools_system_turn(tools: &Value) -> String {
          <arg_value>{arg-value-2}</arg_value>...</tool_call>",
     );
     s
+}
+
+/// One function declaration as the template's `tool_to_json` writes it: `defer_loading` and
+/// `strict` dropped.
+pub(crate) fn tool_json(f: &Value) -> String {
+    let cleaned: serde_json::Map<_, _> = f
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| k.as_str() != "defer_loading" && k.as_str() != "strict")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    python_json(&Value::Object(cleaned))
 }
 
 /// The six turn tokens [`Tokenizer::encode_chat_turns`] cannot frame a conversation without,
@@ -432,7 +441,9 @@ impl Tokenizer {
             .filter(|t| t.as_array().is_some_and(|a| !a.is_empty()))
         {
             out.push(system);
-            out.extend_from_slice(&self.encode(&tools_system_turn(tools))?);
+            let functions = tools.as_array().into_iter().flatten();
+            let turn = tools_system_turn(functions.map(|t| t.get("function").unwrap_or(t)));
+            out.extend_from_slice(&self.encode(&turn)?);
         }
         Ok(out)
     }

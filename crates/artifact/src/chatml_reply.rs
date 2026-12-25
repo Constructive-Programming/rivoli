@@ -270,7 +270,7 @@ fn properties<'v>(name: &str, tools: Option<&'v Value>) -> Option<&'v Map<String
 
 /// `_decode_value`: a `string` kind keeps the raw text; otherwise `json.loads`, kept when it is
 /// of the schema's kind (or there is no kind), and the raw text when it does not parse or is not.
-fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
+pub(crate) fn decode_value(raw: &str, schema: Option<&Value>) -> Value {
     let kind = schema.and_then(schema_type);
     let raw_text = || Value::String(raw.to_string());
     if kind.as_deref() == Some("string") {

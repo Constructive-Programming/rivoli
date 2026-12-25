@@ -48,7 +48,8 @@ fn the_tools_turn_unwraps_the_envelope_and_drops_the_two_keys() {
         "type": "function",
         "function": { "name": "read", "strict": true, "defer_loading": false }
     }]);
-    let turn = tools_system_turn(&tools);
+    let functions = tools.as_array().into_iter().flatten();
+    let turn = tools_system_turn(functions.map(|t| &t["function"]));
     assert!(
         turn.contains("\n<tools>\n{\"name\": \"read\"}\n</tools>\n"),
         "{turn}"

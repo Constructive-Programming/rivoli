@@ -5,30 +5,9 @@
 //! `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` syntax and
 //! Qwen's `<tool_call><function=NAME><parameter=k>v</parameter></function></tool_call>` syntax.
 
+use rivoli_artifact::tool_call_markup::{ARG_KEY, ARG_VALUE, TOOL_CALL, Tag};
 use serde_json::{Value, json};
 
-const TOOL_OPEN: &str = "<tool_call>";
-const TOOL_CLOSE: &str = "</tool_call>";
-
-/// One of the template's paired markup delimiters.
-///
-/// A named pair rather than two loose `&str` parameters: `take(s, open, close)` is one
-/// transposed argument away from silently scanning backwards, and the two are never useful
-/// apart.
-#[derive(Clone, Copy)]
-struct Tag {
-    open: &'static str,
-    close: &'static str,
-}
-
-const ARG_KEY: Tag = Tag {
-    open: "<arg_key>",
-    close: "</arg_key>",
-};
-const ARG_VALUE: Tag = Tag {
-    open: "<arg_value>",
-    close: "</arg_value>",
-};
 const QWEN_FUNC: Tag = Tag {
     open: "<function=",
     close: "</function>",
@@ -65,9 +44,8 @@ struct Scan<'a>(&'a str);
 impl<'a> Scan<'a> {
     /// `(inner, rest)` for the first `open`…`close` pair, or `None`.
     fn take(self, t: Tag) -> Option<(&'a str, Self)> {
-        let i = self.0.find(t.open)? + t.open.len();
-        let j = self.0[i..].find(t.close)?;
-        Some((&self.0[i..i + j], Self(&self.0[i + j + t.close.len()..])))
+        let (_, inner, rest) = t.take(self.0)?;
+        Some((inner, Self(rest)))
     }
 
     /// Parse one raw argument value: JSON first, falling back to the raw string.
@@ -187,13 +165,17 @@ impl<'a> Scan<'a> {
         mut parse_block: impl FnMut(Scan<'_>) -> Option<ParsedCall>,
     ) -> (String, Vec<Value>) {
         let (mut prose, mut calls) = (String::new(), Vec::new());
-        while let Some(i) = self.0.find(TOOL_OPEN) {
+        while let Some(i) = self.0.find(TOOL_CALL.open) {
             prose.push_str(&self.0[..i]);
-            let after = &self.0[i + TOOL_OPEN.len()..];
-            let (inner, raw_block, tail) = match after.find(TOOL_CLOSE) {
+            let after = &self.0[i + TOOL_CALL.open.len()..];
+            let (inner, raw_block, tail) = match after.find(TOOL_CALL.close) {
                 Some(j) => {
-                    let end = i + TOOL_OPEN.len() + j + TOOL_CLOSE.len();
-                    (&after[..j], &self.0[i..end], &after[j + TOOL_CLOSE.len()..])
+                    let end = i + TOOL_CALL.open.len() + j + TOOL_CALL.close.len();
+                    (
+                        &after[..j],
+                        &self.0[i..end],
+                        &after[j + TOOL_CALL.close.len()..],
+                    )
                 }
                 None => (after, &self.0[i..], ""),
             };
@@ -241,7 +223,7 @@ pub fn parse_qwen_tool_calls(text: &str, id: &str) -> (String, Vec<Value>) {
 /// that would leak a fragment which the next token turns into a marker, after which `content`
 /// would have to shrink. A delta stream cannot express shrinking.
 pub fn streamable(text: &str) -> &str {
-    Opener(TOOL_OPEN).streamable(text)
+    Opener(TOOL_CALL.open).streamable(text)
 }
 
 /// The marker a reply's tool calls open with — GLM's `<tool_call>`, DeepSeek-V4.1's

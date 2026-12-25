@@ -32,6 +32,13 @@ pub mod glimmer_config;
 /// pair that "the two must not converge", so they do not share a module.
 pub mod glimmer_encoding;
 pub mod glm53_config;
+/// GLM-5.3-Flash's prompt encoding: a port of its `chat_template.jinja` to a **string**, which
+/// is tokenized whole. It shares the tool declaration and call markup with [`tokenizer`]'s
+/// GLM-5.2 surface.
+pub mod glm53_encoding;
+/// Reading a GLM-5.3-Flash reply back from its decoded text: the reasoning the prompt opened,
+/// the content, and the `<arg_key>`/`<arg_value>` tool calls, whole or as a stream prefix.
+pub mod glm53_reply;
 pub mod glm_config;
 /// Inkling 2's config schema — two members (Mini `inkling2_loop`, Small `inkling2`) over one
 /// shared text stack. A sibling of [`qwen_config`] rather than a member of it: the nesting and
@@ -67,8 +74,8 @@ pub mod rans_mxfp8;
 pub mod schema;
 pub mod tiktoken;
 pub mod tokenizer;
-/// The `<function=…>`/`<parameter=…>` tool-call body the Qwen-family encoders share.
-mod tool_call_markup;
+/// The tool-call delimiters and bodies the encoders and reply readers share.
+pub mod tool_call_markup;
 /// DeepSeek-V4.1-Flash-1017's config schema — its own wrapper (`text_config`,
 /// `quantization_config`, `vision_config`) because V4.1 is a new architecture, not a V4
 /// revision. The port plan is `docs/investigations/v41-port.md`.
