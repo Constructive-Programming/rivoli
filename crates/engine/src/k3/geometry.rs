@@ -9,6 +9,7 @@
 //! file adds only what the ENGINE needs on top: composed widths, the two epsilons that are
 //! not the model-wide one, and the ceilings the kernels impose.
 
+use crate::kda::KdaGeom;
 use anyhow::{Result, ensure};
 use rivoli_artifact::k3_config::K3TextConfig;
 
@@ -45,6 +46,11 @@ pub struct Dims {
     /// KDA channels: `num_heads * head_dim` = 12288 — the width of q/k/v/g projections, the
     /// conv, and `dt_bias`, all per (head, channel).
     pub kda_ch: usize,
+    /// The KDA layers' shape and constants. Its eps is the MODEL-WIDE `rms_norm_eps`, not
+    /// [`MLA_LORA_EPS`]: the gate-norm fixtures read it off the golden's own tiny config and the
+    /// device kernel matched the first-party `o_norm` captures under `kda_op`'s tolerance — so
+    /// 1e-5 here is anchored, where the LoRA norms' 1e-6 had to be read.
+    pub kda: KdaGeom,
     /// One MLA query head: `qk_nope + qk_rope` = 192. Also one cached KEY row per head —
     /// the 64 unrotated rope dims are CACHED AND SCORED (trap 9), so the cache row carries
     /// them and dropping the term is unrepresentable rather than forgotten.
@@ -117,8 +123,16 @@ impl Dims {
              staging"
         );
         let q_head = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
+        let kda = KdaGeom {
+            heads: la.num_heads,
+            head_dim: la.head_dim,
+            taps: la.short_conv_kernel_size,
+            lower_bound: la.gate_lower_bound as f32,
+            eps: cfg.rms_norm_eps as f32,
+        };
         Ok(Self {
-            kda_ch: la.num_heads * la.head_dim,
+            kda_ch: kda.channels(),
+            kda,
             q_head,
             kv_b_head: cfg.qk_nope_head_dim + cfg.v_head_dim,
             // f64 through the sqrt so the f32 rounding happens once, at the end — the C
@@ -179,6 +193,8 @@ mod tests {
     fn the_composed_widths_are_the_checkpoints() {
         let d = Dims::from_config(&real()).expect("the real config derives");
         assert_eq!(d.kda_ch, 12288, "96 heads x 128");
+        assert_eq!(d.kda.state_bytes(), 6_291_456, "96 x 128 x 128 f32");
+        assert_eq!(d.kda.window_bytes(), 589_824, "q, k and v: 12288 x 4 f32");
         assert_eq!(d.q_head, 192, "qk_nope 128 + qk_rope 64");
         assert_eq!(d.kv_b_head, 256, "qk_nope 128 + v_head 128");
         assert_eq!(d.kv_a_out, 576, "kv_lora 512 + qk_rope 64");

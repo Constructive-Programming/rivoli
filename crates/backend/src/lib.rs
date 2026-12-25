@@ -42,6 +42,8 @@ mod hip_prefill_gr;
 mod hip_prefill_ops;
 #[cfg(feature = "rocm")]
 mod hip_prefill_qsa;
+#[cfg(feature = "rocm")]
+mod hip_recurrent_rows;
 // Direct FFI to libamdhip64 — the host half of HIP with no C++ shim (2026-11-18). `pub` for
 // the engine's staging FFI (`fetch/stage.rs`), which named async.hip's symbols directly.
 #[cfg(feature = "rocm")]

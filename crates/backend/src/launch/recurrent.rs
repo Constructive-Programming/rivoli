@@ -2,13 +2,19 @@
 //! gated head norm. Each guard keeps its C code and order; the C's reasons are at tag
 //! `archive/hip-kernels` and in the `launch_*` docs.
 
-use super::{Checked, Rows, elementwise, run};
+use super::{Checked, Rows, elementwise, refuse_first, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
-use rivoli_abi::geom::{gated_delta_lds_bytes, gdn_lds_bytes, reduce_block, reduce_lds_bytes};
-use rivoli_abi::kernarg::{GateHeads, GatedDelta, Gdn, ShortConv};
+use rivoli_abi::geom::{
+    DELTA_ROWS_MAX_DIM, delta_rows_cols, gated_delta_lds_bytes, gated_delta_rows_lds_bytes,
+    gdn_lds_bytes, reduce_block, reduce_lds_bytes,
+};
+use rivoli_abi::kernarg::{GateHeads, GatedDelta, GatedDeltaRows, Gdn, ShortConv, ShortConvRows};
 use std::ffi::c_void;
 
 static GATED_DELTA_RECURRENT_F32: Kernel<GatedDelta> = Kernel::new(c"gated_delta_recurrent_f32");
+static GATED_DELTA_RECURRENT_ROWS_F32: Kernel<GatedDeltaRows> =
+    Kernel::new(c"gated_delta_recurrent_rows_f32");
+static SHORT_CONV_SILU_ROWS_F32: Kernel<ShortConvRows> = Kernel::new(c"short_conv_silu_rows_f32");
 static SHORT_CONV_SILU_F32: Kernel<ShortConv> = Kernel::new(c"short_conv_silu_f32");
 static RMSNORM_GATE_HEADS_F32: Kernel<GateHeads> = Kernel::new(c"rmsnorm_gate_heads_f32");
 static GDN_RECURRENT_F32: Kernel<Gdn> = Kernel::new(c"gdn_recurrent_f32");
@@ -61,6 +67,30 @@ pub(crate) unsafe fn rivoli_gated_delta_recurrent_f32(
     unsafe { run(&GATED_DELTA_RECURRENT_F32, checked, stream, &a) }
 }
 
+/// The one-row guard's codes first, then what a tile adds: no rows, or `beta` rows closer than a
+/// head count (1001), and a head wider than two blocks (1002).
+fn gated_delta_rows_checked(a: &GatedDeltaRows) -> Checked {
+    gated_delta_checked(Rows(a.heads), &a.one)?;
+    let d = a.one.head_dim as u32;
+    refuse_first([
+        (a.rows <= 0 || a.beta_stride < a.heads, 1001),
+        (d > DELTA_ROWS_MAX_DIM, 1002),
+    ])?;
+    let cols = delta_rows_cols(d);
+    let blocks = a.heads.checked_mul((d / cols) as i32).ok_or(1001)?;
+    Ok(per_head(Rows(blocks), cols, gated_delta_rows_lds_bytes(d)))
+}
+
+/// # Safety
+/// The `launch_gated_delta_recurrent_rows_f32` contract.
+pub(crate) unsafe fn rivoli_gated_delta_recurrent_rows_f32(
+    a: GatedDeltaRows,
+    stream: *mut c_void,
+) -> i32 {
+    let checked = gated_delta_rows_checked(&a);
+    unsafe { run(&GATED_DELTA_RECURRENT_ROWS_F32, checked, stream, &a) }
+}
+
 fn short_conv_checked(a: &ShortConv) -> Checked {
     if a.channels <= 0 {
         return Err(1001);
@@ -75,6 +105,20 @@ fn short_conv_checked(a: &ShortConv) -> Checked {
 /// The `launch_short_conv_silu_f32` contract.
 pub(crate) unsafe fn rivoli_short_conv_silu_f32(a: ShortConv, stream: *mut c_void) -> i32 {
     unsafe { run(&SHORT_CONV_SILU_F32, short_conv_checked(&a), stream, &a) }
+}
+
+/// The one-row guard's codes first, then no rows, or rows closer than a channel count (1001).
+fn short_conv_rows_checked(a: &ShortConvRows) -> Checked {
+    let grid = short_conv_checked(&a.one)?;
+    refuse_first([(a.rows <= 0 || a.cur_stride < a.one.channels, 1001)])?;
+    Ok(grid)
+}
+
+/// # Safety
+/// The `launch_short_conv_silu_rows_f32` contract.
+pub(crate) unsafe fn rivoli_short_conv_silu_rows_f32(a: ShortConvRows, stream: *mut c_void) -> i32 {
+    let checked = short_conv_rows_checked(&a);
+    unsafe { run(&SHORT_CONV_SILU_ROWS_F32, checked, stream, &a) }
 }
 
 fn gate_heads_checked(heads: Rows, a: &GateHeads) -> Checked {

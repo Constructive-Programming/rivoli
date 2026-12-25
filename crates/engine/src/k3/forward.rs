@@ -27,19 +27,20 @@
 //! landing: overlapping it is a measured change, and the join discipline it would need is
 //! exactly the class of bug the house records most.
 
+use super::ROWS;
 use super::engine::{K3Engine, LayerState, MOE_ACC_ROWS};
 use super::geometry::MLA_LORA_EPS;
 use super::pin::{Attn, Ffn, SituMlp};
 use super::state::{combine_weights, final_sources, fold_at};
 use crate::device::as_le_bytes;
+use crate::kda::{self, KdaProjected, KdaStep};
 use crate::resident::{Bf16Weight, bproj};
 use crate::routed::Selection;
 use anyhow::{Result, bail, ensure};
 use rivoli_backend::{
-    HeadCount, HeadDim, NULL_STREAM, device_sync, launch_attn_res, launch_embed_bf16_row_bcast,
-    launch_gated_delta_recurrent_f32, launch_gemv_bf16, launch_mha_attend, launch_moe_acc_drain_to,
-    launch_moe_expert_range_f4_situ, launch_rmsnorm_gate_heads_f32, launch_rmsnorm_single,
-    launch_short_conv_silu_f32, launch_sigmoid_gate, launch_situ_glu_f32, launch_vadd,
+    NULL_STREAM, device_sync, launch_attn_res, launch_embed_bf16_row_bcast, launch_gemv_bf16,
+    launch_mha_attend, launch_moe_acc_drain_to, launch_moe_expert_range_f4_situ,
+    launch_rmsnorm_single, launch_sigmoid_gate, launch_situ_glu_f32, launch_vadd,
     memcpy_dtod_async,
 };
 // One nested use, not two lines: split, this preamble ends `v4/moe.rs`'s token for token
@@ -229,31 +230,41 @@ impl K3Engine<'_> {
         })
     }
 
-    /// §4: the KDA sublayer. Projections → short conv (SiLU fused, no separate activation
-    /// to misplace — trap 5) → the gated delta recurrence, which finishes the decay, both
-    /// L2 norms and the q-scale ITSELF (traps 2, 3, 4, 6, 7 are inside its signature: the
-    /// inputs arrive raw) → the fused head norm THEN gate (trap 10's KDA half) → o_proj.
+    /// §4: the KDA sublayer. Projections → [`kda::advance`]: short conv (SiLU fused, no separate
+    /// activation to misplace — trap 5), then the gated delta recurrence, which finishes the decay,
+    /// both L2 norms and the q-scale ITSELF (traps 2, 3, 4, 6, 7: the inputs arrive raw) → the
+    /// fused head norm THEN gate (trap 10's KDA half, the opposite order from the MLA path below)
+    /// → o_proj.
     fn kda_attention(&mut self, l: usize) -> Result<()> {
         let Attn::Kda(w) = &self.pin.layer(l)?.attn else {
             bail!("layer {l}: KDA dispatch on a non-KDA layer");
         };
         let o_w = w.o;
-        let LayerState::Kda {
-            state,
-            win_q,
-            win_k,
-            win_v,
-        } = &mut self.layers[l]
-        else {
+        let LayerState::Kda(carry) = &mut self.layers[l] else {
             bail!("layer {l}: KDA weights beside a non-KDA state");
         };
-        let la = &self.cfg.linear_attn_config;
-        let (ch, taps) = (self.d.kda_ch, la.short_conv_kernel_size);
+        let geom = self.d.kda;
         let xn = self.xn.ptr();
+        let step = KdaStep {
+            geom,
+            w: kda::KdaWeights {
+                conv: [w.q_conv, w.k_conv, w.v_conv],
+                a_log: w.a_log,
+                dt_bias: w.dt_bias,
+                norm: w.o_norm,
+            },
+            x: KdaProjected {
+                qkv: [&self.kq, &self.kk, &self.kv].map(|b| b.ptr().cast()),
+                qkv_stride: geom.channels(),
+                decay: self.z.ptr().cast(),
+                beta: self.beta.ptr().cast(),
+                beta_stride: geom.heads,
+                gate: self.gate.ptr().cast(),
+            },
+        };
         // SAFETY throughout: every buffer below is an engine allocation sized in `new` for
         // exactly these widths; `xn` holds `hidden` live f32; all launches ride the null
-        // stream in dependency order; no launcher argument aliases another (distinct
-        // allocations, and each conv window aliases neither its input nor its output).
+        // stream in dependency order; no launcher argument aliases another.
         unsafe {
             bproj(xn, w.q, self.kq.ptr_mut())?;
             bproj(xn, w.k, self.kk.ptr_mut())?;
@@ -263,53 +274,10 @@ impl K3Engine<'_> {
             bproj(xn, w.f_a, self.f_mid.ptr_mut())?;
             bproj(self.f_mid.ptr(), w.f_b, self.z.ptr_mut())?;
             bproj(xn, w.g, self.gate.ptr_mut())?;
-            for (cur, cw, win, out) in [
-                (&self.kq, w.q_conv, win_q, &mut self.kqc),
-                (&self.kk, w.k_conv, win_k, &mut self.kkc),
-                (&self.kv, w.v_conv, win_v, &mut self.kvc),
-            ] {
-                launch_short_conv_silu_f32(
-                    cur.ptr().cast(),
-                    cw,
-                    ch,
-                    taps,
-                    win.ptr_mut().cast(),
-                    out.ptr_mut().cast(),
-                    NULL_STREAM,
-                )?;
-            }
-            launch_gated_delta_recurrent_f32(
-                self.kqc.ptr().cast(),
-                self.kkc.ptr().cast(),
-                self.kvc.ptr().cast(),
-                self.z.ptr().cast(),
-                self.beta.ptr().cast(),
-                w.a_log,
-                w.dt_bias,
-                HeadCount(la.num_heads),
-                HeadDim(la.head_dim),
-                la.gate_lower_bound as f32,
-                state.ptr_mut().cast(),
-                self.ko.ptr_mut().cast(),
-                NULL_STREAM,
-            )?;
-            // Norm, THEN gate, then project — the opposite order from the MLA path below.
-            // The eps is the MODEL-WIDE `rms_norm_eps`, not `MLA_LORA_EPS`: the gate-norm
-            // fixtures read it off the golden's own tiny config and the device kernel
-            // matched the first-party `o_norm` captures under `kda_op`'s tolerance — so
-            // 1e-5 here is anchored, where the LoRA norms' 1e-6 had to be read.
-            launch_rmsnorm_gate_heads_f32(
-                self.ko.ptr().cast(),
-                self.gate.ptr().cast(),
-                w.o_norm,
-                HeadCount(la.num_heads),
-                HeadDim(la.head_dim),
-                self.cfg.rms_norm_eps as f32,
-                self.kon.ptr_mut().cast(),
-                NULL_STREAM,
-            )?;
+            kda::advance(&step, 0..ROWS, carry, &mut self.kda)?;
+            kda::gated_norm(&step, ROWS, &mut self.kda)?;
         }
-        self.project_sub(o_w, self.kon.ptr())
+        self.project_sub(o_w, self.kda.normed())
     }
 
     /// The output projection both attention families end with: `sub = w · x`. One author,

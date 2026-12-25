@@ -44,6 +44,30 @@ pub struct ShortConv {
 }
 const _: () = assert!(size_of::<ShortConv>() == 40);
 
+/// `gated_delta_recurrent_rows_f32` — `rows` steps of [`GatedDelta`] in token order. In `one`, `q`,
+/// `k`, `v`, `decay` and `out` are `[rows][heads][head_dim]` packed, `beta` is `[rows][heads]` with
+/// its rows `beta_stride` floats apart, and the rest is as for one row.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GatedDeltaRows {
+    pub one: GatedDelta,
+    pub heads: i32,
+    pub rows: i32,
+    pub beta_stride: i32,
+}
+const _: () = assert!(size_of::<GatedDeltaRows>() == 96);
+
+/// `short_conv_silu_rows_f32` — `rows` steps of [`ShortConv`] in token order: in `one`, `cur` is
+/// `rows` rows `cur_stride` floats apart and `out` is `[rows][channels]` packed.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShortConvRows {
+    pub one: ShortConv,
+    pub rows: i32,
+    pub cur_stride: i32,
+}
+const _: () = assert!(size_of::<ShortConvRows>() == 48);
+
 /// `rmsnorm_gate_heads_f32` — one block per head of `reduce_block(head_dim)` threads, the
 /// lanes past `head_dim` masked.
 #[repr(C)]

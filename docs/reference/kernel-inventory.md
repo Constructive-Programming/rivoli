@@ -262,10 +262,12 @@ column is a query, and a query can be wrong.
 | `moe_expert_range_mxfp8_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/decode :: expert_range |
 | `moe_expert_range_mxfp8_rans_situ` | *(no C twin)* | rans.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
 | `moe_expert_range_nvfp4_situ` | *(no C twin)* | moe_mxfp8.rs | · | · | · | · | · | inkling/moe_mxfp8 :: range |
-| `gated_delta_recurrent_f32` | `gated_delta_recurrent_f32` | recurrent.rs | · | · | **✓** | · | · | k3/forward :: kda_attention |
-| `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/forward :: row; qwen/gdn :: step_rows |
-| `short_conv_silu_f32` | `short_conv_silu_f32` | recurrent.rs | · | · | **✓** | · | **✓** | k3/forward :: kda_attention; qwen/gdn :: step_carry |
-| `gdn_recurrent_f32` | `gdn_recurrent_f32` | recurrent.rs | · | · | · | · | **✓** | qwen/gdn :: step_carry |
+| `gated_delta_recurrent_f32` | `gated_delta_recurrent_f32` | recurrent.rs | · | · | **✓** | · | · | kda/device :: Pass::recur (from k3/forward :: kda_attention) |
+| `gated_delta_recurrent_rows_f32` | *(no C twin)* | recurrent.rs | · | · | · | · | · | kda/device :: Pass::recur, steps of several rows (no arm runs one yet; GLM-5.3-Flash's prefill and draft verify are its users) |
+| `rmsnorm_gate_heads_f32` | `rmsnorm_gate_heads_f32` | recurrent.rs | · | · | **✓** | · | **✓** | kda/device :: gated_norm (from k3/forward :: kda_attention); qwen/forward :: row; qwen/gdn :: step_rows |
+| `short_conv_silu_f32` | `short_conv_silu_f32` | recurrent.rs | · | · | **✓** | · | **✓** | kda/device :: Pass::convolve (from k3/forward :: kda_attention); qwen/gdn :: advance_carry |
+| `short_conv_silu_rows_f32` | *(no C twin)* | recurrent.rs | · | · | · | · | · | kda/device :: Pass::convolve, steps of several rows (as `gated_delta_recurrent_rows_f32`) |
+| `gdn_recurrent_f32` | `gdn_recurrent_f32` | recurrent.rs | · | · | · | · | **✓** | qwen/gdn :: advance_carry |
 | `attn_res` | `attn_res` | residual.rs | · | · | **✓** | · | · | k3/forward :: fold_into_h |
 | `gated_residual_collapse_f32` | `gated_residual_collapse_f32` | residual.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
 | `hc_post` | `hc_post` | residual.rs | · | **✓** | · | · | · | v4/forward :: hc_post (from `Hc::expand` in v41/forward :: sublayer, and v41/dspark/forward :: sublayer) |

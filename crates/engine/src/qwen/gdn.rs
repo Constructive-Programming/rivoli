@@ -10,12 +10,13 @@
 
 use super::geometry::{Dims, STEP_ROWS};
 use crate::device::DeviceBuf;
+use crate::recurrent_carry::{Carry, RowCarry};
 use crate::resident::{Bf16Weight, bproj_rows};
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
-    GdnBufs, HeadCount, HeadDim, fill_u32, launch_gdn_recurrent_f32, launch_rmsnorm_gate_heads_f32,
-    launch_short_conv_silu_f32, memcpy_dtod_async,
+    GdnBufs, HeadCount, HeadDim, launch_gdn_recurrent_f32, launch_rmsnorm_gate_heads_f32,
+    launch_short_conv_silu_f32,
 };
 
 /// Resident device weights for one GatedDeltaNet layer.
@@ -43,42 +44,19 @@ pub struct GdnWeights {
     pub out_proj: Bf16Weight,
 }
 
-/// What a GDN layer carries from token to token.
-struct Carry {
-    /// `[v_heads][dk][dv]` f32, `[key][value]` axis order (trap T18).
-    state: DeviceBuf,
-    /// `[gdn_qkv_width][taps]` f32 pre-conv, pre-SiLU rolling window.
-    conv_win: DeviceBuf,
-}
-
-impl Carry {
-    fn new(d: &Dims) -> Result<Self> {
-        let f = size_of::<f32>();
-        Ok(Self {
-            state: DeviceBuf::new(d.gdn_v_heads * d.gdn_dk * d.gdn_dv * f)?,
-            conv_win: DeviceBuf::new(d.gdn_qkv_width * d.gdn_conv_taps * f)?,
-        })
-    }
-
-    /// Queue a copy of `from` into `self`.
-    fn copy_from(&mut self, from: &Carry) -> Result<()> {
-        for (dst, src) in [
-            (&mut self.state, &from.state),
-            (&mut self.conv_win, &from.conv_win),
-        ] {
-            // SAFETY: two live allocations of one length, ordered by the null stream.
-            unsafe { memcpy_dtod_async(dst.ptr_mut(), src.ptr(), src.len(), NULL_STREAM)? };
-        }
-        Ok(())
-    }
+/// A zeroed carry of `d`'s shape: `[v_heads][dk][dv]` state, `[key][value]` axis order (trap T18), and
+/// the `[gdn_qkv_width][taps]` window.
+fn new_carry(d: &Dims) -> Result<Carry> {
+    let f = size_of::<f32>();
+    Carry::new(
+        d.gdn_v_heads * d.gdn_dk * d.gdn_dv * f,
+        d.gdn_qkv_width * d.gdn_conv_taps * f,
+    )
 }
 
 /// Persistent per-layer device state for one GDN layer.
 pub struct GdnState {
-    live: Carry,
-    /// The carry after the FIRST row of the last multi-row step: that row is always kept, so every
-    /// rollback starts here.
-    first: Option<Carry>,
+    carry: RowCarry<Carry>,
     /// `[STEP_ROWS][qkv | z | a | b]`, the stacked input projection of the last step's rows; a
     /// rollback replays the kept ones from it.
     proj: DeviceBuf,
@@ -88,23 +66,18 @@ impl GdnState {
     /// Allocate zeroed recurrent state and conv window for one GDN layer; `speculative` adds what
     /// [`Self::keep`] needs.
     pub fn new(d: &Dims, speculative: bool) -> Result<Self> {
-        let mut s = Self {
-            live: Carry::new(d)?,
-            first: speculative.then(|| Carry::new(d)).transpose()?,
+        Ok(Self {
+            carry: RowCarry::new(
+                new_carry(d)?,
+                speculative.then(|| new_carry(d)).transpose()?,
+            ),
             proj: DeviceBuf::new(STEP_ROWS * proj_width(d) * size_of::<f32>())?,
-        };
-        s.reset()?;
-        Ok(s)
+        })
     }
 
     /// Zero recurrent state and conv window between independent sequences.
     pub fn reset(&mut self) -> Result<()> {
-        for buf in [&mut self.live.state, &mut self.live.conv_win] {
-            let len = buf.len();
-            // SAFETY: a live device allocation of `len` bytes.
-            unsafe { fill_u32(buf.ptr_mut().cast(), 0, len)? };
-        }
-        Ok(())
+        self.carry.live_mut().reset()
     }
 
     /// Bring the carry back to what the first `kept` of the last step's rows leave. A no-op unless
@@ -118,49 +91,38 @@ impl GdnState {
         step: GdnStep<'_>,
         sc: &mut GdnScratch,
     ) -> Result<()> {
-        ensure!(
-            (1..=step.rows).contains(&kept),
-            "cannot keep {kept} of {} rows",
-            step.rows
-        );
-        if kept == step.rows {
-            return Ok(());
-        }
-        let first = self
-            .first
-            .as_mut()
-            .context("a GDN rollback without a saved carry")?;
-        std::mem::swap(&mut self.live, first);
-        for r in 1..kept {
+        let proj = self.proj.ptr().cast();
+        self.carry.keep(kept, |carry, mut rows| {
             // SAFETY: the caller's contract; `proj` still holds the step's rows.
-            unsafe { self.advance(step, r, sc)? };
-        }
-        Ok(())
+            rows.try_for_each(|r| unsafe { advance(step, proj, r, (&mut *carry, &mut *sc)) })
+        })
     }
+}
 
-    /// Row `r`'s short conv and recurrence over `proj`: the carry moves one token, `sc.o` holds the
-    /// row's heads.
-    ///
-    /// # Safety
-    /// `step.w` is live and `proj` holds row `r`.
-    unsafe fn advance(&mut self, step: GdnStep<'_>, r: usize, sc: &mut GdnScratch) -> Result<()> {
-        // SAFETY: row `r` of the projection, whose four parts lie at the offsets below.
-        unsafe {
-            let row = self.proj.ptr().cast::<f32>().add(r * proj_width(step.d));
-            let a = row.add(step.d.gdn_qkv_width + step.d.gdn_val_width);
-            step_carry(
-                step.d,
-                step.w,
-                GdnRow {
-                    qkv: row,
-                    a,
-                    b: a.add(step.d.gdn_v_heads),
-                    conv: sc.qkv_conv.ptr_mut().cast(),
-                    o: sc.o.ptr_mut().cast(),
-                },
-                self,
-            )
-        }
+/// Row `r`'s short conv and recurrence over the stacked projection `proj`: the carry moves one
+/// token, `sc.o` holds the row's heads.
+///
+/// # Safety
+/// `step.w` is live and `proj` holds row `r`.
+unsafe fn advance(
+    step: GdnStep<'_>,
+    proj: *const f32,
+    r: usize,
+    (carry, sc): (&mut Carry, &mut GdnScratch),
+) -> Result<()> {
+    let d = step.d;
+    // SAFETY: row `r` of the projection, whose four parts lie at the offsets below.
+    unsafe {
+        let row = proj.add(r * proj_width(d));
+        let a = row.add(d.gdn_qkv_width + d.gdn_val_width);
+        let row = GdnRow {
+            qkv: row,
+            a,
+            b: a.add(d.gdn_v_heads),
+            conv: sc.qkv_conv.ptr_mut().cast(),
+            o: sc.o.ptr_mut().cast(),
+        };
+        advance_carry(d, step.w, row, carry)
     }
 }
 
@@ -223,30 +185,23 @@ pub unsafe fn step_rows(step: GdnStep<'_>, st: &mut GdnState, sc: &mut GdnScratc
     );
     unsafe {
         bproj_rows(step.x_dev.cast(), step.w.in_proj, st.proj.ptr_mut(), rows)?;
-        for r in 0..rows {
-            st.advance(step, r, sc)?;
-            if r == 0 && rows > 1 {
-                let first = st
-                    .first
-                    .as_mut()
-                    .context("a multi-row GDN step without a rollback")?;
-                first.copy_from(&st.live)?;
-            }
-            // Ones-centred gated head norm with sigmoid output gate (trap T1, T5, T22).
-            launch_rmsnorm_gate_heads_f32(
-                sc.o.ptr().cast(),
-                st.proj
-                    .ptr()
-                    .cast::<f32>()
-                    .add(r * proj_width(d) + d.gdn_qkv_width),
-                step.w.norm,
-                HeadCount(d.gdn_v_heads),
-                HeadDim(d.gdn_dv),
-                step.eps,
-                sc.onorm.ptr_mut().cast::<f32>().add(r * d.gdn_val_width),
-                NULL_STREAM,
-            )?;
-        }
+        let proj = st.proj.ptr().cast::<f32>();
+        st.carry.run(rows, |carry, mut rows| {
+            rows.try_for_each(|r| {
+                advance(step, proj, r, (&mut *carry, &mut *sc))?;
+                // Ones-centred gated head norm with sigmoid output gate (trap T1, T5, T22).
+                launch_rmsnorm_gate_heads_f32(
+                    sc.o.ptr().cast(),
+                    proj.add(r * proj_width(d) + d.gdn_qkv_width),
+                    step.w.norm,
+                    HeadCount(d.gdn_v_heads),
+                    HeadDim(d.gdn_dv),
+                    step.eps,
+                    sc.onorm.ptr_mut().cast::<f32>().add(r * d.gdn_val_width),
+                    NULL_STREAM,
+                )
+            })
+        })?;
         bproj_rows(sc.onorm.ptr(), step.w.out_proj, step.out_dev.cast(), rows)
     }
 }
@@ -262,13 +217,22 @@ pub(super) unsafe fn step_carry(
     row: GdnRow,
     st: &mut GdnState,
 ) -> Result<()> {
+    // SAFETY: forwarded.
+    unsafe { advance_carry(d, w, row, st.carry.live_mut()) }
+}
+
+/// [`step_carry`] over the carry itself.
+///
+/// # Safety
+/// [`step_carry`]'s.
+unsafe fn advance_carry(d: &Dims, w: GdnWeights, row: GdnRow, carry: &mut Carry) -> Result<()> {
     unsafe {
         launch_short_conv_silu_f32(
             row.qkv,
             w.conv1d,
             d.gdn_qkv_width,
             d.gdn_conv_taps,
-            st.live.conv_win.ptr_mut().cast(),
+            carry.windows.ptr_mut().cast(),
             row.conv,
             NULL_STREAM,
         )?;
@@ -287,7 +251,7 @@ pub(super) unsafe fn step_carry(
             HeadCount(d.gdn_v_heads),
             HeadDim(d.gdn_dk),
             HeadDim(d.gdn_dv),
-            st.live.state.ptr_mut().cast(),
+            carry.state.ptr_mut().cast(),
             row.o,
             NULL_STREAM,
         )

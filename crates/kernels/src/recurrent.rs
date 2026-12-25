@@ -12,13 +12,16 @@
 //!   multiply with an add.
 //! - **`#pragma unroll 4`** on the four state loops is `each_row`'s groups of four, loads before
 //!   stores — schedule only, the fold stays ascending.
+//! - **The `_rows_` kernels have no C twin.** Each runs its one-row sibling's arithmetic once per
+//!   row, in token order, and `crates/engine/tests/kernel_recurrent_rows.rs` holds them bit for bit
+//!   to that many one-row launches.
 
-use crate::gpu::{bid, fma, lds, ocml, tid};
+use crate::gpu::{bid, elementwise, fma, lds, ocml, tid};
 use crate::prelude::reduce::{block_sum_lds, sync_threads};
 use crate::residual::sigmoid;
 use core::intrinsics::{exp, sqrt};
-use rivoli_abi::geom::{ELEMENTWISE_BLOCK, reduce_block};
-use rivoli_abi::kernarg::{GateHeads, GatedDelta, Gdn, ShortConv};
+use rivoli_abi::geom::{ELEMENTWISE_BLOCK, delta_rows_cols, reduce_block};
+use rivoli_abi::kernarg::{GateHeads, GatedDelta, GatedDeltaRows, Gdn, ShortConv, ShortConvRows};
 
 /// The C's `#pragma unroll 4` on every state loop (`each_row` spells its four rows).
 const STATE_UNROLL: usize = 4;
@@ -94,6 +97,14 @@ unsafe fn state_passes(
     o
 }
 
+/// The fraction of a key channel's state a step keeps, given the head's `A_log`, the channel's raw
+/// forget gate plus its bias, and the log-decay's lower bound.
+#[inline(always)]
+fn retained(a_log: f32, gate: f32, lower_bound: f32) -> f32 {
+    let z = exp(a_log) * gate;
+    exp(lower_bound * sigmoid(z))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gated_delta_recurrent_f32(a: GatedDelta) {
     let d = a.head_dim as usize;
@@ -106,8 +117,8 @@ pub unsafe extern "gpu-kernel" fn gated_delta_recurrent_f32(a: GatedDelta) {
     let ksum = block_sum_lds(kv * kv, red, t, d);
     *qn.add(t) = l2_scale(qv, qsum) * (1.0 / sqrt(d as f32));
     *kn.add(t) = l2_scale(kv, ksum);
-    let z = exp(*a.inp.a_log.add(h)) * (*a.inp.decay.add(off) + *a.inp.dt_bias.add(off));
-    *alpha.add(t) = exp(a.lower_bound * sigmoid(z));
+    let gate = *a.inp.decay.add(off) + *a.inp.dt_bias.add(off);
+    *alpha.add(t) = retained(*a.inp.a_log.add(h), gate, a.lower_bound);
     sync_threads();
     let beta = sigmoid(*a.inp.beta.add(h));
     let col = Column {
@@ -122,6 +133,62 @@ pub unsafe extern "gpu-kernel" fn gated_delta_recurrent_f32(a: GatedDelta) {
         |u| beta * (*a.inp.v.add(off) - u),
     );
     *a.out.add(off) = o;
+}
+
+/// `rows` launches of [`gated_delta_recurrent_f32`], bit for bit. A block owns up to 64 value
+/// columns of a head and keeps their state in LDS across the rows: a column's `u`, update and
+/// output read no other column, so a head cut in two computes what it computes whole.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gated_delta_recurrent_rows_f32(a: GatedDeltaRows) {
+    let (d, inp) = (a.one.head_dim as usize, a.one.inp);
+    let cols = delta_rows_cols(d as u32) as usize;
+    let halves = d / cols;
+    let (b, t) = (bid() as usize, tid() as usize);
+    let (h, first) = (b / halves, b % halves * cols);
+    let sh = lds::<f32>();
+    let (qn, kn, alpha, red) = (sh, sh.add(d), sh.add(2 * d), sh.add(3 * d));
+    let held = sh.add(4 * d + t);
+    let state = a.one.state.add(h * d * d + first + t);
+    for i in 0..d {
+        *held.add(i * cols) = *state.add(i * d);
+    }
+    for r in 0..a.rows as usize {
+        // This row's first channel of the head, and the thread's channels in it: `t` and, in a cut
+        // head, `t + cols`, the pair the one-row ladder's first level adds.
+        let at = (r * a.heads as usize + h) * d;
+        let raw = |x: *const f32, half: usize| *x.add(at + half * cols + t);
+        let square = |x: *const f32| {
+            let lo = raw(x, 0);
+            if halves == 1 {
+                return lo * lo;
+            }
+            let hi = raw(x, 1);
+            lo * lo + hi * hi
+        };
+        let qsum = block_sum_lds(square(inp.q), red, t, cols);
+        let ksum = block_sum_lds(square(inp.k), red, t, cols);
+        for half in 0..halves {
+            let i = half * cols + t;
+            *qn.add(i) = l2_scale(raw(inp.q, half), qsum) * (1.0 / sqrt(d as f32));
+            *kn.add(i) = l2_scale(raw(inp.k, half), ksum);
+            let gate = raw(inp.decay, half) + *inp.dt_bias.add(h * d + i);
+            *alpha.add(i) = retained(*inp.a_log.add(h), gate, a.one.lower_bound);
+        }
+        sync_threads();
+        let beta = sigmoid(*inp.beta.add(r * a.beta_stride as usize + h));
+        let col = Column {
+            s: held,
+            rows: d,
+            stride: cols,
+        };
+        let vv = *inp.v.add(at + first + t);
+        // The next row's norms overwrite what these passes read, behind its sums' barriers.
+        let o = state_passes(col, (qn, kn), |i| *alpha.add(i), |u| beta * (vv - u));
+        *a.one.out.add(at + first + t) = o;
+    }
+    for i in 0..d {
+        *state.add(i * d) = *held.add(i * cols);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -142,6 +209,32 @@ pub unsafe extern "gpu-kernel" fn short_conv_silu_f32(a: ShortConv) {
         acc = fma(*wc.add(j), *wn.add(j), acc);
     }
     *a.out.add(c) = acc * sigmoid(acc);
+}
+
+/// `rows` launches of [`short_conv_silu_f32`], bit for bit: each channel's inputs are the carried
+/// window's `taps` followed by the tile's rows, and row `r` convolves the `taps` that end at it.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn short_conv_silu_rows_f32(a: ShortConvRows) {
+    let (one, rows) = (a.one, a.rows as usize);
+    elementwise(one.channels, |c| {
+        let taps = one.taps as usize;
+        let (wc, wn) = (one.w.add(c * taps), one.win.add(c * taps));
+        let input = |n: usize| match n.checked_sub(taps) {
+            None => *wn.add(n),
+            Some(r) => *one.cur.add(r * a.cur_stride as usize + c),
+        };
+        for r in 0..rows {
+            let mut acc = 0.0f32;
+            for j in 0..taps {
+                acc = fma(*wc.add(j), input(r + 1 + j), acc);
+            }
+            *one.out.add(r * one.channels as usize + c) = acc * sigmoid(acc);
+        }
+        // Ascending: slot `j` takes an input from a later slot or from the tile.
+        for j in 0..taps {
+            *wn.add(j) = input(rows + j);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

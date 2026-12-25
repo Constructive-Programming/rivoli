@@ -42,7 +42,11 @@ pub mod probe;
 // weighting and the composed widths are arithmetic over a config that touches no device,
 // and they are the half where a wrong answer is silent. `k3.rs` carries the arm's table.
 pub mod k3;
+/// Kimi delta attention, the linear attention two arms run.
+pub mod kda;
 pub mod qwen;
+/// The carry of a recurrent layer, saved and rolled back per step.
+pub mod recurrent_carry;
 /// The resident-set vocabulary every arm's pin shares — resolved weight types, the placers
 /// that build them, and the weights-only [`rivoli_core::residency::Floor`]. Gated here rather
 /// than inside, because every item takes a `DeviceTier`.

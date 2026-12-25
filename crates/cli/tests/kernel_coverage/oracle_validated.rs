@@ -101,6 +101,10 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // with the device golden's own SiLU table and `h` tap, and with `rivoli_oracles::tileq`
     // through that table elsewhere (gate-red-proofs.md §42-bis).
     ("silu_mul_bf16", "kernel_silu_mul_bf16.rs"),
+    // A recurrent layer's token tile (2026-12-25): no C twin; each is compared bit for bit with that
+    // many launches of its one-row kernel, which has one.
+    ("short_conv_silu_rows_f32", "kernel_recurrent_rows.rs"),
+    ("gated_delta_recurrent_rows_f32", "kernel_recurrent_rows.rs"),
     ("moe_gather_rows", "kernel_qwen_prefill_ops.rs"),
     ("moe_scatter_rows", "kernel_qwen_prefill_ops.rs"),
     ("gated_residual_write_rows", "kernel_qwen_prefill_gr.rs"),

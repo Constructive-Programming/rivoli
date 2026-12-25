@@ -38,9 +38,12 @@
 //! is a compacting append per step. Priced when a benchmark exists; `geometry::check_context`
 //! is where the same fact becomes a `--ctx` ceiling.
 
+use super::ROWS;
 use super::geometry::{Dims, check_context};
 use super::pin::{Attn, K3Pin};
 use crate::device::DeviceBuf;
+use crate::kda::KdaScratch;
+use crate::recurrent_carry::Carry;
 use crate::routed::ResolvedBatch;
 use crate::telemetry::Phases;
 use anyhow::{Result, ensure};
@@ -62,18 +65,11 @@ pub(super) const MOE_ACC_ROWS: usize = 2;
 /// cannot be driven with an MLA cache or vice versa: the dispatch in `forward.rs` matches
 /// BOTH and the compiler refuses the cross pairings.
 pub(super) enum LayerState {
-    Kda {
-        /// `[heads][head_dim][head_dim]` f32, KEY-major (`[key][value]` — fla's own buffer
-        /// is `[V][K]` and this tree declines that layout for coalescing; the kernel doc
-        /// states the axis order, and the anchor's `KdaStateLayout` defect is the priced
-        /// consequence of getting it backwards). Updated in place by the recurrence.
-        state: DeviceBuf,
-        /// Three `[ch][taps]` conv windows, advanced in place by the conv launcher. They
-        /// hold PRE-conv, PRE-SiLU inputs — the launcher's contract, not a choice here.
-        win_q: DeviceBuf,
-        win_k: DeviceBuf,
-        win_v: DeviceBuf,
-    },
+    /// The state is KEY-major (`[key][value]` — fla's own buffer is `[V][K]` and this tree declines
+    /// that layout for coalescing; the kernel doc states the axis order, and the anchor's
+    /// `KdaStateLayout` defect is the priced consequence of getting it backwards). The windows are
+    /// q's, k's and v's.
+    Kda(Carry),
     Mla {
         /// `[heads][max_ctx][q_head]` f32 — nope ‖ rope per row (trap 9 lives in this
         /// width) — and `[heads][max_ctx][v_head]`.
@@ -111,9 +107,6 @@ pub struct K3Engine<'a> {
     pub(super) kq: DeviceBuf,
     pub(super) kk: DeviceBuf,
     pub(super) kv: DeviceBuf,
-    pub(super) kqc: DeviceBuf,
-    pub(super) kkc: DeviceBuf,
-    pub(super) kvc: DeviceBuf,
     /// `f_a`'s `[head_dim]` intermediate — one shared rank-`head_dim` pair feeds all heads.
     pub(super) f_mid: DeviceBuf,
     /// `z = f_b(f_a(x))`, the RAW decay input the kernel finishes (traps 3/4 stay inside).
@@ -124,9 +117,8 @@ pub struct K3Engine<'a> {
     /// layers; the two widths are equal on this checkpoint (both 12288) but the buffer is
     /// sized at the max so a config where they differ still fits.
     pub(super) gate: DeviceBuf,
-    /// The recurrence output, then (separate buffer) the normed-and-gated head output.
-    pub(super) ko: DeviceBuf,
-    pub(super) kon: DeviceBuf,
+    /// The convolved q/k/v, the recurrence output and the normed-and-gated head output.
+    pub(super) kda: KdaScratch,
 
     // MLA scratch. The LoRA norms are OUT-OF-PLACE (`launch_rmsnorm_single`'s shape), so
     // each normed vector has its own buffer rather than a may-alias assumption nobody
@@ -227,25 +219,18 @@ fn admit(pin: &K3Pin, cfg: &K3TextConfig, max_ctx: usize) -> Result<()> {
 /// Every layer's persistent state, allocated in layer order — the KDA recurrent slab and
 /// conv rings, or the MLA caches, by what the pin placed at that layer.
 fn layer_states(pin: &K3Pin, cfg: &K3TextConfig, max_ctx: usize) -> Result<Vec<LayerState>> {
-    let (d, la) = (pin.d, &cfg.linear_attn_config);
-    let f32s = |n: usize| DeviceBuf::new(n * size_of::<f32>());
+    let d = pin.d;
     let zeroed = |n: usize| -> Result<DeviceBuf> {
         let mut b = DeviceBuf::new(n * size_of::<f32>())?;
         // SAFETY: the fill is the allocation's own byte count, one line above.
         unsafe { fill_u32(b.ptr_mut(), 0, n * size_of::<f32>())? };
         Ok(b)
     };
-    let ch = d.kda_ch;
     let n_layers = pin.layers();
     let mut layers = Vec::with_capacity(n_layers);
     for l in 0..n_layers {
         layers.push(match pin.layer(l)?.attn {
-            Attn::Kda(_) => LayerState::Kda {
-                state: f32s(la.num_heads * la.head_dim * la.head_dim)?,
-                win_q: f32s(ch * la.short_conv_kernel_size)?,
-                win_k: f32s(ch * la.short_conv_kernel_size)?,
-                win_v: f32s(ch * la.short_conv_kernel_size)?,
-            },
+            Attn::Kda(_) => LayerState::Kda(Carry::new(d.kda.state_bytes(), d.kda.window_bytes())?),
             // ZEROED at allocation, once — hipMalloc hands back recycled in-process
             // memory, and the additive mask only makes an unwritten row unread when its
             // garbage is FINITE: a NaN/inf K-row poisons pass 2's softmax denominator
@@ -286,15 +271,11 @@ impl<'a> K3Engine<'a> {
             kq: f32s(ch)?,
             kk: f32s(ch)?,
             kv: f32s(ch)?,
-            kqc: f32s(ch)?,
-            kkc: f32s(ch)?,
-            kvc: f32s(ch)?,
             f_mid: f32s(la.head_dim)?,
             z: f32s(ch)?,
             beta: f32s(la.num_heads)?,
             gate: f32s(ch.max(cfg.n_heads * cfg.v_head_dim))?,
-            ko: f32s(ch)?,
-            kon: f32s(ch)?,
+            kda: KdaScratch::new(&d.kda, ROWS)?,
             qa: f32s(cfg.q_lora_rank)?,
             qan: f32s(cfg.q_lora_rank)?,
             qb: f32s(cfg.n_heads * d.q_head)?,
@@ -343,33 +324,14 @@ impl<'a> K3Engine<'a> {
     /// (`k3:docs/reference/k3-architecture.md` §4: zeroed once per sequence, never between
     /// steps), and a stale state is a different conversation's memory decoded fluently.
     pub(super) fn reset(&mut self) -> Result<()> {
-        let la = &self.cfg.linear_attn_config;
-        let state_bytes = la.num_heads * la.head_dim * la.head_dim * size_of::<f32>();
-        let win_bytes = self.d.kda_ch * la.short_conv_kernel_size * size_of::<f32>();
         for st in &mut self.layers {
-            // SAFETY: each fill length is the byte count the buffer was allocated with in
-            // `new`, derived from the same dims; reset runs at construction and between
-            // sequences, with no kernel in flight.
-            unsafe {
-                match st {
-                    LayerState::Kda {
-                        state,
-                        win_q,
-                        win_k,
-                        win_v,
-                    } => {
-                        fill_u32(state.ptr_mut(), 0, state_bytes)?;
-                        for w in [win_q, win_k, win_v] {
-                            fill_u32(w.ptr_mut(), 0, win_bytes)?;
-                        }
-                    }
-                    // The caches need no RE-zeroing: they were zeroed once at allocation
-                    // (see `zeroed` — finite garbage is what the mask's weight-0 argument
-                    // requires), rows a previous sequence wrote are finite, and re-zeroing
-                    // gigabytes per sequence is a cost with no defect behind it. The MASK
-                    // is the thing that must reset.
-                    LayerState::Mla { .. } => {}
-                }
+            match st {
+                LayerState::Kda(carry) => carry.reset()?,
+                // The caches need no RE-zeroing: they were zeroed once at allocation (see
+                // `zeroed` — finite garbage is what the mask's weight-0 argument requires), rows
+                // a previous sequence wrote are finite, and re-zeroing gigabytes per sequence is
+                // a cost with no defect behind it. The MASK is the thing that must reset.
+                LayerState::Mla { .. } => {}
             }
         }
         // SAFETY: both fills are the allocated byte counts, same derivation as `new`.
