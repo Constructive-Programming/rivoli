@@ -43,25 +43,17 @@ use inkling_gate::{N_CTX, NGEN, SPEC, bits, decode, p4};
 use inkling_small::{Scratch, Storage, build_mini, expert_total};
 use rivoli_engine::inkling::engine::InklingEngine;
 use rivoli_engine::resident::PinCfg;
-use rivoli_engine::seam::{ArchCfg, Engine, ExpertSource, OpenSpec, PoolKnobs};
+use rivoli_engine::seam::{ArchCfg, Engine, OpenSpec, PoolKnobs};
 
 /// The budget every SEAM arm opens with. 1 GiB pins the looped fixture's routed set outright,
 /// which is what the sniff test needs: its subject is which pin the manifest chose, not how the
 /// pool behaves at a boundary (that is [`residency_moves_no_bit_on_the_looped_schedule`]'s).
-const ONE_GIB: OpenSpec = OpenSpec {
-    max_mem_gib: Some(1),
-    max_ctx: N_CTX,
-    // The seam gate is about which PIN the manifest chooses, not about a second device: this
-    // fixture runs on one card and a spec without the field could not be written.
-    secondary_gpu: true,
-    // Inkling's row refuses `--mtp`; this gate types no such flag.
-    mtp: false,
-    // DSpark is a V4.1 arm; this gate opens an Inkling artifact.
-    dspark_dir: None,
-    dspark_min_conf: 0.0,
-    expert_source: ExpertSource::Snapshot,
-    fetch_ring: None,
-};
+fn one_gib() -> OpenSpec {
+    OpenSpec {
+        max_mem_gib: Some(1),
+        ..OpenSpec::stock(N_CTX)
+    }
+}
 
 /// One greedy run through the SEAM — the same request the direct arms make, so the only variable
 /// left between two seam opens is which pin the manifest's sniff chose.
@@ -134,7 +126,7 @@ fn the_seam_sniffs_the_container() {
     let mut pooled = Engine::open(
         &mx_dir,
         ArchCfg::InklingLoop(&mx_cfg, PoolKnobs::stock()),
-        ONE_GIB,
+        one_gib(),
     )
     .expect("the seam must open a looped .mxfp8 artifact through the pool");
     assert_eq!(pooled.max_ctx(), N_CTX);
@@ -143,7 +135,7 @@ fn the_seam_sniffs_the_container() {
     let mut resident = Engine::open(
         &bf_dir,
         ArchCfg::InklingLoop(&bf_cfg, PoolKnobs::stock()),
-        ONE_GIB,
+        one_gib(),
     )
     .expect("the seam must keep opening a looped bf16 artifact");
     let ids_resident = seam_ids(&mut resident);

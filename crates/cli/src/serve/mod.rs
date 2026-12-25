@@ -77,7 +77,7 @@ pub(crate) use {
     qwen::qwen_prompt,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reply::{finish, read_generation, report, stream_decode};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer, segment::Segment};
 use rivoli_core::legality::Arch;
@@ -296,7 +296,7 @@ fn frame_prompt(
     args: TemplateArgs<'_>,
 ) -> Result<(Vec<u32>, Framing)> {
     let turns = oai::messages_to_turns(body)?;
-    let framing = Framing::of(arch);
+    let framing = Framing::of(arch)?;
     let ids = match prompt_text(body, framing, args)? {
         Rendered::Text(text) => tok.encode(&text),
         Rendered::Marked(prompt) => tok.encode_prompt(&prompt),
@@ -378,9 +378,20 @@ enum Framing {
     V41,
 }
 
+/// Why a GLM-5.3-Flash artifact cannot serve. Deleted with its [`Framing::of`] arm when the
+/// encoder lands.
+pub(crate) const GLM5_NEXT_HAS_NO_CHAT_ENCODER: &str = "--port needs a chat encoding and this \
+     build has none for GLM-5.3-Flash: its chat_template.jinja is not GLM-5.2's, so serving it \
+     through that framing would send turns the model never saw. Use --bench or --ppl";
+
+/// Whether `arch` has a chat template to serve with, asked before the engine opens.
+pub(crate) fn ensure_framing(arch: Arch) -> Result<()> {
+    Framing::of(arch).map(drop)
+}
+
 impl Framing {
-    fn of(arch: Arch) -> Self {
-        match arch {
+    fn of(arch: Arch) -> Result<Self> {
+        Ok(match arch {
             Arch::MuseGlimmer => Self::Glimmer,
             // **Kimi-K3 takes GLM's framing as a KNOWN GAP, not a decision**: K3 ships no
             // template and `main` refuses `--port` for it. Closing it needs its own id-pinned
@@ -394,7 +405,8 @@ impl Framing {
             // `chat_template.jinja` (asserted by `inkling_pins.rs`), so one renderer and one
             // splitter serve both.
             Arch::Inkling2Loop | Arch::Inkling2 => Self::Inkling,
-        }
+            Arch::Glm5Next => bail!(GLM5_NEXT_HAS_NO_CHAT_ENCODER),
+        })
     }
 
     /// Whether the reply is read as starting inside `<think>`: the request's `requested` flag,
@@ -574,7 +586,7 @@ mod tests {
             ngen: 1,
             stream: false,
             think,
-            framing: Framing::of(arch),
+            framing: Framing::of(arch).expect("the architecture has a chat template"),
             tools: None,
             who: oai::Completion {
                 id: id.to_string(),

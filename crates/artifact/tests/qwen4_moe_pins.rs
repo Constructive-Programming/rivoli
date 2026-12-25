@@ -113,11 +113,11 @@ fn the_directory_holds_exactly_the_pinned_files_and_they_hash_as_pinned() {
 /// the vocabulary must redden, not compare against nothing.
 #[test]
 fn the_compiled_in_vocabulary_is_the_pinned_one() {
-    let &(name, len, fnv) = PINS
+    let &pin = PINS
         .iter()
         .find(|(name, ..)| *name == "tiktoken.model")
         .expect("tiktoken.model has a row in PINS");
-    common::pins::assert_pin(name, VOCAB, len, fnv);
+    common::pins::assert_pin(pin, VOCAB);
 }
 
 /// The source checkout the live half confronts, or `None` after a visible SKIP.

@@ -132,8 +132,8 @@ pub struct V41RopeScaling {
 /// — which is why the root spellings, not the nested ones, are what the sniff accepts.
 #[derive(Debug, Clone, Deserialize)]
 pub struct V41Config {
-    pub architectures: Vec<String>,
-    pub model_type: String,
+    #[serde(flatten)]
+    pub identity: schema::RootIdentity,
     pub dtype: String,
     pub transformers_version: String,
     pub bos_token_id: u32,
@@ -149,14 +149,11 @@ impl ArchConfig for V41Config {
     const ARCH: Arch = Arch::V41;
 
     /// Root identity, then the two nested blocks. A promoted `deepseek_v41_text` block never
-    /// gets here: `parse_config`'s sniff refuses its spelling first. `ensure_root_pair` adds the
+    /// gets here: `parse_config`'s sniff refuses its spelling first. `RootIdentity` adds the
     /// exact spelling and the one-entry `architectures` list.
     fn validate(&self) -> Result<()> {
-        schema::ensure_root_pair(
-            &self.model_type,
-            &self.architectures,
-            ("deepseek_v41", "DeepseekV41ForCausalLM"),
-        )?;
+        self.identity
+            .ensure(("deepseek_v41", "DeepseekV41ForCausalLM"))?;
         schema::ensure_root_bf16(&self.dtype)?;
         pinned!(
             "transformers_version",
@@ -554,7 +551,7 @@ mod v41_config_tests {
     fn the_shipped_config_parses_and_validates() {
         let text = std::str::from_utf8(SHIPPED).unwrap();
         let cfg: V41Config = crate::schema::parse_config(text).expect("shipped config parses");
-        assert_eq!(cfg.architectures, ["DeepseekV41ForCausalLM"]);
+        assert_eq!(cfg.identity.architectures, ["DeepseekV41ForCausalLM"]);
         assert_eq!(cfg.pad_token_id, 2);
         assert_eq!(cfg.image_token_id, 129_264);
         assert_eq!(cfg.text_config.num_hidden_layers, 40);

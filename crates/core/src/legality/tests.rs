@@ -298,9 +298,9 @@ fn the_shared_qwen_texts_name_no_member() {
     texts.dedup();
     assert_eq!(
         texts.len(),
-        5,
-        "the shared Qwen row quotes five texts (format, attention, trace, expert source, fetch \
-         ring); got {texts:?}"
+        6,
+        "the shared Qwen row quotes six texts (format, attention, trace, DSpark, expert source, \
+         fetch ring); got {texts:?}"
     );
     for text in &texts {
         for token in MEMBER_ONLY {
@@ -444,27 +444,31 @@ fn qwen_flash_next_row_is_the_s6_truth() {
     assert_eq!(q(Flag::Trace), Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE));
     assert_eq!(q(Flag::Mtp), Outcome::Support);
     assert_fragments(&[
-        (QWEN_FORMAT_IS_FP8, "FP8"),
+        (EXPERT_FORMAT_IS_FP8_BLOCK128, "FP8"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "GatedDeltaNet"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "toggles nothing"),
         (QWEN_TRACE_NOT_AVAILABLE, "directly from safetensors shards"),
     ]);
 }
 
-/// **The three D6 knobs belong to V4.1 alone**, every architecture checked: V4.1 supports them,
+/// **The four snapshot knobs belong to V4.1 alone**, every architecture checked: V4.1 supports them,
 /// every other row refuses each with its own reason, and the reasons carry the fragments
 /// `tests/smoke-glm.sh` asserts the CLI's stderr against.
 #[test]
-fn expert_read_knobs_are_v41s_alone() {
-    use super::expert_read::{EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS, FETCH_RING_IS_WIRED_INTO_V41};
-    let refusal = |k| match k {
-        ExpertRead::ScalesInRam | ExpertRead::ExpertCopy => EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
-        ExpertRead::FetchRing => FETCH_RING_IS_WIRED_INTO_V41,
+fn v41_knobs_are_v41s_alone() {
+    use super::v41_knob::{
+        DSPARK_DRAFTS_FOR_V41_ONLY, EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
+        FETCH_RING_IS_WIRED_INTO_V41,
     };
-    let knobs: Vec<ExpertRead> = Flag::ALL
+    let refusal = |k| match k {
+        V41Knob::ScalesInRam | V41Knob::ExpertCopy => EXPERT_SOURCE_IS_THE_V41_SNAPSHOTS,
+        V41Knob::FetchRing => FETCH_RING_IS_WIRED_INTO_V41,
+        V41Knob::Dspark => DSPARK_DRAFTS_FOR_V41_ONLY,
+    };
+    let knobs: Vec<V41Knob> = Flag::ALL
         .iter()
         .filter_map(|f| match f {
-            Flag::ExpertRead(k) => Some(*k),
+            Flag::V41Knob(k) => Some(*k),
             Flag::Mode(_)
             | Flag::Attn(_)
             | Flag::CachePolicy
@@ -474,7 +478,7 @@ fn expert_read_knobs_are_v41s_alone() {
             | Flag::Mtp => None,
         })
         .collect();
-    assert_eq!(knobs.len(), 3, "the three knobs, from Flag::ALL");
+    assert_eq!(knobs.len(), 4, "the four knobs, from Flag::ALL");
     for arch in Arch::ALL {
         for &k in &knobs {
             let want = if arch == Arch::V41 {
@@ -483,7 +487,7 @@ fn expert_read_knobs_are_v41s_alone() {
                 Outcome::Refuse(refusal(k))
             };
             assert_eq!(
-                decide(arch, Flag::ExpertRead(k)),
+                decide(arch, Flag::V41Knob(k)),
                 want,
                 "{k:?} on {}",
                 arch.name()
@@ -499,6 +503,35 @@ fn expert_read_knobs_are_v41s_alone() {
             FETCH_RING_IS_WIRED_INTO_V41,
             "wired into the DeepSeek V4.1 pin only",
         ),
+        (DSPARK_DRAFTS_FOR_V41_ONLY, "3-layer drafter"),
+    ]);
+}
+
+/// GLM-5.3-Flash's row, cell by cell. The V4.1 knobs are pinned over every architecture
+/// by [`v41_knobs_are_v41s_alone`].
+#[test]
+fn glm5_next_row_cell_by_cell() {
+    let g = |f| decide(Arch::Glm5Next, f);
+    for (_, m) in MODES {
+        let want = Outcome::FallbackLoudly(EXPERT_FORMAT_IS_FP8_BLOCK128);
+        assert_eq!(g(Flag::Mode(m)), want, "{m:?}");
+    }
+    for (_, a) in ATTNS {
+        let want = Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS);
+        assert_eq!(g(Flag::Attn(a)), want, "{a:?}");
+    }
+    for f in [Flag::CachePolicy, Flag::MaxMem, Flag::Ctx] {
+        assert_eq!(g(f), Outcome::Support, "{}", f.spelling());
+    }
+    assert_eq!(
+        g(Flag::Trace),
+        Outcome::FallbackLoudly(GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR)
+    );
+    assert_eq!(g(Flag::Mtp), Outcome::Refuse(GLM5_NEXT_MTP_NOT_BUILT));
+    assert_fragments(&[
+        (GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS, "KDA recurrences"),
+        (GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR, "LAYER-MAJOR"),
+        (GLM5_NEXT_MTP_NOT_BUILT, "DRAFT LAYER"),
     ]);
 }
 
@@ -570,7 +603,7 @@ fn inkling2_row_is_the_s6_truth() {
         assert_eq!(small(f), Outcome::Support, "{} must decode", f.spelling());
     }
     assert_eq!(small(Flag::Attn(AttnKind::Dense)), Outcome::Support);
-    // The shared refusals are `inkling_row`'s and are pinned to their consts in Mini's test —
+    // The shared refusals are `SMALL`'s and are pinned to their consts in Mini's test —
     // the same arm — so this one carries only what differs plus the MXFP8 wording.
     assert_fragments(&[
         (INKLING_SMALL_FORMAT_IS_MXFP8, "MXFP8"),

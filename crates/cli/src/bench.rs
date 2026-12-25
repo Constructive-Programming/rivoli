@@ -87,7 +87,9 @@ pub(crate) fn frame_prompt(tok: &Tokenizer, arch: Arch, text: &str) -> Result<Ve
         // > not, which is the narrower true claim ([`crate::K3_PORT_HAS_NO_CHAT_ENCODING`]
         // > carries it). And the cross-reference was dangling: `convert_k3`'s module header
         // > records no such thing; the note lives beside its `AUX` list.
-        Arch::KimiK3 => text.into(),
+        //
+        // GLM-5.3-Flash is RAW until its chat encoder lands ([`serve::ensure_framing`]).
+        Arch::KimiK3 | Arch::Glm5Next => text.into(),
         // Qwen's own template, with thinking off: `--bench N` is timing the decode, and a
         // reasoning block would spend the whole budget in the thinking channel — the Glimmer
         // arm above takes `reasoning_effort: Some("none")` for exactly that reason.

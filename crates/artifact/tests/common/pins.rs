@@ -7,7 +7,7 @@ use rivoli_artifact::census::Tsv;
 use std::path::Path;
 
 /// (stored name, bytes, FNV-1a 64 as 16 hex digits).
-pub type Pin = (&'static str, usize, &'static str);
+pub type Pin<'a> = (&'a str, usize, &'a str);
 
 /// A vendored file of `dir`, read at run time.
 pub fn vendored(dir: &str, name: &str) -> Vec<u8> {
@@ -36,8 +36,8 @@ pub fn assert_directory(dir: &str, pins: &[Pin], exempt: &[&str]) {
         "the vendored directory's names (left) against PINS (right), one row per file, in name \
          order — pin what is unpinned, or it does not belong there"
     );
-    for &(name, len, fnv) in pins {
-        assert_pin(name, &vendored(dir, name), len, fnv);
+    for &pin in pins {
+        assert_pin(pin, &vendored(dir, pin.0));
     }
     println!(
         "  pins: {} files on disk, {} rows, each hashes as pinned",
@@ -90,7 +90,7 @@ pub fn shard_headers_equal(src: &Path, digest: &Tsv, cols: usize) -> usize {
         let name = r.str_at(0).unwrap();
         let header = safetensors_header(&src.join(name));
         let want_len = r.u64_at(1, "header-bytes").unwrap() as usize;
-        assert_pin(name, &header, want_len, r.str_at(3).unwrap());
+        assert_pin((name, want_len, r.str_at(3).unwrap()), &header);
         assert_eq!(
             header_tensors(&header).len() as u64,
             r.u64_at(4, "tensors").unwrap(),
@@ -111,7 +111,7 @@ pub fn header_tensors(header: &[u8]) -> serde_json::Map<String, serde_json::Valu
 /// One file's pin: its length, and FNV-1a 64 over `bytes` against the 16-hex-digit pin. Length
 /// is checked too: a truncation changes both, and reporting only the hash makes a truncated
 /// fixture read as an edited one.
-pub fn assert_pin(name: &str, bytes: &[u8], want_len: usize, want_fnv: &str) {
+pub fn assert_pin((name, want_len, want_fnv): Pin<'_>, bytes: &[u8]) {
     assert_eq!(bytes.len(), want_len, "{name}: length");
     assert_eq!(
         format!("{:016x}", rivoli_core::hash::fnv1a(bytes)),
@@ -130,7 +130,7 @@ pub fn assert_header_pin(tsv: &Tsv, anchor: &str, bytes: &[u8]) {
             .unwrap_or_else(|e| panic!("{e:#}"))
     };
     let want_len = token("bytes ").parse().expect("declared bytes");
-    assert_pin(anchor, bytes, want_len, token("fnv1a64 "));
+    assert_pin((anchor, want_len, token("fnv1a64 ")), bytes);
 }
 
 /// A safetensors file's header JSON, as bytes: the file's first 8 bytes are the header's length

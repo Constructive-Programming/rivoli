@@ -114,6 +114,12 @@ arches! {
     /// Recognised at the ROOT pair only; the nested `qwen4_moe_text` and `qwen4_moe_vision`
     /// are refused. The port plan is `docs/investigations/qwen4-35b-a3b-port.md`.
     Qwen4Moe => 7,
+    /// GLM-5.3-Flash (`glm5_next`): a new architecture, not a GLM-5.2 revision. 34 KDA
+    /// (linear-attention) layers and 11 sparse MLA layers without RoPE whose indexer scores keys
+    /// pooled by four, four hyper-connected residual streams, and 288 routed FP8 experts top-8
+    /// from layer 3 on. Recognised at the ROOT pair only; the nested `glm5_next_text` and
+    /// `glm5_next_vision` are refused.
+    Glm5Next => 8,
 }
 
 // The list makes every variant an `ALL` entry; this makes the ordinals honest, in every
@@ -156,6 +162,8 @@ impl Arch {
             // a config schema ([32,32] blocks, Engram, layered KV sources), so a refusal that
             // sent a V4.1 user to V4's docs would name the wrong schema.
             Arch::V41 => "deepseek-v41",
+            // Not `glm-moe-dsa`, on V4.1's argument: the two GLMs share no config schema.
+            Arch::Glm5Next => "glm5-next",
         }
     }
 
@@ -171,6 +179,9 @@ impl Arch {
             }
             Arch::Qwen4Moe => {
                 "30 gated-delta linear + 10 indexed sparse, MoE 256 top-8, 4-wide residual"
+            }
+            Arch::Glm5Next => {
+                "34 KDA linear + 11 indexed sparse MLA (NoPE), 4-stream residual, MoE 288 top-8"
             }
             Arch::Inkling2Loop => {
                 "24 layers, middle 12 looped ×3, block-residual queries, sconv + sinks, MoE 128 top-8"
@@ -212,9 +223,9 @@ pub enum AttnKind {
     Misa,
 }
 
-mod expert_read;
+mod v41_knob;
 mod vocab;
-pub use expert_read::ExpertRead;
+pub use v41_knob::V41Knob;
 pub use vocab::{ATTNS, MODES, name_in, parse_in};
 
 /// One thing a run can ask for, **whose answer can differ by architecture**. Closed on
@@ -237,7 +248,7 @@ pub use vocab::{ATTNS, MODES, name_in, parse_in};
 /// Note the asymmetry among the rows that do exist: `Mode` and `Attn` carry their value
 /// because the answer differs per value (int4 decodes, hybrid does not), while
 /// `CachePolicy` does not because all three of its values stand or fall together on any
-/// given architecture. `ExpertRead` carries WHICH knob, not a value: its three flags are
+/// given architecture. `V41Knob` carries WHICH knob, not a value: its four flags are
 /// presence-judged like `CachePolicy`, and grouped because one architecture supports them and
 /// the rest refuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,21 +260,21 @@ pub enum Flag {
     Ctx,
     Trace,
     Mtp,
-    ExpertRead(ExpertRead),
+    V41Knob(V41Knob),
 }
 
 /// Where the valueless flags' ordinals start.
 const VALUELESS: usize = MODES.len() + ATTNS.len();
 
 /// How many (arch, flag) columns exist. The `5` is the count of valueless [`Flag`]
-/// variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` — and the `3` the [`ExpertRead`]
+/// variants — `CachePolicy`, `MaxMem`, `Ctx`, `Trace`, `Mtp` — and the `4` the [`V41Knob`]
 /// knobs, hand-written so adding one cannot quietly skip [`Flag::ALL`]: the array type then
 /// mismatches.
 ///
 /// > **CORRECTED 2026-08-31 (S1 review).** This once said `the 7 is the count of valueless
 /// > variants` while the expression has always been `VALUELESS + 5`. The five are now named,
 /// > so the next drift is a visible disagreement rather than an arithmetic one.
-const FLAG_COUNT: usize = VALUELESS + 5 + 3;
+const FLAG_COUNT: usize = VALUELESS + 5 + 4;
 
 impl Flag {
     /// Every flag value the CLI can present, exactly once — the product test's second
@@ -282,9 +293,10 @@ impl Flag {
         Flag::Ctx,
         Flag::Trace,
         Flag::Mtp,
-        Flag::ExpertRead(ExpertRead::ScalesInRam),
-        Flag::ExpertRead(ExpertRead::ExpertCopy),
-        Flag::ExpertRead(ExpertRead::FetchRing),
+        Flag::V41Knob(V41Knob::ScalesInRam),
+        Flag::V41Knob(V41Knob::ExpertCopy),
+        Flag::V41Knob(V41Knob::FetchRing),
+        Flag::V41Knob(V41Knob::Dspark),
     ];
 
     /// Dense index over the whole flag domain, an exhaustive match rather than a cast so a
@@ -315,9 +327,10 @@ impl Flag {
             Flag::Ctx => VALUELESS + 2,
             Flag::Trace => VALUELESS + 3,
             Flag::Mtp => VALUELESS + 4,
-            Flag::ExpertRead(ExpertRead::ScalesInRam) => VALUELESS + 5,
-            Flag::ExpertRead(ExpertRead::ExpertCopy) => VALUELESS + 6,
-            Flag::ExpertRead(ExpertRead::FetchRing) => VALUELESS + 7,
+            Flag::V41Knob(V41Knob::ScalesInRam) => VALUELESS + 5,
+            Flag::V41Knob(V41Knob::ExpertCopy) => VALUELESS + 6,
+            Flag::V41Knob(V41Knob::FetchRing) => VALUELESS + 7,
+            Flag::V41Knob(V41Knob::Dspark) => VALUELESS + 8,
         }
     }
 
@@ -332,7 +345,7 @@ impl Flag {
             Flag::Ctx => "--ctx".to_string(),
             Flag::Trace => "--trace".to_string(),
             Flag::Mtp => "--mtp".to_string(),
-            Flag::ExpertRead(k) => k.spelling().to_string(),
+            Flag::V41Knob(k) => k.spelling().to_string(),
         }
     }
 }
@@ -374,6 +387,7 @@ pub fn decide(arch: Arch, flag: Flag) -> Outcome {
         Arch::QwenFlashNext | Arch::Qwen4Moe => qwen(flag),
         Arch::Inkling2Loop => inkling2_loop(flag),
         Arch::Inkling2 => inkling2(flag),
+        Arch::Glm5Next => glm5_next(flag),
     }
 }
 
@@ -410,7 +424,7 @@ fn kimi_k3(flag: Flag) -> Outcome {
         // capture is faithful and costs the run nothing to be honest about.
         Flag::Trace => Outcome::Support,
         Flag::Mtp => Outcome::Refuse(K3_MTP_NEEDS_TWO_KERNELS),
-        Flag::ExpertRead(k) => k.on(Arch::KimiK3),
+        Flag::V41Knob(k) => k.on(Arch::KimiK3),
     }
 }
 
@@ -429,7 +443,7 @@ fn glm(flag: Flag) -> Outcome {
         // TOLD rather than something buried in an info line.
         Flag::Trace => Outcome::FallbackLoudly(TRACE_IS_TOKEN_MAJOR),
         Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        Flag::ExpertRead(k) => k.on(Arch::GlmMoeDsa),
+        Flag::V41Knob(k) => k.on(Arch::GlmMoeDsa),
     }
 }
 
@@ -469,7 +483,7 @@ fn muse_glimmer(flag: Flag) -> Outcome {
         // budgets weights only) — so both are not merely accepted here, they are the two
         // numbers the partition is a function of.
         Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        Flag::ExpertRead(k) => k.on(Arch::MuseGlimmer),
+        Flag::V41Knob(k) => k.on(Arch::MuseGlimmer),
     }
 }
 
@@ -515,8 +529,8 @@ fn deepseek_v41(flag: Flag) -> Outcome {
         // designed in. Here the blocker is one instantiation lower down and no other arm
         // shares it, so quoting GLM's wording would tell a user to wait for the wrong thing.
         Flag::Mtp => Outcome::Refuse(MTP_NEEDS_A_MULTI_ROW_EXPERT_KERNEL),
-        // The arm the three knobs exist for: the snapshot's slot layout is what they read.
-        Flag::ExpertRead(k) => k.on(Arch::V41),
+        // The arm these knobs exist for: its snapshot is what they read.
+        Flag::V41Knob(k) => k.on(Arch::V41),
     }
 }
 
@@ -527,76 +541,103 @@ fn deepseek_v41(flag: Flag) -> Outcome {
 /// `drafter/` is refused later, when the pin is built (`--mtp needs the artifact's drafter/`). The
 /// texts name no member's counts: `the_shared_qwen_texts_name_no_member`.
 fn qwen(flag: Flag) -> Outcome {
-    match flag {
-        Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid) => {
-            Outcome::FallbackLoudly(QWEN_FORMAT_IS_FP8)
-        }
-        Flag::Attn(AttnKind::Dense | AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
-            Outcome::FallbackLoudly(QWEN_ATTN_IS_GDN_PLUS_QSA)
-        }
-        Flag::CachePolicy | Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        Flag::Trace => Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE),
-        Flag::Mtp => Outcome::Support,
-        Flag::ExpertRead(k) => k.on(Arch::QwenFlashNext),
-    }
+    routed_row(flag, QWEN)
+}
+
+const QWEN: RoutedCells = RoutedCells {
+    arch: Arch::QwenFlashNext,
+    format: EXPERT_FORMAT_IS_FP8_BLOCK128,
+    dense: Outcome::FallbackLoudly(QWEN_ATTN_IS_GDN_PLUS_QSA),
+    sparse: Outcome::FallbackLoudly(QWEN_ATTN_IS_GDN_PLUS_QSA),
+    cache_policy: Outcome::Support,
+    trace: Outcome::Refuse(QWEN_TRACE_NOT_AVAILABLE),
+    mtp: Outcome::Support,
+};
+
+/// GLM-5.3-Flash's row. `--mode` and `--attn` fall back loudly because the checkpoint owns both
+/// (`Refuse` would kill the no-flags invocation, [`muse_glimmer`]'s argument); the pool's knobs
+/// and `--ctx` are real, and the engine bounds `--ctx` by the native 1,048,576 positions.
+/// `--trace` degrades because the experts stream through the pool that writes it while prefill
+/// is layer-major. Everything else has no implementation on this architecture and refuses.
+fn glm5_next(flag: Flag) -> Outcome {
+    let own = RoutedCells {
+        arch: Arch::Glm5Next,
+        dense: Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS),
+        sparse: Outcome::FallbackLoudly(GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS),
+        trace: Outcome::FallbackLoudly(GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR),
+        mtp: Outcome::Refuse(GLM5_NEXT_MTP_NOT_BUILT),
+        ..QWEN
+    };
+    routed_row(flag, own)
 }
 
 /// **Inkling 2 Mini's row, as of S5 (2026-11-24)** — the looped bf16 member. Its own two
 /// cells say what a fixed layer prefix costs: `--mode` names a container the converted artifact
 /// no longer has, and `--cache-policy` names a choice a static prefix does not offer. Everything
-/// else is [`inkling_row`]'s. Pinned by `inkling2_loop_row_is_the_s5_truth`.
+/// else is [`SMALL`]'s. Pinned by `inkling2_loop_row_is_the_s5_truth`.
 fn inkling2_loop(flag: Flag) -> Outcome {
-    inkling_row(flag, MINI)
+    routed_row(flag, MINI)
 }
 
-const MINI: Members = Members {
+const MINI: RoutedCells = RoutedCells {
     arch: Arch::Inkling2Loop,
     format: INKLING_MINI_FORMAT_IS_BF16,
     cache_policy: Outcome::Refuse(INKLING_MINI_CACHE_POLICY_IS_PREFIX),
+    ..SMALL
 };
 
 /// **Inkling 2 Small's row, as of S6 (2026-11-25)** — the bigger-than-memory member, and the
 /// first Inkling row with a routed pool: the ~600 GB `.mxfp8` set makes `--cache-policy`,
 /// `--max-mem` and `--ctx` REAL where Mini refuses or ignores them (and `--trace`, which both
-/// accept since 2026-12-01). Everything else is [`inkling_row`]'s; `inkling2_row_is_the_s6_truth`.
+/// accept since 2026-12-01). The text stack is ONE stack, so Mini's
+/// row is this one but for the cells [`MINI`] names. Pinned by `inkling2_row_is_the_s6_truth`.
 fn inkling2(flag: Flag) -> Outcome {
-    inkling_row(flag, SMALL)
+    routed_row(flag, SMALL)
 }
 
-const SMALL: Members = Members {
+const SMALL: RoutedCells = RoutedCells {
     arch: Arch::Inkling2,
     format: INKLING_SMALL_FORMAT_IS_MXFP8,
+    dense: Outcome::Support,
+    sparse: Outcome::Refuse(INKLING_SPARSE_ATTN_UNSUPPORTED),
     cache_policy: Outcome::Support,
+    // The ARTIFACT's fact (corrected 2026-12-01 from Mini's "bf16 arm" refusal): the pool
+    // writes it, and `Engine::open` refuses a pool-less artifact with
+    // [`INKLING_TRACE_NEEDS_POOL`]. Mini's `--mode`/`--cache-policy` cells share the stale
+    // premise and are owed to their own change.
+    trace: Outcome::Support,
+    mtp: Outcome::Refuse(INKLING_MTP_NOT_LOADED),
 };
 
-/// The two cells where the members differ, named so a transposed pair is visible, and the member
-/// itself, which the [`ExpertRead`] cells are decided for.
+/// What differs between the architectures [`routed_row`] answers for, named so a transposed
+/// pair is visible. `arch` is the one the [`V41Knob`] cells are decided for.
 #[derive(Clone, Copy)]
-struct Members {
+struct RoutedCells {
     arch: Arch,
+    /// Why no `--mode` value changes how the experts are stored.
     format: &'static str,
+    /// `--attn dense`.
+    dense: Outcome,
+    /// The three sparse selections, which stand or fall together.
+    sparse: Outcome,
     cache_policy: Outcome,
+    trace: Outcome,
+    mtp: Outcome,
 }
 
-/// One Inkling row: **the text stack is ONE stack**, so `--attn`, the budget, the KV ceiling and
-/// `--mtp` are the ARCHITECTURE's answers, written once. BY VALUE, so a new flag is a compile
+/// The row of a routed architecture whose CHECKPOINT fixes the expert format, so `--mode` falls
+/// back loudly and the budget and the KV ceiling are real. BY VALUE, so a new flag is a compile
 /// error here rather than a wildcard.
-fn inkling_row(flag: Flag, own: Members) -> Outcome {
+fn routed_row(flag: Flag, own: RoutedCells) -> Outcome {
     match flag {
         Flag::Mode(Mode::Int3Vq | Mode::Int4 | Mode::Hybrid) => Outcome::FallbackLoudly(own.format),
-        Flag::Attn(AttnKind::Dense) => Outcome::Support,
-        Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => {
-            Outcome::Refuse(INKLING_SPARSE_ATTN_UNSUPPORTED)
-        }
+        Flag::Attn(AttnKind::Dense) => own.dense,
+        Flag::Attn(AttnKind::Streaming | AttnKind::Dsa | AttnKind::Misa) => own.sparse,
         Flag::CachePolicy => own.cache_policy,
         Flag::MaxMem | Flag::Ctx => Outcome::Support,
-        // The ARTIFACT's fact (corrected 2026-12-01 from Mini's "bf16 arm" refusal): the pool
-        // writes it, and `Engine::open` refuses a pool-less artifact with
-        // [`INKLING_TRACE_NEEDS_POOL`]. Mini's `--mode`/`--cache-policy` cells share the stale
-        // premise and are owed to their own change.
-        Flag::Trace => Outcome::Support,
-        Flag::Mtp => Outcome::Refuse(INKLING_MTP_NOT_LOADED),
-        Flag::ExpertRead(k) => k.on(own.arch),
+        Flag::Trace => own.trace,
+        Flag::Mtp => own.mtp,
+        Flag::V41Knob(k) => k.on(own.arch),
     }
 }
 

@@ -9,12 +9,10 @@
 //! its families by name), `modules_to_not_convert` (the shard headers state which tensors are
 //! FP8 and the name census holds them), and `initializer_range`, `router_aux_loss_coef`,
 //! `output_router_logits`, `use_cache` (none changes a decode).
-//!
-//! [`Glm53Config::parse`] is the only door. It is not an [`crate::schema::ArchConfig`] impl
-//! because that needs an `Arch` variant; the impl replaces `parse` when the variant lands.
 
+use crate::arch::Arch;
 use crate::quant::FP8_BLOCK;
-use crate::schema::{self, ensure_f32_positive, ensure_pins, pinned};
+use crate::schema::{self, ArchConfig, ensure_f32_positive, ensure_pins, pinned};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
@@ -30,8 +28,8 @@ const DSA_LAYERS: [usize; 11] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43];
 /// The root wrapper, `Glm5NextForConditionalGeneration` / `glm5_next`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Glm53Config {
-    pub model_type: String,
-    pub architectures: Vec<String>,
+    #[serde(flatten)]
+    pub identity: schema::RootIdentity,
     pub tie_word_embeddings: bool,
     pub quantization_config: Glm53QuantConfig,
     #[serde(rename = "text_config")]
@@ -128,20 +126,14 @@ pub struct Glm53TextConfig {
     pub hc_eps: f64,
 }
 
-impl Glm53Config {
-    /// Parse and validate one `config.json`.
-    pub fn parse(document: &str) -> Result<Self> {
-        let config: Self = serde_json::from_str(document)?;
-        config.validate()?;
-        Ok(config)
-    }
+schema::inherent_load!(Glm53Config);
+
+impl ArchConfig for Glm53Config {
+    const ARCH: Arch = Arch::Glm5Next;
 
     fn validate(&self) -> Result<()> {
-        schema::ensure_root_pair(
-            &self.model_type,
-            &self.architectures,
-            ("glm5_next", "Glm5NextForConditionalGeneration"),
-        )?;
+        self.identity
+            .ensure(("glm5_next", "Glm5NextForConditionalGeneration"))?;
         schema::ensure_untied(self.tie_word_embeddings)?;
         self.quantization_config.validate()?;
         self.text.validate()

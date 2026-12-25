@@ -71,6 +71,10 @@ pub use rivoli_core::legality::Arch;
 /// applies here, not the searching one. Neither nested spelling is accepted, for the text-half
 /// reason above.
 ///
+/// **GLM-5.3-Flash is the same wrapper shape, recognised at the root only**:
+/// `Glm5NextForConditionalGeneration` / `glm5_next`. Its `text_config.model_type`
+/// `glm5_next_text` and `vision_config.model_type` `glm5_next_vision` are not accepted.
+///
 /// A free function rather than an inherent `Arch::from_manifest_str`, because the type is
 /// core's now and an inherent impl has to live with its type. Nothing else changed: this
 /// is the same match, in the same crate as the manifests it knows about.
@@ -89,6 +93,7 @@ pub fn from_manifest_str(s: &str) -> Option<Arch> {
         "Qwen4MoeForConditionalGeneration" | "qwen4_moe" => Some(Arch::Qwen4Moe),
         "Inkling2LoopForConditionalGeneration" | "inkling2_loop" => Some(Arch::Inkling2Loop),
         "Inkling2ForConditionalGeneration" | "inkling2" => Some(Arch::Inkling2),
+        "Glm5NextForConditionalGeneration" | "glm5_next" => Some(Arch::Glm5Next),
         _ => None,
     }
 }
@@ -172,6 +177,18 @@ mod tests {
             &["qwen4_moe_text", "qwen4_moe_vision", "Qwen4MoeForCausalLM"],
         );
         assert_eq!(from_manifest_str("qwen4_exp"), Some(Arch::QwenFlashNext));
+    }
+
+    /// GLM-5.3-Flash's two ROOT spellings; its nested halves and a text-only export's spelling
+    /// resolve to nothing, and GLM-5.2's root stays GLM-5.2's.
+    #[test]
+    fn glm5_next_accepts_its_two_root_spellings_and_refuses_the_nested_ones() {
+        admits_only_the_roots(
+            Arch::Glm5Next,
+            ["Glm5NextForConditionalGeneration", "glm5_next"],
+            &["glm5_next_text", "glm5_next_vision", "Glm5NextForCausalLM"],
+        );
+        assert_eq!(from_manifest_str("glm_moe_dsa"), Some(Arch::GlmMoeDsa));
     }
 
     /// Inkling 2's four accepted spellings (two per member) and the three nested spellings that

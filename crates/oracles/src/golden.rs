@@ -72,6 +72,9 @@ const MAGIC_INKLING: &[u8; 8] = b"RIVISGLD";
 // V4.1 anchor does rather than landing in the commit that emits it.
 const MAGIC_V41: &[u8; 8] = b"RIV4VGLD";
 
+// GLM-5.3-Flash's own bytes; it shares nothing with GLM-5.2's fixtures but the vendor.
+const MAGIC_GLM5_NEXT: &[u8; 8] = b"RIVG5GLD";
+
 /// The metadata key `v4-oracle emit` records its `--defect` under -- one constant, because
 /// the writer (the bin) and the readers below must agree on the spelling or the check
 /// silently degrades to "every file is legacy".
@@ -133,6 +136,7 @@ impl GoldenSet {
             Arch::Inkling2Loop => MAGIC_INKLING_LOOP,
             Arch::Inkling2 => MAGIC_INKLING,
             Arch::V41 => MAGIC_V41,
+            Arch::Glm5Next => MAGIC_GLM5_NEXT,
         }
     }
 
@@ -541,6 +545,18 @@ mod tests {
             .err()
             .expect("K3 must refuse a V4 file");
         assert!(err.to_string().contains("RIVK3GLD"), "{err}");
+    }
+
+    /// Every architecture's magic is its own, so no reader accepts another model's fixture.
+    #[test]
+    fn no_two_architectures_share_a_magic() {
+        let magics: std::collections::HashSet<_> =
+            Arch::ALL.into_iter().map(GoldenSet::magic_of).collect();
+        assert_eq!(
+            magics.len(),
+            Arch::ALL.len(),
+            "two architectures share a magic"
+        );
     }
 
     /// The two Qwen members share one fixture format and tensor naming, so the magic is the only thing that keeps one

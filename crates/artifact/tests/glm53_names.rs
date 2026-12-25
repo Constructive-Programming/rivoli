@@ -15,10 +15,11 @@ use rivoli_artifact::census::{
 };
 use rivoli_artifact::format::Dtype;
 use rivoli_artifact::glm53_config::{Glm53Config, Glm53TextConfig};
+use rivoli_artifact::schema::parse_config;
 use std::collections::BTreeMap;
 
 fn text() -> Glm53TextConfig {
-    Glm53Config::parse(CONFIG).unwrap().text
+    parse_config::<Glm53Config>(CONFIG).unwrap().text
 }
 
 type Entry = (String, Dtype, Vec<usize>);

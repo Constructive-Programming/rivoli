@@ -100,13 +100,14 @@ pub(super) const K3_MTP_NEEDS_TWO_KERNELS: &str = "speculative decode on this ar
      fixtures. There is no draft head loaded either, but the kernels are what would have to \
      arrive first";
 
-/// `--mode` on either Qwen member. The `QWEN_*` texts are the SHARED row's, so they name no
-/// member, no count and no census path: each must stay true of both checkpoints.
+/// `--mode` on the architectures whose experts ship as block-128 FP8: both Qwen members and
+/// GLM-5.3-Flash. This text and the `QWEN_*` ones are the SHARED Qwen row's, so they name no
+/// member, no count and no census path: each must stay true of every checkpoint that prints it.
 ///
 /// > **CORRECTED 2026-12-14 (qwen4-35b-a3b Q1).** The four texts named Qwen3.8-Flash-Next, its
 /// > 512 experts, 36-of-48 layer split, draft-layer parameter figure and census path, and called
 /// > its scale grids "widened" — false of Qwen4-35B-A3B, whose grids are F32 at the source.
-pub(super) const QWEN_FORMAT_IS_FP8: &str = "--mode names how ROUTED EXPERTS are stored, and on \
+pub(super) const EXPERT_FORMAT_IS_FP8_BLOCK128: &str = "--mode names how ROUTED EXPERTS are stored, and on \
      this architecture the checkpoint decides: every routed expert ships as fine-grained \
      block-128 FP8 (F8_E4M3 weights, one weight_scale_inv per 128x128 block) and there is no \
      second container to choose between. The flag is ignored, and nothing in the run is stored \
@@ -124,6 +125,22 @@ pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binar
      and this architecture streams its FP8 experts directly from safetensors shards rather than \
      through the v2 binary pool. Accepting it would write an empty file whose emptiness reads as \
      a measurement";
+
+pub(super) const GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS: &str = "--attn names how attention SELECTS the \
+     rows it reads, and this architecture does not offer the choice: 34 of its 45 layers are KDA \
+     recurrences that keep no rows, and the other 11 rank keys pooled by four with their own \
+     trained-in indexer. The flag toggles nothing; the run proceeds with the checkpoint's \
+     attention";
+
+pub(super) const GLM5_NEXT_TRACE_PREFILL_IS_LAYER_MAJOR: &str = "--trace still captures the \
+     routed-expert access stream, but this architecture's prefill is LAYER-MAJOR: a tile of \
+     prompt rows crosses one layer before the next. A v2 trace recovers its token delimiter from \
+     the layer id descending, so each prefill tile lands as a single pseudo-token. The DECODE \
+     half is faithful";
+
+pub(super) const GLM5_NEXT_MTP_NOT_BUILT: &str = "--mtp needs this checkpoint's DRAFT LAYER (stored \
+     after the 45 decoder layers), which this build neither loads nor runs: there is no draft \
+     step and no verify pass on this architecture yet. Run without --mtp for the same text";
 
 /// `--mode` on Small: a loud fallback on [`INKLING_MINI_FORMAT_IS_BF16`]'s argument — the
 /// checkpoint ships MXFP8, repacked byte for byte into `.mxfp8`, and `Refuse` would kill the

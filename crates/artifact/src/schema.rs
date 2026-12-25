@@ -270,6 +270,20 @@ pub(crate) fn ensure_root_pair(
     Ok(())
 }
 
+/// A wrapper's root identity, embedded with `#[serde(flatten)]` and held by
+/// [`ensure_root_pair`].
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct RootIdentity {
+    pub model_type: String,
+    pub architectures: Vec<String>,
+}
+
+impl RootIdentity {
+    pub(crate) fn ensure(&self, want: (&str, &str)) -> Result<()> {
+        ensure_root_pair(&self.model_type, &self.architectures, want)
+    }
+}
+
 /// Exact-value pin with the field's name in the message: `ensure!(got == want)`, refusing as
 /// `"<what> is <got>, not <want>"` plus the optional reason. EQUALITY only — a bound is a
 /// different claim and is written as its own `ensure!`.

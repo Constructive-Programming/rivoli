@@ -7,15 +7,12 @@ mod common;
 
 use common::glm53::CONFIG as SHIPPED;
 use rivoli_artifact::glm53_config::{Glm53Config, LINEAR_ATTENTION, SPARSE_ATTENTION};
+use rivoli_artifact::schema::parse_config;
 use serde_json::{Value, json};
-
-fn parses(document: &str) -> anyhow::Result<()> {
-    Glm53Config::parse(document).map(drop)
-}
 
 #[test]
 fn the_vendored_config_parses_and_states_its_facts() {
-    let cfg = Glm53Config::parse(SHIPPED).expect("the shipped config must load");
+    let cfg: Glm53Config = parse_config(SHIPPED).expect("the shipped config must load");
     let t = &cfg.text;
     assert_eq!((t.num_hidden_layers, t.stored_layers()), (45, 46));
     let sparse: Vec<usize> = (0..45).filter(|&l| t.is_sparse_attention(l)).collect();
@@ -59,7 +56,7 @@ fn every_key_is_pinned(object: &str, prefix: &str) -> usize {
         }
         let pointer = format!("{object}/{key}");
         let want = format!("{prefix}{key}");
-        common::each_refusal_by(parses, SHIPPED, &[(&pointer, changed(value), &want)]);
+        common::each_refusal::<Glm53Config>(SHIPPED, &[(&pointer, changed(value), &want)]);
         examined += 1;
     }
     examined
@@ -81,7 +78,7 @@ fn every_bound_key_refuses_a_change_by_name() {
         let doc: Value = serde_json::from_str(SHIPPED).unwrap();
         let value = changed(doc.pointer(&pointer).unwrap());
         let want = format!("{quant}{key}");
-        common::each_refusal_by(parses, SHIPPED, &[(&pointer, value, &want)]);
+        common::each_refusal::<Glm53Config>(SHIPPED, &[(&pointer, value, &want)]);
     }
 }
 
@@ -91,10 +88,10 @@ fn the_identity_and_the_layer_map_are_refused_by_name() {
     for l in (2..45).step_by(4) {
         swapped[l] = SPARSE_ATTENTION;
     }
-    let root = "the document ROOT declares";
+    let foreign = "unsupported architecture";
     let rows: &[(&str, Value, &str)] = &[
-        ("/model_type", json!("glm5_next_text"), root),
-        ("/architectures", json!(["Glm5NextForCausalLM"]), root),
+        ("/model_type", json!("glm5_next_text"), foreign),
+        ("/architectures", json!(["Glm5NextForCausalLM"]), foreign),
         (
             "/tie_word_embeddings",
             json!(true),
@@ -132,5 +129,6 @@ fn the_identity_and_the_layer_map_are_refused_by_name() {
             "weight_block_size is [32, 32]",
         ),
     ];
-    common::each_refusal_by(parses, SHIPPED, rows);
+    common::each_refusal::<Glm53Config>(SHIPPED, rows);
+    common::padded_architectures_refusal::<Glm53Config>(common::Object::root(SHIPPED));
 }

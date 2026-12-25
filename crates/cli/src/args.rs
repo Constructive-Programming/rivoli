@@ -23,7 +23,7 @@
 //! imports" still holds.
 
 use anyhow::Result;
-use rivoli_core::legality::{ATTNS, AttnKind, ExpertRead, Flag, MODES, Mode};
+use rivoli_core::legality::{ATTNS, AttnKind, Flag, MODES, Mode, V41Knob};
 use std::collections::HashSet;
 
 /// `--version`: the crate version plus the GPU architectures whose kernels this binary
@@ -478,15 +478,16 @@ pub(crate) fn parse_args() -> (Args, Explicit) {
 /// The presence flags, paired with the clap id that reports them typed.
 /// `presence_flag_ids_name_real_arguments` pins each string to a real argument, so renaming
 /// a field cannot silently stop a flag from ever being checked.
-pub(crate) const PRESENCE: [(&str, Flag); 8] = [
+pub(crate) const PRESENCE: [(&str, Flag); 9] = [
     ("cache_policy", Flag::CachePolicy),
     ("max_mem", Flag::MaxMem),
     ("ctx", Flag::Ctx),
     ("trace", Flag::Trace),
     ("mtp", Flag::Mtp),
-    ("scales_in_ram", Flag::ExpertRead(ExpertRead::ScalesInRam)),
-    ("expert_copy", Flag::ExpertRead(ExpertRead::ExpertCopy)),
-    ("fetch_ring", Flag::ExpertRead(ExpertRead::FetchRing)),
+    ("dspark", Flag::V41Knob(V41Knob::Dspark)),
+    ("scales_in_ram", Flag::V41Knob(V41Knob::ScalesInRam)),
+    ("expert_copy", Flag::V41Knob(V41Knob::ExpertCopy)),
+    ("fetch_ring", Flag::V41Knob(V41Knob::FetchRing)),
 ];
 
 /// Everything this run asks for, in the legality table's vocabulary.
