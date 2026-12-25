@@ -34,13 +34,8 @@ fn matrix(salt: usize) -> (DeviceBuf, DeviceBuf) {
 }
 
 fn weight((codes, scales): &(DeviceBuf, DeviceBuf), o_dim: usize, i_dim: usize) -> Fp8Weight {
-    Fp8Weight {
-        packed: codes.ptr(),
-        scale: scales.ptr().cast(),
-        block: FP8_BLOCK,
-        o_dim,
-        i_dim,
-    }
+    let shape = [o_dim, i_dim];
+    Fp8Weight::new(codes.ptr(), scales.ptr().cast(), FP8_BLOCK, shape)
 }
 
 /// The MLP over `x`, `rows` at a time.

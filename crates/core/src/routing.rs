@@ -7,6 +7,9 @@
 
 use crate::num::Scoring;
 
+mod row;
+pub use row::RowRouter;
+
 pub fn softmax(v: &mut [f32]) {
     let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;

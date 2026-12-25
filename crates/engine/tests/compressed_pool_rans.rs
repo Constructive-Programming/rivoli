@@ -6,33 +6,26 @@
 #![cfg(feature = "rocm")]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod common;
+
+use common::{lru_pool, scratch_dir};
 use rivoli_artifact::format::{
     BlockCodec, CompressedLayerSpec, ExpertHeader, ExpertSet, LayerDims, MXFP8_MAGIC, RoutedFmt,
     SetDims, write_rans_expert_layer,
 };
 use rivoli_artifact::quant::ExpertBlocks;
 use rivoli_backend::{HashSpan, Stream, device_sync, launch_hash_rows};
-use rivoli_core::cache::TwoQSplit;
 use rivoli_core::hash::xor_fold;
 use rivoli_engine::device::DeviceBuf;
 use rivoli_engine::fetch::asyncfetch::FetchFolds;
 use rivoli_engine::fetch::stream::ALIGN;
-use rivoli_engine::routed::{PoolCfg, ResolvedBatch, RoutedGeom, RoutedPool, Selection};
+use rivoli_engine::routed::{ResolvedBatch, RoutedGeom, RoutedPool, Selection};
 
 const HIDDEN: usize = 256;
 const INTER: usize = 128;
 const EXPERTS: usize = 6;
 const MAX_BATCH: usize = 2;
 const ARENA_SLOTS: usize = 5;
-
-fn scratch_dir(tag: &str) -> std::path::PathBuf {
-    let root = std::path::Path::new("/var/cache/rivoli/scratch");
-    assert!(root.is_dir(), "missing O_DIRECT-capable scratch root");
-    let dir = root.join(format!("rans-pool-{}-{tag}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
 
 /// Deterministic, compressible per-expert byte (17 symbols, so rANS shrinks the block).
 fn payload_byte(expert: usize, i: usize) -> u8 {
@@ -160,7 +153,7 @@ fn write_fixture_set(dir_str: &str, stride: usize, raw_len: usize) -> ExpertSet 
 }
 
 fn build_fixture() -> Fixture {
-    let dir = scratch_dir("core");
+    let dir = scratch_dir("rans-pool");
     let dir_str = dir.to_str().expect("scratch path is UTF-8");
     let (stride, raw_len) = RoutedFmt::MxFp8.geometry(HIDDEN, INTER);
     let set = write_fixture_set(dir_str, stride, raw_len);
@@ -181,24 +174,7 @@ fn build_fixture() -> Fixture {
     let budget = scratch_bytes + ARENA_SLOTS * pool_stride;
     assert!(budget / stride < ARENA_SLOTS);
     let geom = RoutedGeom::new(&set).expect("geometry");
-    let pool = RoutedPool::new(
-        PoolCfg {
-            budget,
-            top_k: 1,
-            max_batch: MAX_BATCH,
-            policy: "lru",
-            two_q: TwoQSplit::default(),
-            trace: None,
-            arena_refresh: false,
-            copy_via_cpu: false,
-            fetch: geom
-                .fetch_shape(MAX_BATCH)
-                .charge(None)
-                .expect("the batch's ring"),
-        },
-        geom,
-    )
-    .expect("compressed-in-RAM pool");
+    let pool = lru_pool(geom, budget, MAX_BATCH);
     assert_eq!(pool.budget(), (budget - scratch_bytes) & !(ALIGN - 1));
     assert_eq!(pool.budget() / pool_stride, ARENA_SLOTS);
     assert!(!pool.holds_two(MAX_BATCH));

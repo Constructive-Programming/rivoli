@@ -12,8 +12,10 @@ use rivoli_artifact::glm53_config::Glm53TextConfig;
 /// The fp8 block of every quantised weight, and the block its activation is quantised on.
 pub const FP8_BLOCK: usize = 128;
 
-/// The most f32 one tile's block scores take: a long context scores fewer rows per launch.
-const SCORE_FLOATS: usize = 1 << 26;
+/// The most rows one sparse-attention launch past the projections takes. Every such launch has a
+/// buffer of `rows · heads · kv_rank` f32 or of `rows` block scores; at the longest context this
+/// holds the scores to 256 MiB.
+const ATTEND_ROWS: usize = 256;
 
 /// Sparse attention: latent q and kv projections with no rotary, over the blocks the index picks.
 #[derive(Clone, Copy, Debug)]
@@ -38,9 +40,58 @@ impl SparseGeom {
         self.index.rule.max_ctx * self.kv_rank * size_of::<u16>()
     }
 
+    /// Bytes of one layer's state: the latent cache and the index.
+    pub const fn state_bytes(&self) -> usize {
+        self.latent_bytes() + self.index.bytes()
+    }
+
+    /// The sizes in bytes of the scratch one pass of at most `rows` rows needs, which the layers
+    /// share. `sparse::SparseScratch` allocates from this list, so its sum is what it takes.
+    pub const fn scratch(&self, hidden: usize, rows: usize) -> SparseSizes {
+        const F: usize = size_of::<f32>();
+        let tile = self.index.tile_rows * F;
+        SparseSizes {
+            xq: rows * hidden * F,
+            q: rows * self.q_rank * F,
+            latent: rows * self.kv_rank * F,
+            raw: rows * self.index.raw_width * F,
+            blocks: rows * self.index.rule.budget * size_of::<u32>(),
+            index_q: tile * self.index.heads * self.index.head_dim,
+            weights: self.index.weight_bytes(),
+            scores: self.index.score_bytes(),
+            heads: tile * self.channels(),
+            absorbed: tile * self.heads * self.kv_rank,
+            attended: tile * self.heads * self.kv_rank,
+        }
+    }
+
     /// The attention logits' scale.
     pub fn scale(&self) -> f32 {
         1.0 / (self.head_dim as f32).sqrt()
+    }
+}
+
+/// Bytes of each of `sparse::SparseScratch`'s buffers, by its field names.
+#[derive(Clone, Copy, Debug)]
+pub struct SparseSizes {
+    pub xq: usize,
+    pub q: usize,
+    pub latent: usize,
+    pub raw: usize,
+    pub blocks: usize,
+    pub index_q: usize,
+    pub weights: usize,
+    pub scores: usize,
+    pub heads: usize,
+    pub absorbed: usize,
+    pub attended: usize,
+}
+
+impl SparseSizes {
+    pub const fn total(&self) -> usize {
+        let rows = self.xq + self.q + self.latent + self.raw + self.blocks;
+        let index = self.index_q + self.weights + self.scores;
+        rows + index + self.heads + self.absorbed + self.attended
     }
 }
 
@@ -128,14 +179,14 @@ impl Dims {
     }
 
     /// Bytes of recurrent and cached state over the whole stack, which grows with the context
-    /// and is charged to the budget before any expert is pinned.
+    /// and is charged to the budget before any expert is pinned. The scratch the layers share is
+    /// apart: [`SparseGeom::scratch`].
     pub fn state_bytes(&self, cfg: &Glm53TextConfig) -> usize {
         let sparse = (0..self.layers)
             .filter(|&l| cfg.is_sparse_attention(l))
             .count();
         let linear = self.linear.state_bytes() + self.linear.window_bytes();
-        let index = self.sparse.index.bytes();
-        (self.layers - sparse) * linear + sparse * (self.sparse.latent_bytes() + index)
+        (self.layers - sparse) * linear + sparse * self.sparse.state_bytes()
     }
 }
 
@@ -160,12 +211,7 @@ fn sparse(cfg: &Glm53TextConfig, max_ctx: usize, rows: usize) -> SparseGeom {
         heads: cfg.index_n_heads,
         head_dim: cfg.index_head_dim,
         raw_width: 2 * cfg.index_head_dim,
-        // The reference scales a score by `(heads * head_dim)^-1/2`; the factor is positive and
-        // common to every block, so it cannot change which blocks win.
-        score_scale: 1.0,
-        tile_rows: rows
-            .min(SCORE_FLOATS * cfg.index_kpool / max_ctx.max(1))
-            .max(1),
+        tile_rows: rows.min(ATTEND_ROWS),
     };
     SparseGeom {
         heads: cfg.num_attention_heads,
@@ -178,11 +224,11 @@ fn sparse(cfg: &Glm53TextConfig, max_ctx: usize, rows: usize) -> SparseGeom {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
-mod tests {
+pub(super) mod tests {
     use super::*;
     use rivoli_artifact::glm53_config::Glm53Config;
 
-    fn shipped() -> Glm53TextConfig {
+    pub fn shipped() -> Glm53TextConfig {
         let dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../docs/measurement/glm53-flash-reference"
@@ -197,18 +243,28 @@ mod tests {
         let cfg = shipped();
         let at = |ctx: usize| Dims::new(&cfg, ctx, 1).unwrap();
         let linear = 34 * (64 * 128 * 128 + 3 * 8192 * 4) * 4;
-        // Per 4 tokens: 4 latent rows, one key, one score. Fixed: 8 raw rows and 32 weights.
-        let sparse = |ctx: usize| 11 * (ctx * 1024 + (ctx / 4 * 129 + 8 * 256 + 32) * 4);
+        // Per 4 tokens: 4 latent rows and one key. Fixed: 8 raw rows.
+        let sparse = |ctx: usize| 11 * (ctx * 1024 + (ctx / 4 * 128 + 8 * 256) * 4);
         for ctx in [4096, 262_144] {
             assert_eq!(at(ctx).state_bytes(&cfg), linear + sparse(ctx));
         }
     }
 
+    /// The shared scratch written out: rows of the pass, then rows of one launch.
     #[test]
-    fn a_long_context_scores_fewer_rows_per_launch() {
+    fn the_sparse_scratch_is_bounded_at_the_longest_context() {
         let cfg = shipped();
-        let tile = |ctx| Dims::new(&cfg, ctx, 2048).unwrap().sparse.index.tile_rows;
-        assert_eq!((tile(4096), tile(1_048_576)), (2048, 256));
+        let at = |ctx, rows| {
+            let d = Dims::new(&cfg, ctx, rows).unwrap();
+            d.sparse.scratch(d.hidden, rows)
+        };
+        let long = at(1_048_576, 2048);
+        assert_eq!(long.scores, 256 << 20);
+        let pass = 2048 * (4096 + 1536 + 512 + 256 + 512);
+        let launch = 256 * (32 * 128 + 32 + 262_144 + 16_384 + 2 * 64 * 512);
+        assert_eq!(long.total(), (pass + launch) * 4);
+        let decode = (4096 + 1536 + 512 + 256 + 512) + (4096 + 32 + 1024 + 16_384 + 65_536);
+        assert_eq!(at(4096, 1).total(), decode * 4);
         assert!(Dims::new(&cfg, 1_048_577, 1).is_err());
     }
 }

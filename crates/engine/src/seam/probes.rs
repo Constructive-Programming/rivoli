@@ -33,7 +33,11 @@ impl<'a> Engine<'a> {
             // table would advertise a flag `--help` does not show. If `corruption-probe` ever
             // becomes unconditional, this belongs in the table, where the smoke gate would
             // assert its message (nothing asserts this one).
-            Engine::Glimmer(_) | Engine::K3(_) | Engine::Inkling(_) | Engine::Qwen(_) => {
+            Engine::Glimmer(_)
+            | Engine::K3(_)
+            | Engine::Inkling(_)
+            | Engine::Qwen(_)
+            | Engine::Glm53(_) => {
                 anyhow::bail!(
                     "--divergence-log is implemented for GLM and V4.1 only: it folds the routed-MoE \
                  quantities that split a run-to-run divergence, and no other arm has been shown \

@@ -23,6 +23,8 @@ use crate::secondary::SecondaryBuf;
 use anyhow::{Result, ensure};
 use rivoli_artifact::v41_config::V41TextConfig;
 use rivoli_backend::{DeviceGuard, DeviceId, ExpertDescF4};
+use rivoli_core::num::Scoring;
+use rivoli_core::routing::{RoutePolicy, RouteScale, RowRouter};
 
 /// The rotary table's initial row count. The DSpark layers have no compressor (`compress_ratios`
 /// tail is `[0, 0, 0]`), so there is no YaRN table to carry; the plain table grows by doubling
@@ -55,7 +57,7 @@ pub(crate) struct DsparkGeom {
     pub hc_eps: f32,
     pub hc_iters: usize,
     pub swiglu_limit: f32,
-    pub route_scale: rivoli_core::routing::RouteScale,
+    pub route_scale: RouteScale,
     pub rope_theta: f32,
 }
 
@@ -81,7 +83,7 @@ impl DsparkGeom {
             hc_eps: cfg.hc_eps as f32,
             hc_iters: cfg.hc_sinkhorn_iters,
             swiglu_limit: cfg.swiglu_limit as f32,
-            route_scale: rivoli_core::routing::RouteScale(cfg.routed_scaling_factor as f32),
+            route_scale: RouteScale(cfg.routed_scaling_factor as f32),
             rope_theta: cfg.rope_theta as f32,
         }
     }
@@ -269,9 +271,7 @@ pub struct DsparkDrafter {
     seed_rep: Vec<f32>,
     /// Reusable D2H byte buffer for `draft_hidden`.
     hidden_bytes: Vec<u8>,
-    scores: Vec<f32>,
-    choice: Vec<f32>,
-    sel: Vec<usize>,
+    router: RowRouter,
     wexpert_host: Vec<f32>,
     descs_host: Vec<ExpertDescF4>,
     idx_host: Vec<i32>,
@@ -300,6 +300,10 @@ impl DsparkDrafter {
             });
         }
         let scratch = DsparkScratch::new(dev, geom)?;
+        let policy = RoutePolicy {
+            top_k: geom.top_k,
+            scoring: Scoring::SqrtSoftplus,
+        };
         let mut me = Self {
             pin,
             layers,
@@ -314,9 +318,7 @@ impl DsparkDrafter {
             noise_uploaded: false,
             seed_rep: Vec::with_capacity(geom.hc * geom.dim),
             hidden_bytes: Vec::with_capacity(geom.block * geom.dim * size_of::<f32>()),
-            scores: vec![0.0; geom.n_experts],
-            choice: vec![0.0; geom.n_experts],
-            sel: Vec::with_capacity(geom.top_k),
+            router: RowRouter::new(geom.n_experts, policy, geom.route_scale),
             wexpert_host: vec![0.0; geom.block * geom.block * geom.top_k],
             descs_host: vec![ExpertDescF4::null(); geom.block * geom.top_k],
             idx_host: vec![0; geom.block * (geom.window + geom.block)],

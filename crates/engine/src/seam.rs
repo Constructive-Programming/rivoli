@@ -210,11 +210,10 @@ impl V41Arm<'_> {
 /// The decode engines, one variant per architecture that has a loop.
 ///
 /// GLM-5.2 (MoE, streamed experts), Muse Glimmer-30B (dense, streamed whole layers), Kimi-K3,
-/// Qwen3.8-Flash-Next, DeepSeek-V4.1, and BOTH Inkling 2 members behind ONE variant: a 24-layer
+/// Qwen3.8-Flash-Next, DeepSeek-V4.1, GLM-5.3-Flash, and BOTH Inkling 2 members behind ONE variant: a 24-layer
 /// looped stack (bf16 slabs or `.mxfp8` slots) and a 48-layer `.mxfp8` pool differ in the pin, not
 /// in the input, the decode loop or the output. The two Qwen members share one variant too. Every
-/// `rivoli_core::legality::Arch` but GLM-5.3-Flash ([`open::GLM5_NEXT_ARM_NOT_BUILT`]) has an arm
-/// here; `rivoli_core::legality::decide` is what tells a user which of its flags that arm honours,
+/// `rivoli_core::legality::Arch` has an arm here; `rivoli_core::legality::decide` is what tells a user which of its flags that arm honours,
 /// and why.
 ///
 /// **`large_enum_variant` is allowed, and boxing would be the wrong fix here.** The arms are
@@ -230,6 +229,7 @@ pub enum Engine<'a> {
     K3(crate::k3::engine::K3Engine<'a>),
     Inkling(crate::inkling::engine::InklingEngine<'a>),
     Qwen(crate::qwen::engine::QwenEngine<'a>),
+    Glm53(crate::glm53::engine::Glm53Engine),
     /// Boxed although the enum already allows large variants: this arm's state is the largest
     /// of the six (forty window caches plus four shared compressed regions), and the box
     /// costs one allocation at startup against a per-request-sized value on `main`'s stack.
@@ -284,6 +284,8 @@ impl Engine<'_> {
             #[cfg(feature = "rocm")]
             Engine::Qwen(e) => e.max_ctx(),
             #[cfg(feature = "rocm")]
+            Engine::Glm53(e) => e.max_ctx(),
+            #[cfg(feature = "rocm")]
             Engine::V41(e) => e.eng.max_ctx(),
             #[cfg(not(feature = "rocm"))]
             Engine::Never(never, _) => match *never {},
@@ -318,6 +320,7 @@ impl Engine<'_> {
                 Engine::K3(e) => e.decode(req, sink),
                 Engine::Inkling(e) => e.decode(req, sink),
                 Engine::Qwen(e) => e.decode(req, sink),
+                Engine::Glm53(e) => e.decode(req, sink),
                 Engine::V41(e) => e.generate(req, sink),
             }
         }
@@ -380,6 +383,7 @@ impl Engine<'_> {
                 Engine::K3(e) => e.score(ids),
                 Engine::Inkling(e) => e.score(ids),
                 Engine::Qwen(e) => e.score(ids),
+                Engine::Glm53(e) => e.score(ids),
                 Engine::V41(e) => e.eng.score(ids),
             }
         }

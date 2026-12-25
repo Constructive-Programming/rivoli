@@ -34,9 +34,7 @@ use rivoli_backend::{
     launch_moe_expert_range_f4_batch, launch_rmsnorm_batch, launch_rope_adjacent,
     memcpy_dtod_async,
 };
-use rivoli_core::routing::{
-    Picks, RoutePolicy, RouteScratch, extend_union, route_into, weigh_refusing,
-};
+use rivoli_core::routing::extend_union;
 
 /// The drafter's fp8 GEMV over `m` rows of an already-quantized `[m, k]` input: its block and
 /// the null stream are fixed for every projection it runs, and it projects on the
@@ -649,30 +647,9 @@ impl DsparkDrafter {
         let bias_ptr = self.pin.layers[layer].bias.as_ptr();
         // SAFETY: the pin's bias is `n_experts` f32 and lives as long as the drafter.
         let bias = unsafe { std::slice::from_raw_parts(bias_ptr, n) };
-        route_into(
-            logits,
-            bias,
-            RoutePolicy {
-                top_k: g.top_k,
-                scoring: rivoli_core::num::Scoring::SqrtSoftplus,
-            },
-            RouteScratch {
-                scores: &mut self.scores,
-                choice: &mut self.choice,
-                sel: &mut self.sel,
-            },
-        );
-        let picks = Picks {
-            scores: &self.scores,
-            sel: &self.sel,
-        };
-        let w = weigh_refusing(picks, g.route_scale)
-            .map_err(|e| anyhow!("layer {layer} row {t}: {e}"))?;
-        Ok(self
-            .sel
-            .iter()
-            .map(|&e| (e, w.of(self.scores[e])))
-            .collect())
+        let picks =
+            (self.router.route(logits, bias)).map_err(|e| anyhow!("layer {layer} row {t}: {e}"))?;
+        Ok(picks.collect())
     }
 
     /// Deduplicate every draft row's experts into `descs_host` / expert-major `wexpert_host`

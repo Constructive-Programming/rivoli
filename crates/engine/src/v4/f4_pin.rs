@@ -211,6 +211,14 @@ impl<L> SnapshotPin<L> {
             .with_context(|| format!("layer {l} is past this pin's {} layers", self.layers.len()))
     }
 
+    /// [`Self::layer`] beside the pool its experts come from.
+    pub fn layer_and_pool(&mut self, l: usize) -> Result<(&L, &mut RoutedPool)> {
+        let n = self.layers.len();
+        let layer = (self.layers.get(l))
+            .with_context(|| format!("layer {l} is past this pin's {n} layers"))?;
+        Ok((layer, &mut self.routed))
+    }
+
     /// Expert fetch counters: the pool's, with Option 2's tier hits added — an expert the
     /// second device computed was served without a read, so it is a hit, and leaving it out
     /// makes a tiered run's PREFILL/DECODE stats undercount its hits.

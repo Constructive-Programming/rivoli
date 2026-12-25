@@ -46,6 +46,24 @@ pub struct Fp8Weight {
     pub i_dim: usize,
 }
 
+impl Fp8Weight {
+    /// `[o_dim, i_dim]` codes under their grid of `block`-square scale tiles.
+    pub fn new(
+        packed: *const u8,
+        scale: *const f32,
+        block: usize,
+        [o_dim, i_dim]: [usize; 2],
+    ) -> Self {
+        Self {
+            packed,
+            scale,
+            block,
+            o_dim,
+            i_dim,
+        }
+    }
+}
+
 /// A row-batched projection's activation shape: `nrow` rows of `i_dim` f32, contiguous.
 #[derive(Clone, Copy)]
 pub struct Shape {
@@ -358,13 +376,13 @@ pub(crate) fn place_fp8_with(
         "{name}'s scale grid is {sshape:?}, but a [{o_dim}, {i_dim}] weight at \
          block {block} implies {want:?} — a grid of the wrong extent mis-tiles silently"
     );
-    Ok(Fp8Weight {
-        packed: place(w)?,
-        scale: place(&sc)? as *const f32,
+    let (packed, scale) = (place(w)?, place(&sc)?);
+    Ok(Fp8Weight::new(
+        packed,
+        scale as *const f32,
         block,
-        o_dim,
-        i_dim,
-    })
+        [o_dim, i_dim],
+    ))
 }
 
 /// The tier, tensors and fp8 block a GLM/V4 layer placer passes to [`place_fp8`] — one

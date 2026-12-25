@@ -12,7 +12,9 @@ use super::{
     AppendSpan, DeviceRopeSpan, IndexerGeom, RopeSchedule, TokenSelection, check_contiguous_append,
     select_tokens_for_query,
 };
-use crate::block_index::device::{BlockIndex, BlockSelect, ClosedBlock, RawRows, TileSelect};
+use crate::block_index::device::{
+    BlockIndex, BlockSelect, ClosedBlock, RawRows, Scoring, TileSelect,
+};
 use crate::device::{DeviceBuf, as_le_bytes};
 use anyhow::{Result, ensure};
 use rivoli_artifact::quant::read_f32;
@@ -25,7 +27,11 @@ use rivoli_backend::hip::{
 /// rotated key of its tokens.
 pub struct DeviceIndexerLayer {
     geom: IndexerGeom,
-    index: BlockIndex,
+    pub(crate) index: BlockIndex,
+    /// `tile_rows` copies of the one weight every head has: the scorer indexes it by
+    /// `query · heads + head`, so replicating it once keeps a tile's scoring to one launch.
+    weights: DeviceBuf,
+    scores: DeviceBuf,
     scores_host: Vec<u8>,
     yarn_stage: Vec<u8>,
 }
@@ -60,21 +66,25 @@ unsafe fn pool_block(
 impl DeviceIndexerLayer {
     /// Allocate per-layer device buffers sized for `geom`.
     pub fn new(geom: IndexerGeom) -> Result<Self> {
+        let shape = geom.index_shape();
+        let mut weights = DeviceBuf::new(shape.weight_bytes())?;
+        let head_weights = vec![geom.score_scale(); shape.tile_rows * shape.heads];
+        weights.copy_in_at(0, as_le_bytes(&head_weights))?;
         Ok(Self {
             geom,
-            index: BlockIndex::new(geom.index_shape())?,
+            index: BlockIndex::new(shape)?,
+            weights,
+            scores: DeviceBuf::new(shape.score_bytes())?,
             scores_host: Vec::new(),
             yarn_stage: Vec::new(),
         })
     }
 
-    pub fn reset(&mut self) {
-        self.index.reset();
-    }
-
-    /// Drop the rows from `len` on, at most one block's.
-    pub fn truncate(&mut self, len: usize) -> Result<()> {
-        self.index.truncate(len)
+    fn scoring(&mut self) -> Scoring {
+        Scoring {
+            weights: self.weights.ptr().cast(),
+            scores: self.scores.ptr_mut().cast(),
+        }
     }
 
     /// Ingest one raw indexer key row (`head_dim * 4` bytes) at `pos == self.len`. When the
@@ -270,8 +280,9 @@ impl DeviceIndexerLayer {
         if n_complete == 0 {
             return Ok(0);
         }
-        unsafe { self.index.score(q, (1, n_complete), stream)? };
-        let scores = self.index.scores.ptr().cast::<f32>();
+        let on = self.scoring();
+        unsafe { self.index.score((q, on), (1, n_complete), stream)? };
+        let scores = on.scores.cast_const();
         unsafe { self.topk_row(scores, n_complete, blocks) }
     }
 
@@ -281,7 +292,8 @@ impl DeviceIndexerLayer {
     /// # Safety
     /// [`BlockIndex::select_tile`]'s, with each query normed and rotated at its own position.
     pub unsafe fn select_blocks_for_tile(&mut self, args: TileSelect) -> Result<Vec<usize>> {
-        unsafe { self.index.select_tile(args) }
+        let on = self.scoring();
+        unsafe { self.index.select_tile(args, on) }
     }
 
     /// Score one RoPE'd query `[n_heads][head_dim]` at `pos` on device via
@@ -302,10 +314,10 @@ impl DeviceIndexerLayer {
             return select_tokens_for_query(self.geom, pos, &[]);
         }
         let n_complete = self.geom.complete_blocks(visible);
-        unsafe { self.index.score(q_roped, (1, n_complete), stream)? };
+        let on = self.scoring();
+        unsafe { self.index.score((q_roped, on), (1, n_complete), stream)? };
         device_sync()?;
-        self.index
-            .scores
+        self.scores
             .copy_out_prefix(&mut self.scores_host, n_complete * size_of::<f32>())?;
         let scores = read_f32(&self.scores_host);
         select_tokens_for_query(self.geom, pos, &scores)

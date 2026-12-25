@@ -110,6 +110,27 @@ pub unsafe fn expert_quantise(arith: ExpertArith, rows: DeviceRows) -> Result<()
     }
 }
 
+/// [`expert_quantise`] under first-party W8A8's rule for any fp8 weight's input: `x`,
+/// `[nrow][i_dim]`, in place on `stream`, one scale per `block` elements.
+///
+/// # Safety
+/// `x` is live readable/writable device f32 of that extent.
+pub(crate) unsafe fn w8a8_quantise(
+    x: *mut f32,
+    (nrow, i_dim): (usize, usize),
+    block: usize,
+    stream: *mut c_void,
+) -> Result<()> {
+    let rows = DeviceRows {
+        buf: x.cast(),
+        shape: Shape { i_dim, nrow },
+        block,
+        stream,
+    };
+    // SAFETY: the caller's contract.
+    unsafe { expert_quantise(ExpertArith::AmaxDivBf16, rows) }
+}
+
 /// FP8 activation quantise-dequantise of `rows` in place under `arith`'s scale rule, with no
 /// rounding first. Precondition: on [`ExpertArith::AmaxDivBf16`] the input already holds bf16
 /// values, as first-party's quantiser input does. [`expert_activation`] meets it: it quantises

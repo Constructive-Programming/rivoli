@@ -6,6 +6,7 @@
 
 pub mod geometry;
 pub mod linear;
+pub mod moe;
 pub mod snapshot;
 
-rocm_mods!(pin, project, weights);
+rocm_mods!(engine, pin, project, sparse, weights);

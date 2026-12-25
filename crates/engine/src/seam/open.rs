@@ -193,13 +193,8 @@ pub enum ArchCfg<'a> {
     /// and shared-attention schedule are read by the engine, never re-derived here.
     V41(&'a V41Config, PoolKnobs<'a>),
     /// GLM-5.3-Flash — a pool over the snapshot's FP8 experts and no format choice.
-    /// [`Engine::open`] refuses it with [`GLM5_NEXT_ARM_NOT_BUILT`].
     Glm5Next(&'a Glm53Config, PoolKnobs<'a>),
 }
-
-/// Why a GLM-5.3-Flash artifact is recognised but does not open. Deleted when its arm lands.
-pub const GLM5_NEXT_ARM_NOT_BUILT: &str = "this build recognises GLM-5.3-Flash and reads its \
-     config, but its decode arm is not built: there is no pin and no forward pass for it";
 
 /// The refusals [`Engine::open`] can give from the config alone, so every build makes them
 /// before it touches a device.
@@ -210,7 +205,6 @@ fn check_door(cfg: &ArchCfg<'_>, spec: &OpenSpec) -> Result<()> {
             cfg.text.max_position_embeddings,
             "GLM-5.3-Flash's native ceiling, which nothing extends",
         )?;
-        anyhow::bail!(GLM5_NEXT_ARM_NOT_BUILT);
     }
     Ok(())
 }
@@ -323,7 +317,16 @@ impl<'a> Engine<'a> {
             ArchCfg::Qwen(cfg, knobs) => open_qwen(dir, &cfg.text, (capacity, knobs), &spec),
             ArchCfg::Qwen4Moe(cfg, knobs) => open_qwen(dir, &cfg.text, (capacity, knobs), &spec),
             ArchCfg::V41(cfg, knobs) => open_v41(dir, cfg.text(), (capacity, knobs), &spec),
-            ArchCfg::Glm5Next(..) => anyhow::bail!(GLM5_NEXT_ARM_NOT_BUILT),
+            // Its floor charges the context's state and the passes' scratch, as Qwen's does.
+            ArchCfg::Glm5Next(cfg, knobs) => {
+                let pin = crate::resident::PinCfg {
+                    expert_source: &spec.expert_source,
+                    fetch_ring: spec.fetch_ring,
+                    ..pin_cfg(capacity, knobs, spec.secondary_gpu)
+                };
+                let e = crate::glm53::engine::Glm53Engine::open(dir, &cfg.text, pin, spec.max_ctx)?;
+                Ok(Engine::Glm53(e))
+            }
         }
     }
 
@@ -463,12 +466,11 @@ mod tests {
             batch_rows: 1,
         };
         let opened = Engine::open("", ArchCfg::Glm5Next(&cfg, knobs), OpenSpec::stock(max_ctx));
-        opened.err().expect("the arm must not open").to_string()
+        opened.err().expect("refused at the door").to_string()
     }
 
     #[test]
-    fn glm5_next_is_refused_as_not_built_up_to_its_native_context() {
-        assert_eq!(glm5_next_refusal(1_048_576), GLM5_NEXT_ARM_NOT_BUILT);
+    fn glm5_next_is_refused_past_its_native_context() {
         let past = glm5_next_refusal(1_048_577);
         assert!(past.contains("exceeds 1048576: GLM-5.3-Flash's"), "{past}");
     }

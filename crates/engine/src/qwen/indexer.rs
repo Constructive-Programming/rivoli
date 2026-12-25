@@ -167,15 +167,16 @@ impl IndexerGeom {
             heads: self.n_heads,
             head_dim: self.head_dim,
             raw_width: self.head_dim,
-            score_scale: self.score_scale(),
             tile_rows: crate::qwen::qsa::QSA_TILE_ROWS_MAX,
         }
     }
 
-    /// Persistent per-QSA-layer indexer cache bytes: the device index, and one host score row.
+    /// Per-QSA-layer indexer bytes: the device index with its own score buffers, and one host
+    /// score row.
     pub fn layer_cache_bytes(self) -> usize {
         let shape = self.index_shape();
-        shape.bytes() + shape.key_slots() * size_of::<f32>()
+        let scoring = shape.weight_bytes() + shape.score_bytes();
+        shape.bytes() + scoring + shape.key_slots() * size_of::<f32>()
     }
 }
 

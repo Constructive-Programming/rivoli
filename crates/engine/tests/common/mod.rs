@@ -97,6 +97,12 @@ pub use refusals::*;
 pub mod moe;
 
 #[cfg(feature = "rocm")]
+mod pool;
+#[cfg(feature = "rocm")]
+#[allow(unused_imports)]
+pub use pool::*;
+
+#[cfg(feature = "rocm")]
 pub mod rans;
 
 /// The DeepSeek-V4.1-1214 snapshot: `RIVOLI_V41_ART`, else the shell gates' default
@@ -123,3 +129,13 @@ pub fn open_v41_snapshot() -> (String, rivoli_artifact::format::Safetensors) {
 // V4 toy-model scaffolding — `v4.rs`: the toy fixture and the one-layer prefill driver the
 // checkpoint-free V4 oracle suites share.
 // ---------------------------------------------------------------------------------------
+
+/// The shipped GLM-5.3-Flash geometry; a test overwrites the widths it shrinks.
+pub fn glm53_dims(max_ctx: usize, rows: usize) -> rivoli_engine::glm53::geometry::Dims {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/measurement/glm53-flash-reference"
+    );
+    let cfg = rivoli_artifact::glm53_config::Glm53Config::load(dir).unwrap();
+    rivoli_engine::glm53::geometry::Dims::new(&cfg.text, max_ctx, rows).unwrap()
+}

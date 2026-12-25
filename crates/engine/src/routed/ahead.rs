@@ -35,6 +35,22 @@ impl RoutedPool {
         self.submit_holding((sel, &[]), choice, out)
     }
 
+    /// [`Self::submit_holding`] of `experts` of `layer` with `hold`, experts of the same layer, and
+    /// no divergence folds: a tile's batches.
+    pub fn submit_batch(
+        &mut self,
+        (layer, experts, hold): (usize, &[usize], &[usize]),
+        choice: &[f32],
+        out: &mut ResolvedBatch,
+    ) -> Result<()> {
+        let sel = Selection {
+            layer,
+            experts,
+            fold: crate::fetch::asyncfetch::FetchFolds::OFF,
+        };
+        self.submit_holding((sel, hold), choice, out)
+    }
+
     /// Can the pool pin two batches of `batch` experts at once? The partition guarantees one
     /// (`resident::PoolPlan::decide`'s floor); holding batch `i` while batch `i + 1` is
     /// admitted needs two, and with one the admission would find nothing it may evict.

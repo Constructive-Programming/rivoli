@@ -1,0 +1,161 @@
+//! The feed-forward half of a layer: the dense mlp of the first layers, and the routed mixture
+//! whose experts stream through the pool.
+//!
+//! What a pass holds and how a row routes are arithmetic, so they are here and tested without a
+//! device; [`run`] launches.
+
+use super::geometry::{Dims, MoeGeom};
+use anyhow::Result;
+use rivoli_core::num::Scoring;
+use rivoli_core::routing::{RoutePolicy, RouteScale, RowRouter};
+
+rocm_mods!(run);
+
+/// The most rows one resident mlp or one expert takes per launch. It sizes the gate and up
+/// buffers, which at a dense layer's inner width would otherwise take 200 MB for a full tile; the
+/// fp8 kernels read a weight again every few rows, so a shorter launch costs no extra reads.
+pub const MLP_ROWS: usize = 256;
+
+/// The most `(row, rank)` picks one table launch carries: a step of four rows.
+pub const TABLE_PICKS: usize = 32;
+
+/// The device buffers of one pass, in f32.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeExtents {
+    /// `[rows][hidden]`: the quantised input.
+    pub xq: usize,
+    /// `[rows][experts]`.
+    pub logits: usize,
+    /// `[rows][hidden]`: the shared expert's output.
+    pub shared: usize,
+    /// `[rows][top_k][hidden]`: every pick's output at its rank, 268 MB at 2,048 rows.
+    pub ranks: usize,
+    /// `[MLP_ROWS][hidden]`: one expert's rows.
+    pub gathered: usize,
+    /// `[MLP_ROWS][the wider inner width]`, one for the gate and one for the up.
+    pub inner: usize,
+    /// `[2 · TABLE_PICKS][inter]`: a table launch's gates and ups.
+    pub table_inner: usize,
+    /// `[MLP_ROWS or TABLE_PICKS][hidden]`: outputs on their way to `ranks`.
+    pub down: usize,
+}
+
+impl MoeExtents {
+    pub fn new(d: &Dims) -> Self {
+        let (tile, picks) = (d.rows.min(MLP_ROWS), d.rows * d.moe.top_k);
+        let table = picks.min(TABLE_PICKS);
+        Self {
+            xq: d.rows * d.hidden,
+            logits: d.rows * d.moe.experts,
+            shared: d.rows * d.hidden,
+            ranks: picks * d.hidden,
+            gathered: tile * d.hidden,
+            inner: tile * d.dense_inter.max(d.moe.inter),
+            table_inner: 2 * table * d.moe.inter,
+            down: tile.max(table) * d.hidden,
+        }
+    }
+
+    /// Device bytes of the whole scratch.
+    pub const fn bytes(&self) -> usize {
+        let rows = self.xq + self.logits + self.shared + self.ranks;
+        let tiles = self.gathered + 2 * self.inner + self.table_inner + self.down;
+        (rows + tiles) * size_of::<f32>()
+    }
+}
+
+/// A pass's picks, `[rows][top_k]` in rank order: the expert, and the weight of its output.
+pub struct Routes {
+    router: RowRouter,
+    pub experts: Vec<usize>,
+    pub weights: Vec<f32>,
+}
+
+impl Routes {
+    pub fn new(g: MoeGeom) -> Self {
+        let policy = RoutePolicy {
+            top_k: g.top_k,
+            scoring: Scoring::Sigmoid,
+        };
+        Self {
+            router: RowRouter::new(g.experts, policy, RouteScale(g.route_scale)),
+            experts: Vec::new(),
+            weights: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.experts.clear();
+        self.weights.clear();
+    }
+
+    /// Route one more row from its `[experts]` logits, little-endian f32.
+    pub fn push(&mut self, logits: &[u8], bias: &[f32]) -> Result<()> {
+        for (expert, weight) in self.router.route(logits, bias)? {
+            self.experts.push(expert);
+            self.weights.push(weight);
+        }
+        Ok(())
+    }
+
+    /// The last row's scores with the bias added, what the pool's trace records.
+    pub fn choice(&self) -> &[f32] {
+        self.router.choice()
+    }
+}
+
+/// Where pick `i` of a pass goes: `(row, rank)`.
+pub fn place(i: usize, top_k: usize) -> (u32, u32) {
+    ((i / top_k) as u32, (i % top_k) as u32)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
+mod tests {
+    use super::*;
+    use crate::glm53::geometry::tests::shipped;
+
+    /// The scratch against the shapes written out: a decode step, and the widest tile.
+    #[test]
+    fn the_scratch_is_its_shapes() {
+        let cfg = shipped();
+        let bytes = |rows| MoeExtents::new(&Dims::new(&cfg, 4096, rows).unwrap()).bytes();
+        let step = 4096 + 288 + 4096 + 8 * 4096 + 4096 + 2 * 12_288 + 16 * 2048 + 8 * 4096;
+        assert_eq!(bytes(1), step * 4);
+        let rows = 2048 * (4096 + 288 + 4096 + 8 * 4096);
+        let tile = 256 * (4096 + 2 * 12_288 + 4096);
+        assert_eq!(bytes(2048), (rows + tile + 64 * 2048) * 4);
+    }
+
+    /// Four experts, two picks. The bias puts expert 0 first though it scores lowest, and its
+    /// weight is still the score's.
+    #[test]
+    fn the_bias_moves_the_choice_and_not_the_weights() {
+        let g = MoeGeom {
+            experts: 4,
+            top_k: 2,
+            inter: 1,
+            route_scale: 2.5,
+        };
+        // sigmoid: 1/4, 3/4, 1/2, 1/2.
+        let logits: Vec<u8> = [-(3f32.ln()), 3f32.ln(), 0.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut routes = Routes::new(g);
+        routes.push(&logits, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+        routes.push(&logits, &[0.0; 4]).unwrap();
+        // The tie of experts 2 and 3 goes to the lower id.
+        assert_eq!(routes.experts, [0, 1, 1, 2]);
+        let want = [0.625, 1.875, 1.5, 1.0];
+        for (got, want) in routes.weights.iter().zip(want) {
+            assert!((got - want).abs() < 1e-6, "{got} against {want}");
+        }
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| place(i, 2)),
+            [(0, 0), (0, 1), (1, 0), (1, 1)]
+        );
+        routes.clear();
+        assert!(routes.experts.is_empty() && routes.weights.is_empty());
+    }
+}

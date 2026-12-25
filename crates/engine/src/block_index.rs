@@ -3,8 +3,9 @@
 //! behind it is always attended and never scored.
 //!
 //! What a key is made of (pooling, norm, rotary) belongs to the model and enters as the closure
-//! [`device::BlockIndex::append_rows`] runs on each closed block. The rule and the byte count
-//! are plain arithmetic, so they are ungated; [`device`] holds the buffers and the launches.
+//! [`device::BlockIndex::append_rows`] runs on each closed block, or
+//! [`device::BlockIndex::append_tile`] on each run of them. The rule and the byte counts are plain
+//! arithmetic, so they are ungated; [`device`] holds the buffers and the launches.
 
 use anyhow::{Result, ensure};
 
@@ -93,6 +94,32 @@ pub struct TokenSelection {
 /// [`device::BlockIndex::truncate`] then drops is pooled again from here.
 pub(crate) const RAW_BLOCKS: usize = 2;
 
+/// How a tile of rows meets the block boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))] // its one caller is the device index
+pub(crate) struct TileSplit {
+    /// Leading rows that continue the block the earlier rows left open.
+    pub head: usize,
+    /// Blocks that lie whole in the rows after them.
+    pub blocks: usize,
+    /// The first of the rows past `head` that the raw ring must hold: they belong to the last
+    /// complete block or to the open one, which a truncation of up to one block can reopen.
+    pub keep: usize,
+}
+
+#[cfg_attr(not(feature = "rocm"), allow(dead_code))]
+pub(crate) const fn split_tile(group: usize, len: usize, rows: usize) -> TileSplit {
+    let open = (group - len % group) % group;
+    let head = if open < rows { open } else { rows };
+    let last = ((len + rows) / group).saturating_sub(1) * group;
+    let keep = last.saturating_sub(len);
+    TileSplit {
+        head,
+        blocks: (rows - head) / group,
+        keep: if keep > head { keep } else { head },
+    }
+}
+
 /// The extents of one layer's index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BlockIndexShape {
@@ -102,8 +129,6 @@ pub struct BlockIndexShape {
     pub head_dim: usize,
     /// Width of the raw row a token leaves for the pooling.
     pub raw_width: usize,
-    /// The weight of every head in a block's score; positive.
-    pub score_scale: f32,
     /// The most query rows one launch scores.
     pub tile_rows: usize,
 }
@@ -121,11 +146,65 @@ impl BlockIndexShape {
         RAW_BLOCKS * self.rule.group * self.raw_width
     }
 
-    /// Device bytes of one [`device::BlockIndex`]: the raw ring, the keys, the head weights and
-    /// the score matrix, all f32.
+    /// Device bytes of one [`device::BlockIndex`]: the raw ring and the keys, f32.
     pub const fn bytes(self) -> usize {
-        let (keys, tile) = (self.key_slots(), self.tile_rows);
-        (self.raw_floats() + keys * self.head_dim + tile * self.heads + tile * keys)
-            * size_of::<f32>()
+        (self.raw_floats() + self.key_slots() * self.head_dim) * size_of::<f32>()
+    }
+
+    /// Bytes of a tile's score matrix, f32. It holds nothing between calls, so layers may share
+    /// one.
+    pub const fn score_bytes(self) -> usize {
+        self.tile_rows * self.key_slots() * size_of::<f32>()
+    }
+
+    /// Bytes of a tile's head weights, f32 `[tile_rows][heads]`.
+    pub const fn weight_bytes(self) -> usize {
+        self.tile_rows * self.heads * size_of::<f32>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every tile split of a short run, against a replay that keeps each row's position: each
+    /// block pools its own rows, and the ring still holds what a truncation can reopen.
+    #[test]
+    fn a_tile_pools_every_block_once_and_keeps_what_may_reopen() {
+        const GROUP: usize = 4;
+        for (len, rows) in (0..9).flat_map(|len| (1..14).map(move |rows| (len, rows))) {
+            let s = split_tile(GROUP, len, rows);
+            let mut ring = [usize::MAX; RAW_BLOCKS * GROUP];
+            (0..len).for_each(|p| ring[p % ring.len()] = p);
+            let mut keep = |r: std::ops::Range<usize>| {
+                r.for_each(|r| ring[(len + r) % (RAW_BLOCKS * GROUP)] = len + r);
+                ring
+            };
+            let held = |ring: &[usize], from: usize, to: usize| {
+                (from..to).all(|p| ring[p % ring.len()] == p)
+            };
+            let after_head = keep(0..s.head);
+            let first = (len + s.head).div_ceil(GROUP);
+            if s.head > 0 && (len + s.head).is_multiple_of(GROUP) {
+                assert!(held(&after_head, len / GROUP * GROUP, len + s.head));
+            }
+            if s.blocks > 0 {
+                assert_eq!(first * GROUP, len + s.head, "whole blocks start on one");
+            }
+            let end = len + rows;
+            let pooled = if s.blocks > 0 {
+                first + s.blocks
+            } else {
+                (len + s.head) / GROUP
+            };
+            assert_eq!(pooled, end / GROUP, "{len}+{rows}");
+            let ring = keep(s.keep..rows);
+            for cut in end.saturating_sub(GROUP)..=end {
+                assert!(
+                    held(&ring, cut / GROUP * GROUP, cut),
+                    "{len}+{rows} cut to {cut}"
+                );
+            }
+        }
     }
 }

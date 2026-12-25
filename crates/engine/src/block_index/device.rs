@@ -1,7 +1,7 @@
 //! One layer's device index: the raw ring, the pooled keys, and block scoring and ranking.
 
-use super::{BlockIndexShape, RAW_BLOCKS};
-use crate::device::{DeviceBuf, as_le_bytes};
+use super::{BlockIndexShape, RAW_BLOCKS, split_tile};
+use crate::device::DeviceBuf;
 use anyhow::{Result, ensure};
 use rivoli_backend::abi::ScoreDims;
 use rivoli_backend::hip::{
@@ -16,12 +16,26 @@ pub(crate) struct BlockIndex {
     raw: DeviceBuf,
     /// `[blocks][head_dim]`.
     pub(crate) keys: DeviceBuf,
-    /// `tile_rows` copies of the per-head score weight: the scorer indexes it by
-    /// `query · heads + head`, so replicating it once keeps a tile's scoring to one launch.
-    weights: DeviceBuf,
-    /// Row stride is the scoring call's complete-block count.
-    pub(crate) scores: DeviceBuf,
     len: usize,
+}
+
+/// What a scoring launch reads and writes beside the queries and the keys.
+#[derive(Clone, Copy)]
+pub(crate) struct Scoring {
+    /// `[rows][heads]`: what each query multiplies each head's score by.
+    pub weights: *const f32,
+    /// [`BlockIndexShape::score_bytes`] of room; the row stride is the launch's block count.
+    pub scores: *mut f32,
+}
+
+/// Blocks that closed together, their raw rows evenly spaced and their keys back to back.
+pub(crate) struct ClosedRun {
+    /// `blocks · group` rows of `raw_width`, `stride` f32 apart.
+    pub raw: *const f32,
+    pub stride: usize,
+    pub blocks: usize,
+    /// `[blocks][head_dim]`.
+    pub keys: *mut f32,
 }
 
 /// A block whose last token just arrived: where its raw rows are and where its key goes.
@@ -64,16 +78,10 @@ pub struct TileSelect {
 impl BlockIndex {
     pub(crate) fn new(shape: BlockIndexShape) -> Result<Self> {
         let floats = |n: usize| DeviceBuf::new(n * size_of::<f32>());
-        let (keys, tile) = (shape.key_slots(), shape.tile_rows);
-        let head_weights = vec![shape.score_scale; tile * shape.heads];
-        let mut weights = floats(head_weights.len())?;
-        weights.copy_in_at(0, as_le_bytes(&head_weights))?;
         Ok(Self {
             shape,
             raw: floats(shape.raw_floats())?,
-            keys: floats(keys * shape.head_dim)?,
-            weights,
-            scores: floats(tile * keys)?,
+            keys: floats(shape.key_slots() * shape.head_dim)?,
             len: 0,
         })
     }
@@ -111,7 +119,6 @@ impl BlockIndex {
             return None;
         }
         let id = self.len / group - 1;
-        let key = self.keys.ptr_mut().cast::<f32>();
         Some(ClosedBlock {
             id,
             raw: self
@@ -119,8 +126,42 @@ impl BlockIndex {
                 .ptr()
                 .wrapping_add(self.raw_at(id * group))
                 .cast(),
-            key: key.wrapping_add(id * self.shape.head_dim),
+            key: self.key_at(id),
         })
+    }
+
+    /// Where block `id`'s key goes.
+    fn key_at(&mut self, id: usize) -> *mut f32 {
+        let key = self.keys.ptr_mut().cast::<f32>();
+        key.wrapping_add(id * self.shape.head_dim)
+    }
+
+    /// Room for `rows`'s rows, each at least a raw row wide.
+    fn check_rows(&self, rows: &RawRows) -> Result<()> {
+        let (stride, width) = (rows.stride, self.shape.raw_width);
+        self.check_room(rows.rows)?;
+        ensure!(
+            stride >= width,
+            "block index: row stride {stride} < raw width {width}"
+        );
+        Ok(())
+    }
+
+    /// Copy row `r` of `rows` to the ring slot of position `pos`.
+    ///
+    /// # Safety
+    /// `r < rows.rows`, and `rows` keeps [`Self::append_rows`]'s contract.
+    unsafe fn keep_row(&mut self, rows: &RawRows, r: usize, pos: usize) -> Result<()> {
+        let slot = self.raw_at(pos);
+        // SAFETY: source row `r` lies inside `rows * stride`, `slot` inside the ring.
+        unsafe {
+            memcpy_dtod_async(
+                self.raw.ptr_mut().add(slot),
+                rows.src.add(r * rows.stride).cast::<u8>(),
+                self.shape.raw_width * size_of::<f32>(),
+                rows.stream,
+            )
+        }
     }
 
     /// Room for `rows` more rows.
@@ -159,30 +200,11 @@ impl BlockIndex {
         rows: RawRows,
         mut pool: impl FnMut(ClosedBlock) -> Result<()>,
     ) -> Result<Option<std::ops::Range<usize>>> {
-        let RawRows {
-            src,
-            stride,
-            rows,
-            stream,
-        } = rows;
-        let width = self.shape.raw_width;
-        self.check_room(rows)?;
-        ensure!(
-            stride >= width,
-            "block index: row stride {stride} < raw width {width}"
-        );
+        self.check_rows(&rows)?;
         let first = self.shape.rule.complete(self.len);
-        for r in 0..rows {
-            let slot = self.raw_at(self.len);
-            // SAFETY: source row `r` lies inside `rows * stride`, `slot` inside the ring.
-            unsafe {
-                memcpy_dtod_async(
-                    self.raw.ptr_mut().add(slot),
-                    src.add(r * stride).cast::<u8>(),
-                    width * size_of::<f32>(),
-                    stream,
-                )?;
-            }
+        for r in 0..rows.rows {
+            // SAFETY: the caller's contract.
+            unsafe { self.keep_row(&rows, r, self.len)? };
             if let Some(block) = self.advance() {
                 pool(block)?;
             }
@@ -191,23 +213,68 @@ impl BlockIndex {
         Ok((first < end).then_some(first..end))
     }
 
-    /// Score `rows` queries against blocks `0..n_blocks` in one launch: row `r`'s scores land at
-    /// `r · n_blocks` of [`Self::scores`].
+    /// [`Self::append_rows`] with at most two calls of `pool`: one for the block the earlier rows
+    /// left open, pooled from the ring, and one for every block that lies whole in `rows`, pooled
+    /// where it is. Only the rows a later append or [`Self::truncate`] can need are kept.
     ///
     /// # Safety
-    /// `q` is `rows · heads · head_dim` live f32 ordered on `stream`; `stream` is null or a live
-    /// HIP stream.
-    pub(crate) unsafe fn score(
+    /// [`Self::append_rows`]'s.
+    pub(crate) unsafe fn append_tile(
         &mut self,
-        q: *const f32,
+        rows: RawRows,
+        mut pool: impl FnMut(ClosedRun) -> Result<()>,
+    ) -> Result<()> {
+        self.check_rows(&rows)?;
+        let (group, len) = (self.shape.rule.group, self.len);
+        let end = len + rows.rows;
+        let split = split_tile(group, len, rows.rows);
+        for r in 0..split.head {
+            // SAFETY: the caller's contract.
+            unsafe { self.keep_row(&rows, r, len + r)? };
+        }
+        if split.head > 0 && (len + split.head).is_multiple_of(group) {
+            let id = len / group;
+            let raw = self.raw_at(id * group);
+            pool(ClosedRun {
+                raw: self.raw.ptr().wrapping_add(raw).cast(),
+                stride: self.shape.raw_width,
+                blocks: 1,
+                keys: self.key_at(id),
+            })?;
+        }
+        if split.blocks > 0 {
+            pool(ClosedRun {
+                raw: rows.src.wrapping_add(split.head * rows.stride),
+                stride: rows.stride,
+                blocks: split.blocks,
+                keys: self.key_at((len + split.head) / group),
+            })?;
+        }
+        for r in split.keep..rows.rows {
+            // SAFETY: the caller's contract.
+            unsafe { self.keep_row(&rows, r, len + r)? };
+        }
+        self.len = end;
+        Ok(())
+    }
+
+    /// Score `rows` queries against blocks `0..n_blocks` in one launch: row `r`'s scores land at
+    /// `r · n_blocks` of `on.scores`.
+    ///
+    /// # Safety
+    /// `q` is `rows · heads · head_dim` live f32 and `on` has its fields' sizes, all ordered on
+    /// `stream`; `stream` is null or a live HIP stream.
+    pub(crate) unsafe fn score(
+        &self,
+        (q, on): (*const f32, Scoring),
         (rows, n_blocks): (usize, usize),
         stream: *mut c_void,
     ) -> Result<()> {
         let bufs = ScoreBufs {
             q,
             kv: self.keys.ptr().cast(),
-            w: self.weights.ptr().cast(),
-            score: self.scores.ptr_mut().cast(),
+            w: on.weights,
+            score: on.scores,
         };
         let dims = ScoreDims {
             s: rows,
@@ -241,8 +308,8 @@ impl BlockIndex {
     ///
     /// # Safety
     /// `q` is `rows · heads · head_dim` live f32 ordered on `stream`; `blocks` is writable for
-    /// `rows · budget` u32; `stream` must be `NULL_STREAM`.
-    pub(crate) unsafe fn select_tile(&mut self, args: TileSelect) -> Result<Vec<usize>> {
+    /// `rows · budget` u32; `on` has its fields' sizes; `stream` must be `NULL_STREAM`.
+    pub(crate) unsafe fn select_tile(&self, args: TileSelect, on: Scoring) -> Result<Vec<usize>> {
         let TileSelect { first, rows } = args;
         let BlockSelect {
             pos: pos0,
@@ -267,8 +334,8 @@ impl BlockIndex {
             return Ok(vec![0; rows]);
         }
         unsafe {
-            self.score(q, (rows, n_blocks), stream)?;
-            let scores = self.scores.ptr().cast();
+            self.score((q, on), (rows, n_blocks), stream)?;
+            let scores = on.scores.cast_const();
             let (group, budget) = (rule.group, rule.budget);
             launch_index_topk_rows(scores, blocks, pos0 + 1, rows, n_blocks, group, budget)?;
         }

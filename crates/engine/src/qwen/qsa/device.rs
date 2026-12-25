@@ -281,13 +281,13 @@ impl QsaDeviceState {
 
     /// Reset sequence state without reallocating device buffers.
     pub fn reset(&mut self) {
-        self.indexer.reset();
+        self.indexer.index.reset();
         self.cached_len = 0;
     }
 
     /// Drop the cached rows from `len` on: the next append overwrites them.
     pub fn truncate(&mut self, len: usize) -> Result<()> {
-        self.indexer.truncate(len)?;
+        self.indexer.index.truncate(len)?;
         self.cached_len = len;
         Ok(())
     }

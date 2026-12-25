@@ -28,7 +28,7 @@
 use super::{MoeIo, MoeState};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::fetch::asyncfetch::Ticket;
-use crate::routed::{ResolvedBatch, RoutedPool, Selection};
+use crate::routed::{ResolvedBatch, RoutedPool};
 use anyhow::Result;
 use rivoli_backend::abi::MOE_WMMA_ROWS as G;
 use rivoli_backend::gpustream::stream_signal;
@@ -170,12 +170,12 @@ impl MoeState {
         for (i, batch) in batches.iter().enumerate() {
             if i == 0 || !ahead {
                 let out = &mut self.resolved;
-                submit(pool, (io.layer, batch, &[]), &self.choice, out)?;
+                pool.submit_batch((io.layer, batch, &[]), &self.choice, out)?;
                 self.fetch_wait += join(pool, &self.resolved.tickets, cs)?;
             }
             let next = batches.get(i + 1).filter(|_| ahead);
             if let Some(next) = next {
-                submit(pool, (io.layer, next, batch), &self.choice, &mut g.next)?;
+                pool.submit_batch((io.layer, next, batch), &self.choice, &mut g.next)?;
                 pool.reslot(io.layer, batch, &mut self.resolved.slots)?;
             }
             for c0 in (0..io.m).step_by(GROUP_CHUNK_ROWS) {
@@ -257,21 +257,6 @@ impl MoeState {
         device_sync()?;
         g.drain_into(io.sub, (c0, c1), d.dim)
     }
-}
-
-/// Submit `batch` of `layer` with `hold` pinned (`routed/ahead.rs`), resolved into `out`.
-fn submit(
-    pool: &mut RoutedPool,
-    (layer, batch, hold): (usize, &[usize], &[usize]),
-    choice: &[f32],
-    out: &mut ResolvedBatch,
-) -> Result<()> {
-    let sel = Selection {
-        layer,
-        experts: batch,
-        fold: crate::fetch::asyncfetch::FetchFolds::OFF,
-    };
-    pool.submit_holding((sel, hold), choice, out)
 }
 
 /// Join a batch's reads on the host and return the stall, which the caller charges to
