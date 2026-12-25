@@ -70,6 +70,8 @@ pub mod qwen_config;
 /// three of them are reachable from an ordinary OpenAI client — see the module header.
 pub mod qwen_encoding;
 pub mod rans;
+pub mod rans_fp8;
+mod rans_fused;
 pub mod rans_mxfp8;
 pub mod schema;
 pub mod tiktoken;

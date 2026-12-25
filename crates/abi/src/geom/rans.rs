@@ -85,6 +85,10 @@ pub const FMX8_BITS: u32 = 11;
 pub const FMX8_M: u32 = 1 << FMX8_BITS;
 /// Fused MXFP8 rANS record magic (`b"FMX8"` little-endian).
 pub const FMX8_MAGIC: u32 = 0x3858_4D46;
+/// Fused FP8 (e4m3, f32 scales per 128x128 block) rANS record magic (`b"FFP8"` little-endian).
+/// The record is `FMX8`'s with the same geometry; its scale section is the slot's three f32
+/// grids (gate, up, down) and a row is read by dwords only.
+pub const FFP8_MAGIC: u32 = 0x3850_4646;
 /// Number of workgroups (blocks) per expert per pass in a fused MXFP8 record.
 pub const FMX8_GROUPS: u32 = 32;
 /// Waves per workgroup in fused MXFP8 MoE (128 threads = 4 waves, matching `RANS_WAVES_PER_TILE`).

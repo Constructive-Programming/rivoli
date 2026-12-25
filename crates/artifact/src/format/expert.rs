@@ -128,7 +128,7 @@ pub const FP8_NAMING: ExpertNaming = ExpertNaming {
 /// from the next 4096-byte block, the three weight matrices (down, gate, up). At hidden 4096 and
 /// inner 2048 that is scales at 0 / 2048 / 4096 and weights at 8192 / 8396800 / 16785408 in a
 /// 25174016-byte slot.
-pub(super) fn fp8_slot(expert_in: usize, moe_inter: usize) -> (usize, [usize; 6]) {
+pub(crate) fn fp8_slot(expert_in: usize, moe_inter: usize) -> (usize, [usize; 6]) {
     let weight = expert_in * moe_inter;
     let scale = expert_in.div_ceil(FP8_BLOCK) * moe_inter.div_ceil(FP8_BLOCK) * size_of::<f32>();
     let base = (3 * scale).next_multiple_of(crate::quant::VQ_ALIGN);
