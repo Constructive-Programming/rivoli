@@ -29,8 +29,8 @@ was decided, and what is measured. Identity, tensor families and the shard heade
 - **No converter.** The routed experts are read from the Hugging Face shards, two reads each, as DeepSeek V4.1's are.
 - **`--expert-copy DIR` streams a packed copy** (`pack_snapshot`, one lossless record an expert, one read a miss). The
   pool keeps the records, so its slot is the largest aligned record and the partition counts those. A decode step
-  multiplies straight from them; a wide pass unpacks each expert into one scratch slot before its tiles. The device
-  run that holds its bits to the raw pool's is owed (`crates/engine/tests/glm53_moe.rs`).
+  multiplies straight from them; a wide pass unpacks each expert into one scratch slot before its tiles. Raw and packed
+  give the same bits (`crates/engine/tests/glm53_moe.rs`) and the same ids (§4).
 - **The sparse layers keep the 512-wide latent, not keys and values**: 1,024 bytes a token and layer, and the attention
   kernel takes the absorbed form. At 32k this state is 396 MiB with the index.
 - **A pass is 1 to 2,048 consecutive tokens** for every operator, decode being the pass of one. A prompt is cut in passes,
@@ -51,3 +51,26 @@ was decided, and what is measured. Identity, tensor families and the shard heade
 | full-size first-party W8A8 reference, parity gate | OWED: capture driver written and passing its CPU self-test; needs the ROCm Python environment |
 
 ## 4. Measured
+
+All on rh-anine, 2026-12-25, `--ctx 4096` unless said otherwise, flocked, witness CLEAN on every arm (GTT 31 MiB before each).
+
+**Raw against packed experts**, 160 tokens after a 23-token prompt, same binary, arms interleaved. The text is the same in
+all eight arms:
+
+| budget | experts | tok/s, two runs | slots | misses a token |
+|---|---|---|---|---|
+| 110 GiB | raw | 3.47, 3.43 | 3,982 | 79 |
+| 110 GiB | packed | 3.91, 4.25 | 4,727 | 64 |
+| 90 GiB | raw | 2.90, 2.91 | 3,129 | 107 |
+| 90 GiB | packed | 3.74, 3.70 | 3,719 | 88 |
+
+The 3.91 shared the machine with compiling agents. The copy is 81.5 to 82.3% of the raw bytes a layer,
+and `pack_snapshot --verify` found all 12,096 experts byte-identical to the snapshot. The fused product reads as fast as the
+raw one for the gate and up matrices (706 against 715 us for eight experts) and slower for down (452 against 324 us).
+
+**Where a raw decode step goes** (rocprofv3, 110 GiB, 267 ms a token): about 130 ms of kernels, of which 54 ms are the
+linear layers' bf16 products (9.3 GB at 171 to 189 GB/s) and 50 ms the experts' FP8, and about 130 ms waiting for reads.
+
+**A long prompt.** 25,885 tokens in 876 s (29.5 tok/s) from the raw snapshot, then the planted number at 3.08 tok/s, 100 GiB.
+A prefill of 1,503 tokens keeps the device busy for 47.7 of its 48.3 s: 25.9 s in the experts' FP8 products and 11.1 s in
+the bf16 ones, both far below what the part can compute. Reads are not its limit.

@@ -4631,3 +4631,20 @@ it began outside the think block gives `left: ("", "plan</think>Let me look.") r
 **The gate scripts' classifiers** (`smoke-glm53.sh`, `determinism-glm53.sh`, `glm53-longctx.sh`): a wrong fragment reddens
 each refusal cell tried (`--mtp`, scales in RAM, the fetch ring, `--dspark`, bench 0); two id files that differ give exit 1
 under `--compare`; a missing `glm53-reference-load32.ids` gives exit 1, never a skip.
+
+**The packed copy of the experts.** Deviceless, each planted, seen, restored:
+
+| plant | failure |
+|---|---|
+| the record's quads in the MXFP8 order | `assertion left == right failed: step 0` |
+| the exact-length check weakened | `kept 1289872 of 1290384` |
+| the refusal of a NaN weight emptied | `nan_weights_are_not_encoded` |
+| the refusal of a raw block in a copy disabled | `the copy opened` |
+| FP8 records handed to the MXFP8 decoder | `bad rANS record magic 0x38504646, expected 0x38584d46` |
+| the copy refused for this member | `ExpertCopy on glm5-next … left: Refuse(…) right: Support` |
+| the scales in RAM accepted for it | `ScalesInRam on glm5-next left: Support` |
+| a record's slot counted at the raw stride | `left: (25174016, 16, 3187) right: (20652032, 16, 3887)` |
+| the unpack slot not charged | `left: 0 right: 25174016` |
+
+On the device (`kernel_fp8_rans.rs`, `glm53_moe.rs`) the wrong models are planted in the tests, which fail if one of them
+agrees: another expert's record, and an unpack slot that still holds its neighbour.
