@@ -21,8 +21,8 @@
 
 mod common;
 use common::{
-    BF16_WAVE, Classes, GemmOperands, Got, Lcg, Want, WaveFold, assert_guards, back, block_scales,
-    dev, draws, f32b, f32v, fill, launched_prefix, nan_class_diff, ok, padded, u16b,
+    Answer, BF16_WAVE, Classes, Entry, GemmOperands, Got, Lcg, STALE, Want, WaveFold,
+    assert_guards, block_scales, dev, draws, examined, f32b, fill, fp8_table, nan_class_diff, u16b,
 };
 use rivoli_backend::hip::{
     FP8_TABLE_MAX, Fp8Table, launch_gemm_bf16, launch_gemv_fp8_bf16, launch_gemv_fp8_bf16_table,
@@ -30,55 +30,9 @@ use rivoli_backend::hip::{
 };
 use rivoli_core::num::{Scoring, f32_to_bf16, f32_to_e4m3, silu};
 use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 const NULL: *mut c_void = null_mut();
-/// What an output holds before its launch: finite, so a word never written cannot pass as a NaN.
-const STALE: f32 = -7.5;
-
-/// What the device answered, under the name of the case that asked.
-struct Answer {
-    case: String,
-    words: Vec<f32>,
-}
-
-impl Answer {
-    /// Launch over a buffer that starts as `init` and read it back, its tail held untouched.
-    fn landed(
-        case: String,
-        init: &[f32],
-        launch: impl FnOnce(*mut f32) -> anyhow::Result<()>,
-    ) -> Self {
-        let mut out = dev(&f32b(&padded(init)));
-        ok(launch(out.ptr_mut().cast()), &case);
-        let words = launched_prefix(f32v(&back(&out)), init.len(), &case);
-        Self { case, words }
-    }
-
-    /// Hold every word to `want`; returns those that carried information (not NaN on both sides).
-    fn holds(&self, want: &[f32]) -> usize {
-        let d = nan_class_diff(Want(want), Got(&self.words));
-        let (case, first) = (&self.case, d.first);
-        assert_eq!(
-            d.differing, 0,
-            "{case}: first (index, want, got) {first:x?}"
-        );
-        d.words - d.nan
-    }
-
-    /// The red half: `wrong`, the answer of a kernel with `defect`, must not be this one.
-    fn leaves(&self, wrong: &[f32], defect: &str) {
-        let d = nan_class_diff(Want(wrong), Got(&self.words));
-        let case = &self.case;
-        assert!(d.differing > 0, "{case}: cannot see {defect}");
-        println!("RED {case}: {defect}: {} of {} words", d.differing, d.words);
-    }
-}
-
-fn examined(words: usize, label: &str) {
-    assert!(words > 0, "{label}: nothing examined");
-    println!("{label}: {words} words bit-identical");
-}
 
 // ── the activations ─────────────────────────────────────────────────────────────────────────
 
@@ -259,24 +213,6 @@ struct Fp8 {
     k: usize,
 }
 
-/// One table entry's operands: `(w, scale, x)`.
-type Entry = (*const u8, *const f32, *const f32);
-
-/// `entries` in a launch's argument block. A slot past `count` is null, so reading one faults.
-fn table(entries: &[Entry], out: *mut f32, [n_out, k, block]: [i32; 3]) -> Fp8Table {
-    let entry = |i: usize| entries.get(i).copied().unwrap_or((null(), null(), null()));
-    Fp8Table {
-        w: std::array::from_fn(|i| entry(i).0),
-        scale: std::array::from_fn(|i| entry(i).1),
-        x: std::array::from_fn(|i| entry(i).2),
-        out,
-        count: entries.len() as i32,
-        n_out,
-        k,
-        block,
-    }
-}
-
 /// Every `counts` table of `shape` matrices against one single launch per entry; the words
 /// examined.
 fn fp8_tables(shape: Fp8, counts: &[usize]) -> usize {
@@ -318,7 +254,7 @@ fn fp8_tables(shape: Fp8, counts: &[usize]) -> usize {
         let case = format!("gemv_fp8_bf16_table {count} x {shape:?}");
         let got = Answer::landed(case, &stale, |out| unsafe {
             launch_gemv_fp8_bf16_table(
-                table(&entries, out, [n_out, k, BLOCK].map(|v| v as i32)),
+                fp8_table(&entries, out, [n_out, k, BLOCK].map(|v| v as i32)),
                 NULL,
             )
         });
@@ -374,7 +310,7 @@ fn bad_arguments_are_refused_by_code() {
     let fp8 = |count, dims| unsafe {
         let t = Fp8Table {
             count,
-            ..table(&[one; FP8_TABLE_MAX], p.add(512), dims)
+            ..fp8_table(&[one; FP8_TABLE_MAX], p.add(512), dims)
         };
         launch_gemv_fp8_bf16_table(t, NULL)
     };

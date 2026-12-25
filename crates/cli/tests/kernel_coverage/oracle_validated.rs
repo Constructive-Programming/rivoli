@@ -136,6 +136,12 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
         "moe_expert_range_mxfp8_rans_situ",
         "kernel_moe_mxfp8_rans.rs",
     ),
+    // The routed experts' fp8 projections straight from their compressed records, and the record's
+    // decode into a raw slot: no C twin; `kernel_fp8_rans.rs` compares each bit for bit with
+    // `gemv_fp8_bf16_table` over the raw slots, or with the slot itself.
+    ("gemv_fp8_rans_table_gateup", "kernel_fp8_rans.rs"),
+    ("gemv_fp8_rans_table_down", "kernel_fp8_rans.rs"),
+    ("fp8_rans_unpack", "kernel_fp8_rans.rs"),
 ];
 
 /// Whether the row name `row` carries an [`ORACLE_VALIDATED`] waiver.

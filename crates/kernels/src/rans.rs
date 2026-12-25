@@ -156,8 +156,14 @@ fn step_state(state: u32, entry: u32) -> u32 {
     f * (state >> RANS_BITS) + (entry >> 20)
 }
 
+/// The symbols of four decode-table entries, first in the low byte.
 #[inline(always)]
-fn readfirstlane(v: u32) -> u32 {
+fn quad_bytes(e: [u32; 4]) -> u32 {
+    (e[0] & 0xFF) | ((e[1] & 0xFF) << 8) | ((e[2] & 0xFF) << 16) | ((e[3] & 0xFF) << 24)
+}
+
+#[inline(always)]
+pub(crate) fn readfirstlane(v: u32) -> u32 {
     let out: u32;
     // SAFETY: `v_readfirstlane_b32` reads lane 0 of `v` into an SGPR (wave-uniform).
     unsafe {
@@ -297,7 +303,7 @@ pub unsafe extern "gpu-kernel" fn rans_decode(a: RansDecode) {
         let e1 = *lut.add((s[1] & mask_bits) as usize);
         let e2 = *lut.add((s[2] & mask_bits) as usize);
         let e3 = *lut.add((s[3] & mask_bits) as usize);
-        *dst = (e0 & 0xFF) | ((e1 & 0xFF) << 8) | ((e2 & 0xFF) << 16) | ((e3 & 0xFF) << 24);
+        *dst = quad_bytes([e0, e1, e2, e3]);
         dst = dst.add(WAVE as usize);
         s[0] = step_state(s[0], e0);
         s[1] = step_state(s[1], e1);
@@ -310,11 +316,11 @@ pub unsafe extern "gpu-kernel" fn rans_decode(a: RansDecode) {
 // ── Fused on-the-fly Wave32 11-bit 4-state-ILP rANS + MXFP8 MoE GEMV ─────────────────────
 
 const CHUNK16_STEP: usize = WAVE_USIZE * 16;
-const DWORD_STEP: usize = WAVE_USIZE * 4;
+pub(crate) const DWORD_STEP: usize = WAVE_USIZE * 4;
 const FMX8_MASK: u32 = FMX8_M - 1;
 
 /// 4-state-ILP Wave32 rANS decoder cursor backed by a per-wave LDS double-buffered ring.
-struct WaveDecoder {
+pub(crate) struct WaveDecoder {
     s: [u32; 4],
     ring: WaveRing,
     lut: *const u32,
@@ -354,62 +360,92 @@ impl WaveDecoder {
         Self { s, ring, lut, lane }
     }
 
-    /// Decode 4 e4m3 weight bytes directly into 4 f32 values using 4-state ILP + LDS ring.
+    /// Decode one quad: four table entries whose low bytes are the weight bytes.
     #[inline(always)]
-    unsafe fn next_quad_f32(&mut self) -> [f32; 4] {
+    unsafe fn next_entries(&mut self) -> [u32; 4] {
         let e0 = *self.lut.add((self.s[0] & FMX8_MASK) as usize);
         let e1 = *self.lut.add((self.s[1] & FMX8_MASK) as usize);
         let e2 = *self.lut.add((self.s[2] & FMX8_MASK) as usize);
         let e3 = *self.lut.add((self.s[3] & FMX8_MASK) as usize);
-        let w = [
-            e4m3_byte(e0 & 0xFF),
-            e4m3_byte(e1 & 0xFF),
-            e4m3_byte(e2 & 0xFF),
-            e4m3_byte(e3 & 0xFF),
-        ];
         self.s[0] = step_fmx8(self.s[0], e0);
         self.s[1] = step_fmx8(self.s[1], e1);
         self.s[2] = step_fmx8(self.s[2], e2);
         self.s[3] = step_fmx8(self.s[3], e3);
         self.ring.renorm_four(&mut self.s, self.lane);
-        w
+        [e0, e1, e2, e3]
+    }
+
+    /// Decode 4 e4m3 weight bytes directly into 4 f32 values using 4-state ILP + LDS ring.
+    #[inline(always)]
+    unsafe fn next_quad_f32(&mut self) -> [f32; 4] {
+        let [e0, e1, e2, e3] = self.next_entries();
+        [
+            e4m3_byte(e0 & 0xFF),
+            e4m3_byte(e1 & 0xFF),
+            e4m3_byte(e2 & 0xFF),
+            e4m3_byte(e3 & 0xFF),
+        ]
+    }
+
+    /// Decode 4 weight bytes as the dword they are stored in.
+    #[inline(always)]
+    pub(crate) unsafe fn next_quad_bytes(&mut self) -> u32 {
+        quad_bytes(self.next_entries())
+    }
+
+    /// Decode one quad of e4m3 weights and dot it with 4 activation floats.
+    #[inline(always)]
+    pub(crate) unsafe fn sum4(&mut self, x: [f32; 4]) -> f32 {
+        quad(x, self.next_quad_f32())
     }
 
     /// Decode 16 e4m3 weights (4 quads) and dot with 16 activation floats in `dot_mxfp8::sum16`
     /// balanced-tree order.
     #[inline(always)]
     unsafe fn sum16(&mut self, x: [F32x4; 4]) -> f32 {
-        let q0 = quad(x[0].0, self.next_quad_f32());
-        let q1 = quad(x[1].0, self.next_quad_f32());
-        let q2 = quad(x[2].0, self.next_quad_f32());
-        let q3 = quad(x[3].0, self.next_quad_f32());
+        let q0 = self.sum4(x[0].0);
+        let q1 = self.sum4(x[1].0);
+        let q2 = self.sum4(x[2].0);
+        let q3 = self.sum4(x[3].0);
         (q0 + q1) + (q2 + q3)
     }
 }
 
-/// Shared wave setup for both fused MXFP8 rANS passes: resolves expert index, lane, row
-/// range, raw scales base, and builds the shared 11-bit decode LUT in LDS.
-struct WaveCtx {
-    e: usize,
-    lane: usize,
-    scales: *const u8,
-    row_start: usize,
-    row_count: usize,
-    dec: WaveDecoder,
+/// One wave of a fused pass: its lane, the record's raw scale section, its row range, and its
+/// decoder over the 11-bit table built in LDS.
+pub(crate) struct WaveCtx {
+    pub(crate) lane: usize,
+    pub(crate) scales: *const u8,
+    pub(crate) row_start: usize,
+    pub(crate) row_count: usize,
+    pub(crate) dec: WaveDecoder,
 }
 
+/// Lane `lane`'s activation quad of a dword step: columns `step + 4 * lane ..`.
 #[inline(always)]
-unsafe fn setup_wave(a: &MoeF4Situ, total_rows: usize, is_down: bool) -> WaveCtx {
-    let groups = FMX8_GROUPS as usize;
-    let blk = bid() as usize;
-    let e = a.range.span.e_start as usize + blk / groups;
-    let grp = blk % groups;
+pub(crate) unsafe fn step_x4(x: *const f32, step: usize, lane: usize) -> [f32; 4] {
+    load_x4(RowsView { x, stride: 0 }, step + lane * 4)
+}
+
+/// `(matrix, group)` of this workgroup where each matrix takes `FMX8_GROUPS` of them.
+#[inline(always)]
+pub(crate) fn pass_block() -> (usize, usize) {
+    let (blk, groups) = (bid() as usize, FMX8_GROUPS as usize);
+    (blk / groups, blk % groups)
+}
+
+/// Set up this wave of workgroup `grp` over `record`'s pass 1 (gate and up) or, with `is_down`,
+/// pass 2, whose matrices have `total_rows` rows.
+#[inline(always)]
+pub(crate) unsafe fn setup_wave(
+    record: *const u8,
+    grp: usize,
+    (total_rows, is_down): (usize, bool),
+) -> WaveCtx {
     let wave_in_grp = tid() as usize / WAVE_USIZE;
     let lane = tid() as usize & (WAVE_USIZE - 1);
     let wave_idx = grp * FMX8_WAVES_PER_GROUP as usize + wave_in_grp;
 
-    let d = *a.range.descs.add(e);
-    let record = d.gate_packed;
     let hdr = record.cast::<u32>();
     let scales = record.add(*hdr.add(3) as usize);
     let pass_meta = record.add(*hdr.add(if is_down { 5 } else { 4 }) as usize);
@@ -430,7 +466,6 @@ unsafe fn setup_wave(a: &MoeF4Situ, total_rows: usize, is_down: bool) -> WaveCtx
     let row_start = wave_idx * base + wave_idx.min(rem);
     let row_count = base + usize::from(wave_idx < rem);
     WaveCtx {
-        e,
         lane,
         scales,
         row_start,
@@ -439,13 +474,22 @@ unsafe fn setup_wave(a: &MoeF4Situ, total_rows: usize, is_down: bool) -> WaveCtx
     }
 }
 
+/// This workgroup's expert and its wave context: `e_start + block / FMX8_GROUPS`.
+#[inline(always)]
+unsafe fn setup_expert(a: &MoeF4Situ, pass: (usize, bool)) -> (usize, WaveCtx) {
+    let (i, grp) = pass_block();
+    let e = a.range.span.e_start as usize + i;
+    let record = (*a.range.descs.add(e)).gate_packed;
+    (e, setup_wave(record, grp, pass))
+}
+
 /// Fused pass 1: decode interleaved `(gate, up)` weights on the fly from `FMX8` and compute
 /// `situ_glu(g, u, b1, b2)` into `h[e * inter + j]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn moe_gateup_mxfp8_rans_situ(a: MoeF4Situ) {
     let hidden = a.range.span.hidden as usize;
     let inter = a.range.span.inter as usize;
-    let mut ctx = setup_wave(&a, inter, false);
+    let (e, mut ctx) = setup_expert(&a, (inter, false));
     let n_groups = hidden >> MXFP8_GROUP_SHIFT;
     let gate_scales = ctx.scales;
     let up_scales = ctx.scales.add(inter * n_groups);
@@ -454,7 +498,7 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_mxfp8_rans_situ(a: MoeF4Situ) {
         stride: hidden,
     };
     let b16 = (hidden / CHUNK16_STEP) * CHUNK16_STEP;
-    let h_out = a.range.h.add(ctx.e * inter);
+    let h_out = a.range.h.add(e * inter);
 
     let mut r = 0usize;
     while r < ctx.row_count {
@@ -475,11 +519,11 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_mxfp8_rans_situ(a: MoeF4Situ) {
         let mut step = b16;
         while step < hidden {
             let col = step + ctx.lane * 4;
-            let xq = load_x4(x, col);
+            let xq = step_x4(x.x, step, ctx.lane);
             let sg = e8m0f(*gs.add(col >> MXFP8_GROUP_SHIFT));
             let su = e8m0f(*us.add(col >> MXFP8_GROUP_SHIFT));
-            acc_g = fmuladd(sg, quad(xq, ctx.dec.next_quad_f32()), acc_g);
-            acc_u = fmuladd(su, quad(xq, ctx.dec.next_quad_f32()), acc_u);
+            acc_g = fmuladd(sg, ctx.dec.sum4(xq), acc_g);
+            acc_u = fmuladd(su, ctx.dec.sum4(xq), acc_u);
             step += DWORD_STEP;
         }
         let g = wave_sum(acc_g);
@@ -498,12 +542,12 @@ pub unsafe extern "gpu-kernel" fn moe_gateup_mxfp8_rans_situ(a: MoeF4Situ) {
 pub unsafe extern "gpu-kernel" fn moe_down_mxfp8_rans_weighted(a: MoeF4Situ) {
     let hidden = a.range.span.hidden as usize;
     let inter = a.range.span.inter as usize;
-    let mut ctx = setup_wave(&a, hidden, true);
+    let (e, mut ctx) = setup_expert(&a, (hidden, true));
     let gu_scale_bytes = 2 * inter * (hidden >> MXFP8_GROUP_SHIFT);
     let down_scales = ctx.scales.add(gu_scale_bytes);
     let n_groups = inter >> MXFP8_GROUP_SHIFT;
     let he = RowsView {
-        x: a.range.h.add(ctx.e * inter),
+        x: a.range.h.add(e * inter),
         stride: inter,
     };
     let contrib = routed(a.range.wexpert);
@@ -525,14 +569,14 @@ pub unsafe extern "gpu-kernel" fn moe_down_mxfp8_rans_weighted(a: MoeF4Situ) {
         let mut step = b16;
         while step < inter {
             let col = step + ctx.lane * 4;
-            let hq = load_x4(he, col);
+            let hq = step_x4(he.x, step, ctx.lane);
             let sd = e8m0f(*ds.add(col >> MXFP8_GROUP_SHIFT));
-            acc = fmuladd(sd, quad(hq, ctx.dec.next_quad_f32()), acc);
+            acc = fmuladd(sd, ctx.dec.sum4(hq), acc);
             step += DWORD_STEP;
         }
         let dv = wave_sum(acc);
         if ctx.lane == 0
-            && let Some(c) = contrib(ctx.e, dv)
+            && let Some(c) = contrib(e, dv)
         {
             acc_add(a.range.acc.add(o), moe_fixed(c));
         }

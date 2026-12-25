@@ -88,6 +88,12 @@ pub use {
 };
 
 #[cfg(feature = "rocm")]
+mod answer;
+#[cfg(feature = "rocm")]
+#[allow(unused_imports)]
+pub use answer::*;
+
+#[cfg(feature = "rocm")]
 mod refusals;
 #[cfg(feature = "rocm")]
 #[allow(unused_imports)]

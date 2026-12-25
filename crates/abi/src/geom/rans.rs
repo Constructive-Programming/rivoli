@@ -135,3 +135,11 @@ const _: () = assert!(FMX8_WAVES_PER_PASS == 128);
 const _: () = assert!(FMX8_WAVE_META_BYTES == 516);
 const _: () = assert!(FMX8_PASS_META_BYTES == 512 + 128 * 516);
 const _: () = assert!(FMX8_LDS_BYTES == 12288);
+
+// ── Fused FP8 rANS (`FFP8`): the `FMX8` geometry, other scales ───────────────────────────────
+
+/// Weights per side of the square one `FFP8` f32 scale covers.
+pub const FFP8_SCALE_TILE: u32 = 128;
+/// Workgroups that unpack one record: `FMX8_GROUPS` for gate and up, then as many for down.
+pub const FFP8_UNPACK_GROUPS: u32 = 2 * FMX8_GROUPS;
+const _: () = assert!(FFP8_SCALE_TILE == WAVE * FMX8_STATES_PER_LANE);

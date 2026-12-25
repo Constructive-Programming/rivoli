@@ -17,15 +17,16 @@
 use crate::hip::{HashSpan, ensure_hip_status, launchers};
 use crate::launch::{
     rivoli_argmax, rivoli_embed_bf16_row_bcast, rivoli_embed_i8_row, rivoli_flag_nonfinite,
-    rivoli_gemm_bf16, rivoli_gemv_bf16, rivoli_gemv_bf16_r4, rivoli_gemv_bf16_r8, rivoli_gemv_f32,
-    rivoli_gemv_fp8, rivoli_gemv_fp8_bf16, rivoli_gemv_fp8_r4, rivoli_gemv_fp8_r8, rivoli_gemv_i4,
-    rivoli_gemv_i8, rivoli_gemv_vq, rivoli_hash_rows, rivoli_rans_decode, rivoli_vadd,
-    rivoli_vq_encode,
+    rivoli_fp8_rans_unpack, rivoli_gemm_bf16, rivoli_gemv_bf16, rivoli_gemv_bf16_r4,
+    rivoli_gemv_bf16_r8, rivoli_gemv_f32, rivoli_gemv_fp8, rivoli_gemv_fp8_bf16,
+    rivoli_gemv_fp8_r4, rivoli_gemv_fp8_r8, rivoli_gemv_fp8_rans_table_down,
+    rivoli_gemv_fp8_rans_table_gateup, rivoli_gemv_i4, rivoli_gemv_i8, rivoli_gemv_vq,
+    rivoli_hash_rows, rivoli_rans_decode, rivoli_vadd, rivoli_vq_encode,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
-    Argmax, EmbedBf16, EmbedI8, FlagNonfinite, GemmBf16, Gemv, GemvFp8, GemvFp8Bf16, InPlaceBinary,
-    RansDecode, Scaled, Vq, VqEncode,
+    Argmax, EmbedBf16, EmbedI8, FlagNonfinite, Fp8RansTable, Fp8RansUnpack, GemmBf16, Gemv,
+    GemvFp8, GemvFp8Bf16, InPlaceBinary, RansDecode, Scaled, Vq, VqEncode,
 };
 use std::ffi::c_void;
 
@@ -571,5 +572,42 @@ launchers! {
         stream: *mut c_void,
     );
 
+    /// The gate and up projections of `table.count` experts straight from their `FFP8` records:
+    /// `out[t][j] = bf16(x_t · gate_t[j])`, `out[count + t][j] = bf16(x_t · up_t[j])`, bit for bit
+    /// `launch_gemv_fp8_bf16_table` over the raw matrices, gates first.
+    ///
+    /// # Safety
+    /// For every `t < count`: `record[t]` is a complete 16-byte-aligned `FFP8` record of an
+    /// `(hidden, inter)` expert without an e4m3 NaN weight (it would read as `±480`), and `x[t]`
+    /// is `hidden` live f32; `out` is `2 · count · inter` writable f32 that alias none of them. All
+    /// live until `stream` completes; `stream` is live, or null for the default.
+    launch_gemv_fp8_rans_table_gateup => rivoli_gemv_fp8_rans_table_gateup(table, stream), "gemv_fp8_rans_table_gateup" (
+        table: Fp8RansTable,
+        stream: *mut c_void,
+    );
+
+    /// The down projections of `table.count` experts straight from their `FFP8` records:
+    /// `out[t][o] = bf16(x_t · down_t[o])`, bit for bit `launch_gemv_fp8_bf16_table`'s.
+    ///
+    /// # Safety
+    /// As [`launch_gemv_fp8_rans_table_gateup`], with `x[t]` `inter` live f32 and `out`
+    /// `count · hidden` writable f32.
+    launch_gemv_fp8_rans_table_down => rivoli_gemv_fp8_rans_table_down(table, stream), "gemv_fp8_rans_table_down" (
+        table: Fp8RansTable,
+        stream: *mut c_void,
+    );
+
+    /// Decode one `FFP8` record into the six runs of a raw expert slot; the bytes between the runs
+    /// are left as they are.
+    ///
+    /// # Safety
+    /// `unpack.record` is a complete 16-byte-aligned `FFP8` record of an `(hidden, inter)` expert;
+    /// `unpack.slot` is writable over the six runs (three of `hidden · inter` bytes, three of one
+    /// f32 per 128-square tile), dword-aligned, disjoint, and apart from the record. All live
+    /// until `stream` completes; `stream` is live, or null for the default.
+    launch_fp8_rans_unpack => rivoli_fp8_rans_unpack(unpack, stream), "fp8_rans_unpack" (
+        unpack: Fp8RansUnpack,
+        stream: *mut c_void,
+    );
 }
 // jscpd:ignore-end

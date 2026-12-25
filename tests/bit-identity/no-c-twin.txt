@@ -3,6 +3,7 @@
 act_quant_f8_amax_prefix
 bf16_scale_inplace_f32
 engram_gate_f32
+fp8_rans_unpack
 gated_delta_recurrent_rows_f32
 gated_residual_collapse_rows_f32
 gated_residual_write_rows
@@ -23,6 +24,8 @@ gemv_fp8_bf16_table
 gemv_fp8_r3
 gemv_fp8_r4
 gemv_fp8_r8
+gemv_fp8_rans_table_down
+gemv_fp8_rans_table_gateup
 gemv_fp8_splitk_r4
 gemv_fp8_splitk_r8
 gqa_selected_attend

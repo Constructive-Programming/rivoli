@@ -94,6 +94,7 @@ mod moe_wmma;
 #[cfg(feature = "probes")]
 mod probes;
 mod rans;
+mod rans_fp8;
 #[cfg(not(feature = "gfx10"))]
 mod wmma;
 mod recurrent;

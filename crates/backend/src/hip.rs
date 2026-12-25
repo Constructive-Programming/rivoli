@@ -67,6 +67,7 @@ pub use crate::hip_recurrent_rows::*;
 // definition the engine writes); re-exported here so `rivoli_backend::hip::ExpertDesc` resolves
 // as it always has.
 pub use rivoli_abi::decode_ops::{FP8_TABLE_MAX, Fp8Table};
+pub use rivoli_abi::kernarg::{FP8_RANS_TABLE_MAX, Fp8RansTable, Fp8RansUnpack};
 pub use rivoli_abi::{ExpertDesc, ExpertDescF4};
 
 /// **How many attention heads.** A newtype because `(heads, head_dim)` is two bare `usize` in a
