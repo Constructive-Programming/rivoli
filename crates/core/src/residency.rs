@@ -91,7 +91,7 @@ pub struct FetchShape {
 }
 
 /// The ring a pool runs and every byte it costs beyond the arena, charged by
-/// [`streamed_floor`] before a single unit is pinned (P6).
+/// [`StreamedFloor`] before a single unit is pinned (P6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchCharge {
     pub ring: usize,
@@ -154,14 +154,41 @@ impl FetchShape {
     }
 }
 
-/// The floor a streamed pool pays before pinning: the resident tier, the batch slots, and its
-/// [`FetchCharge`] — the bytes the pool uses that its arena does not hold.
-pub fn streamed_floor(tier: Bytes, slot_bytes: Bytes, fetch: FetchCharge) -> Floor {
-    Floor {
-        always_resident: tier,
-        kv_at_max_ctx: Bytes(0),
-        scratch: fetch.bytes,
-        slot_bytes,
+/// What a streamed pool pays before pinning: the resident tier, the batch slots, the context's
+/// state, and its [`FetchCharge`] — the bytes the pool uses that its arena does not hold.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamedFloor {
+    pub tier: Bytes,
+    pub slots: Bytes,
+    /// Recurrent and cached state plus activation scratch. 0 for an arm whose `--max-mem`
+    /// budgets weights only.
+    pub state: Bytes,
+    pub fetch: FetchCharge,
+}
+
+impl StreamedFloor {
+    /// [`partition`] over this floor.
+    pub fn place(&self, ordered: &[Unit], free: Bytes) -> Result<Partition, Refusal> {
+        let floor = Floor {
+            always_resident: self.tier,
+            kv_at_max_ctx: self.state,
+            scratch: self.fetch.bytes,
+            slot_bytes: self.slots,
+        };
+        partition(ordered, free, floor)
+    }
+
+    /// `r` as the `arm`'s refusal, naming the parts a flag can shrink.
+    pub fn refusal(&self, arm: &str, r: Refusal) -> String {
+        let state = match self.state.0 {
+            0 => String::new(),
+            bytes => format!("; {bytes} B of it the state and scratch at this --ctx"),
+        };
+        format!(
+            "{r} ({arm} pin, --max-mem; {} B of it the fetch ring of {} and any \
+             --scales-in-ram heads{state})",
+            self.fetch.bytes.0, self.fetch.ring
+        )
     }
 }
 
@@ -363,17 +390,50 @@ mod tests {
         };
         let fetch = shape.charge(Some(8)).unwrap();
         assert_eq!(fetch.bytes, Bytes(8 * 10 + 7));
-        let floor = streamed_floor(Bytes(100), Bytes(40), fetch);
-        assert_eq!(floor.total(), Bytes(100 + 40 + 87));
+        let floor = StreamedFloor {
+            tier: Bytes(100),
+            slots: Bytes(40),
+            state: Bytes(0),
+            fetch,
+        };
         let us = units(&[30, 30, 30]);
-        assert!(
-            partition(&us, Bytes(140 + 86), floor).is_err(),
-            "a budget short of the fetch charge must refuse"
-        );
+        // One byte short of the fetch charge.
+        let err = floor.place(&us, Bytes(140 + 86)).unwrap_err();
         assert_eq!(
-            partition(&us, Bytes(227 + 60), floor).unwrap().pinned.len(),
-            2
+            floor.refusal("V4.1", err),
+            "budget below floor: the run needs 227 bytes before any weight is pinned and has 226 \
+             (V4.1 pin, --max-mem; 87 B of it the fetch ring of 8 and any --scales-in-ram heads)"
         );
+        assert_eq!(floor.place(&us, Bytes(227 + 60)).unwrap().pinned.len(), 2);
+    }
+
+    /// GLM-5.3-Flash at 4,096 tokens: the state is paid before an expert is pinned, and a budget
+    /// one byte short names it.
+    #[test]
+    fn the_state_comes_out_of_the_budget_before_any_unit_is_pinned() {
+        let (tier, slot, state) = (15_321_001_976, 25_174_016, 220_000_000);
+        let fetch = FetchCharge {
+            ring: 32,
+            bytes: Bytes(32 * 25_169_920),
+        };
+        let floor = StreamedFloor {
+            tier: Bytes(tier),
+            slots: Bytes(8 * slot),
+            state: Bytes(state),
+            fetch,
+        };
+        let us = units(&[slot; 4]);
+        let need = tier + 8 * slot + state + 32 * 25_169_920;
+        let err = floor.place(&us, Bytes(need - 1)).unwrap_err();
+        assert_eq!(
+            floor.refusal("GLM-5.3-Flash", err),
+            "budget below floor: the run needs 16547831544 bytes before any weight is pinned and \
+             has 16547831543 (GLM-5.3-Flash pin, --max-mem; 805437440 B of it the fetch ring of \
+             32 and any --scales-in-ram heads; 220000000 B of it the state and scratch at this \
+             --ctx)"
+        );
+        let pinned = |free| floor.place(&us, Bytes(free)).unwrap().pinned.len();
+        assert_eq!((pinned(need), pinned(need + 2 * slot)), (0, 2));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! computes them all. A bf16 vector is widened to the f32 its kernel reads.
 
 use super::geometry::{Dims, FP8_BLOCK, SparseGeom};
+use super::snapshot::TRUNK;
 use crate::kda::KdaWeights;
 use crate::resident::{
     Bf16Weight, Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, place_bf16, place_f32, place_fp8,
@@ -12,9 +13,6 @@ use crate::v4::f4_pin::{place_hc, read_bias};
 use anyhow::{Result, ensure};
 use rivoli_artifact::format::Dtype;
 use rivoli_artifact::glm53_config::Glm53TextConfig;
-
-/// The decoder's names all start here.
-const TRUNK: &str = "model.language_model.";
 
 /// One linear-attention layer.
 pub struct LinearPin {

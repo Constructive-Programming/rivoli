@@ -301,7 +301,7 @@ macro_rules! hc_arm {
             }
 
             /// Expert fetch totals, Option 2's tier hits included —
-            /// [`crate::v4::f4_pin::F4Pin::fetched`].
+            /// [`crate::v4::f4_pin::SnapshotPin::fetched`].
             pub(crate) fn fetched(&self) -> $crate::seam::Fetched {
                 self.pin.fetched()
             }

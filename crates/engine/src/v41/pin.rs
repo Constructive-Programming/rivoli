@@ -38,10 +38,14 @@
 
 use crate::device::DeviceTier;
 use crate::resident::{Fp8Mlp, Fp8Source, Fp8Weight, HyperConn, PinCfg, place_f32, place_fp8};
-use crate::v4::f4_pin::{F4Dims, F4Pin, place_hc, place_shared, read_bias};
+use crate::seam::ExpertSource;
+use crate::v4::f4_pin::{
+    ModelNames, Opened, SnapshotDims, SnapshotPin, place_hc, place_shared, read_bias,
+};
 use anyhow::{Context, Result};
-use rivoli_artifact::format::Safetensors;
+use rivoli_artifact::format::{ExpertSet, Safetensors, SetDims};
 use rivoli_artifact::v41_config::{QUANT_BLOCK, V41TextConfig};
+use rivoli_artifact::v41_home::V41Home;
 use rivoli_core::v41_schedule::{INDEX_SOURCES, KV_SOURCES, LayerId, compress_ratio, engram_slot};
 
 /// One shared-KV compressor's tensors, all placed as f32.
@@ -255,16 +259,39 @@ fn place_layers(
     Ok(layers)
 }
 
-/// The V4.1 resident weight set: the [`F4Pin`] skeleton over V4.1's layers.
-pub type V41Pin = F4Pin<V41LayerPin>;
+/// `source` picks the routed set: the snapshot itself, or under `--expert-copy` the rANS-head
+/// copy, which is opened against the snapshot and refused unless it was written from it.
+fn open(dir: &str, cfg: &V41TextConfig, source: &ExpertSource) -> Result<Opened> {
+    let st = Safetensors::open_dir(dir)?;
+    let dims = SetDims::new(
+        0..cfg.num_hidden_layers,
+        cfg.n_routed_experts,
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+    );
+    let snap = ExpertSet::open_v4_snapshot(&st, dims)?;
+    let set = match source {
+        ExpertSource::Copy(copy) => ExpertSet::open_copy(copy, dir, &snap, dims)?,
+        ExpertSource::Snapshot | ExpertSource::ScalesInRam => snap,
+    };
+    let resident = V41Home::Trunk.placed_bytes(&st)?;
+    Ok(Opened { st, set, resident })
+}
+
+/// The V4.1 resident weight set: the [`SnapshotPin`] skeleton over V4.1's layers.
+pub type V41Pin = SnapshotPin<V41LayerPin>;
 
 impl V41Pin {
     /// Build the V4.1 resident set and its routed streaming pool from the snapshot at `dir`.
     pub fn build(dir: &str, cfg: &V41TextConfig, pin: PinCfg<'_>) -> Result<Self> {
-        let dims = F4Dims {
+        let dims = SnapshotDims {
             label: "V4.1",
+            names: ModelNames {
+                embed: "embed.weight",
+                final_norm: "norm.weight",
+                head: "head.weight",
+            },
             n_layers: cfg.num_hidden_layers,
-            n_experts: cfg.n_routed_experts,
             hidden: cfg.hidden_size,
             moe_inter: cfg.moe_intermediate_size,
             vocab: cfg.vocab_size,
@@ -272,8 +299,10 @@ impl V41Pin {
             top_k: cfg.num_experts_per_tok,
             rows: crate::moe_shared::MOE_BATCH_ROWS,
             fp8_block: QUANT_BLOCK,
+            state: 0,
         };
-        F4Pin::assemble(dir, dims, pin, |from, n_layers| {
+        let opened = open(dir, cfg, pin.expert_source)?;
+        SnapshotPin::assemble(opened, dims, pin, |from, n_layers| {
             place_layers(from, cfg, n_layers)
         })
     }

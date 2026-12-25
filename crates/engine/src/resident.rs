@@ -1,6 +1,6 @@
 //! What a resident weight set is made of: the resolved-weight types every arm's pin hands
 //! to a launcher, the placers that build them out of a `Safetensors`, the artifact's own
-//! byte total, and the [`Floor`] a weights-only budget states.
+//! byte total, and the [`StreamedFloor`] a weights-only budget states.
 //!
 //! **This is a factoring, not a new authority.** Every item below was written once per arm
 //! in `old:src/memory/pin.rs` — where all three pins shared one file and therefore one copy
@@ -32,9 +32,7 @@ use crate::routed::{PoolCfg, RoutedGeom, pool_budget};
 use anyhow::{Context, Result, ensure};
 use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors};
 use rivoli_backend::{NULL_STREAM, launch_gemv_bf16, launch_gemv_fp8};
-use rivoli_core::residency::{
-    Bytes, FetchCharge, Floor, Partition, Refusal, Unit, UnitId, partition, streamed_floor,
-};
+use rivoli_core::residency::{Bytes, FetchCharge, Partition, StreamedFloor, Unit, UnitId};
 
 /// An fp8-e4m3 block-scaled weight resolved to device addresses, with the dims the launch
 /// site needs. Dims ride the weight (taken from the tensor's own shape at place time) rather
@@ -412,8 +410,8 @@ pub fn safetensors_bytes(dir: &str, skip: Option<&str>) -> Result<usize> {
     Ok(total)
 }
 
-/// The [`Floor`] a **weights-only** budget states: the always-resident tier, the pool's minimum
-/// batch slots, and its [`FetchCharge`] — the bounce ring and any RAM-resident expert bytes,
+/// The [`StreamedFloor`] a **weights-only** budget states: the always-resident tier, the pool's
+/// minimum batch slots, and its [`FetchCharge`] — the bounce ring and any RAM-resident expert bytes,
 /// which the pool uses beside its arena — and nothing for KV or activation scratch.
 ///
 /// **The missing KV and activation scratch are a semantic claim about `--max-mem`, not an
@@ -441,10 +439,17 @@ pub fn safetensors_bytes(dir: &str, skip: Option<&str>) -> Result<usize> {
 /// and a transposed pair type-checks: `always_resident` and `slot_bytes` are both a
 /// [`Bytes`] and swapping them sizes the tier from the batch and the batch from the tier.
 ///
+/// An arm that does budget them states them once, through [`PoolPlan::with_state`].
+///
 /// Private: [`PoolPlan::decide`] is the only caller and the only way a routed arm should reach a
-/// [`Floor`], because stating the floor and executing the partition over it are one act.
-fn weights_only_floor(tier_cap: usize, slot_bytes: usize, fetch: FetchCharge) -> Floor {
-    streamed_floor(Bytes(tier_cap as u64), Bytes(slot_bytes as u64), fetch)
+/// [`StreamedFloor`], because stating the floor and executing the partition over it are one act.
+fn weights_only_floor(tier_cap: usize, slot_bytes: usize, fetch: FetchCharge) -> StreamedFloor {
+    StreamedFloor {
+        tier: Bytes(tier_cap as u64),
+        slots: Bytes(slot_bytes as u64),
+        state: Bytes(0),
+        fetch,
+    }
 }
 
 /// `count` equal-sized streamable units with dense ascending ids — the priority list
@@ -597,6 +602,8 @@ pub struct PoolPlan<'a> {
     /// The always-resident tier, INCLUDING its alignment slack — what the floor charges.
     tier_cap: usize,
     batch: Batch,
+    /// See [`Self::with_state`].
+    state: usize,
 }
 
 impl<'a> PoolPlan<'a> {
@@ -614,6 +621,16 @@ impl<'a> PoolPlan<'a> {
             units: units.into(),
             tier_cap,
             batch,
+            state: 0,
+        }
+    }
+
+    /// Charge `bytes` the arm allocates beside the weights (its context's state, its activation
+    /// scratch) before any expert is pinned. Without it the plan is weights-only.
+    pub fn with_state(self, bytes: usize) -> Self {
+        Self {
+            state: bytes,
+            ..self
         }
     }
 
@@ -666,17 +683,13 @@ impl<'a> PoolPlan<'a> {
             .fetch_shape(b.max_batch)
             .charge(pin.fetch_ring)
             .with_context(|| format!("{} pin", self.arm))?;
-        let floor = weights_only_floor(self.tier_cap, b.max_batch * b.unit_bytes, fetch);
-        let placement =
-            partition(&self.units, Bytes(pin.capacity as u64), floor).map_err(|r: Refusal| {
-                anyhow::anyhow!(
-                    "{r} ({} pin, --max-mem; {} B of it the fetch ring of {} and any \
-                     --scales-in-ram heads)",
-                    self.arm,
-                    fetch.bytes.0,
-                    fetch.ring
-                )
-            })?;
+        let floor = StreamedFloor {
+            state: Bytes(self.state as u64),
+            ..weights_only_floor(self.tier_cap, b.max_batch * b.unit_bytes, fetch)
+        };
+        let placement = floor
+            .place(&self.units, Bytes(pin.capacity as u64))
+            .map_err(|r| anyhow::anyhow!("{}", floor.refusal(self.arm, r)))?;
         let budget = pool_budget(
             self.tier_cap + (b.max_batch + placement.pinned.len()) * b.unit_bytes,
             self.tier_cap,

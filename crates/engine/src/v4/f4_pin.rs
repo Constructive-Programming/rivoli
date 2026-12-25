@@ -1,11 +1,12 @@
-//! The V4.1 resident pin skeleton: open the snapshot, decide the partition, place the resident
-//! tier, plan Option 2's expert tier, open the pool.
+//! The resident pin skeleton of the arms that read an upstream snapshot in place (V4.1,
+//! GLM-5.3-Flash): decide the partition, place the resident tier, plan Option 2's expert tier,
+//! open the pool.
 //!
 //! The block check, the head offload, the partition, the residency line, the global tensors, the
-//! tier and the pool are one sequence over [`F4Dims`]; the caller hands in a closure that places
-//! its LAYER tensors. The order is P6's: the DECISION runs before any device allocation, the
-//! resident tier is allocated before the pool, and the pool opens LAST because its reservation
-//! is ~100x the tier's.
+//! tier and the pool are one sequence over [`SnapshotDims`]; the caller hands in what it
+//! [`Opened`] and a closure that places its LAYER tensors. The order is P6's: the DECISION runs
+//! before any device allocation, the resident tier is allocated before the pool, and the pool
+//! opens LAST because its reservation is ~100x the tier's.
 //!
 //! K3 stays out: its experts' input is a LATENT width (`expert_in`, not `hidden`), its head norm
 //! is widened before the offload decision, and its trunk is bf16 through its own placer — the
@@ -26,30 +27,15 @@ use crate::seam::{ExpertSource, Fetched};
 use crate::secondary::SecondaryHead;
 use crate::secondary_moe::{SecondaryMoETier, TierCfg, TierRequest, plan_tier};
 use anyhow::{Context, Result, ensure};
-use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors, SetDims};
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors};
 use rivoli_artifact::quant::{V4_PROJ, v4_expert_base};
-use rivoli_artifact::v41_home::V41Home;
 
-/// What [`F4Pin::assemble`] reads off the directory before it decides anything.
-struct Opened {
-    st: Safetensors,
-    f4: ExpertSet,
+/// The snapshot an arm opened, which [`SnapshotPin::assemble`] decides over.
+pub(crate) struct Opened {
+    pub st: Safetensors,
+    pub set: ExpertSet,
     /// The resident set's bytes as placed, before the head offload.
-    resident: usize,
-}
-
-/// `source` picks the routed set: the snapshot itself, or under `--expert-copy` the rANS-head
-/// copy, which is opened against the snapshot and refused unless it was written from it.
-fn open(dir: &str, d: &F4Dims, source: &ExpertSource) -> Result<Opened> {
-    let st = Safetensors::open_dir(dir)?;
-    let dims = SetDims::new(0..d.n_layers, d.n_experts, d.hidden, d.moe_inter);
-    let snap = ExpertSet::open_v4_snapshot(&st, dims)?;
-    let f4 = match source {
-        ExpertSource::Copy(copy) => ExpertSet::open_copy(copy, dir, &snap, dims)?,
-        ExpertSource::Snapshot | ExpertSource::ScalesInRam => snap,
-    };
-    let resident = V41Home::Trunk.placed_bytes(&st)?;
-    Ok(Opened { st, f4, resident })
+    pub resident: usize,
 }
 
 /// The routed geometry, with every expert's scale head rANS-packed into RAM under
@@ -80,13 +66,20 @@ fn routed_geom(f4: &ExpertSet, source: &ExpertSource) -> Result<RoutedGeom> {
 /// ~30x that bound, and it is a TRADE, because every over-counted byte comes out of the pool.
 pub(crate) const SLACK: usize = 16 << 20;
 
-/// The numbers the skeleton reads from the model's config.
-pub(crate) struct F4Dims {
+/// The snapshot's names of the three tensors outside the layers.
+pub(crate) struct ModelNames {
+    pub embed: &'static str,
+    pub final_norm: &'static str,
+    pub head: &'static str,
+}
+
+/// What the skeleton needs of the model beyond its open snapshot.
+pub(crate) struct SnapshotDims {
     /// Names the model in the partition refusal and the residency line.
     pub label: &'static str,
+    pub names: ModelNames,
     /// The model's layer count; the pin holds every layer, `0..n_layers`.
     pub n_layers: usize,
-    pub n_experts: usize,
     pub hidden: usize,
     pub moe_inter: usize,
     pub vocab: usize,
@@ -96,18 +89,20 @@ pub(crate) struct F4Dims {
     pub rows: usize,
     /// The fp8 block the layer loop quantizes ACTIVATIONS at.
     pub fp8_block: usize,
+    /// Bytes charged to the budget beside the weights ([`PoolPlan::with_state`]).
+    pub state: usize,
 }
 
 /// A resident weight set, plus the validated routed-expert source and its pool. `L` is the layer
 /// pin; the model level is embed/head/norm and nothing else.
-pub struct F4Pin<L> {
+pub struct SnapshotPin<L> {
     /// The resident weight slab. Never read through after `build` — held purely as the RAII
     /// owner of the VMM allocation every resident pointer points into.
     #[allow(dead_code)]
     tier: DeviceTier,
     /// `[vocab, hidden]` bf16. See [`Bf16Weight`] — exposed, not consumed.
     pub embed: Bf16Weight,
-    /// `head.weight`, `[vocab, hidden]` bf16, untied from [`Self::embed`]. Null when the head
+    /// The logit head, `[vocab, hidden]` bf16, untied from [`Self::embed`]. Null when the head
     /// was offloaded; [`Self::secondary_head`] is then its reader.
     pub head: Bf16Weight,
     /// Present when the head (and its weight upload) went to a secondary device.
@@ -120,11 +115,11 @@ pub struct F4Pin<L> {
     /// thing whose headers and lengths were validated at startup rather than at the first
     /// miss. Dropping it would close the fds under a live pool.
     #[allow(dead_code)]
-    f4: ExpertSet,
+    set: ExpertSet,
     /// One pin per model layer, `layers[l]` for layer `l`. Private, and reachable only through
     /// [`Self::layer`], which refuses an id past the end rather than panicking.
     layers: Vec<L>,
-    /// The routed FP4 streaming pool. Not optional: the shipped set fits resident on no
+    /// The routed streaming pool. Not optional: the shipped set fits resident on no
     /// configuration this machine has.
     pub routed: RoutedPool,
     /// Option 2's expert half: a static slice of the routed experts on the second device.
@@ -133,17 +128,17 @@ pub struct F4Pin<L> {
     pub secondary_moe: Option<SecondaryMoETier>,
 }
 
-impl<L> F4Pin<L> {
-    /// Build the resident set and its routed streaming pool from snapshot directory `dir`.
+impl<L> SnapshotPin<L> {
+    /// Build the resident set and its routed streaming pool from an open snapshot.
     /// `place` puts every layer's tensors into the tier once it exists, layer 0 first.
     pub(crate) fn assemble(
-        dir: &str,
-        d: F4Dims,
+        opened: Opened,
+        d: SnapshotDims,
         pin: PinCfg<'_>,
         place: impl FnOnce(Fp8Source<'_>, usize) -> Result<Vec<L>>,
     ) -> Result<Self> {
-        let Opened { st, f4, resident } = open(dir, &d, pin.expert_source)?;
-        let geom = routed_geom(&f4, pin.expert_source)
+        let Opened { st, set, resident } = opened;
+        let geom = routed_geom(&set, pin.expert_source)
             .with_context(|| format!("{} routed geometry", d.label))?;
         // The RAM scale heads (`--scales-in-ram`) are the one allocation made before the
         // decision, because their size is the packed records' and is known only once they are
@@ -151,23 +146,24 @@ impl<L> F4Pin<L> {
         // Option 2: the freed PRIMARY bytes leave the resident set BEFORE the partition,
         // because that is the GTT the pinned routed experts are sized from (P6).
         let spec = head_spec(d.hidden, d.vocab, d.rms_norm_eps);
-        let names = ("norm.weight", "head.weight");
+        let names = (d.names.final_norm, d.names.head);
         let offload = try_offload_bf16_head(pin.secondary_gpu, &st, names, spec)?;
         let (secondary_head, freed) = split_offload(offload);
         let tier_cap = tier_after_offload(resident, freed)? + SLACK;
         // ZERO shared blocks: the shared expert is fp8 e4m3 and RESIDENT, so the routed set
-        // holds `n_experts` blocks with none folded in.
-        let batch = Batch::union(d.top_k, d.rows, 0, f4.expert_slot())?;
-        let (placement, pool) =
-            PoolPlan::for_set(d.label, &f4, tier_cap, batch).decide(pin, &geom)?;
-        log_residency(d.label, tier_cap, &f4, placement.pinned.len());
+        // holds the model's experts with none folded in.
+        let batch = Batch::union(d.top_k, d.rows, 0, set.expert_slot())?;
+        let (placement, pool) = PoolPlan::for_set(d.label, &set, tier_cap, batch)
+            .with_state(d.state)
+            .decide(pin, &geom)?;
+        log_residency(d.label, tier_cap, &set, placement.pinned.len());
         let mut tier = DeviceTier::new(tier_cap)?;
-        let embed = place_bf16(&mut tier, &st, "embed.weight")?;
+        let embed = place_bf16(&mut tier, &st, d.names.embed)?;
         let head = match secondary_head {
             Some(_) => no_bf16_weight(),
-            None => place_bf16(&mut tier, &st, "head.weight")?,
+            None => place_bf16(&mut tier, &st, d.names.head)?,
         };
-        let final_norm = place_f32(&mut tier, &st, "norm.weight")?;
+        let final_norm = place_f32(&mut tier, &st, d.names.final_norm)?;
         let layers = place(Fp8Source::new(&mut tier, &st, d.fp8_block), d.n_layers)?;
         // `layer()` indexes by the layer id, which is right only if the closure placed exactly
         // one pin per model layer.
@@ -181,7 +177,7 @@ impl<L> F4Pin<L> {
         // Planned AFTER the partition so it can see which experts are already resident here:
         // the tier takes STREAMED ones and never a duplicate.
         let secondary_moe = plan_tier(TierRequest {
-            set: &f4,
+            set: &set,
             cfg: TierCfg {
                 hidden: d.hidden,
                 inter: d.moe_inter,
@@ -197,7 +193,7 @@ impl<L> F4Pin<L> {
             secondary_head,
             final_norm,
             layers,
-            f4,
+            set,
             routed: RoutedPool::new(pool, geom)?,
             secondary_moe,
         })
