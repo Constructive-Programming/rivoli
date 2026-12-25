@@ -4673,3 +4673,15 @@ that rightly held the lock before the arm read as a foreign one: three clean arm
 once the arm holds the lock. With a stand-in tenant (no device): queued behind a lock holder gave exit 3 before and gives 0; beside
 a tenant that never took the lock gives 3 before and after; the arm's own exit code 7 passes through. The error was only ever a
 false discard, never a false clean arm.
+
+**The register-tile prefill kernels** (`kernel_gemm_fp8_rows_tile.rs`, `kernel_gemm_bf16_tile.rs`, `kernel_gemm_bf16_grouped.rs`;
+on the device, each planted in the kernel or its launcher, seen, restored, 2026-12-25). `c0f00000` is a word that was never written:
+
+| plant | failure |
+|---|---|
+| FP8: a two-row group folded as one row | `Shape { rows: 42, n_out: 2048, k: 4096, block: 128 }: first (index, want, got) Some((14800, c0140000, c0f00000))` |
+| FP8: the short last output tile not launched | `Shape { rows: 5, n_out: 33, k: 1156, block: 128 }: first … Some((20, 3f2a0000, c0f00000))` |
+| bf16: the last partial sweep of rows miscounted | `rows 0..20 n 33 k 128 skip 0: first … Some((20, bfc7a299, c0f00000))` |
+| bf16: a quarter of the leftover columns dropped | `rows 0..20 n 7 k 128 skip 1: first … Some((20, c07ada01, 0))` |
+| bf16: the output bound removed | `rows 0..20 n 1 k 128 skip 0: 31 words past n = 20 were written` |
+| bf16: every group reads group 0 | `Shape { m: 24, groups: 3, per: 32, k: 256 }: per group`, left 1536, right 0 |

@@ -22,7 +22,9 @@ use crate::launch::{
 };
 use crate::module::{Geometry, Kernel, LdsBytes};
 use anyhow::Result;
-use rivoli_abi::geom::{FP8_LUT_LDS_BYTES, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK};
+use rivoli_abi::geom::{
+    FP8_LUT_LDS_BYTES, GEMM_FP8_ROWS, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK, gemm_fp8_outputs,
+};
 use rivoli_abi::kernarg::{
     ActQuantPrefix, FP8_WMMA_COLS, GemmBf16, GemmBf16Grouped, GemvFp8Bf16, LayerNormRows,
     SoftmaxPool4,
@@ -98,13 +100,18 @@ pub(crate) fn fp8_waves(count: i64) -> Checked {
     blocks(count, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK, FP8_LUT_LDS_BYTES)
 }
 
-/// Extents and the tile width (1001), a power-of-two tile (1003), then one wave per output in
-/// `WAVE_ROWS_BLOCK` blocks with the fp8 LUT's LDS — the shipped `gemv_fp8_bf16` geometry.
+/// Extents and the tile width (1001), a power-of-two tile (1003), then a block per `ROWS_PER_BLOCK`
+/// waves of [`gemm_fp8_outputs`] outputs and per [`GEMM_FP8_ROWS`] rows, with the fp8 LUT's LDS.
 ///
 /// # Safety
 /// The `launch_gemm_fp8_bf16_rows` contract.
 pub(crate) unsafe fn rivoli_gemm_fp8_bf16_rows(a: GemvFp8Bf16, stream: *mut c_void) -> i32 {
-    let checked = gemv_guard(&a).and_then(|()| fp8_waves(i64::from(a.m) * i64::from(a.n_out)));
+    let checked = gemv_guard(&a).and_then(|()| {
+        let (m, n_out) = (a.m.cast_unsigned(), a.n_out.cast_unsigned());
+        let row_groups = m.div_ceil(GEMM_FP8_ROWS);
+        let waves = n_out.div_ceil(gemm_fp8_outputs(m));
+        fp8_waves(i64::from(row_groups) * i64::from(waves.next_multiple_of(ROWS_PER_BLOCK)))
+    });
     unsafe { run(&GEMM_FP8_BF16_ROWS, checked, stream, &a) }
 }
 

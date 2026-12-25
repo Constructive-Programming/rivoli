@@ -18,7 +18,7 @@
 mod common;
 use common::{
     Answer, DeviceBuf, Entry, Lcg, STALE, assert_guards, back, block_scales, dev, draws, examined,
-    f32b, fp8_table, median, ok, time_on, zeros,
+    f32b, fp8_table, ok, timed, zeros,
 };
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_artifact::quant::FP8_BLOCK;
@@ -406,13 +406,6 @@ fn bad_arguments_are_refused_by_code() {
 }
 
 // ── timing ──────────────────────────────────────────────────────────────────────────────────
-
-/// Median device µs of 20 runs after three warm ones.
-fn timed(mut run: impl FnMut() -> anyhow::Result<()>) -> f64 {
-    let mut once = || time_on(NULL_STREAM, || ok(run(), "timed launch")).event_us;
-    (0..3).for_each(|_| _ = once());
-    median((0..20).map(|_| once()).collect())
-}
 
 /// Eight experts, each its own copy of one skewed record in memory: both passes fused and raw, and
 /// eight unpacks. GB/s are of raw weight bytes.

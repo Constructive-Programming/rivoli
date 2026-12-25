@@ -21,11 +21,11 @@
 
 mod common;
 use common::{
-    Answer, BF16_WAVE, Classes, Entry, GemmOperands, Got, Lcg, STALE, Want, WaveFold,
-    assert_guards, block_scales, dev, draws, examined, f32b, fill, fp8_table, nan_class_diff, u16b,
+    Answer, BF16_WAVE, Classes, Entry, GemmOnDevice, GemmOperands, Got, Lcg, STALE, Want, WaveFold,
+    assert_guards, block_scales, dev, draws, examined, f32b, fill, fp8_table, nan_class_diff,
 };
 use rivoli_backend::hip::{
-    FP8_TABLE_MAX, Fp8Table, launch_gemm_bf16, launch_gemv_fp8_bf16, launch_gemv_fp8_bf16_table,
+    FP8_TABLE_MAX, Fp8Table, launch_gemv_fp8_bf16, launch_gemv_fp8_bf16_table,
     launch_sigmoid_scale_f32, launch_silu_scaled_f32,
 };
 use rivoli_core::num::{Scoring, f32_to_bf16, f32_to_e4m3, silu};
@@ -402,23 +402,11 @@ impl GemmOperands {
 /// Every `(m, n)` prefix of `a`, the weights `skip` bf16 off their
 /// allocation, held to `want`; the last answer is the whole `[M][N]`.
 fn gemm_prefixes(a: &GemmOperands, skip: usize, want: &[f32], seen: &mut Classes) -> Vec<f32> {
-    let xb = dev(&f32b(&a.x));
-    let wb = dev(&u16b(&[&vec![0x7fc0; skip][..], &a.w].concat()));
+    let device = GemmOnDevice::new(a, skip);
     let mut whole = Vec::new();
     for m in [1, 2, 3, 4, 5, M] {
         for n in [1, 7, 8, 9, N] {
-            let case = format!("gemm_bf16 m {m} n {n} k {} skip {skip}", a.k);
-            let got = Answer::landed(case, &vec![STALE; m * n], |out| unsafe {
-                launch_gemm_bf16(
-                    xb.ptr().cast(),
-                    wb.ptr().cast::<u16>().add(skip),
-                    out,
-                    m,
-                    n,
-                    a.k,
-                    NULL,
-                )
-            });
+            let got = device.answer(0..m, n);
             let part = Grid {
                 n,
                 rows: m,

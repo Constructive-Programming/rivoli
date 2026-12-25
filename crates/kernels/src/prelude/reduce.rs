@@ -7,7 +7,7 @@
 //! that read costs ~1.1–1.2 µs per launch at tens of workgroups). `block_sum_lds` takes it
 //! from the kernel, which knows it as a constant or a kernel argument.
 
-use core::arch::amdgpu::mbcnt_lo;
+use core::arch::amdgpu::{mbcnt_lo, permlane16_u32, permlanex16_u32};
 use core::sync::atomic::{Ordering::SeqCst, compiler_fence};
 
 use super::llvm::{maxnum, wave_shuffle};
@@ -116,6 +116,30 @@ pub fn wave_sum(v: f32) -> f32 {
     [16, 8, 4, 2, 1]
         .into_iter()
         .fold(v, |v, o| v + shfl_down(v, o))
+}
+
+/// The wave's sum of `v`, on every lane. Each step adds the partner's partial sum, and `a + b` is
+/// `b + a`, so partners agree and at the end all lanes do: no broadcast. The permutes are vector
+/// ALU instructions, where a `wave_shuffle` ladder goes through the LDS queue six times a token.
+#[inline(always)]
+pub fn wave_total(v: f32) -> f32 {
+    // SAFETY: gfx10+, whole waves, constant selects.
+    unsafe {
+        let x = v.to_bits();
+        let far = permlanex16_u32::<false, false>(x, x, 0x7654_3210, 0xfedc_ba98);
+        // The partner 8, 4, 2 and 1 lanes away, a nibble a lane.
+        [
+            (0xfedc_ba98, 0x7654_3210),
+            (0x3210_7654, 0xba98_fedc),
+            (0x5476_1032, 0xdcfe_98ba),
+            (0x6745_2301, 0xefcd_ab89),
+        ]
+        .into_iter()
+        .fold(v + f32::from_bits(far), |v, (lo, hi)| {
+            let x = v.to_bits();
+            v + f32::from_bits(permlane16_u32::<false, false>(x, x, lo, hi))
+        })
+    }
 }
 
 /// Max across a wave, on EVERY lane. A butterfly is legal because `maxnum` is exactly

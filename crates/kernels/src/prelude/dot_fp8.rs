@@ -13,11 +13,12 @@
 //! they are ONE function with the unroll depth a parameter, so each caller keeps the
 //! schedule C++ measured for it.
 
+use core::array::from_fn;
 use core::intrinsics::fmuladd;
 
 use super::formats::e4m3f;
-use super::reduce::{WAVE, wave_sum};
-use super::rowview::{LaneSpan, RowsView, blk_shift, for_strided, quad};
+use super::reduce::{WAVE, wave_sum, wave_total};
+use super::rowview::{LaneSpan, Rows, RowsView, blk_shift, for_strided, quad};
 
 /// Fill a 256-float LDS table with `e4m3f(byte)`. The caller passes its thread index and
 /// barriers before use; a block of >= 256 threads fills it whole.
@@ -136,7 +137,7 @@ fn fp8_steps(w: &Fp8Row) -> (usize, u32) {
 /// As [`fp8_dot_strided_rows`].
 #[inline(always)]
 unsafe fn fp8_tail<const R: usize, const O: usize>(
-    x: RowsView,
+    x: impl Rows,
     w: &[Fp8Row; O],
     span: LaneSpan,
     acc: &mut [[f32; R]; O],
@@ -168,9 +169,19 @@ unsafe fn fp8_meta(w: Fp8Row, j: usize, bsh: u32) -> (f32, [f32; 4]) {
     unsafe {
         let p = *w.w.cast::<u32>().add(j);
         let s = *w.scale.add((j << 2) >> bsh);
-        let lut = |b: u32| *w.lut.add((b & 0xff) as usize);
-        (s, [lut(p), lut(p >> 8), lut(p >> 16), lut(p >> 24)])
+        (s, fp8_decode(w.lut, p))
     }
+}
+
+/// The four weights packed in `p`.
+///
+/// # Safety
+/// `lut` is a block's built decode table.
+#[inline(always)]
+unsafe fn fp8_decode(lut: *const f32, p: u32) -> [f32; 4] {
+    // SAFETY: a byte indexes the table's 256 entries.
+    let at = |b: u32| unsafe { *lut.add((b & 0xff) as usize) };
+    [at(p), at(p >> 8), at(p >> 16), at(p >> 24)]
 }
 
 /// Four activation columns of row `r`, from column `i0`.
@@ -178,11 +189,11 @@ unsafe fn fp8_meta(w: Fp8Row, j: usize, bsh: u32) -> (f32, [f32; 4]) {
 /// # Safety
 /// `i0 + 3` is inside row `r` of `x`.
 #[inline(always)]
-unsafe fn fp8_x(x: RowsView, r: usize, i0: usize) -> [f32; 4] {
+unsafe fn fp8_x(x: impl Rows, r: usize, i0: usize) -> [f32; 4] {
     // SAFETY: the caller's contract.
     unsafe {
         let p = x.at(r, i0);
-        core::array::from_fn(|k| *p.add(k))
+        from_fn(|k| *p.add(k))
     }
 }
 
@@ -211,7 +222,7 @@ unsafe fn fp8_dword_pass<const R: usize, const O: usize, const U: usize>(
             // The activation columns are the SAME for every weight row: load them once, then
             // fold each row's dword into them. `O = 1` is the old body, operation for
             // operation.
-            let xs: [[f32; 4]; R] = core::array::from_fn(|r| fp8_x(x, r, j << 2));
+            let xs: [[f32; 4]; R] = from_fn(|r| fp8_x(x, r, j << 2));
             for (a, wk) in acc.iter_mut().zip(w) {
                 let (s, l) = fp8_meta(*wk, j, bsh);
                 for (r, v) in a.iter_mut().enumerate() {
@@ -284,4 +295,71 @@ pub unsafe fn dot_fp8_wave_r<const R: usize, const U: usize>(
         )
     };
     acc.map(wave_sum)
+}
+
+/// Bytes of a cache line.
+const LINE: usize = 128;
+
+/// Ask for every cache line of the wave's weight rows at once, a line to a lane, and wait for none
+/// of them. Waves that walk their rows in step otherwise stream from the same few pages and
+/// channels (rows of a power-of-two width start at one offset): one activation row against a
+/// 2048x4096 matrix took 65 us without this and 49 with it (gfx1151, 2026-12-25).
+///
+/// # Safety
+/// Every row of `w` is readable over its columns.
+#[inline(always)]
+unsafe fn touch_rows<const O: usize>(w: &[Fp8Row; O], lane: usize) {
+    for_strided::<1>(lane * LINE, w[0].i_dim, WAVE * LINE, |i| {
+        // SAFETY: `i < i_dim`; the asm is empty, and keeps the loads from being dropped.
+        unsafe {
+            let any = w.iter().fold(0, |any, row| any | u32::from(*row.w.add(i)));
+            core::arch::asm!("/* {0} */", in(vgpr32) any, options(nomem, nostack, preserves_flags));
+        }
+    });
+}
+
+/// `R` activation rows against `O` weight rows by one wave, reduced: `acc[o][r]` on every lane has
+/// on lane 0 the bits [`dot_fp8_wave_r`] gives that pair. The same columns a lane, folded in the
+/// same order at the same fused sites, and `wave_total` pairs lane 0's partials as `wave_sum`
+/// does; a decoded weight serves `R` rows and a loaded activation `O` outputs. A lane loads `D`
+/// dwords of each weight row before it folds them.
+///
+/// # Safety
+/// As [`fp8_dot_strided_r`] for every row of `x` and of `w`; every lane of the wave calls it; and
+/// where `block >= 4` the rows of `w` share one scale row.
+#[inline(always)]
+pub unsafe fn dot_fp8_tile<const R: usize, const O: usize, const D: usize>(
+    x: impl Rows,
+    w: [Fp8Row; O],
+    lane: usize,
+) -> [[f32; R]; O] {
+    let (n4, bsh) = fp8_steps(&w[0]);
+    let (lut, scale) = (w[0].lut, w[0].scale);
+    let mut acc = [[0.0f32; R]; O];
+    // SAFETY: the caller's contract; a dword is loaded or folded only at `j < n4`.
+    unsafe {
+        touch_rows(&w, lane);
+        let load = |j: usize| w.map(|row| *row.w.cast::<u32>().add(j));
+        let mut fold = |j: usize, packed: [u32; O]| {
+            let xs: [[f32; 4]; R] = from_fn(|r| fp8_x(x, r, j << 2));
+            let s = *scale.add((j << 2) >> bsh);
+            acc = from_fn(|o| {
+                let l = fp8_decode(lut, packed[o]);
+                from_fn(|r| fmuladd(s, quad(xs[r], l), acc[o][r]))
+            });
+        };
+        let mut j = lane;
+        while j + (D - 1) * WAVE < n4 {
+            let packed: [_; D] = from_fn(|d| load(j + d * WAVE));
+            for_strided::<D>(0, D, 1, |d| fold(j + d * WAVE, packed[d]));
+            j += D * WAVE;
+        }
+        for_strided::<1>(j, n4, WAVE, |j| fold(j, load(j)));
+        let span = LaneSpan {
+            start: lane,
+            stride: WAVE,
+        };
+        fp8_tail(x, &w, span, &mut acc);
+    }
+    from_fn(|o| from_fn(|r| wave_total(acc[o][r])))
 }

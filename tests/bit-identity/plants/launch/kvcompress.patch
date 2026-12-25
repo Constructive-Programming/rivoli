@@ -1,6 +1,6 @@
 --- a/crates/kernels/src/prefill_gemm.rs
 +++ b/crates/kernels/src/prefill_gemm.rs
-@@ -68,14 +68,14 @@
+@@ -88,14 +88,14 @@
      let row = |q: usize, acc: &mut f32| {
          if g.live(q) {
              let x = |j: usize| *p.x.add(q * 2 * WINDOW + h + lane + j * WAVE);
@@ -23,9 +23,9 @@
          }
      };
      let [a0, a1, a2, a3] = acc;
-@@ -173,7 +173,7 @@
+@@ -227,7 +227,7 @@
          if g.live(q) {
-             let xr = a.x.add(x_row(r0 + q, cb) * k);
+             let xr = a.x.add(x_row(r0 + q, c0) * k);
              for_strided::<8>(wide + lane, k, WAVE, |i| {
 -                acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
 +                acc = fma(*xr.add(i) * bf16f(*wr.add(i)), 1.0, acc) // PLANT: unfused

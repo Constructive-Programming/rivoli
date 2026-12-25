@@ -5,9 +5,8 @@
 use super::Running;
 use crate::gpu::{bid, bid_y, fma, lds, tid};
 use crate::prelude::formats::bf16f;
-use crate::prelude::reduce::sync_threads;
+use crate::prelude::reduce::{sync_threads, wave_total};
 use crate::prelude::rowview::U32x4;
-use core::arch::amdgpu::{permlane16_u32, permlanex16_u32};
 use core::array::from_fn;
 use core::intrinsics::{exp, unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{
@@ -136,30 +135,6 @@ pub(super) unsafe fn each_tile<W: TileWave>(sel: &Selected, wave: &mut W) {
 
 const DIM: usize = LATENT_DIM as usize;
 const ACC: usize = LATENT_ACC as usize;
-
-/// The wave's sum of `v`, on every lane. Each step adds the partner's partial sum, and `a + b` is
-/// `b + a`, so partners agree and at the end all lanes do: no broadcast. The permutes are vector
-/// ALU instructions, where a `wave_shuffle` ladder goes through the LDS queue six times a token.
-#[inline(always)]
-fn wave_total(v: f32) -> f32 {
-    // SAFETY: gfx10+, whole waves, constant selects.
-    unsafe {
-        let x = v.to_bits();
-        let far = permlanex16_u32::<false, false>(x, x, 0x7654_3210, 0xfedc_ba98);
-        // The partner 8, 4, 2 and 1 lanes away, a nibble a lane.
-        [
-            (0xfedc_ba98, 0x7654_3210),
-            (0x3210_7654, 0xba98_fedc),
-            (0x5476_1032, 0xdcfe_98ba),
-            (0x6745_2301, 0xefcd_ab89),
-        ]
-        .into_iter()
-        .fold(v + f32::from_bits(far), |v, (lo, hi)| {
-            let x = v.to_bits();
-            v + f32::from_bits(permlane16_u32::<false, false>(x, x, lo, hi))
-        })
-    }
-}
 
 /// This lane's column `c` of a latent: `ACC` of them, in runs of the eight a load holds.
 #[inline(always)]

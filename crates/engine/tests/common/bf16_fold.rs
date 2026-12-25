@@ -29,6 +29,16 @@ impl WaveFold {
     }
 }
 
+/// Values a poisoned operand cycles through.
+pub const BF16_BAD: [f32; 6] = [
+    f32::INFINITY,
+    f32::NAN,
+    -0.0,
+    1e-39,
+    f32::MAX,
+    f32::NEG_INFINITY,
+];
+
 /// Activation rows and bf16 weight rows of `k` columns.
 pub struct GemmOperands {
     pub k: usize,
@@ -39,5 +49,45 @@ pub struct GemmOperands {
 impl GemmOperands {
     pub fn widened(&self) -> Vec<f32> {
         self.w.iter().map(|&b| bf16_to_f32(b)).collect()
+    }
+}
+
+/// [`GemmOperands`] uploaded, the weights some bf16 off their allocation.
+#[cfg(feature = "rocm")]
+pub struct GemmOnDevice {
+    k: usize,
+    skip: usize,
+    x: super::DeviceBuf,
+    w: super::DeviceBuf,
+}
+
+#[cfg(feature = "rocm")]
+impl GemmOnDevice {
+    pub fn new(a: &GemmOperands, skip: usize) -> Self {
+        let w = [&vec![0x7fc0; skip][..], &a.w].concat();
+        Self {
+            k: a.k,
+            skip,
+            x: super::dev(&super::f32b(&a.x)),
+            w: super::dev(&super::u16b(&w)),
+        }
+    }
+
+    /// One `gemm_bf16` launch: these activation rows against the first `n` weight rows.
+    pub fn answer(&self, rows: std::ops::Range<usize>, n: usize) -> super::Answer {
+        let (k, skip, m) = (self.k, self.skip, rows.len());
+        let case = format!("gemm_bf16 rows {rows:?} n {n} k {k} skip {skip}");
+        // SAFETY: the caller's rows and outputs are in the operands uploaded above.
+        super::Answer::landed(case, &vec![super::STALE; m * n], |out| unsafe {
+            rivoli_backend::hip::launch_gemm_bf16(
+                self.x.ptr().cast::<f32>().add(rows.start * k),
+                self.w.ptr().cast::<u16>().add(skip),
+                out,
+                m,
+                n,
+                k,
+                rivoli_backend::NULL_STREAM,
+            )
+        })
     }
 }

@@ -16,6 +16,14 @@ pub const fn absorb_nquad(kvl: i32) -> i32 {
 
 /// The wave-per-row kernels' block (`mla_value_fp8`, `gemv_fp8_bf16`): `ROWS_PER_BLOCK` waves.
 pub const WAVE_ROWS_BLOCK: u32 = ROWS_PER_BLOCK * WAVE;
+/// Activation rows a wave of `gemm_fp8_bf16_rows` folds against each weight row it reads.
+pub const GEMM_FP8_ROWS: u32 = 8;
+/// Outputs a wave of `gemm_fp8_bf16_rows` folds out of each activation it reads, at `rows` rows:
+/// the launcher's block count and the kernel's index both read it here. A few rows are bound by the
+/// weights' delivery, which wants a wave per output; more by compute, which wants the reuse.
+pub const fn gemm_fp8_outputs(rows: u32) -> u32 {
+    if rows <= GEMM_FP8_ROWS / 2 { 1 } else { 4 }
+}
 /// The e4m3 decode table every fp8 kernel builds in LDS (`dot_fp8::e4m3_lut_build`), 256 f32 —
 /// C++'s static `__shared__ float lut[256]`.
 pub const FP8_LUT_LDS_BYTES: u32 = 256 * F32;

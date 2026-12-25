@@ -12,8 +12,8 @@
 
 mod common;
 use common::{
-    BF16_WAVE, DeviceBuf, GemmOperands, Got, Lcg, Want, assert_refused, back, dev, draws, f32b,
-    f32v, launched_prefix, nan_class_diff, ok, padded, stream, u16b,
+    BF16_BAD, BF16_WAVE, DeviceBuf, GemmOperands, Got, Lcg, Want, assert_refused, back, dev, draws,
+    f32b, f32v, launched_prefix, nan_class_diff, ok, padded, stream, u16b,
 };
 use rivoli_backend::hip::{launch_gemm_bf16, launch_gemm_bf16_grouped};
 use rivoli_core::num::f32_to_bf16;
@@ -50,8 +50,9 @@ const fn shape(m: usize, groups: usize, per: usize, k: usize) -> Shape {
 }
 
 /// Around the kernel's four rows a block, eight outputs a block and 256-column windows, with an odd
-/// width that no window takes.
-const SMALL: [Shape; 8] = [
+/// width that no window takes. The last four have the rows of the many-row block: its thirty-two
+/// outputs in a group, a group of fewer that sends the launch back to the other one, and an odd width.
+const SMALL: [Shape; 12] = [
     shape(1, 4, 8, 256),
     shape(4, 3, 16, 512),
     shape(5, 1, 24, 256),
@@ -60,6 +61,10 @@ const SMALL: [Shape; 8] = [
     shape(2, 5, 8, 512),
     shape(6, 1, 8, 1),
     shape(1, 64, 8, 64),
+    shape(24, 3, 32, 256),
+    shape(33, 2, 64, 300),
+    shape(25, 3, 24, 256),
+    shape(24, 2, 32, 129),
 ];
 /// GLM-5.3-Flash's two halves of `kv_b`: the absorb and the value, one row and a block and a row.
 const SHIPPED: [Shape; 4] = [
@@ -87,19 +92,11 @@ impl Case {
     /// Infinities, NaNs, signed zeros and subnormals in some slices and some weight rows.
     fn poisoned(s: Shape, seed: u64) -> Self {
         let mut c = Self::draw(s, seed);
-        const BAD: [f32; 6] = [
-            f32::INFINITY,
-            f32::NAN,
-            -0.0,
-            1e-39,
-            f32::MAX,
-            f32::NEG_INFINITY,
-        ];
         for (i, slice) in c.a.x.chunks_mut(s.k).enumerate().skip(1).step_by(2) {
-            slice[i * 7 % s.k] = BAD[i / 2 % BAD.len()];
+            slice[i * 7 % s.k] = BF16_BAD[i / 2 % BF16_BAD.len()];
         }
         for (i, row) in c.a.w.chunks_mut(s.k).enumerate().skip(2).step_by(5) {
-            row[i * 3 % s.k] = f32_to_bf16(BAD[i % BAD.len()]);
+            row[i * 3 % s.k] = f32_to_bf16(BF16_BAD[i % BF16_BAD.len()]);
         }
         c
     }

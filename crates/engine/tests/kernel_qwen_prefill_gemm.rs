@@ -843,7 +843,7 @@ fn gemm_fp8_bf16_rows_red_proof_tail() {
 fn gemm_fp8_bf16_rows_red_proof_last_wave() {
     let c = fp8(7, 17, 132);
     let d = fp8_draw(c, 0x84);
-    // 7 × 17 = 119 waves: the last of 15 blocks carries 7 of its 8 waves.
+    // The last row's outputs 10 to 16: its last whole tile of four in part, and the short one.
     red_after_zeroing(
         fp8_case(c, &d.x, &d.w, &d.scale),
         112..119,

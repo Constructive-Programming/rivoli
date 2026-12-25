@@ -70,6 +70,7 @@ mod dflash2;
 mod fwd;
 #[cfg(not(feature = "gfx10"))]
 mod gemm_fp8_wmma;
+mod gemm_tile;
 mod gpu;
 mod headtail;
 mod indexer;

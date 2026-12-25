@@ -35,3 +35,14 @@ pub fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
+
+/// Median device µs of 20 runs on the null stream, after three warm ones.
+#[cfg(feature = "rocm")]
+pub fn timed(mut run: impl FnMut() -> anyhow::Result<()>) -> f64 {
+    let mut once = || {
+        let launch = || super::ok(run(), "timed launch");
+        time_on(rivoli_backend::NULL_STREAM, launch).event_us
+    };
+    (0..3).for_each(|_| _ = once());
+    median((0..20).map(|_| once()).collect())
+}

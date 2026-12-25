@@ -35,7 +35,7 @@ use rivoli_abi::{CompFinish, CompGeom};
 /// fold and its fixed ladder re-associate against the oracle's sequential dot.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemm_bf16(a: GemmBf16) {
-    gemm_bf16_outputs(a, |r, _| r);
+    gemm_bf16_outputs(a, 0, |r, _| r);
 }
 
 /// The pooling window's LDS: per-entry pointer tables (`kvp`, `scp`, `apep`; a null `scp[j]` is a

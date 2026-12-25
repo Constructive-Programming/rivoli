@@ -8,7 +8,7 @@ use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::CompGeom;
 use rivoli_abi::geom::{
     COMPRESS_BLOCK, COMPRESS_ENTS_MAX, COMPRESS_LDS_BYTES, GEMM_BF16_BLOCK, GEMM_BF16_LDS_BYTES,
-    GEMM_BF16_ROWS, WAVE,
+    GEMM_BF16_ROWS, GEMM_TILE_BLOCK_OUTPUTS, GEMM_TILE_BLOCK_ROWS, GEMM_TILE_LDS_BYTES, WAVE,
 };
 use rivoli_abi::kernarg::{
     CompressDecode, CompressPrefill, Deposit, GemmBf16, GemmBf16Grouped, SoftmaxPool4, Strided,
@@ -22,50 +22,55 @@ static KV_COMPRESS_DEPOSIT: Kernel<Strided<Deposit>> = Kernel::new(c"kv_compress
 static KV_COMPRESS_PREFILL: Kernel<CompressPrefill> = Kernel::new(c"kv_compress_prefill");
 static KV_COMPRESS_DECODE: Kernel<CompressDecode> = Kernel::new(c"kv_compress_decode");
 
-/// The threads of a `gemm_bf16` launch: a block per eight outputs and [`GEMM_BF16_ROWS`] rows.
-pub(crate) fn gemm_bf16_threads(a: &GemmBf16) -> i64 {
-    let rows = a.m.cast_unsigned().div_ceil(GEMM_BF16_ROWS);
-    let outputs = a.n.cast_unsigned().div_ceil(GEMM_BF16_BLOCK / WAVE);
-    i64::from(rows) * i64::from(outputs) * i64::from(GEMM_BF16_BLOCK)
+/// The threads of a `gemm_bf16` launch and each block's LDS: a block per eight outputs and
+/// [`GEMM_BF16_ROWS`] rows, or a many-row one ([`GemmBf16::many_rows`]).
+fn gemm_bf16_grid(a: &GemmBf16, per_slice: u32) -> (i64, LdsBytes) {
+    let (m, n) = (a.m.cast_unsigned(), a.n.cast_unsigned());
+    let threads = |rows, outputs| {
+        i64::from(m.div_ceil(rows)) * i64::from(n.div_ceil(outputs)) * i64::from(GEMM_BF16_BLOCK)
+    };
+    if a.many_rows(per_slice) {
+        let threads = threads(GEMM_TILE_BLOCK_ROWS, GEMM_TILE_BLOCK_OUTPUTS);
+        (threads, LdsBytes(GEMM_TILE_LDS_BYTES))
+    } else {
+        let threads = threads(GEMM_BF16_ROWS, GEMM_BF16_BLOCK / WAVE);
+        (threads, LdsBytes(GEMM_BF16_LDS_BYTES))
+    }
 }
 
-/// [`gemm_bf16_threads`] in elementwise blocks (`GEMM_BF16_BLOCK` = `ELEMENTWISE_BLOCK`), refused
+/// [`gemm_bf16_grid`] in elementwise blocks (`GEMM_BF16_BLOCK` = `ELEMENTWISE_BLOCK`), refused
 /// where the C's one wave per output is.
-fn gemm_bf16_checked(a: &GemmBf16) -> Checked {
+fn gemm_bf16_checked(a: &GemmBf16, per_slice: u32) -> Checked {
     if any_nonpositive(&[a.m, a.n, a.k]) {
         return Err(1001);
     }
+    let (threads, lds) = gemm_bf16_grid(a, per_slice);
     elementwise(i64::from(a.m) * i64::from(a.n) * i64::from(WAVE))
-        .and_then(|_| elementwise(gemm_bf16_threads(a)))
-        .map(|g| Geometry {
-            lds: LdsBytes(GEMM_BF16_LDS_BYTES),
-            ..g
-        })
+        .and_then(|_| elementwise(threads))
+        .map(|g| Geometry { lds, ..g })
 }
 
 /// # Safety
 /// The `launch_gemm_bf16` contract.
 pub(crate) unsafe fn rivoli_gemm_bf16(a: GemmBf16, stream: *mut c_void) -> i32 {
-    unsafe { run(&GEMM_BF16, gemm_bf16_checked(&a), stream, &a) }
+    unsafe { run(&GEMM_BF16, gemm_bf16_checked(&a, 0), stream, &a) }
 }
 
 /// `gemm_bf16`'s refusals and `groups > 0` (1001), whole groups (1004), and whole blocks of eight
 /// outputs in a group (1005): the block's waves share one activation slice. Its geometry.
 fn gemm_bf16_grouped_checked(a: &GemmBf16Grouped) -> Checked {
-    let geom = gemm_bf16_checked(&a.gemm)?;
+    gemm_bf16_checked(&a.gemm, 0)?;
     if a.groups <= 0 {
         return Err(1001);
     }
     if a.gemm.n % a.groups != 0 {
         return Err(1004);
     }
-    if !(a.gemm.n / a.groups)
-        .cast_unsigned()
-        .is_multiple_of(GEMM_BF16_BLOCK / WAVE)
-    {
+    let per_slice = (a.gemm.n / a.groups).cast_unsigned();
+    if !per_slice.is_multiple_of(GEMM_BF16_BLOCK / WAVE) {
         return Err(1005);
     }
-    Ok(geom)
+    gemm_bf16_checked(&a.gemm, per_slice)
 }
 
 /// Extents and `stride >= d` (1001), then `pools · d` inside the `i32` the kernel indexes with
