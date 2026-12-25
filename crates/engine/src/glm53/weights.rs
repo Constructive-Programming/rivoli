@@ -136,7 +136,8 @@ fn place_stacked(src: &mut Fp8Source<'_>, base: &str, parts: &[&str]) -> Result<
 }
 
 impl LinearPin {
-    fn place(src: &mut Fp8Source<'_>, layer: &str) -> Result<Self> {
+    /// Place the layer whose names start at `layer`.
+    pub fn place(src: &mut Fp8Source<'_>, layer: &str) -> Result<Self> {
         let base = format!("{layer}self_attn.");
         let qkvb = ["q_proj", "k_proj", "v_proj", "b_proj"].map(|p| format!("{p}.weight"));
         let qkvb = place_stacked(src, &base, &qkvb.each_ref().map(String::as_str))?;

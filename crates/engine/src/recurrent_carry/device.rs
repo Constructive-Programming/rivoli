@@ -1,6 +1,6 @@
 //! The device carry of a delta-rule layer.
 
-use super::Carried;
+use super::{Carried, RowCarry};
 use crate::device::DeviceBuf;
 use anyhow::Result;
 use rivoli_backend::NULL_STREAM;
@@ -33,6 +33,26 @@ impl Carry {
             unsafe { fill_u32(buf.ptr_mut(), 0, len)? };
         }
         Ok(())
+    }
+}
+
+impl RowCarry<Carry> {
+    /// A zeroed carry of `state` and `windows` bytes; `rollback` adds the saved copy
+    /// [`Self::keep`] restarts from.
+    pub fn zeroed(state: usize, windows: usize, rollback: bool) -> Result<Self> {
+        let new = || Carry::new(state, windows);
+        Ok(Self::new(new()?, rollback.then(new).transpose()?))
+    }
+
+    /// Zero the live carry, as the next sequence starts.
+    pub fn reset(&mut self) -> Result<()> {
+        self.live_mut().reset()
+    }
+
+    /// Device bytes of the live carry; a saved copy is as large again.
+    pub fn live_bytes(&mut self) -> usize {
+        let c = self.live_mut();
+        c.state.len() + c.windows.len()
     }
 }
 

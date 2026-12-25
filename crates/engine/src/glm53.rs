@@ -5,5 +5,6 @@
 //! path at two widths.
 
 pub mod geometry;
+pub mod linear;
 
-rocm_mods!(weights);
+rocm_mods!(project, weights);

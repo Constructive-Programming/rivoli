@@ -71,6 +71,11 @@ impl KdaScratch {
         })
     }
 
+    /// Device bytes held.
+    pub fn bytes(&self) -> usize {
+        self.conv.len() + self.heads.len() + self.normed.len()
+    }
+
     /// The step's output rows, `[rows][channels]`, once [`gated_norm`] has run.
     pub fn normed(&self) -> *const u8 {
         self.normed.ptr()
