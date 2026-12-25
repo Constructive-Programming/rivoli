@@ -9,7 +9,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // fixtures: a panic here IS the report
 
 use super::Dtype;
-use super::expert::{F4_NAMING_V4, F4Expert, F4Naming};
+use super::expert::{ExpertNaming, F4_NAMING_V4, F4Expert, FP8_NAMING};
 use super::set::{ExpertSet, SetDims};
 use super::tensors::{SafeWriter, Safetensors, TensorData};
 
@@ -39,7 +39,7 @@ pub(super) struct F4Fixture {
     pub(super) dir: String,
     pub(super) expert_in: usize,
     pub(super) moe_inter: usize,
-    pub(super) naming: &'static F4Naming,
+    pub(super) naming: &'static ExpertNaming,
 }
 
 impl F4Fixture {
@@ -63,7 +63,7 @@ impl F4Fixture {
     pub(super) fn named(
         tag: &str,
         poison: Option<(usize, usize, u8)>,
-        nm: &'static F4Naming,
+        nm: &'static ExpertNaming,
     ) -> Self {
         let dir = tmpdir(&format!("f4_{tag}"));
         let (expert_in, moe_inter) = (64, 32);
@@ -205,4 +205,75 @@ pub(crate) fn snapshot_fixture(tag: &str, n_experts: usize) -> (String, ExpertSe
     let st = Safetensors::open_dir(&dir).unwrap();
     let set = open_snapshot_fixture(&st, fixture_dims(n_experts, HEAD_DIMS)).unwrap();
     (dir, set)
+}
+
+// --- the FP8 snapshot fixture --------------------------------------------------------------
+//
+// One shard holding every expert's three scale grids, then every expert's three weight
+// matrices, each run in name order (down, gate, up), behind odd-length fillers.
+
+/// `(expert_in, moe_inter)` in 128x128 tiles: 2 x 3, so a transposed grid has another shape.
+pub(crate) const FP8_DIMS: (usize, usize) = (256, 384);
+
+/// How the FP8 fixture departs from a well-formed snapshot.
+#[derive(Default)]
+pub(crate) struct Fp8Plant {
+    /// Expert whose up projection sits in a second shard.
+    pub(crate) split: Option<usize>,
+    /// Tensor declared with another dtype.
+    pub(crate) dtype: Option<(&'static str, Dtype)>,
+    /// Tensor declared with its two dimensions exchanged.
+    pub(crate) transposed: Option<&'static str>,
+}
+
+impl Fp8Plant {
+    /// `(dtype, shape and bytes)` of the tensor `spec` names, content distinct per `seed`.
+    fn tensor(
+        &self,
+        spec: &(String, Dtype, [usize; 2]),
+        seed: usize,
+    ) -> (Dtype, TensorData<'static>) {
+        let (name, dtype, [o, i]) = (spec.0.as_str(), spec.1, spec.2);
+        let dtype = match self.dtype {
+            Some((n, other)) if n == name => other,
+            _ => dtype,
+        };
+        let shape = match self.transposed {
+            Some(n) if n == name => vec![i, o],
+            _ => vec![o, i],
+        };
+        let width = if dtype == Dtype::F32 { 4 } else { 1 };
+        (
+            dtype,
+            TensorData::new(shape, bytes(o * i * width, seed, false)),
+        )
+    }
+}
+
+/// Write `n` FP8 experts `x.0.{e}` under `dir`.
+pub(crate) fn write_fp8_fixture(dir: &str, n: usize, plant: &Fp8Plant) {
+    let mut main = SafeWriter::new();
+    let mut second = SafeWriter::new();
+    let tensors = FP8_NAMING.tensors(FP8_DIMS.0, FP8_DIMS.1);
+    // `tensors` is (gate, up, down) x (weight, scale); name order is down, gate, up.
+    for (run, kind) in [1, 0].into_iter().enumerate() {
+        main.add(
+            format!("filler{run}"),
+            Dtype::U8,
+            TensorData::new(vec![4099], vec![7u8; 4099]),
+        );
+        for (e, proj) in (0..n).flat_map(|e| [2, 0, 1].map(|proj| (e, proj))) {
+            let spec = &tensors[2 * proj + kind];
+            let (dtype, data) = plant.tensor(spec, 10 * e + 2 * proj + kind);
+            let shard = match plant.split == Some(e) && proj == 1 {
+                true => &mut second,
+                false => &mut main,
+            };
+            shard.add(format!("x.0.{e}.{}", spec.0), dtype, data);
+        }
+    }
+    main.write(&format!("{dir}/a.safetensors")).unwrap();
+    if plant.split.is_some() {
+        second.write(&format!("{dir}/b.safetensors")).unwrap();
+    }
 }

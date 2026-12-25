@@ -506,9 +506,9 @@ impl GlmEngine<'_> {
                     "an .f4 expert reached GLM's MoE dispatch — it needs ExpertDescF4 and \
                      launch_moe_expert_range_f4, not this descriptor"
                 ),
-                RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 => anyhow::bail!(
-                    "an .{} expert reached GLM's MoE dispatch — it is an Inkling 2 container, \
-                     read through ExpertDescF4, not this descriptor",
+                RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 | RoutedFmt::Fp8 => anyhow::bail!(
+                    "an .{} expert reached GLM's MoE dispatch — GLM-5.2 streams .vq3 or .i4, and \
+                     this format is not read through this descriptor",
                     self.fmt.ext()
                 ),
             }

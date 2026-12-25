@@ -76,6 +76,11 @@ struct LayerPlan {
 
 impl LayerPlan {
     fn new(snap: &ExpertSet, d: SetDims, layer: usize) -> Result<Self> {
+        ensure!(
+            snap.fmt() == RoutedFmt::F4,
+            "a rANS-head copy holds .f4 experts, not .{}",
+            snap.fmt().ext()
+        );
         let head = u32::try_from(snap.scale_head()?).context("scale head exceeds u32")?;
         let dims = LayerDims {
             layer,

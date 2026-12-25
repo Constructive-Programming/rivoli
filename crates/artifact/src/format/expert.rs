@@ -9,7 +9,9 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::header::RoutedFmt;
 use super::{Dtype, tensors::Safetensors};
+use crate::quant::{FP8_BLOCK, f4_groups, f4_row_bytes, vq_expert_layout};
 
 // ── `.f4` repack (DeepSeek-V4-Flash's native FP4 routed experts) ────────────────
 //
@@ -51,10 +53,11 @@ pub struct F4Expert<'a> {
     pub moe_inter: usize,
     /// How THIS checkpoint spells the two tensors of a projection, and what dtypes they carry.
     /// The `.f4` container is identical either way — only the source names differ.
-    pub naming: &'static F4Naming,
+    pub naming: &'static ExpertNaming,
 }
 
-/// How a checkpoint spells one FP4 projection's two tensors, and what dtypes they declare.
+/// How a checkpoint spells one routed projection's two tensors, what dtypes they declare, and
+/// which routed format (hence which tensor shapes) they hold.
 ///
 /// **Two checkpoints ship the identical MXFP4 layout under different names and different dtype
 /// strings**, verified against both files: V4 writes `<proj>.weight` as `I8` with `<proj>.scale`
@@ -66,7 +69,8 @@ pub struct F4Expert<'a> {
 /// correct as a SET: pairing K3's `weight_packed` with V4's `F8_E8M0` scale dtype would refuse
 /// the checkpoint, and pairing V4's `.scale` name with K3's `U8` would read the wrong tensor if
 /// one ever existed under both names.
-pub struct F4Naming {
+pub struct ExpertNaming {
+    pub fmt: RoutedFmt,
     pub projs: [&'static str; 3],
     pub packed: &'static str,
     pub scale: &'static str,
@@ -74,35 +78,70 @@ pub struct F4Naming {
     pub scale_dtype: Dtype,
 }
 
-impl F4Naming {
-    /// One expert's six tensors in `.f4` slot order — packed then scale, per projection in
-    /// gate/up/down order — as `(name under the expert's base, dtype, shape)`: `[o, i/2]` e2m1
-    /// pairs and `[o, i/32]` e8m0 grids.
+impl ExpertNaming {
+    /// One expert's six tensors in descriptor slot order — weights then scales, per projection
+    /// in gate/up/down order — as `(name under the expert's base, dtype, shape)`.
     pub fn tensors(&self, expert_in: usize, moe_inter: usize) -> Vec<(String, Dtype, [usize; 2])> {
-        use crate::quant::{f4_groups, f4_row_bytes, vq_expert_layout};
         self.projs
             .into_iter()
             .zip(vq_expert_layout(expert_in, moe_inter))
             .flat_map(|(proj, (o, i))| {
+                let [weights, scales] = self.shapes(o, i);
                 [
                     (
                         format!("{proj}.{}", self.packed),
                         self.packed_dtype,
-                        [o, f4_row_bytes(i)],
+                        weights,
                     ),
-                    (
-                        format!("{proj}.{}", self.scale),
-                        self.scale_dtype,
-                        [o, f4_groups(i)],
-                    ),
+                    (format!("{proj}.{}", self.scale), self.scale_dtype, scales),
                 ]
             })
             .collect()
     }
+
+    /// The weight and scale shapes of one `[o, i]` projection: `[o, i]` bytes with one F32 per
+    /// 128x128 tile for [`RoutedFmt::Fp8`], else `[o, i/2]` e2m1 pairs and `[o, i/32]` e8m0.
+    fn shapes(&self, o: usize, i: usize) -> [[usize; 2]; 2] {
+        match self.fmt {
+            RoutedFmt::Fp8 => [[o, i], [o.div_ceil(FP8_BLOCK), i.div_ceil(FP8_BLOCK)]],
+            _ => [[o, f4_row_bytes(i)], [o, f4_groups(i)]],
+        }
+    }
+}
+
+/// An FP8 gated MLP as `transformers` ships it: `<proj>.weight` (`F8_E4M3`) +
+/// `<proj>.weight_scale_inv` (`F32`, one per 128x128 tile).
+pub const FP8_NAMING: ExpertNaming = ExpertNaming {
+    fmt: RoutedFmt::Fp8,
+    projs: ["gate_proj", "up_proj", "down_proj"],
+    packed: "weight",
+    scale: "weight_scale_inv",
+    packed_dtype: Dtype::F8E4M3,
+    scale_dtype: Dtype::F32,
+};
+
+/// The [`RoutedFmt::Fp8`] slot: `(slot bytes, six projection offsets)`, in descriptor order
+/// gate, gate scale, up, up scale, down, down scale.
+///
+/// It is what [`super::set::ExpertSet::open_snapshot_as`] derives from a shard that stores each
+/// expert as two runs in name order: the three scale grids (down, gate, up) from byte 0, then,
+/// from the next 4096-byte block, the three weight matrices (down, gate, up). At hidden 4096 and
+/// inner 2048 that is scales at 0 / 2048 / 4096 and weights at 8192 / 8396800 / 16785408 in a
+/// 25174016-byte slot.
+pub(super) fn fp8_slot(expert_in: usize, moe_inter: usize) -> (usize, [usize; 6]) {
+    let weight = expert_in * moe_inter;
+    let scale = expert_in.div_ceil(FP8_BLOCK) * moe_inter.div_ceil(FP8_BLOCK) * size_of::<f32>();
+    let base = (3 * scale).next_multiple_of(crate::quant::VQ_ALIGN);
+    let proj = [base + weight, scale, base + 2 * weight, 2 * scale, base, 0];
+    (
+        (base + 3 * weight).next_multiple_of(crate::quant::VQ_ALIGN),
+        proj,
+    )
 }
 
 /// DeepSeek-V4-Flash: `w1.weight` (`I8`) + `w1.scale` (`F8_E8M0`).
-pub const F4_NAMING_V4: F4Naming = F4Naming {
+pub const F4_NAMING_V4: ExpertNaming = ExpertNaming {
+    fmt: RoutedFmt::F4,
     projs: crate::quant::V4_PROJ,
     packed: "weight",
     scale: "scale",
@@ -117,7 +156,8 @@ pub const F4_NAMING_V4: F4Naming = F4Naming {
 /// are exponents — `quantization_config.config_groups.group_0.weights.scale_dtype` does, and it
 /// says `torch.uint8`. That is why [`F4Expert::spans`] checks the SHAPE against `f4_groups`: for
 /// K3 the shape is the only evidence in the file that a byte per 32 weights is a scale.
-pub const F4_NAMING_K3: F4Naming = F4Naming {
+pub const F4_NAMING_K3: ExpertNaming = ExpertNaming {
+    fmt: RoutedFmt::F4,
     projs: crate::quant::K3_PROJ,
     packed: crate::quant::K3_PACKED,
     scale: crate::quant::K3_SCALE,

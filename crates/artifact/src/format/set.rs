@@ -131,7 +131,7 @@ impl ExpertSet {
                 fmt.geometry(d.expert_in, d.moe_inter).0,
                 fmt.slot_offsets(d.expert_in, d.moe_inter),
             ),
-            Blocks::Snapshot(t) => (RoutedFmt::F4, t.stride, t.proj),
+            Blocks::Snapshot(t) => (t.fmt, t.stride, t.proj),
             Blocks::Copy { stride, proj, .. } => (RoutedFmt::F4, *stride, *proj),
         };
         Self {
@@ -161,6 +161,10 @@ impl ExpertSet {
             moe_inter,
             ..
         } = d;
+        ensure!(
+            fmt != RoutedFmt::Fp8,
+            ".fp8 has no layer-file form: open_snapshot_as reads it in place"
+        );
         let stride = fmt.geometry(expert_in, moe_inter).0;
         let layers = d
             .layers()?

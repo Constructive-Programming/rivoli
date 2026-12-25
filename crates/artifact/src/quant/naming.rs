@@ -177,7 +177,7 @@ pub fn k3_expert_base(layer: usize, e: usize) -> String {
 
 // There is deliberately no `k3_expert_proj(layer, e, p) -> (packed, scale)` helper. One existed
 // for a day and was DELETED 2026-08-11 after review: nothing in `src/` called it — `F4Expert::spans`
-// composes those six names itself from `F4Naming`, which is the path a conversion actually runs —
+// composes those six names itself from `ExpertNaming`, which is the path a conversion actually runs —
 // and its only test asserted that the helper's output ended with the same three constants the
 // helper had just concatenated. A second constructor for a string the engine builds elsewhere is
 // a second thing to keep in step, and a test of it is a guard unable to fire.

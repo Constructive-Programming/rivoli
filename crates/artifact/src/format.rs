@@ -82,7 +82,7 @@ pub use compressed::{
     IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, rans_head_record_len,
     read_and_validate_index, write_compressed_expert_layer, write_rans_expert_layer,
 };
-pub use expert::{F4_NAMING_K3, F4_NAMING_V4, F4Expert, F4Naming};
+pub use expert::{ExpertNaming, F4_NAMING_K3, F4_NAMING_V4, F4Expert, FP8_NAMING};
 pub use header::{
     EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims, MXFP8_MAGIC, NVFP4_MAGIC, RoutedFmt,
     VQ3_MAGIC,
@@ -108,7 +108,7 @@ pub use tensors::{
 ///
 /// The one type the 2026-08-15 split left here, because two submodules name it and neither
 /// owns it: [`tensors`] narrows the crate's dtype to it on read and writes its `name` back out
-/// (37 mentions), and [`expert`] tabulates it per checkpoint in `F4Naming` (9) — the whole
+/// (37 mentions), and [`expert`] tabulates it per checkpoint in `ExpertNaming` (9) — the whole
 /// point of that struct being that two checkpoints declare the same bytes under different
 /// dtype strings. Its two private methods needed no widening: a child module sees its
 /// ancestors' private items, so `narrow` and `name` stayed reachable from [`tensors`] and,

@@ -291,6 +291,10 @@ pub enum RoutedFmt {
     /// Inkling 2 Mini's vendor NVFP4 blocks for layers 0–19, verbatim ([`crate::quant::nvfp4`]):
     /// `n_experts` blocks, no shared one, a 16-byte factor tail after each block's down scales.
     Nvfp4,
+    /// FP8 e4m3 weights with one F32 inverse scale per 128x128 tile, as an upstream FP8
+    /// checkpoint ships a gated MLP. No layer-file form: read from a snapshot in place only
+    /// ([`super::expert::FP8_NAMING`]; the slot is `super::expert::fp8_slot`). No shared block.
+    Fp8,
 }
 
 impl RoutedFmt {
@@ -303,6 +307,7 @@ impl RoutedFmt {
             RoutedFmt::F4 => "f4",
             RoutedFmt::MxFp8 => "mxfp8",
             RoutedFmt::Nvfp4 => "nvfp4",
+            RoutedFmt::Fp8 => "fp8",
         }
     }
 
@@ -312,33 +317,39 @@ impl RoutedFmt {
     /// Here rather than as a `(usize, &str)` pair at the check: the size checked and the
     /// constant named in the refusal were two arguments nothing tied together (2026-11-20).
     pub(crate) fn group(self) -> usize {
-        match self {
-            RoutedFmt::Vq3 => crate::quant::VQ_GROUP,
-            RoutedFmt::I4 => crate::quant::I4_GROUP,
-            RoutedFmt::F4 => crate::quant::F4_GROUP,
-            RoutedFmt::MxFp8 => crate::quant::MXFP8_GROUP,
-            RoutedFmt::Nvfp4 => crate::quant::NVFP4_GROUP,
-        }
+        self.named_group().0
     }
 
     /// The constant [`Self::group`] reads, as the refusal quotes it.
     pub(crate) fn group_name(self) -> &'static str {
+        self.named_group().1
+    }
+
+    /// [`Self::group`] and [`Self::group_name`] from one token per format.
+    fn named_group(self) -> (usize, &'static str) {
+        macro_rules! named {
+            ($c:ident) => {
+                (crate::quant::$c, stringify!($c))
+            };
+        }
         match self {
-            RoutedFmt::Vq3 => stringify!(VQ_GROUP),
-            RoutedFmt::I4 => stringify!(I4_GROUP),
-            RoutedFmt::F4 => stringify!(F4_GROUP),
-            RoutedFmt::MxFp8 => stringify!(MXFP8_GROUP),
-            RoutedFmt::Nvfp4 => stringify!(NVFP4_GROUP),
+            RoutedFmt::Vq3 => named!(VQ_GROUP),
+            RoutedFmt::I4 => named!(I4_GROUP),
+            RoutedFmt::F4 => named!(F4_GROUP),
+            RoutedFmt::MxFp8 => named!(MXFP8_GROUP),
+            RoutedFmt::Nvfp4 => named!(NVFP4_GROUP),
+            RoutedFmt::Fp8 => named!(FP8_BLOCK),
         }
     }
 
-    /// The magic the file's header must carry, or `None` for the headerless `.i4`.
+    /// The magic the file's header must carry, or `None` for the headerless `.i4` (and for
+    /// [`Self::Fp8`], which has no file).
     /// `.i4` gets away without one only because it is a twin of a `.vq3` that was already
     /// validated against the same dims; `.vq3` and `.f4` are standalone and carry one.
     pub fn magic(self) -> Option<[u8; 4]> {
         match self {
             RoutedFmt::Vq3 => Some(VQ3_MAGIC),
-            RoutedFmt::I4 => None,
+            RoutedFmt::I4 | RoutedFmt::Fp8 => None,
             RoutedFmt::F4 => Some(F4_MAGIC),
             RoutedFmt::MxFp8 => Some(MXFP8_MAGIC),
             RoutedFmt::Nvfp4 => Some(NVFP4_MAGIC),
@@ -366,7 +377,7 @@ impl RoutedFmt {
             RoutedFmt::Vq3 | RoutedFmt::I4 => true,
             // `.f4` and `.mxfp8` both hold `n_experts` blocks and stop: V4's shared expert is
             // fp8 e4m3 at full width, and Small ships `n_shared_experts 0` outright.
-            RoutedFmt::F4 | RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 => false,
+            RoutedFmt::F4 | RoutedFmt::MxFp8 | RoutedFmt::Nvfp4 | RoutedFmt::Fp8 => false,
         }
     }
 
@@ -394,6 +405,7 @@ impl RoutedFmt {
             RoutedFmt::F4 => f4_slot_offsets(expert_in, moe_inter),
             RoutedFmt::MxFp8 => mxfp8_slot_offsets(expert_in, moe_inter),
             RoutedFmt::Nvfp4 => nvfp4_slot_offsets(expert_in, moe_inter),
+            RoutedFmt::Fp8 => super::expert::fp8_slot(expert_in, moe_inter).1,
         }
     }
 
@@ -420,6 +432,12 @@ impl RoutedFmt {
                 nvfp4_expert_stride(expert_in, moe_inter),
                 nvfp4_expert_bytes(expert_in, moe_inter),
             ),
+            RoutedFmt::Fp8 => {
+                let (stride, proj) = super::expert::fp8_slot(expert_in, moe_inter);
+                // Up's weights end the slot; the block padding after the scales is not useful.
+                let scales = 3 * proj[1];
+                (stride, scales + 3 * expert_in * moe_inter)
+            }
         }
     }
 }

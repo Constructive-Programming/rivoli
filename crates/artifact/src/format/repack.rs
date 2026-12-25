@@ -11,7 +11,7 @@
 
 use anyhow::{Context, Result, ensure};
 
-use super::expert::{F4Expert, F4Naming};
+use super::expert::{ExpertNaming, F4Expert};
 use super::header::{EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims};
 use super::layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
 use super::meta::ArtifactRun;
@@ -30,7 +30,7 @@ pub struct RoutedRepack<'a> {
     pub tool: &'a str,
     pub out_dir: &'a str,
     pub src: &'a Safetensors,
-    pub naming: &'static F4Naming,
+    pub naming: &'static ExpertNaming,
     pub shape: ExpertShape,
     /// Re-read the file and compare against the source spans.
     pub verify: bool,
@@ -57,7 +57,7 @@ impl<'a> RoutedRepack<'a> {
     pub fn for_run(
         run: &ArtifactRun<'a>,
         src: &'a Safetensors,
-        naming: &'static F4Naming,
+        naming: &'static ExpertNaming,
         shape: ExpertShape,
     ) -> Self {
         Self {

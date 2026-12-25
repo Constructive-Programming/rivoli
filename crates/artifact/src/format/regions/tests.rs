@@ -3,9 +3,11 @@
 //! weight matrices in the other, in w1/w2/w3 order (not slot order), behind an odd-length
 //! filler so no region starts on a block boundary, the last one ending at end-of-file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::super::expert::{F4_NAMING_V4, F4Expert};
+use super::super::Dtype;
+use super::super::expert::{F4_NAMING_V4, F4Expert, FP8_NAMING};
 use super::super::fixtures::{
-    DIMS, FILE_ORDER, fixture_dims, open_snapshot_fixture as open, tmpdir, write_fixture,
+    DIMS, FILE_ORDER, FP8_DIMS, Fp8Plant, fixture_dims, open_snapshot_fixture as open, tmpdir,
+    write_fixture, write_fp8_fixture,
 };
 use super::*;
 
@@ -166,4 +168,132 @@ fn direct_and_staged_reads_land_the_same_bytes() {
         let err = read_regions_into(&[past], slot, &mut staging).unwrap_err();
         assert!(format!("{err}").contains("short read"), "{err}");
     }
+}
+
+/// Read experts `picks`, each `(layer, expert, tensor prefix)`, through the set's regions and
+/// hold each of the six slot spans to the tensor's own view; returns how many were compared.
+fn fp8_slots_agree(
+    st: &Safetensors,
+    set: &ExpertSet,
+    (expert_in, moe_inter): (usize, usize),
+    picks: &[(usize, usize, String)],
+) -> usize {
+    let (mut staging, mut compared) = (Vec::new(), 0);
+    for (l, e, base) in picks {
+        let (l, e) = (*l, *e);
+        let mut slot = AlignedBuf::zeroed(set.expert_slot());
+        let regions = set.read_regions(l, e).unwrap();
+        read_regions_into(&regions, slot.as_mut_slice(), &mut staging).unwrap();
+        let tensors = FP8_NAMING.tensors(expert_in, moe_inter);
+        for ((tensor, dtype, _), off) in tensors.into_iter().zip(set.slot_offsets()) {
+            let tensor = format!("{base}.{tensor}");
+            let (want, _) = st.typed(&tensor, dtype).unwrap();
+            let got = &slot.as_slice()[off..off + want.len()];
+            assert!(got == want, "{tensor}: the slot at {off} holds other bytes");
+            compared += 1;
+        }
+    }
+    compared
+}
+
+fn open_fp8(dir: &str, n: usize) -> Result<ExpertSet> {
+    let st = Safetensors::open_dir(dir)?;
+    let name = |l: usize, e: usize| format!("x.{l}.{e}");
+    ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, fixture_dims(n, FP8_DIMS))
+}
+
+/// Every expert's slot holds its six tensors at the offsets the format documents.
+#[test]
+fn fp8_snapshot_slots_hold_every_tensor() {
+    let dir = tmpdir("regions_fp8");
+    write_fp8_fixture(&dir, 3, &Fp8Plant::default());
+    let set = open_fp8(&dir, 3).unwrap();
+    let st = Safetensors::open_dir(&dir).unwrap();
+    let picks = [0, 1, 2].map(|e| (0, e, format!("x.0.{e}")));
+    assert_eq!(fp8_slots_agree(&st, &set, FP8_DIMS, &picks), 18);
+    let (i, m) = FP8_DIMS;
+    assert_eq!(set.fmt(), RoutedFmt::Fp8);
+    assert_eq!(set.slot_offsets(), RoutedFmt::Fp8.slot_offsets(i, m));
+    assert_eq!(set.expert_slot(), RoutedFmt::Fp8.geometry(i, m).0);
+    // Hand-computed at the shipped 4096 x 2048.
+    assert_eq!(
+        RoutedFmt::Fp8.slot_offsets(4096, 2048),
+        [8_396_800, 2048, 16_785_408, 4096, 8192, 0]
+    );
+    assert_eq!(
+        RoutedFmt::Fp8.geometry(4096, 2048),
+        (25_174_016, 25_171_968)
+    );
+}
+
+/// A split expert, a wrong dtype and a wrong shape are each refused by the expert's name —
+/// the split one also when it is the first, which would otherwise set the layout.
+#[test]
+fn fp8_snapshot_refuses_split_dtype_and_shape() {
+    let split = |e| Fp8Plant {
+        split: Some(e),
+        ..Fp8Plant::default()
+    };
+    let cases = [
+        (
+            "split1",
+            split(1),
+            "x.0.1: its tensors sit in 3 separate runs",
+        ),
+        (
+            "split0",
+            split(0),
+            "x.0.0: its tensors sit in 3 separate runs",
+        ),
+        (
+            "dtype",
+            Fp8Plant {
+                dtype: Some(("up_proj.weight", Dtype::I8)),
+                ..Fp8Plant::default()
+            },
+            "x.0.0.up_proj.weight",
+        ),
+        (
+            "shape",
+            Fp8Plant {
+                transposed: Some("down_proj.weight_scale_inv"),
+                ..Fp8Plant::default()
+            },
+            "x.0.0.down_proj.weight_scale_inv: shape [3, 2], a .fp8 expert",
+        ),
+    ];
+    for (tag, plant, want) in cases {
+        let dir = tmpdir(&format!("regions_fp8_{tag}"));
+        write_fp8_fixture(&dir, 2, &plant);
+        let err = format!("{:#}", open_fp8(&dir, 2).err().expect(tag));
+        assert!(err.contains(want), "{tag}: {err}");
+    }
+}
+
+/// The real snapshot: a few experts of one trunk layer through the reader against direct tensor
+/// reads, and the split expert of layer 45 refused by name. Only the complete `*.safetensors`
+/// shards are indexed, so a partial download serves if it holds these two layers.
+#[test]
+#[ignore = "reads the FP8 snapshot named by RIVOLI_FP8_SNAPSHOT"]
+fn fp8_live_snapshot_slots_hold_their_tensors() {
+    let dir = std::env::var("RIVOLI_FP8_SNAPSHOT").expect("RIVOLI_FP8_SNAPSHOT");
+    let layer: usize = std::env::var("RIVOLI_FP8_LAYER").map_or(10, |l| l.parse().unwrap());
+    let st = Safetensors::open_dir(&dir).unwrap();
+    let name = |l: usize, e: usize| format!("model.language_model.layers.{l}.mlp.experts.{e}");
+    let (expert_in, moe_inter) = (4096, 2048);
+    let dims = |l: usize| SetDims::new(l..l + 1, 288, expert_in, moe_inter);
+    let set = ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, dims(layer)).unwrap();
+    assert_eq!(
+        set.slot_offsets(),
+        RoutedFmt::Fp8.slot_offsets(expert_in, moe_inter)
+    );
+    let picks = [0, 1, 143, 286, 287].map(|e| (layer, e, name(layer, e)));
+    let n = fp8_slots_agree(&st, &set, (expert_in, moe_inter), &picks);
+    let err = ExpertSet::open_snapshot_as(&st, &name, &FP8_NAMING, dims(45)).err();
+    let err = format!("{:#}", err.expect("layer 45 opened"));
+    assert!(
+        err.contains("layers.45.mlp.experts.197: its tensors"),
+        "{err}"
+    );
+    println!("layer {layer}: {n} tensors equal; layer 45 refused: {err}");
 }
