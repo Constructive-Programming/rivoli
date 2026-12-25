@@ -60,6 +60,7 @@
 
 mod asserts;
 mod bf16_fold;
+mod classes;
 mod fp8_fold;
 mod geometry;
 mod reference;
@@ -82,9 +83,15 @@ mod v4;
 // same argument the `DeviceBuf` re-export in `upload.rs` makes about attributing ONE item.
 #[allow(unused_imports)]
 pub use {
-    asserts::*, bf16_fold::*, fp8_fold::*, geometry::*, reference::*, rows::*, scoring::*,
-    timing::*, upload::*, v4::*,
+    asserts::*, bf16_fold::*, classes::*, fp8_fold::*, geometry::*, reference::*, rows::*,
+    scoring::*, timing::*, upload::*, v4::*,
 };
+
+#[cfg(feature = "rocm")]
+mod refusals;
+#[cfg(feature = "rocm")]
+#[allow(unused_imports)]
+pub use refusals::*;
 
 #[cfg(feature = "rocm")]
 pub mod moe;

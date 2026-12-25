@@ -17,6 +17,7 @@ use std::{ffi::c_void, ptr::null_mut};
 static SWIGLU: Kernel<Gate> = Kernel::new(c"swiglu");
 static SILU_MUL_BF16: Kernel<Gate> = Kernel::new(c"silu_mul_bf16");
 static SWIGLU_CLAMPED_BF16: Kernel<GateClamped> = Kernel::new(c"swiglu_clamped_bf16");
+static SILU_MUL_CLAMPED_BF16: Kernel<GateClamped> = Kernel::new(c"silu_mul_clamped_bf16");
 static SITU_GLU_F32: Kernel<GateSitu> = Kernel::new(c"situ_glu_f32");
 static L2_CLIP: Kernel<L2Clip> = Kernel::new(c"l2_clip");
 static SCALED_L2_CLIP: Kernel<ScaledL2Clip> = Kernel::new(c"scaled_l2_clip");
@@ -68,11 +69,21 @@ pub(crate) unsafe fn rivoli_silu_mul_bf16(a: Gate, stream: *mut c_void) -> i32 {
     unsafe { gate_plain(&SILU_MUL_BF16, a, stream) }
 }
 
-/// # Safety
-/// The `launch_swiglu_clamped_bf16` contract.
-pub(crate) unsafe fn rivoli_swiglu_clamped_bf16(a: GateClamped, stream: *mut c_void) -> i32 {
-    let checked = gate_checked(&a.gate, &[a.limit]);
-    unsafe { run(&SWIGLU_CLAMPED_BF16, checked, stream, &a) }
+/// [`gate_checked`] with the clamp as its extra operand.
+fn gate_clamped_checked(a: &GateClamped) -> Checked {
+    gate_checked(&a.gate, &[a.limit])
+}
+
+hosts! {
+    /// # Safety
+    /// The `launch_swiglu_clamped_bf16` contract.
+    rivoli_swiglu_clamped_bf16(; GateClamped) => run(SWIGLU_CLAMPED_BF16, gate_clamped_checked);
+
+    /// No C twin.
+    ///
+    /// # Safety
+    /// The `launch_silu_mul_clamped_bf16` contract.
+    rivoli_silu_mul_clamped_bf16(; GateClamped) => run(SILU_MUL_CLAMPED_BF16, gate_clamped_checked);
 }
 
 /// # Safety

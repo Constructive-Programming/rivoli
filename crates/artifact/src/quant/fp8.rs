@@ -27,6 +27,8 @@ pub enum ExpertArith {
     Pow2Clamped { limit: f32 },
     /// fl(amax/448) by true division on a bf16 input; SwiGLU rbf16(rbf16(silu(g))·u).
     AmaxDivBf16,
+    /// [`Self::AmaxDivBf16`] with [`Self::Pow2Clamped`]'s clamps ahead of the two roundings.
+    AmaxClamped { limit: f32 },
 }
 
 impl ExpertArith {
@@ -35,7 +37,7 @@ impl ExpertArith {
     pub const fn divides_by_amax(self) -> bool {
         match self {
             Self::Pow2Prescaled | Self::Pow2Clamped { .. } => false,
-            Self::AmaxDivBf16 => true,
+            Self::AmaxDivBf16 | Self::AmaxClamped { .. } => true,
         }
     }
 }

@@ -44,7 +44,25 @@ pub unsafe extern "gpu-kernel" fn swiglu(a: Gate) {
 /// be `g` or `u`: [`gate_map`] reads both operands of element `i` before its one write.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn silu_mul_bf16(a: Gate) {
-    gate_map(a, |g, u| rbf16(rbf16(silu(g)) * u));
+    gate_map(a, silu_mul_rounded);
+}
+
+/// [`silu_mul_bf16`]'s two roundings.
+#[inline(always)]
+fn silu_mul_rounded(g: f32, u: f32) -> f32 {
+    rbf16(rbf16(silu(g)) * u)
+}
+
+/// [`silu_mul_bf16`] of clamped operands: `g` from above at `limit`, `u` to `±limit`
+/// (GLM-5.3-Flash's `_apply_gate`, `modeling_glm5_next.py:103-105` and `:145-148`). The clamps are
+/// compares and not `minnum`/`maxnum`, which answer the limit for a NaN where `torch.clamp`
+/// propagates it.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn silu_mul_clamped_bf16(a: GateClamped) {
+    let l = a.limit;
+    let below = |v: f32| if v > l { l } else { v };
+    let above = |v: f32| if v < -l { -l } else { v };
+    gate_map(a.gate, |g, u| silu_mul_rounded(below(g), above(below(u))));
 }
 
 #[unsafe(no_mangle)]

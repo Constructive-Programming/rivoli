@@ -8,7 +8,7 @@
 //! compared as a class.
 //!
 //! - [`gemm_bf16_outputs`] is the body of `gemm_bf16` (`kvcompress.rs`), which takes a tile of rows as
-//!   it takes one.
+//!   it takes one; [`gemm_bf16_grouped`] is the same body over per-group activation slices.
 //! - [`gemm_fp8_bf16_rows`] is `gemv_fp8_bf16` at `m = 1`/`groups = 1`: one wave per
 //!   `(row, output)`, the same `dot_fp8_wave_r::<1, FP8_SINGLE_ROW_UNROLL>` (dword pass, scalar
 //!   tail, `wave_sum`) and the same scale-grid row `j >> log2(block)`.
@@ -26,7 +26,7 @@ use crate::prelude::reduce::{ROWS_PER_BLOCK, WAVE, sync_threads, wave_sum};
 use crate::prelude::rowview::{Align16, RowsView, aligned_base, blk_shift, for_strided};
 use core::intrinsics::{unchecked_div, unchecked_rem};
 use rivoli_abi::geom::{GEMM_BF16_BLOCK, GEMM_BF16_ROWS, GEMM_BF16_WINDOW};
-use rivoli_abi::kernarg::{GemmBf16, GemvFp8Bf16};
+use rivoli_abi::kernarg::{GemmBf16, GemmBf16Grouped, GemvFp8Bf16};
 use rivoli_abi::prefill_gemm::MoeCombineRows;
 
 /// Columns of one window: eight contiguous columns to a lane, two cache lines of weights to a wave.
@@ -110,8 +110,11 @@ unsafe fn windowed(w: *const u16, k: usize) -> usize {
 /// row once for all of them, and the block reads the activations once for all its waves. They swap
 /// between two parks, so ONE barrier a window orders both: a wave that has passed it knows every
 /// other has finished folding the park it is about to overwrite.
+///
+/// `x_row(r, cb)` is the row of `a.x` that activation row `r` reads for the `cb`-th [`OUTPUTS`]
+/// outputs: a block's eight waves share it. `gemm_bf16` passes `r`.
 #[inline(always)]
-pub(crate) unsafe fn gemm_bf16_outputs(a: GemmBf16) {
+pub(crate) unsafe fn gemm_bf16_outputs(a: GemmBf16, x_row: impl Fn(usize, usize) -> usize) {
     let t = tid() as usize;
     let (wave, lane) = (t / WAVE, t % WAVE);
     let (m, n, k) = (a.m as usize, a.n as usize, a.k as usize);
@@ -138,7 +141,7 @@ pub(crate) unsafe fn gemm_bf16_outputs(a: GemmBf16) {
     let wide = windowed(a.w, k);
     // This thread's share of a window's activations: four columns of one row.
     let (xq, xc) = (t / (WINDOW / 4), t % (WINDOW / 4) * 4);
-    let x_mine = a.x.add((r0 + xq).min(m - 1) * k);
+    let x_mine = a.x.add(x_row((r0 + xq).min(m - 1), cb) * k);
     let mut base = 0;
     while base < wide {
         let px = px.add(base / (2 * WINDOW) % 2 * ROWS * 2 * WINDOW);
@@ -171,7 +174,7 @@ pub(crate) unsafe fn gemm_bf16_outputs(a: GemmBf16) {
     // The columns past the last whole window, then the ladder.
     let finish = |q: usize, mut acc: f32| {
         if g.live(q) {
-            let xr = a.x.add((r0 + q) * k);
+            let xr = a.x.add(x_row(r0 + q, cb) * k);
             for_strided::<8>(wide + lane, k, WAVE, |i| {
                 acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
             });
@@ -185,6 +188,22 @@ pub(crate) unsafe fn gemm_bf16_outputs(a: GemmBf16) {
     finish(1, a1);
     finish(2, a2);
     finish(3, a3);
+}
+
+/// `gemm_bf16` over `[m][groups][k]` activations: output `c` reads slice `c / (n / groups)`, as
+/// `gemv_fp8_bf16`'s grouped rows do. One launch over a per-head weight is every head's product:
+/// GLM-5.3-Flash's latent attention absorbs its queries through the K half of `kv_b` and reads its
+/// values through the V half (`modeling_glm5_next.py:1207-1212`). `out` is unrounded, as
+/// `gemm_bf16`'s is.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn gemm_bf16_grouped(a: GemmBf16Grouped) {
+    let groups = a.groups as usize;
+    // SAFETY (both): `groups > 0` (1001) divides `n` (1004), and the quotient is a multiple of
+    // `OUTPUTS` (1005), so it is nonzero and a block's outputs lie in one group.
+    let per_group = unchecked_div(a.gemm.n as usize, groups);
+    gemm_bf16_outputs(a.gemm, |r, cb| {
+        r * groups + unchecked_div(cb * OUTPUTS, per_group)
+    });
 }
 
 /// One fp8 weight matrix: `k` columns to a row, `block`-square scale tiles.

@@ -139,6 +139,15 @@ fn not_positive_finite(x: f32) -> bool {
     !(x > 0.0 && x < f32::INFINITY)
 }
 
+/// [`elementwise`] over the `rows · width` cells of a kernel whose index is an `i32`: 1002 past it.
+pub(crate) fn elementwise_cells(rows: i32, width: i32) -> Result<Geometry, i32> {
+    let n = i64::from(rows) * i64::from(width);
+    if n > i64::from(i32::MAX) {
+        return Err(1002);
+    }
+    elementwise(n)
+}
+
 /// `dim3((n + 255) / 256), dim3(256)`, no LDS; `n <= 0` refused (1001).
 fn elementwise(n: i64) -> Checked {
     if n <= 0 {

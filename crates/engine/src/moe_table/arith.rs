@@ -12,7 +12,7 @@ use anyhow::Result;
 use rivoli_artifact::quant::ExpertArith;
 use rivoli_backend::hip::{
     launch_act_quant_f8_amax_prefix, launch_act_quant_f8_prefix, launch_bf16_scale_inplace_f32,
-    launch_silu_mul_bf16, launch_swiglu, launch_swiglu_clamped_bf16,
+    launch_silu_mul_bf16, launch_silu_mul_clamped_bf16, launch_swiglu, launch_swiglu_clamped_bf16,
 };
 use std::ffi::c_void;
 
@@ -24,6 +24,10 @@ type QuantLaunch =
 /// The gated combines' one parameter list (`launcher_family!`, `Gate`): `g`, `u`, `n`, `h`,
 /// `stream`.
 type GateLaunch = unsafe fn(*const f32, *const f32, usize, *mut f32, *mut c_void) -> Result<()>;
+
+/// The clamped combines': [`GateLaunch`]'s with the clamp after `n`.
+type ClampLaunch =
+    unsafe fn(*const f32, *const f32, usize, f32, *mut f32, *mut c_void) -> Result<()>;
 
 /// Activation rows on the device, quantised in place: `shape.nrow` contiguous rows of
 /// `shape.i_dim` f32 from `buf`, one scale per `block` elements, launched on `stream`.
@@ -63,8 +67,21 @@ unsafe fn gate_by(launch: GateLaunch, g: DeviceRows, u: *const u8) -> Result<()>
     unsafe { launch(gate.cast_const().cast(), u.cast(), n, gate.cast(), g.stream) }
 }
 
-/// The routed experts' quantise under `arith`, in place, for any input: on
-/// [`ExpertArith::AmaxDivBf16`] the rows are rounded to bf16 first (`rbf16(rbf16(x)·1)`), then
+/// [`gate_by`] for a combine that clamps its operands at `limit`.
+///
+/// # Safety
+/// [`gate_by`]'s.
+unsafe fn clamped_by(
+    launch: ClampLaunch,
+    (g, u): (DeviceRows, *const u8),
+    limit: f32,
+) -> Result<()> {
+    let (gate, n) = (g.buf.cast::<f32>(), g.shape.nrow * g.shape.i_dim);
+    unsafe { launch(gate.cast_const(), u.cast(), n, limit, gate, g.stream) }
+}
+
+/// The routed experts' quantise under `arith`, in place, for any input: where
+/// the scale divides by the amax the rows are rounded to bf16 first (`rbf16(rbf16(x)·1)`), then
 /// every arm runs [`expert_quantise_on_grid`].
 ///
 /// First-party's quantiser reads a bf16 tensor (the W8A8 anchor's path gate 6r is GREEN in every
@@ -126,10 +143,12 @@ pub unsafe fn expert_swiglu(arith: ExpertArith, g: DeviceRows, u: *const u8) -> 
     match arith {
         ExpertArith::Pow2Prescaled => unsafe { gate_by(launch_swiglu, g, u) },
         ExpertArith::AmaxDivBf16 => unsafe { gate_by(launch_silu_mul_bf16, g, u) },
-        ExpertArith::Pow2Clamped { limit } => {
-            let (gate, n) = (g.buf.cast::<f32>(), g.shape.nrow * g.shape.i_dim);
-            unsafe { launch_swiglu_clamped_bf16(gate, u.cast(), n, limit, gate, g.stream) }
-        }
+        ExpertArith::Pow2Clamped { limit } => unsafe {
+            clamped_by(launch_swiglu_clamped_bf16, (g, u), limit)
+        },
+        ExpertArith::AmaxClamped { limit } => unsafe {
+            clamped_by(launch_silu_mul_clamped_bf16, (g, u), limit)
+        },
     }
 }
 

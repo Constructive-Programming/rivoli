@@ -17,8 +17,9 @@ use crate::launch::{
     rivoli_rmsnorm_batch, rivoli_rmsnorm_centered_single, rivoli_rmsnorm_single,
     rivoli_rmsnorm_weightless_batch, rivoli_rope_adjacent, rivoli_rope_interleave,
     rivoli_rope_split_half, rivoli_row_topk16_f32, rivoli_scaled_l2_clip, rivoli_sconv,
-    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_silu_mul_bf16, rivoli_sink_attend,
-    rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16, rivoli_vaxpy,
+    rivoli_sconv_dynamic, rivoli_sigmoid_gate, rivoli_silu_mul_bf16, rivoli_silu_mul_clamped_bf16,
+    rivoli_sink_attend, rivoli_situ_glu_f32, rivoli_swiglu, rivoli_swiglu_clamped_bf16,
+    rivoli_vaxpy,
 };
 use anyhow::Result;
 use rivoli_abi::kernarg::{
@@ -358,6 +359,22 @@ launchers! {
     /// `g` or `u` — every thread reads both, then writes once, and that write depends on both
     /// reads. `stream` is a live `hipStream_t`, or null for the default stream.
     launch_swiglu_clamped_bf16 => rivoli_swiglu_clamped_bf16(GateClamped { gate: Gate { g, u, h, n: n as i32 }, limit }, stream), "swiglu_clamped_bf16" (
+        g: *const f32,
+        u: *const f32,
+        n: usize,
+        limit: f32,
+        h: *mut f32,
+        stream: *mut c_void,
+    );
+
+    /// [`launch_silu_mul_bf16`] of clamped bf16 operands (GLM-5.3-Flash's `_apply_gate`): `g` from
+    /// above at `limit`, `u` to `±limit`, a NaN through either clamp, then the two roundings. Not
+    /// [`launch_swiglu_clamped_bf16`], which rounds once and answers the limit for a NaN. `limit` is
+    /// positive and finite (1006). No C twin.
+    ///
+    /// # Safety
+    /// [`launch_swiglu_clamped_bf16`]'s.
+    launch_silu_mul_clamped_bf16 => rivoli_silu_mul_clamped_bf16(GateClamped { gate: Gate { g, u, h, n: n as i32 }, limit }, stream), "silu_mul_clamped_bf16" (
         g: *const f32,
         u: *const f32,
         n: usize,

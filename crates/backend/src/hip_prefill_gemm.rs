@@ -16,13 +16,24 @@
 //! with the MLA family that introduced the first of them.
 
 use crate::hip::{ensure_hip_status, launchers};
-use crate::launch::{rivoli_act_quant_f8_amax_prefix, rivoli_act_quant_f8_prefix};
+use crate::launch::{
+    Rows, elementwise_cells, rivoli_act_quant_f8_amax_prefix, rivoli_act_quant_f8_prefix,
+    rivoli_gemm_bf16_grouped, rivoli_layernorm_rows_bf16, rivoli_softmax_pool4_bf16,
+};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use anyhow::Result;
-use rivoli_abi::geom::{ELEMENTWISE_BLOCK, FP8_LUT_LDS_BYTES, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK};
-use rivoli_abi::kernarg::{ActQuantPrefix, FP8_WMMA_COLS, GemvFp8Bf16};
+use rivoli_abi::geom::{FP8_LUT_LDS_BYTES, ROWS_PER_BLOCK, WAVE_ROWS_BLOCK};
+use rivoli_abi::kernarg::{
+    ActQuantPrefix, FP8_WMMA_COLS, GemmBf16, GemmBf16Grouped, GemvFp8Bf16, LayerNormRows,
+    SoftmaxPool4,
+};
+pub use rivoli_abi::kernarg::{LayerNorm, RowNorm};
 use rivoli_abi::prefill_gemm::MoeCombineRows;
 use std::ffi::c_void;
+
+// Doc links only.
+#[allow(unused_imports)]
+use crate::hip::launch_gemm_bf16;
 
 /// The decode projection's kernel: it indexes `m · n` outputs, so a tile is the same launch.
 static GEMM_FP8_BF16_ROWS: Kernel<GemvFp8Bf16> = Kernel::new(c"gemm_fp8_bf16_rows");
@@ -135,13 +146,10 @@ pub(crate) unsafe fn rivoli_gemm_fp8_bf16_w16(a: GemvFp8Bf16, stream: *mut c_voi
 /// # Safety
 /// The `launch_moe_combine_rows` contract.
 pub(crate) unsafe fn rivoli_moe_combine_rows(a: MoeCombineRows, stream: *mut c_void) -> i32 {
-    let elems = i64::from(a.rows) * i64::from(a.hidden);
-    let checked = if !extents_positive(&[a.rows, a.hidden, a.top_k]) {
-        Err(1001)
-    } else if elems > i64::from(i32::MAX) {
-        Err(1002)
+    let checked = if extents_positive(&[a.rows, a.hidden, a.top_k]) {
+        elementwise_cells(a.rows, a.hidden)
     } else {
-        blocks(elems, ELEMENTWISE_BLOCK, ELEMENTWISE_BLOCK, 0)
+        Err(1001)
     };
     unsafe { run(&MOE_COMBINE_ROWS, checked, stream, &a) }
 }
@@ -259,6 +267,64 @@ launchers! {
         rows: usize as i32,
         hidden: usize as i32,
         top_k: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// [`launch_gemm_bf16`] over grouped activations: `x` is `[m][groups][k]`, `w` `[n][k]` bf16,
+    /// `out` `[m][n]` f32 (unrounded), and output `c` reads slice `c / (n / groups)`. Every output is
+    /// bit-identical to a [`launch_gemm_bf16`] of its own group. `groups` divides `n` (1004) into
+    /// multiples of 8 (1005). GLM-5.3-Flash absorbs its queries through a per-head `kv_b` with it
+    /// and reads its values out. No C twin.
+    ///
+    /// # Safety
+    /// `x` is `m · groups · k` live f32, `w` is `n · k` live u16, `out` is `m · n` writable f32,
+    /// none aliasing another, all live until `stream` completes. `stream` is a live `hipStream_t`,
+    /// or null for the default stream.
+    launch_gemm_bf16_grouped => rivoli_gemm_bf16_grouped(GemmBf16Grouped { gemm: GemmBf16 { x, w, out, m: m as i32, n: n as i32, k: k as i32 }, groups: groups as i32 }, stream), "gemm_bf16_grouped" (
+        x: *const f32,
+        w: *const u16,
+        out: *mut f32,
+        m: usize as i32,
+        n: usize as i32,
+        k: usize as i32,
+        groups: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// LayerNorm with bias over `rows` rows, each `norm`'s `n` wide: `y = rbf16((x-mean)/sqrt(var+eps)·w + b)`:
+    /// row `r` of `x` and of `y` starts at `r · stride`, and the words between rows are not written.
+    /// Safe in place (`y == x`). `stride >= n` (1001), `eps` positive and finite (1006).
+    /// GLM-5.3-Flash's indexer `k_norm`. No C twin.
+    ///
+    /// # Safety
+    /// `x` is live and `y` writable for `(rows - 1) · stride + n` f32, the same buffer or disjoint
+    /// ones; `w` and `b` are `n` live f32 each, aliasing neither; all live until `stream` completes.
+    /// `stream` is a live `hipStream_t`, or null for the default stream.
+    launch_layernorm_rows_bf16 => rivoli_layernorm_rows_bf16(Rows(rows as i32), LayerNormRows { norm, stride: stride as i32 }, stream), "layernorm_rows_bf16" (
+        norm: LayerNorm,
+        rows: usize as i32,
+        stride: usize as i32,
+        stream: *mut c_void,
+    );
+
+    /// Softmax-gated pooling of four tokens into one key, per channel: `out[p][c]` is the bf16 sum
+    /// over `j` of `rbf16(rbf16(softmax_j(gate + ape)) · key)`, over tokens `4p .. 4p + 4` whose
+    /// rows are `stride` words apart in `key` and in `gate`. `ape` is `[4][d]`, `out` `[pools][d]`.
+    /// `key` and `gate` hold bf16 values (they are not rounded), so two columns of one stacked
+    /// projection serve. `stride >= d` (1001). GLM-5.3-Flash's indexer. No C twin.
+    ///
+    /// # Safety
+    /// `key` and `gate` are live for `(4 · pools - 1) · stride + d` f32, `ape` is `4 · d` live f32,
+    /// `out` is `pools · d` writable f32 aliasing none of them, all live until `stream` completes.
+    /// `stream` is a live `hipStream_t`, or null for the default stream.
+    launch_softmax_pool4_bf16 => rivoli_softmax_pool4_bf16(SoftmaxPool4 { key, gate, ape, out, pools: pools as i32, d: d as i32, stride: stride as i32 }, stream), "softmax_pool4_bf16" (
+        key: *const f32,
+        gate: *const f32,
+        ape: *const f32,
+        out: *mut f32,
+        pools: usize as i32,
+        d: usize as i32,
+        stride: usize as i32,
         stream: *mut c_void,
     );
 }

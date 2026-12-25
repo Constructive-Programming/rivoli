@@ -198,7 +198,7 @@ fn place_kv_b(src: &mut Fp8Source<'_>, name: &str, g: &SparseGeom) -> Result<[Bf
         "{name} is {shape:?}, not [{}, {rank}]",
         2 * channels
     );
-    let (absorb, value) = split_kv_b(bytes, g);
+    let (absorb, value) = split_kv_b(bytes, rank, g.head_dim);
     let mut place = |bytes: &[u8], o_dim, i_dim| -> Result<Bf16Weight> {
         Ok(Bf16Weight {
             packed: src.tier.place(bytes)? as *const u16,
@@ -213,8 +213,8 @@ fn place_kv_b(src: &mut Fp8Source<'_>, name: &str, g: &SparseGeom) -> Result<[Bf
 }
 
 /// The key half transposed per head, and the value half as stored; two bytes an element.
-fn split_kv_b(bytes: &[u8], g: &SparseGeom) -> (Vec<u8>, Vec<u8>) {
-    let (row, half) = (2 * g.kv_rank, 2 * g.kv_rank * g.head_dim);
+fn split_kv_b(bytes: &[u8], rank: usize, head_dim: usize) -> (Vec<u8>, Vec<u8>) {
+    let (row, half) = (2 * rank, 2 * rank * head_dim);
     let mut absorb = Vec::with_capacity(bytes.len() / 2);
     let mut value = Vec::with_capacity(bytes.len() / 2);
     for head in bytes.chunks_exact(2 * half) {
@@ -270,33 +270,12 @@ impl MoePin {
 #[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 mod tests {
     use super::*;
-    use crate::block_index::{BlockIndexShape, BlockRule};
 
     /// Two heads of two keys and two values over a latent of three, every element its own index.
     #[test]
     fn a_heads_keys_are_transposed_and_its_values_are_not() {
-        let rule = BlockRule {
-            group: 4,
-            budget: 1,
-            max_ctx: 4,
-        };
-        let index = BlockIndexShape {
-            rule,
-            heads: 1,
-            head_dim: 1,
-            raw_width: 2,
-            score_scale: 1.0,
-            tile_rows: 1,
-        };
-        let g = SparseGeom {
-            heads: 2,
-            head_dim: 2,
-            q_rank: 1,
-            kv_rank: 3,
-            index,
-        };
         let bytes: Vec<u8> = (0..24u16).flat_map(u16::to_le_bytes).collect();
-        let (absorb, value) = split_kv_b(&bytes, &g);
+        let (absorb, value) = split_kv_b(&bytes, 3, 2);
         let words = |b: Vec<u8>| -> Vec<u16> {
             let word = |w: &[u8]| u16::from_le_bytes(w.try_into().unwrap());
             b.chunks_exact(2).map(word).collect()

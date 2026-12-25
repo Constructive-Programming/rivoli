@@ -57,6 +57,12 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // bit-for-bit — its suite's f64 reference is the oracle (the kernel's own note says why
     // `gemm_bf16` could not simply be widened instead).
     ("gemv_bf16", "kernel_gemv_bf16.rs"),
+    // The key pooling of GLM-5.3-Flash's sparse indexer and its clamped MLP gate (2026-12-25): the
+    // references are `rivoli_oracles::keypool` in f64 and the measured SiLU table.
+    ("gemm_bf16_grouped", "kernel_gemm_bf16_grouped.rs"),
+    ("layernorm_rows_bf16", "kernel_layernorm_rows.rs"),
+    ("softmax_pool4_bf16", "kernel_softmax_pool4.rs"),
+    ("silu_mul_clamped_bf16", "kernel_silu_mul_bf16.rs"),
     // The verify-block pairs at four and eight rows: each has a dedicated launcher of its own
     // name, and no C twin, so `kernel_rows_gemv.rs` scores every row against the single-row
     // launch — bit for bit, but for the ragged-bf16 scalar fallback it scores relative.

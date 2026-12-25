@@ -21,14 +21,14 @@
 
 mod common;
 use common::{
-    BF16_WAVE, Got, Lcg, Want, WaveFold, assert_guards, back, block_scales, dev, draws, f32b, f32v,
-    fill, launched_prefix, nan_class_diff, ok, padded, u16b,
+    BF16_WAVE, Classes, GemmOperands, Got, Lcg, Want, WaveFold, assert_guards, back, block_scales,
+    dev, draws, f32b, f32v, fill, launched_prefix, nan_class_diff, ok, padded, u16b,
 };
 use rivoli_backend::hip::{
     FP8_TABLE_MAX, Fp8Table, launch_gemm_bf16, launch_gemv_fp8_bf16, launch_gemv_fp8_bf16_table,
     launch_sigmoid_scale_f32, launch_silu_scaled_f32,
 };
-use rivoli_core::num::{Scoring, bf16_to_f32, f32_to_bf16, f32_to_e4m3, silu};
+use rivoli_core::num::{Scoring, f32_to_bf16, f32_to_e4m3, silu};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
@@ -425,14 +425,8 @@ fn repeat_lanes<T: Copy>(row: &mut [T], f: fn(T) -> T) {
     }
 }
 
-/// `M` activation rows and `N` bf16 weight rows of `k` columns.
-struct Operands {
-    k: usize,
-    x: Vec<f32>,
-    w: Vec<u16>,
-}
-
-impl Operands {
+/// `M` activation rows and `N` weight rows.
+impl GemmOperands {
     /// Each lane's odd terms nearly cancel its even ones, so an extra rounding or another order
     /// shows in the leading bits.
     fn cancelling(k: usize) -> Self {
@@ -463,31 +457,15 @@ impl Operands {
 
     /// The `[M][N]` answers under `fold`.
     fn host(&self, fold: WaveFold) -> Vec<f32> {
-        let w: Vec<f32> = self.w.iter().map(|&b| bf16_to_f32(b)).collect();
+        let w = self.widened();
         let row = |x| w.chunks(self.k).map(move |w| fold.dot(x, w));
         self.x.chunks(self.k).flat_map(row).collect()
     }
 }
 
-/// What a sweep has seen: words that were finite, infinite and NaN on both sides.
-#[derive(Default, Debug)]
-struct Classes {
-    finite: usize,
-    infinite: usize,
-    nan: usize,
-}
-
-impl Classes {
-    fn count(&mut self, got: &[f32]) {
-        self.finite += got.iter().filter(|v| v.is_finite()).count();
-        self.infinite += got.iter().filter(|v| v.is_infinite()).count();
-        self.nan += got.iter().filter(|v| v.is_nan()).count();
-    }
-}
-
 /// Every `(m, n)` prefix of `a`, the weights `skip` bf16 off their
 /// allocation, held to `want`; the last answer is the whole `[M][N]`.
-fn gemm_prefixes(a: &Operands, skip: usize, want: &[f32], seen: &mut Classes) -> Vec<f32> {
+fn gemm_prefixes(a: &GemmOperands, skip: usize, want: &[f32], seen: &mut Classes) -> Vec<f32> {
     let xb = dev(&f32b(&a.x));
     let wb = dev(&u16b(&[&vec![0x7fc0; skip][..], &a.w].concat()));
     let mut whole = Vec::new();
@@ -524,7 +502,7 @@ fn gemm_bf16_is_the_strided_lane_fold() {
     let mut seen = Classes::default();
     let (mut unfused, mut contiguous, mut device) = (Vec::new(), Vec::new(), Vec::new());
     for k in WIDTHS {
-        for a in [Operands::cancelling(k), Operands::poisoned(k)] {
+        for a in [GemmOperands::cancelling(k), GemmOperands::poisoned(k)] {
             let want = a.host(BF16_WAVE);
             // 1 leaves every weight row off a dword, 2 on a dword and off 16 bytes.
             for skip in [0, 1, 2] {
@@ -541,10 +519,7 @@ fn gemm_bf16_is_the_strided_lane_fold() {
         }
     }
     println!("gemm_bf16: {seen:?}");
-    assert!(
-        seen.finite > 0 && seen.infinite > 0 && seen.nan > 0,
-        "a class was never seen"
-    );
+    seen.assert_every_class();
     examined(seen.finite + seen.infinite, "gemm_bf16");
     let whole = Answer {
         case: "gemm_bf16".into(),

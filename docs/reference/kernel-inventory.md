@@ -183,6 +183,7 @@ column is a query, and a query can be wrong.
 | `swiglu` | `swiglu` | activation.rs | **✓** | · | · | **✓** | **✓** | glimmer/forward; glm/mlp :: desc_of, mlp; moe_table/arith :: expert_swiglu; qwen/decode_moe :: moe_shared_and_router; qwen/forward :: moe_shared_tile |
 | `swiglu_clamped_bf16` | `swiglu_clamped_bf16` | activation.rs | · | **✓** | · | · | · | moe_table/arith :: expert_swiglu (from moe_shared/dense :: run) |
 | `silu_mul_bf16` | *(no C twin)* | activation.rs | · | · | · | · | **✓** | moe_table/arith :: expert_swiglu |
+| `silu_mul_clamped_bf16` | *(no C twin)* | activation.rs | · | · | · | · | · | moe_table/arith :: expert_swiglu |
 | `attend` | `mla_attend` | attn/mla.rs | **✓** | · | · | · | · | glm/attn :: attend_rows |
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v41/attn; v41/dspark/forward :: attend_launch, attend_project |
 | `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/qsa/device :: attend_and_project_out |
@@ -209,7 +210,10 @@ column is a query, and a query can be wrong.
 | `index_topk` | `index_topk` | indexer.rs | · | · | · | · | **✓** | qwen/indexer/device :: topk_row |
 | `index_topk_rows` | *(no C twin)* | indexer.rs | · | · | · | · | **✓** | block_index/device :: select_tile |
 | `layernorm` | `layernorm` | indexer.rs | · | · | · | · | · | *(no production reference)* |
+| `layernorm_rows_bf16` | *(no C twin)* | indexer.rs | · | · | · | · | · | *(no production reference)* |
 | `gemm_bf16` | `gemm_bf16` | kvcompress.rs | · | **✓** | **✓** | **✓** | **✓** | glimmer/forward; k3/forward; resident; v41/attn; v41/compress :: bproj, deposit, index_ingest, index_query, proj, run_ratio_one; qwen/qsa/device :: project_tile, attend_tile, project_and_split_qkv, attend_and_project_out |
+| `gemm_bf16_grouped` | *(no C twin)* | prefill_gemm.rs | · | · | · | · | · | *(no production reference)* |
+| `softmax_pool4_bf16` | *(no C twin)* | kvcompress.rs | · | · | · | · | · | *(no production reference)* |
 | `kv_compress_decode` | `kv_compress_decode` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: finish_row |
 | `kv_compress_deposit` | `kv_compress_deposit` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: deposit |
 | `kv_compress_prefill` | `kv_compress_prefill` | kvcompress.rs | · | **✓** | · | · | · | v41/compress :: finish_prefill |
@@ -279,7 +283,7 @@ column is a query, and a query can be wrong.
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | **✓** | v41/attn :: fold_weight_scale; moe_table/arith :: expert_quantise |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
-## The 16 that no production code calls
+## The 19 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -313,6 +317,9 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `gated_residual_collapse_f32` | residual.rs | **superseded** | decode collapses its one to four rows with `gated_residual_collapse_rows_f32` (`qwen/step.rs::hc_collapse`), the kernel prefill already used; this one has the C twin, and `kernel_qwen_prefill_ops.rs` compares the row kernel with it bit for bit |
 | `vaxpy_rows` | prefill_ops.rs | **superseded** | the prefill residual write is `gated_residual_write_rows` (`qwen/forward.rs::gr_write`) and the MoE tail `moe_combine_rows`; `kernel_qwen_prefill_gr.rs` compares the first with this kernel bit for bit |
 | `nvfp4_dequant` | activation.rs | **inkling S4, ahead of an arm that is not S5** | NVFP4 expert decode (two E2M1 codes/byte, low nibble first, e4m3 block-16 scale + per-expert amax/denominator, T2/T3); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Nvfp4`. It is NOT on Mini's S5 path: `cli/src/bin/convert_inkling.rs` DEQUANTIZES the NVFP4 experts offline to bf16 (the reference's own `Inkling2LoopDequantizeExperts` on-load op, LOAD:772), so the artifact the Mini engine streams carries no NVFP4 and the decode path never calls this kernel. It is kept oracle-validated for a future ON-DEVICE NVFP4 decode, where the packed experts would ship instead of the widened ones |
+| `gemm_bf16_grouped` | prefill_gemm.rs | **pending the GLM-5.3-Flash engine lane** | the absorb and value halves of the per-head `kv_b`, one `gemm_bf16` per head in one launch; oracle-validated via `kernel_gemm_bf16_grouped.rs`, 2026-12-25 |
+| `layernorm_rows_bf16` | indexer.rs | **pending the GLM-5.3-Flash engine lane** | the indexer's `k_norm` over a tile of pooled keys, stored in bf16; `kernel_layernorm_rows.rs`, 2026-12-25 |
+| `softmax_pool4_bf16` | kvcompress.rs | **pending the GLM-5.3-Flash engine lane** | the indexer's gated pooling of four keys; `kernel_softmax_pool4.rs`, 2026-12-25 |
 
 **Two near-misses worth recording, because they were classified wrong before being checked.**
 `hash_rows` and `vq_encode` both look uncalled to a scan that only looks at `crates/engine/src`:

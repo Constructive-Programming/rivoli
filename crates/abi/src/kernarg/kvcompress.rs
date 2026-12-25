@@ -19,6 +19,32 @@ pub struct GemmBf16 {
 }
 const _: () = assert!(size_of::<GemmBf16>() == 40);
 
+/// `gemm_bf16_grouped` — `out[r, c] = x[r, c / (n / groups)] · w[c]ᵀ`: a [`GemmBf16`] whose `x` is
+/// `[m, groups, k]`, each group's `n / groups` consecutive weight rows reading its own slice.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GemmBf16Grouped {
+    pub gemm: GemmBf16,
+    pub groups: i32,
+}
+const _: () = assert!(size_of::<GemmBf16Grouped>() == 48);
+
+/// `softmax_pool4_bf16` — `pools` windows of `geom::POOL4_TOKENS` tokens, `d` channels each: token
+/// `j` of window `p` reads `key` and `gate` at `(p · POOL4_TOKENS + j) · stride`, `ape` is
+/// `[POOL4_TOKENS, d]` and `out` is `[pools, d]`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SoftmaxPool4 {
+    pub key: *const f32,
+    pub gate: *const f32,
+    pub ape: *const f32,
+    pub out: *mut f32,
+    pub pools: i32,
+    pub d: i32,
+    pub stride: i32,
+}
+const _: () = assert!(size_of::<SoftmaxPool4>() == 48);
+
 /// `kv_compress_deposit` — this call's `s` rows into the compressor state, from slot `slot0`.
 #[repr(C)]
 #[derive(Clone, Copy)]

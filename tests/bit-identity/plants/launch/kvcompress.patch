@@ -25,7 +25,7 @@
      let [a0, a1, a2, a3] = acc;
 @@ -173,7 +173,7 @@
          if g.live(q) {
-             let xr = a.x.add((r0 + q) * k);
+             let xr = a.x.add(x_row(r0 + q, cb) * k);
              for_strided::<8>(wide + lane, k, WAVE, |i| {
 -                acc = fma(*xr.add(i), bf16f(*wr.add(i)), acc)
 +                acc = fma(*xr.add(i) * bf16f(*wr.add(i)), 1.0, acc) // PLANT: unfused

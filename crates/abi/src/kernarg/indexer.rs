@@ -14,6 +14,16 @@ pub struct LayerNorm {
 }
 const _: () = assert!(size_of::<LayerNorm>() == 40);
 
+/// `layernorm_rows_bf16` — a [`LayerNorm`] of every row (the grid's block count), row `r` of `x` and
+/// of `y` starting at `r · stride`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LayerNormRows {
+    pub norm: LayerNorm,
+    pub stride: i32,
+}
+const _: () = assert!(size_of::<LayerNormRows>() == 48);
+
 /// `index_append` — `kcache[pos·hd + i] = bf16(k[i])`.
 #[repr(C)]
 #[derive(Clone, Copy)]

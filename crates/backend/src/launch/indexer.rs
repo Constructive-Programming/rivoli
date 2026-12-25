@@ -5,12 +5,12 @@
 //!
 //! The `.hip` file named here is deleted from the tree; cite it at tag `archive/hip-kernels`.
 
-use super::{Checked, Rows, any_nonpositive, elementwise, run};
+use super::{Checked, Rows, any_nonpositive, elementwise, not_positive_finite, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{LAYERNORM_BLOCK, LAYERNORM_LDS_BYTES, TOPK_BLOCK, TOPK_LDS_BYTES};
 use rivoli_abi::kernarg::{
-    Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, PoolNorm, PoolPush, ScoreBlocks, TopK,
-    TopKRows,
+    Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, LayerNormRows, PoolNorm, PoolPush,
+    ScoreBlocks, TopK, TopKRows,
 };
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -18,6 +18,7 @@ use std::ptr::null_mut;
 const F32: u32 = size_of::<f32>() as u32;
 
 static LAYERNORM: Kernel<LayerNorm> = Kernel::new(c"layernorm");
+static LAYERNORM_ROWS_BF16: Kernel<LayerNormRows> = Kernel::new(c"layernorm_rows_bf16");
 static INDEX_APPEND: Kernel<IndexAppend> = Kernel::new(c"index_append");
 static INDEX_SCORE: Kernel<Blocked<IndexScore>> = Kernel::new(c"index_score");
 static INDEX_POOL_PUSH: Kernel<PoolPush> = Kernel::new(c"index_pool_push");
@@ -83,6 +84,27 @@ pub(crate) unsafe fn rivoli_layernorm(a: LayerNorm) -> i32 {
         Ok(grid(Rows(1), LAYERNORM_BLOCK, LAYERNORM_LDS_BYTES))
     };
     unsafe { run(&LAYERNORM, checked, null_mut(), &a) }
+}
+
+/// Extents and `stride >= n` (1001), then a positive finite `eps` (1006): at 0 a constant row
+/// divides zero by zero. One block a row.
+fn layernorm_rows_checked(rows: Rows, a: &LayerNormRows) -> Checked {
+    let row = a.norm.row;
+    if any_nonpositive(&[rows.0, row.n]) || a.stride < row.n {
+        Err(1001)
+    } else if not_positive_finite(row.eps) {
+        Err(1006)
+    } else {
+        Ok(grid(rows, LAYERNORM_BLOCK, LAYERNORM_LDS_BYTES))
+    }
+}
+
+hosts! {
+    /// No C twin.
+    ///
+    /// # Safety
+    /// The `launch_layernorm_rows_bf16` contract.
+    rivoli_layernorm_rows_bf16(rows: Rows; LayerNormRows) => run(LAYERNORM_ROWS_BF16, layernorm_rows_checked);
 }
 
 /// # Safety

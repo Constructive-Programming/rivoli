@@ -17,14 +17,16 @@
 //! - **No blockDim, no gridDim.** Every block is a `geom` constant. The deposit's grid stride
 //!   arrives as `Strided::threads`, which the launcher sets to the threads it launched.
 
-use crate::gpu::{bid, fma, for_i32, for_usize, lds, tid};
+use crate::gpu::{bid, elementwise, fma, for_i32, for_usize, lds, tid};
 use crate::prefill_gemm::gemm_bf16_outputs;
 use crate::prelude::formats::rbf16;
 use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::{block_sum_lds, sync_threads};
 use core::intrinsics::{exp, sqrt, unchecked_div, unchecked_rem};
-use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX};
-use rivoli_abi::kernarg::{CompressDecode, CompressPrefill, Deposit, GemmBf16, Strided};
+use rivoli_abi::geom::{COMPRESS_BLOCK, COMPRESS_ENTS_MAX, POOL4_TOKENS};
+use rivoli_abi::kernarg::{
+    CompressDecode, CompressPrefill, Deposit, GemmBf16, SoftmaxPool4, Strided,
+};
 use rivoli_abi::{CompFinish, CompGeom};
 
 /// `out[m, n] = x[m, k] · w[n, k]ᵀ` with `w` in bf16 — the compressor's (and the trunk's)
@@ -33,7 +35,7 @@ use rivoli_abi::{CompFinish, CompGeom};
 /// fold and its fixed ladder re-associate against the oracle's sequential dot.
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gemm_bf16(a: GemmBf16) {
-    gemm_bf16_outputs(a);
+    gemm_bf16_outputs(a, |r, _| r);
 }
 
 /// The pooling window's LDS: per-entry pointer tables (`kvp`, `scp`, `apep`; a null `scp[j]` is a
@@ -242,4 +244,29 @@ pub unsafe extern "gpu-kernel" fn kv_compress_decode(a: CompressDecode) {
             *a.score_state.add(i) = score;
         });
     }
+}
+
+/// GLM-5.3-Flash's indexer key pooling (`modeling_glm5_next.py:1079-1081`), one thread per
+/// `(window, channel)`: with `z_j = gate_j + ape_j`, `p = softmax_j(z)` in f32,
+/// `out = rbf16(Σ_j rbf16(rbf16(p_j) · key_j))`, `j` ascending from `+0`.
+///
+/// Three roundings, because first-party casts the weights to the keys' bf16 before the product and
+/// sums a bf16 tensor. Not the compressor's [`pool_row`]: that fuses and rounds once, and answers 0
+/// where every score is `-inf`; here such a window is NaN, as `torch.softmax` makes it. `key` and
+/// `gate` hold bf16 values; they are not rounded here. `out` aliases no input: a thread writes a
+/// word that another window's thread may still read.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn softmax_pool4_bf16(a: SoftmaxPool4) {
+    let (d, stride) = (a.d as usize, a.stride as usize);
+    elementwise(a.pools * a.d, |i| {
+        // SAFETY: `d > 0` (1001).
+        let (p, c) = (unchecked_div(i, d), unchecked_rem(i, d));
+        let at = |j: usize| (p * POOL4_TOKENS as usize + j) * stride + c;
+        let z = [0, 1, 2, 3].map(|j| *a.gate.add(at(j)) + *a.ape.add(j * d + c));
+        let top = z.into_iter().fold(f32::NEG_INFINITY, |m, v| maxnum(m, v));
+        let e = z.map(|v| exp(v - top));
+        let sum = e[0] + e[1] + e[2] + e[3];
+        let term = |j: usize| rbf16(rbf16(e[j] / sum) * *a.key.add(at(j)));
+        *a.out.add(i) = rbf16(0.0 + term(0) + term(1) + term(2) + term(3));
+    });
 }

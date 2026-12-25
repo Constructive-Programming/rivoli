@@ -11,6 +11,8 @@ pub const GEMM_BF16_WINDOW: u32 = 256;
 /// Two windows of the block's activations, one of each wave's bf16 weights.
 pub const GEMM_BF16_LDS_BYTES: u32 =
     2 * GEMM_BF16_WINDOW * (2 * GEMM_BF16_ROWS * F32 + GEMM_BF16_BLOCK / super::WAVE * F32 / 2);
+/// Tokens `softmax_pool4_bf16` pools into one key.
+pub const POOL4_TOKENS: u32 = 4;
 /// The compressor kernels' block: the deposit's grid unit, and the one block per pooled row at
 /// prefill and decode (one feature per thread, strided). IS the elementwise block, because the
 /// deposit's launcher sizes its grid with the elementwise helper.

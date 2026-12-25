@@ -9,15 +9,15 @@
 //! per call.
 
 use crate::gpu::{bid, elementwise_id, fma, for_i32, lds, tid};
-use crate::prelude::formats::{bf16f, f2bf16};
+use crate::prelude::formats::{bf16f, f2bf16, rbf16};
 use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::{block_sum_lds, sync_threads, tree};
 use core::intrinsics::sqrt;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use rivoli_abi::geom::{ELEMENTWISE_BLOCK, LAYERNORM_BLOCK, MISA_BLOCK, TOPK_BINS, TOPK_BLOCK};
 use rivoli_abi::kernarg::{
-    Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, PoolNorm, PoolPush, ScoreBlocks,
-    ScoreBufs, TopK, TopKRows,
+    Blocked, HeadRoute, IndexAppend, IndexScore, LayerNorm, LayerNormRows, PoolNorm, PoolPush,
+    RowNorm, ScoreBlocks, ScoreBufs, TopK, TopKRows,
 };
 
 /// `p[i]` for a C `int` offset `i * w + j`, computed in `usize` as `(size_t)` arithmetic would
@@ -27,8 +27,14 @@ unsafe fn row<T>(p: *const T, i: i32, w: i32) -> *const T {
     p.add(i as usize * w as usize)
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "gpu-kernel" fn layernorm(l: LayerNorm) {
+/// `y = store((x - mean)/sqrt(var + eps) · w + b)` over one row, one block. `y` may be `x`: every
+/// thread's reads of the row precede the reduction's barriers, and after them it reads only the
+/// elements it writes.
+///
+/// `var = Σx²/n − mean²` cancels where a row's mean dwarfs its spread: its relative error grows as
+/// `E[x²] / (var + eps)`, the condition `rivoli_oracles::keypool::layer_norm` scales its bound by.
+#[inline(always)]
+unsafe fn layer_norm_row(l: LayerNorm, store: impl Fn(f32) -> f32) {
     let a = l.row;
     let t = tid() as usize;
     let sred = lds::<f32>();
@@ -51,8 +57,30 @@ pub unsafe extern "gpu-kernel" fn layernorm(l: LayerNorm) {
     let var = fma(-mean, mean, *sqred / n);
     let inv = 1.0 / sqrt(var + a.eps);
     for_i32(tid(), a.n, LAYERNORM_BLOCK, |i| {
-        *a.y.add(i) = fma((*a.x.add(i) - mean) * inv, *a.w.add(i), *l.b.add(i));
+        *a.y.add(i) = store(fma((*a.x.add(i) - mean) * inv, *a.w.add(i), *l.b.add(i)));
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn layernorm(l: LayerNorm) {
+    layer_norm_row(l, |v| v);
+}
+
+/// [`layernorm`] over a tile of strided rows, one block a row, each output rounded to bf16: torch's
+/// `nn.LayerNorm` on a bf16 tensor computes in f32 and rounds its result once.
+///
+/// `x` holds bf16 values. The squares of a constant row then sum without rounding at these widths,
+/// so its `var` is 0 and not the `-eps` or less that would make the root NaN.
+#[unsafe(no_mangle)]
+pub unsafe extern "gpu-kernel" fn layernorm_rows_bf16(a: LayerNormRows) {
+    let start = bid() as usize * a.stride as usize;
+    let row = a.norm.row;
+    let row = RowNorm {
+        x: row.x.add(start),
+        y: row.y.add(start),
+        ..row
+    };
+    layer_norm_row(LayerNorm { row, ..a.norm }, rbf16);
 }
 
 #[unsafe(no_mangle)]

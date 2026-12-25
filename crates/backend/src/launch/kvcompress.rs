@@ -3,17 +3,21 @@
 //! (1000); the wrappers take references, so that refusal has no Rust spelling and the guards start
 //! at the geometry.
 
-use super::{Rows, any_nonpositive, elementwise, refuse_first, run};
+use super::{Checked, Rows, any_nonpositive, elementwise, elementwise_cells, refuse_first, run};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::CompGeom;
 use rivoli_abi::geom::{
     COMPRESS_BLOCK, COMPRESS_ENTS_MAX, COMPRESS_LDS_BYTES, GEMM_BF16_BLOCK, GEMM_BF16_LDS_BYTES,
     GEMM_BF16_ROWS, WAVE,
 };
-use rivoli_abi::kernarg::{CompressDecode, CompressPrefill, Deposit, GemmBf16, Strided};
+use rivoli_abi::kernarg::{
+    CompressDecode, CompressPrefill, Deposit, GemmBf16, GemmBf16Grouped, SoftmaxPool4, Strided,
+};
 use std::ffi::c_void;
 
 static GEMM_BF16: Kernel<GemmBf16> = Kernel::new(c"gemm_bf16");
+static GEMM_BF16_GROUPED: Kernel<GemmBf16Grouped> = Kernel::new(c"gemm_bf16_grouped");
+static SOFTMAX_POOL4_BF16: Kernel<SoftmaxPool4> = Kernel::new(c"softmax_pool4_bf16");
 static KV_COMPRESS_DEPOSIT: Kernel<Strided<Deposit>> = Kernel::new(c"kv_compress_deposit");
 static KV_COMPRESS_PREFILL: Kernel<CompressPrefill> = Kernel::new(c"kv_compress_prefill");
 static KV_COMPRESS_DECODE: Kernel<CompressDecode> = Kernel::new(c"kv_compress_decode");
@@ -27,21 +31,64 @@ pub(crate) fn gemm_bf16_threads(a: &GemmBf16) -> i64 {
 
 /// [`gemm_bf16_threads`] in elementwise blocks (`GEMM_BF16_BLOCK` = `ELEMENTWISE_BLOCK`), refused
 /// where the C's one wave per output is.
-///
+fn gemm_bf16_checked(a: &GemmBf16) -> Checked {
+    if any_nonpositive(&[a.m, a.n, a.k]) {
+        return Err(1001);
+    }
+    elementwise(i64::from(a.m) * i64::from(a.n) * i64::from(WAVE))
+        .and_then(|_| elementwise(gemm_bf16_threads(a)))
+        .map(|g| Geometry {
+            lds: LdsBytes(GEMM_BF16_LDS_BYTES),
+            ..g
+        })
+}
+
 /// # Safety
 /// The `launch_gemm_bf16` contract.
 pub(crate) unsafe fn rivoli_gemm_bf16(a: GemmBf16, stream: *mut c_void) -> i32 {
-    let checked = if any_nonpositive(&[a.m, a.n, a.k]) {
-        Err(1001)
-    } else {
-        elementwise(i64::from(a.m) * i64::from(a.n) * i64::from(WAVE))
-            .and_then(|_| elementwise(gemm_bf16_threads(&a)))
-            .map(|g| Geometry {
-                lds: LdsBytes(GEMM_BF16_LDS_BYTES),
-                ..g
-            })
-    };
-    unsafe { run(&GEMM_BF16, checked, stream, &a) }
+    unsafe { run(&GEMM_BF16, gemm_bf16_checked(&a), stream, &a) }
+}
+
+/// `gemm_bf16`'s refusals and `groups > 0` (1001), whole groups (1004), and whole blocks of eight
+/// outputs in a group (1005): the block's waves share one activation slice. Its geometry.
+fn gemm_bf16_grouped_checked(a: &GemmBf16Grouped) -> Checked {
+    let geom = gemm_bf16_checked(&a.gemm)?;
+    if a.groups <= 0 {
+        return Err(1001);
+    }
+    if a.gemm.n % a.groups != 0 {
+        return Err(1004);
+    }
+    if !(a.gemm.n / a.groups)
+        .cast_unsigned()
+        .is_multiple_of(GEMM_BF16_BLOCK / WAVE)
+    {
+        return Err(1005);
+    }
+    Ok(geom)
+}
+
+/// Extents and `stride >= d` (1001), then `pools · d` inside the `i32` the kernel indexes with
+/// (1002). One thread per pooled channel.
+fn softmax_pool4_checked(a: &SoftmaxPool4) -> Checked {
+    if any_nonpositive(&[a.pools, a.d]) || a.stride < a.d {
+        return Err(1001);
+    }
+    elementwise_cells(a.pools, a.d)
+}
+
+hosts! {
+    /// No C twin.
+    ///
+    /// # Safety
+    /// The `launch_gemm_bf16_grouped` contract.
+    rivoli_gemm_bf16_grouped(; GemmBf16Grouped) => run(GEMM_BF16_GROUPED, gemm_bf16_grouped_checked);
+
+    /// No C twin.
+    ///
+    /// # Safety
+    /// The `launch_softmax_pool4_bf16` contract.
+    rivoli_softmax_pool4_bf16(; SoftmaxPool4) => run(SOFTMAX_POOL4_BF16, softmax_pool4_checked);
 }
 
 /// The compressor's shared refusals (the C's `compress_guard`), in its order: extents and

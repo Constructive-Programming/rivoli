@@ -23,6 +23,10 @@
 //! copy, and carries a block of sentinel words past `n` that no launch may write. A non-bf16
 //! input is outside the operator (the launcher's precondition) and is printed as a datum.
 //!
+//! `silu_mul_clamped_bf16` (GLM-5.3-Flash's `_apply_gate`, transformers 5.26.0
+//! `modeling_glm5_next.py:145-148`) is scored here too: the same two roundings of clamped operands,
+//! so the reference is `tileq` through the same table over operands clamped first.
+//!
 //! The goldens are read through the anchor's own list (`oracles/tests/common/w8a8_goldens.rs`,
 //! included once for the engine's suites by `tests/w8a8/mod.rs`). This suite checks no pin: the
 //! anchor gate holds each file to its `len` and `fnv` there and to the sha256s of
@@ -40,7 +44,7 @@ use common::{
     Census, Got, UNTOUCHED, Want, assert_guards, back, dev, f32b, f32v, hold_all, launched_prefix,
     nan_class_diff, padded, rbf16, stream,
 };
-use rivoli_backend::hip::launch_silu_mul_bf16;
+use rivoli_backend::hip::{launch_silu_mul_bf16, launch_silu_mul_clamped_bf16};
 use rivoli_oracles::golden::bits_differ;
 use rivoli_oracles::tileq::{self, Bf16, GateUp};
 use rivoli_oracles::v4oracle::weights::NamedRng;
@@ -88,9 +92,11 @@ fn spec(g: &[f32], u: &[f32], table: &[Bf16]) -> Vec<f32> {
     g.iter().zip(u).map(one).collect()
 }
 
-/// One scored population: the operands and the reference.
+/// One scored population: the operands, the clamp (`silu_mul_clamped_bf16`'s; without one the
+/// kernel is `silu_mul_bf16`) and the reference.
 struct Pop {
     label: String,
+    limit: Option<f32>,
     g: Vec<f32>,
     u: Vec<f32>,
     want: Vec<f32>,
@@ -103,9 +109,24 @@ impl Pop {
         let want = spec(&g, &u, table);
         Self {
             label: label.to_owned(),
+            limit: None,
             g,
             u,
             want,
+        }
+    }
+
+    /// The same operands through the clamped kernel, against [`spec`] of the operands
+    /// `torch.clamp` hands on: `f32::clamp` propagates a NaN as it does.
+    fn clamped(self, limit: f32, table: &[Bf16]) -> Self {
+        let clamp =
+            |v: &[f32], low: f32| -> Vec<f32> { v.iter().map(|x| x.clamp(low, limit)).collect() };
+        let (g, u) = (clamp(&self.g, f32::NEG_INFINITY), clamp(&self.u, -limit));
+        Self {
+            label: format!("{} clamped at {limit}", self.label),
+            limit: Some(limit),
+            want: spec(&g, &u, table),
+            ..self
         }
     }
 }
@@ -120,7 +141,7 @@ enum Out {
 
 /// The device's `h` for `(g, u)` with the output placed by `out`; the words past `n` are checked
 /// untouched and dropped.
-fn run_as(out: Out, g: &[f32], u: &[f32]) -> Vec<f32> {
+fn run_as(out: Out, limit: Option<f32>, g: &[f32], u: &[f32]) -> Vec<f32> {
     let n = g.len();
     let (mut gb, mut ub) = (dev(&f32b(&padded(g))), dev(&f32b(&padded(u))));
     let mut hb = dev(&f32b(&padded(&vec![UNTOUCHED.0; n])));
@@ -130,11 +151,17 @@ fn run_as(out: Out, g: &[f32], u: &[f32]) -> Vec<f32> {
         Out::OnUp => ub.ptr_mut(),
     };
     let s = stream();
+    let (gp, up) = (gb.ptr().cast(), ub.ptr().cast());
     // SAFETY: each buffer holds `n + TAIL` f32 and the launch covers `n`; `h` is one of them or
     // the fresh third, which the kernel allows (`activation.rs::silu_mul_bf16`); `back` joins
     // the device before any buffer or the stream drops.
-    unsafe { launch_silu_mul_bf16(gb.ptr().cast(), ub.ptr().cast(), n, h.cast(), s.raw()) }
-        .expect("launch");
+    let launched = unsafe {
+        match limit {
+            None => launch_silu_mul_bf16(gp, up, n, h.cast(), s.raw()),
+            Some(limit) => launch_silu_mul_clamped_bf16(gp, up, n, limit, h.cast(), s.raw()),
+        }
+    };
+    launched.expect("launch");
     let written = match out {
         Out::Fresh => &hb,
         Out::OnGate => &gb,
@@ -146,8 +173,8 @@ fn run_as(out: Out, g: &[f32], u: &[f32]) -> Vec<f32> {
 /// `p` on the device: the copy against the reference, and the in-place runs over `g` and over
 /// `u`, in that order, against the copy.
 fn measure(p: &Pop) -> Census {
-    let copy = run_as(Out::Fresh, &p.g, &p.u);
-    let [on_g, on_u] = [Out::OnGate, Out::OnUp].map(|o| run_as(o, &p.g, &p.u));
+    let copy = run_as(Out::Fresh, p.limit, &p.g, &p.u);
+    let [on_g, on_u] = [Out::OnGate, Out::OnUp].map(|o| run_as(o, p.limit, &p.g, &p.u));
     Census::measure(&p.label, Want(&p.want), Got(&copy), &[&on_g, &on_u])
 }
 
@@ -163,6 +190,7 @@ fn score_all(pops: Vec<Pop>) {
 fn table_pop(salt: &str) -> Pop {
     Pop {
         label: format!("{salt} act_fn table, u = 1"),
+        limit: None,
         g: (0..=u16::MAX).map(bf).collect(),
         u: vec![1.0; PATTERNS],
         want: table(salt),
@@ -180,6 +208,7 @@ fn h_pop(g: &GoldenSet, draw: &str, origin: &str) -> Pop {
     let tap = swiglu_tap(g, draw, origin);
     Pop {
         label: format!("{origin} {draw}: golden h tap"),
+        limit: None,
         g: tap.gate,
         u: tap.up,
         want: tap.h,
@@ -357,16 +386,90 @@ fn signed_zero(table: &[Bf16]) -> Pop {
     pop
 }
 
+fn edges(t: &[Bf16]) -> [Pop; 5] {
+    [
+        ties(t),
+        inf_edge(t),
+        non_finite(t),
+        subnormal(t),
+        signed_zero(t),
+    ]
+}
+
 #[test]
 fn constructed_pairs_reach_every_edge() {
+    score_all(edges(&act_table()).into());
+}
+
+/// GLM-5.3-Flash's `swiglu_limit`, and two that clamp most of an ordinary draw.
+const LIMITS: [f32; 3] = [10.0, 0.75, 3.0];
+
+/// `n` gates and ups of ordinary size, a few times the limits.
+fn ordinary(seed: usize, n: usize) -> Vec<(f32, f32)> {
+    let mut r = NamedRng::new(&format!("silu-mul-clamped {seed}"));
+    let mut draw = || rbf16(r.unit() * 25.0);
+    (0..n).map(|_| (draw(), draw())).collect()
+}
+
+#[test]
+fn clamped_pairs_are_bitwise_the_spec_of_clamped_operands() {
     let t = act_table();
-    score_all(vec![
-        ties(&t),
-        inf_edge(&t),
-        non_finite(&t),
-        subnormal(&t),
-        signed_zero(&t),
-    ]);
+    let all: Vec<u16> = (0..=u16::MAX).collect();
+    let mut pops = Vec::new();
+    for limit in LIMITS {
+        let gates = grid(all.iter().copied(), &[0x3f80]);
+        let ups = grid([0x4040], &all);
+        let grids = [
+            Pop::of_spec("every gate, u = 1", &gates, &t),
+            Pop::of_spec("every up, g = 3", &ups, &t),
+        ];
+        let all = grids.into_iter().chain(edges(&t));
+        pops.extend(all.map(|pop| pop.clamped(limit, &t)));
+    }
+    for seed in 0..64 {
+        let pairs = ordinary(seed, 1021);
+        let pop = Pop::of_spec(&format!("seed {seed}"), &pairs, &t);
+        pops.push(pop.clamped(LIMITS[seed % LIMITS.len()], &t));
+    }
+    score_all(pops);
+}
+
+/// A host kernel: `(gate, up)` to the stored word.
+type Model<'a> = &'a dyn Fn(f32, f32) -> f32;
+
+/// The wrong clamps, each a host model that must leave the reference on the data the kernel is
+/// scored on: none at all, a gate clamped from below too, an up clamped from above only, a NaN
+/// answered with the limit (`minnum`), and one rounding.
+#[test]
+fn the_clamped_references_separate_the_wrong_clamps() {
+    let t = act_table();
+    let limit = LIMITS[0];
+    let mut pairs = ordinary(0, 4096);
+    pairs.extend(grid([0x7fc0, 0x3f80], &[0x7fc0, 0x3f80]));
+    let pop = Pop::of_spec("clamp defects", &pairs, &t).clamped(limit, &t);
+    let act = tileq::table_act(&t);
+    let twice = |g: f32, u: f32| rbf16(act(g) * u);
+    let both = |v: f32| v.clamp(-limit, limit);
+    let above = |v: f32| v.clamp(f32::NEG_INFINITY, limit);
+    let models: [(&str, Model); 5] = [
+        ("no clamp", &twice),
+        ("gate clamped from below", &|g, u| twice(both(g), both(u))),
+        ("up clamped from above only", &|g, u| {
+            twice(above(g), above(u))
+        }),
+        ("NaN answered with the limit", &|g, u| {
+            twice(g.min(limit), u.min(limit).max(-limit))
+        }),
+        ("one rounding", &|g, u| {
+            rbf16(rivoli_core::num::silu(above(g)) * both(u))
+        }),
+    ];
+    for (defect, model) in models {
+        let wrong: Vec<f32> = pairs.iter().map(|&(g, u)| model(g, u)).collect();
+        let d = nan_class_diff(Want(&pop.want), Got(&wrong));
+        println!("RED {defect}: {} of {} words", d.differing, d.words);
+        assert!(d.differing > 0, "cannot see: {defect}");
+    }
 }
 
 #[test]
@@ -374,9 +477,9 @@ fn a_non_bf16_input_is_printed_as_a_datum() {
     let mut r = NamedRng::new("silu-mul-non-bf16");
     let (g, u): (Vec<f32>, Vec<f32>) = (0..4096).map(|_| (r.unit() * 4.0, r.unit() * 4.0)).unzip();
     let off_grid = g.iter().chain(&u).filter(|v| rbf16(**v) != **v).count();
-    let raw = run_as(Out::Fresh, &g, &u);
+    let raw = run_as(Out::Fresh, None, &g, &u);
     let round = |v: &[f32]| v.iter().map(|&x| rbf16(x)).collect::<Vec<f32>>();
-    let rounded = run_as(Out::Fresh, &round(&g), &round(&u));
+    let rounded = run_as(Out::Fresh, None, &round(&g), &round(&u));
     println!(
         "non-bf16 datum: {} of {} outputs differ between (g, u) and their rbf16 ({off_grid} \
          operands off the bf16 grid)",
@@ -396,4 +499,14 @@ fn malformed_launches_are_refused() {
     // SAFETY: every case is refused before a launch, so nothing reads or writes `b`.
     let go = |n| unsafe { launch_silu_mul_bf16(p.cast_const(), p.cast_const(), n, p, s.raw()) };
     assert_guards(REFUSALS.map(|(code, what, n)| (code, what, go(n))));
+    let q = p.cast_const();
+    // SAFETY: as above.
+    let clamped = |n, limit| unsafe { launch_silu_mul_clamped_bf16(q, q, n, limit, p, s.raw()) };
+    assert_guards([
+        (1001, "clamped n = 0", clamped(0, 10.0)),
+        (1006, "limit 0", clamped(1, 0.0)),
+        (1006, "limit -1", clamped(1, -1.0)),
+        (1006, "limit inf", clamped(1, f32::INFINITY)),
+        (1006, "limit NaN", clamped(1, f32::NAN)),
+    ]);
 }
