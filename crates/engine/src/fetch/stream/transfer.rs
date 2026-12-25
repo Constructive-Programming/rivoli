@@ -92,9 +92,11 @@ impl Streamer {
                     w.len
                 ));
             }
-            // Fused MXFP8 rANS: the compressed `FMX8` record goes whole into the pool slot; the
-            // fused MoE kernel decodes it on the fly from there.
-            BlockCodec::RansMxfp8 => unsafe { self.copy_window(ud, 0..w.nbytes, stream) }?,
+            // Fused rANS: the compressed record goes whole into the pool slot; the fused MoE
+            // kernel decodes it on the fly from there.
+            BlockCodec::RansMxfp8 | BlockCodec::RansFp8 => {
+                unsafe { self.copy_window(ud, 0..w.nbytes, stream) }?
+            }
             BlockCodec::Raw => unsafe { self.copy_window(ud, w.useful(), stream) }?,
         }
         Ok(())
@@ -108,7 +110,7 @@ impl Streamer {
         match read.codec {
             BlockCodec::Raw => (dst.ptr, read.len),
             BlockCodec::RansHead(_) => (dst.ptr, read.raw_len),
-            BlockCodec::RansMxfp8 => (dst.ptr, read.window().nbytes),
+            BlockCodec::RansMxfp8 | BlockCodec::RansFp8 => (dst.ptr, read.window().nbytes),
             BlockCodec::Zstd(_) | BlockCodec::Rans if dst.decode_dst.is_null() => {
                 (dst.ptr, read.raw_len)
             }

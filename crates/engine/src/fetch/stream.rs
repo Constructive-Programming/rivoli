@@ -368,7 +368,7 @@ impl Streamer {
     /// Until this read's [`reap`](Self::reap) work has retired, `dst` must own: `len` writable
     /// bytes for a raw span; `raw_len` for a span decoded into it (zstd, a rANS head, or
     /// rANS with a null `decode_dst`); the window's `nbytes` — `len` rounded up to [`ALIGN`] — for a record kept
-    /// whole (fused MXFP8, or rANS with a non-null `decode_dst`, which must then own `raw_len`).
+    /// whole (fused rANS, or rANS with a non-null `decode_dst`, which must then own `raw_len`).
     /// `slot` must not be in use by a read whose bounce copy has not yet retired (the caller's
     /// ticket gate).
     pub unsafe fn queue(&mut self, fd: RawFd, span: DiskSpan, dst: ReadDst) -> Result<()> {

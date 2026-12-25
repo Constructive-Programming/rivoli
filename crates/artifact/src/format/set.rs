@@ -110,10 +110,11 @@ pub(super) enum Blocks {
     },
     /// An upstream snapshot read in place ([`super::regions`]).
     Snapshot(super::regions::SnapshotTable),
-    /// A rANS-head copy of a snapshot ([`super::copy`]): one v5 layer file per layer, one region
-    /// per expert at slot base, in the snapshot's slot layout — `stride` and `proj` are the
-    /// snapshot's, taken from it at open, so the two cannot disagree.
+    /// A compressed copy of a snapshot ([`super::copy`]): one v5 or v6 layer file per layer, one
+    /// region per expert at slot base, in the snapshot's slot layout — `fmt`, `stride` and `proj`
+    /// are the snapshot's, taken from it at open, so the two cannot disagree.
     Copy {
+        fmt: RoutedFmt,
         layers: Vec<LayerFile>,
         stride: usize,
         proj: [usize; 6],
@@ -132,7 +133,9 @@ impl ExpertSet {
                 fmt.slot_offsets(d.expert_in, d.moe_inter),
             ),
             Blocks::Snapshot(t) => (t.fmt, t.stride, t.proj),
-            Blocks::Copy { stride, proj, .. } => (RoutedFmt::F4, *stride, *proj),
+            Blocks::Copy {
+                fmt, stride, proj, ..
+            } => (*fmt, *stride, *proj),
         };
         Self {
             blocks,

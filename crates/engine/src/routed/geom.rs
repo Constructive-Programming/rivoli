@@ -90,14 +90,14 @@ pub(super) enum PoolKind {
     /// Every block is rANS and the records are smaller than the raw slot: the pool stores
     /// compressed records and decodes into a per-layer scratch slot on demand.
     Rans,
-    /// Every block is fused MXFP8 rANS (`FMX8`) and the records are smaller than the raw slot:
-    /// the pool stores compressed records with ZERO decode scratch VMM and the fused MoE kernel
-    /// consumes them straight from the slot.
-    FusedMxfp8,
+    /// Every block is one fused rANS record (`FMX8` or `FFP8`) and the records are smaller than
+    /// the raw slot: the pool stores compressed records with ZERO decode scratch VMM and the fused
+    /// MoE kernel consumes them straight from the slot.
+    Fused,
 }
 
 /// What a pool slot holds, and the bytes it occupies, from the table. A set whose every block
-/// is rANS (or every block fused MXFP8 rANS) with records smaller than the raw slot keeps them
+/// is rANS (or every block a fused rANS record) with records smaller than the raw slot keeps them
 /// compressed in a slot sized to the largest aligned record; any other set holds raw experts at
 /// `stride`.
 fn pool_kind(table: &[ReadRegion], stride: usize) -> (PoolKind, usize) {
@@ -107,9 +107,9 @@ fn pool_kind(table: &[ReadRegion], stride: usize) -> (PoolKind, usize) {
         .max()
         .unwrap_or(stride);
     let all = |f: fn(BlockCodec) -> bool| table.iter().all(|r| f(r.span.codec));
-    match (all(BlockCodec::is_rans), all(BlockCodec::is_rans_mxfp8)) {
+    match (all(BlockCodec::is_rans), all(BlockCodec::is_fused_rans)) {
         (true, _) if max_disk < stride => (PoolKind::Rans, max_disk),
-        (_, true) if max_disk < stride => (PoolKind::FusedMxfp8, max_disk),
+        (_, true) if max_disk < stride => (PoolKind::Fused, max_disk),
         _ => (PoolKind::Raw, stride),
     }
 }

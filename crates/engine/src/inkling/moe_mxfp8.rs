@@ -157,7 +157,7 @@ impl InklingEngine<'_> {
             .pin
             .pool_for(layer)
             .with_context(|| format!("no routed pool serves layer {layer}"))?;
-        let fused_rans = routed.is_fused_mxfp8_rans();
+        let fused_rans = routed.is_fused_rans();
         let x_in = MoeX {
             x: rows.x,
             cfg: self.cfg,

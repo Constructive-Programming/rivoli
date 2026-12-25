@@ -1,6 +1,6 @@
 //! ExpertHeader v2/v3/v4: an indexed block container where every routed or shared expert block
 //! is stored raw (`FLAG_RAW`) or compressed — chunked zstd (`FLAG_ZSTD`) in v2, Wave32 rANS
-//! (`FLAG_RANS`) in v3, fused MXFP8 rANS (`FLAG_RANS_MXFP8`) in v4.
+//! (`FLAG_RANS`) in v3, fused MXFP8 rANS (`FLAG_RANS_MXFP8`) in v4, fused FP8 rANS (`FLAG_RANS_FP8`) in v6.
 //!
 //! The index table starts at byte 40 — right after the fixed 40-byte [`ExpertHeader`] — and
 //! holds one 16-byte [`IndexEntry`] per block (`0..total_blocks`). Data begins at
@@ -13,6 +13,7 @@ use super::header::{EXPERT_HEADER_BYTES, ExpertHeader};
 use super::regions::DiskSpan;
 use crate::quant::{ExpertBlocks, VQ_ALIGN};
 use crate::rans::{self, RANS_RECORD_HEADER_BYTES};
+use crate::rans_fp8::{self, FFP8_HEADER_BYTES};
 use crate::rans_mxfp8::{self, FMX8_HEADER_BYTES};
 use crate::zstd;
 
@@ -29,6 +30,8 @@ pub const FLAG_RANS_MXFP8: u32 = 3;
 /// Block is a rANS-head record (v5): a `RAN4` record of the block's first `head` raw bytes, then
 /// the remaining raw bytes stored verbatim — see [`BlockCodec::RansHead`].
 pub const FLAG_RANS_HEAD: u32 = 4;
+/// Block is a fused FP8 Wave32 rANS record (`FFP8`, `disk_len >= 32 && disk_len < expert_bytes`).
+pub const FLAG_RANS_FP8: u32 = 5;
 
 /// Compression codec a layer file's compressed blocks use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +45,8 @@ pub enum LayerCodec {
     /// rANS head + raw tail (v5): the first `head` raw bytes of every block as one `RAN4` record,
     /// the rest verbatim after it.
     RansHead(u32),
+    /// Fused FP8 Wave32 11-bit 4-state rANS (v6), one `FFP8` record per block.
+    RansFp8,
 }
 
 impl LayerCodec {
@@ -52,6 +57,7 @@ impl LayerCodec {
             Self::Rans => FLAG_RANS,
             Self::RansMxfp8 => FLAG_RANS_MXFP8,
             Self::RansHead(_) => FLAG_RANS_HEAD,
+            Self::RansFp8 => FLAG_RANS_FP8,
         }
     }
 
@@ -62,6 +68,7 @@ impl LayerCodec {
             Self::Rans => BlockCodec::Rans,
             Self::RansMxfp8 => BlockCodec::RansMxfp8,
             Self::RansHead(h) => BlockCodec::RansHead(h),
+            Self::RansFp8 => BlockCodec::RansFp8,
         }
     }
 }
@@ -79,6 +86,7 @@ pub enum BlockCodec {
     /// and its e2m1 weights the tail (97% of raw under any order-0 coder, so kept as they are):
     /// one contiguous read per expert, decoded on the GPU from the bounce arena.
     RansHead(u32),
+    RansFp8,
 }
 
 impl BlockCodec {
@@ -96,6 +104,16 @@ impl BlockCodec {
 
     pub fn is_rans_mxfp8(self) -> bool {
         matches!(self, Self::RansMxfp8)
+    }
+
+    pub fn is_rans_fp8(self) -> bool {
+        matches!(self, Self::RansFp8)
+    }
+
+    /// Whether the record is one fused rANS expert, which a pool keeps whole and its kernels
+    /// decode as they multiply.
+    pub fn is_fused_rans(self) -> bool {
+        self.is_rans_mxfp8() || self.is_rans_fp8()
     }
 
     /// Whether a block's decode runs on the GPU straight out of the read's bounce window, which
@@ -118,6 +136,7 @@ impl BlockCodec {
             Self::Zstd(chunks) => zstd::decompress_chunks_into(record, chunks, dst),
             Self::Rans => rans::decode_block_into(record, dst),
             Self::RansMxfp8 => rans_mxfp8::decode_mxfp8_expert_into(record, dst),
+            Self::RansFp8 => rans_fp8::decode_fp8_expert_into(record, dst),
             Self::RansHead(head) => {
                 let (rec, tail) =
                     record.split_at(rans_head_record_len(record.len(), dst.len(), head)?);
@@ -133,7 +152,7 @@ impl BlockCodec {
     pub fn zstd_chunks(self) -> u8 {
         match self {
             Self::Zstd(k) => k,
-            Self::Raw | Self::Rans | Self::RansMxfp8 | Self::RansHead(_) => 0,
+            Self::Raw | Self::Rans | Self::RansMxfp8 | Self::RansHead(_) | Self::RansFp8 => 0,
         }
     }
 }
@@ -177,7 +196,7 @@ impl IndexEntry {
         match self.flags {
             FLAG_RAW => Ok(BlockCodec::Raw),
             f if f == layer.flag() => Ok(layer.block()),
-            FLAG_ZSTD | FLAG_RANS | FLAG_RANS_MXFP8 => {
+            FLAG_ZSTD | FLAG_RANS | FLAG_RANS_MXFP8 | FLAG_RANS_FP8 => {
                 bail!("flag {} is illegal under {layer:?} codec", self.flags)
             }
             other => bail!("unknown flags {other}"),
@@ -264,9 +283,10 @@ fn check_entry_len(i: usize, e: IndexEntry, dims: IndexDims) -> Result<()> {
                 "block {i}: rANS-head disk_len {disk_len} does not shrink {bytes}"
             );
         }
-        c @ (BlockCodec::Rans | BlockCodec::RansMxfp8) => {
+        c @ (BlockCodec::Rans | BlockCodec::RansMxfp8 | BlockCodec::RansFp8) => {
             let floor = match c {
                 BlockCodec::RansMxfp8 => FMX8_HEADER_BYTES,
+                BlockCodec::RansFp8 => FFP8_HEADER_BYTES,
                 _ => RANS_RECORD_HEADER_BYTES,
             };
             ensure!(
@@ -430,12 +450,12 @@ fn write_header_and_index(
     Ok(())
 }
 
-/// Write one v2 (chunked-zstd), v3 (Wave32 rANS) or v4 (fused MXFP8 rANS) layer file from
+/// Write one indexed layer file (v2 chunked-zstd to v6 fused FP8 rANS) from
 /// `spec`, atomically via `<path>.<pid>.part` + rename.
 ///
 /// `fill` receives each block index and a buffer of `geometry.bytes` bytes that it MUST fill
 /// completely. Each block is compressed on its own with [`zstd::compress_chunks`] (v2) or
-/// [`rans::encode_block`] (v3) or [`rans_mxfp8::encode_mxfp8_expert`] (v4); if the compressed record is not smaller than raw or does not
+/// the header's codec; if the compressed record is not smaller than raw or does not
 /// fit `stride`, the block is stored raw (`FLAG_RAW`) instead. Only one block's raw +
 /// compressed buffers are live at a time.
 pub fn write_compressed_expert_layer(
@@ -450,7 +470,7 @@ pub fn write_compressed_expert_layer(
     } = spec;
     let codec = header.layer_codec()?.with_context(|| {
         format!(
-            "write_compressed_expert_layer requires a v2, v3, or v4 header, got version {}",
+            "write_compressed_expert_layer requires an indexed (v2 to v6) header, got version {}",
             header.version
         )
     })?;
@@ -461,7 +481,7 @@ pub fn write_compressed_expert_layer(
             geometry.bytes
         ),
         LayerCodec::RansHead(_) => {}
-        LayerCodec::Rans | LayerCodec::RansMxfp8 => ensure!(
+        LayerCodec::Rans | LayerCodec::RansMxfp8 | LayerCodec::RansFp8 => ensure!(
             header.reserved == 0,
             "v{} header reserved {:#x} must be zero",
             header.version,
@@ -508,6 +528,16 @@ pub fn write_rans_expert_layer(
     write_compressed_expert_layer(spec, fill)
 }
 
+/// One whole expert as a fused codec's record, at the header's dims.
+fn fused_record(
+    encode: fn(&[u8], usize, usize) -> Result<Vec<u8>>,
+    raw: &[u8],
+    header: &ExpertHeader,
+) -> Result<Option<Vec<u8>>> {
+    let (expert_in, moe_inter) = (header.expert_in as usize, header.moe_inter as usize);
+    encode(raw, expert_in, moe_inter).map(Some)
+}
+
 fn compress_block(
     raw: &[u8],
     header: &ExpertHeader,
@@ -522,11 +552,8 @@ fn compress_block(
             }
             Ok(Some(rans::encode_block(raw)?))
         }
-        LayerCodec::RansMxfp8 => Ok(Some(rans_mxfp8::encode_mxfp8_expert(
-            raw,
-            header.expert_in as usize,
-            header.moe_inter as usize,
-        )?)),
+        LayerCodec::RansMxfp8 => fused_record(rans_mxfp8::encode_mxfp8_expert, raw, header),
+        LayerCodec::RansFp8 => fused_record(rans_fp8::encode_fp8_expert, raw, header),
         LayerCodec::RansHead(head) => {
             let (head, tail) = raw.split_at(head as usize);
             let mut record = rans::encode_block(head)?;

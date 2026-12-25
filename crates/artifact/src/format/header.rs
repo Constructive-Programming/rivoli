@@ -56,6 +56,8 @@ pub const MXFP8_MAGIC: [u8; 4] = *b"MX8\0";
 /// under e4m3 scales per 16 plus a factor tail. Its own magic because an `.f4` block of the same
 /// dims differs only in its scale grid (one byte per 32, not per 16) and its missing tail.
 pub const NVFP4_MAGIC: [u8; 4] = *b"NV4\0";
+/// Block-128 FP8 experts in a snapshot's slot layout (a v6 copy).
+pub const FP8_MAGIC: [u8; 4] = *b"FP8\0";
 pub const EXPERT_HEADER_BYTES: usize = 40;
 
 impl ExpertHeader {
@@ -73,6 +75,10 @@ impl ExpertHeader {
     /// nonzero multiple of the O_DIRECT block inside the stride. Opened only beside the snapshot
     /// it was made from (`ExpertSet::open_copy`), which supplies the slot layout.
     pub const VERSION_V5: u32 = 5;
+    /// Version 6: indexed `.fp8` blocks in an upstream snapshot's slot layout, each a fused FP8
+    /// Wave32 rANS record (`FLAG_RANS_FP8`); `reserved == 0`. Opened only beside its snapshot,
+    /// like v5.
+    pub const VERSION_V6: u32 = 6;
 
     /// A header for one layer file. `stride` is the value the WRITER indexes blocks with,
     /// passed in rather than re-derived here: re-deriving would let the header disagree
@@ -126,11 +132,22 @@ impl ExpertHeader {
         h
     }
 
-    /// Chunks per expert block: `0` for versions 1, 3, 4 and 5; for version 2 validates the reserved
+    /// A version-6 header for a fused FP8 Wave32 rANS copy; `reserved` is zero.
+    pub fn new_v6(magic: [u8; 4], d: LayerDims) -> Self {
+        let mut h = Self::new(magic, d);
+        h.version = Self::VERSION_V6;
+        h
+    }
+
+    /// Chunks per expert block: `0` for versions 1 and 3 to 6; for version 2 validates the reserved
     /// encoding (`reserved >> 8 == 0`, low byte >= 1) and returns the low byte.
     pub fn chunks_per_block(&self) -> Result<u8> {
         match self.version {
-            Self::VERSION_V1 | Self::VERSION_V3 | Self::VERSION_V4 | Self::VERSION_V5 => Ok(0),
+            Self::VERSION_V1
+            | Self::VERSION_V3
+            | Self::VERSION_V4
+            | Self::VERSION_V5
+            | Self::VERSION_V6 => Ok(0),
             Self::VERSION_V2 => {
                 ensure!(
                     self.reserved >> 8 == 0,
@@ -145,7 +162,7 @@ impl ExpertHeader {
         }
     }
 
-    /// The codec an indexed (v2/v3/v4) layer file's compressed blocks use; `None` for a v1
+    /// The codec an indexed (v2 to v6) layer file's compressed blocks use; `None` for a v1
     /// file, whose blocks sit at a fixed stride.
     pub fn layer_codec(&self) -> Result<Option<LayerCodec>> {
         Ok(match self.version {
@@ -156,6 +173,7 @@ impl ExpertHeader {
             Self::VERSION_V5 => Some(LayerCodec::RansHead(
                 u32::try_from(self.reserved).context("v5 head exceeds u32")?,
             )),
+            Self::VERSION_V6 => Some(LayerCodec::RansFp8),
             other => bail!("unsupported expert header version {other}"),
         })
     }
@@ -234,18 +252,8 @@ impl ExpertHeader {
                     self.reserved
                 );
             }
-            Self::VERSION_V4 => {
-                ensure!(
-                    fmt == RoutedFmt::MxFp8,
-                    ".{} cannot carry a v4 fused-MXFP8 header",
-                    fmt.ext()
-                );
-                ensure!(
-                    self.reserved == 0,
-                    "v4 header reserved {:#x} must be zero",
-                    self.reserved
-                );
-            }
+            Self::VERSION_V4 => self.check_fused(fmt, RoutedFmt::MxFp8, "MXFP8")?,
+            Self::VERSION_V6 => self.check_fused(fmt, RoutedFmt::Fp8, "FP8")?,
             Self::VERSION_V5 => {
                 let head = self.reserved;
                 ensure!(
@@ -263,9 +271,25 @@ impl ExpertHeader {
                 ".{} version {other} is not one of {}..={}",
                 fmt.ext(),
                 Self::VERSION_V1,
-                Self::VERSION_V5
+                Self::VERSION_V6
             ),
         }
+        Ok(())
+    }
+
+    /// A fused-codec header (v4, v6): its one format, and nothing in `reserved`.
+    fn check_fused(&self, fmt: RoutedFmt, only: RoutedFmt, codec: &str) -> Result<()> {
+        let v = self.version;
+        ensure!(
+            fmt == only,
+            ".{} cannot carry a v{v} fused-{codec} header",
+            fmt.ext()
+        );
+        ensure!(
+            self.reserved == 0,
+            "v{v} header reserved {:#x} must be zero",
+            self.reserved
+        );
         Ok(())
     }
 }
@@ -292,8 +316,8 @@ pub enum RoutedFmt {
     /// `n_experts` blocks, no shared one, a 16-byte factor tail after each block's down scales.
     Nvfp4,
     /// FP8 e4m3 weights with one F32 inverse scale per 128x128 tile, as an upstream FP8
-    /// checkpoint ships a gated MLP. No layer-file form: read from a snapshot in place only
-    /// ([`super::expert::FP8_NAMING`]; the slot is `super::expert::fp8_slot`). No shared block.
+    /// checkpoint ships a gated MLP. Read from a snapshot in place ([`super::expert::FP8_NAMING`];
+    /// the slot is `super::expert::fp8_slot`), or from the v6 copy of one. No shared block.
     Fp8,
 }
 
@@ -342,14 +366,14 @@ impl RoutedFmt {
         }
     }
 
-    /// The magic the file's header must carry, or `None` for the headerless `.i4` (and for
-    /// [`Self::Fp8`], which has no file).
+    /// The magic the file's header must carry, or `None` for the headerless `.i4`.
     /// `.i4` gets away without one only because it is a twin of a `.vq3` that was already
     /// validated against the same dims; `.vq3` and `.f4` are standalone and carry one.
     pub fn magic(self) -> Option<[u8; 4]> {
         match self {
             RoutedFmt::Vq3 => Some(VQ3_MAGIC),
-            RoutedFmt::I4 | RoutedFmt::Fp8 => None,
+            RoutedFmt::I4 => None,
+            RoutedFmt::Fp8 => Some(FP8_MAGIC),
             RoutedFmt::F4 => Some(F4_MAGIC),
             RoutedFmt::MxFp8 => Some(MXFP8_MAGIC),
             RoutedFmt::Nvfp4 => Some(NVFP4_MAGIC),

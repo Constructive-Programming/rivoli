@@ -56,7 +56,13 @@ fn pool_kind_keeps_records_only_when_every_block_is_one_rans_codec_and_smaller()
     );
     assert_eq!(
         pool_kind(&[fmx8(2 * A), fmx8(A)], STRIDE),
-        (PoolKind::FusedMxfp8, 2 * A)
+        (PoolKind::Fused, 2 * A)
+    );
+    // The FP8 record is kept the same way, its slot the largest aligned record.
+    let ffp8 = |len| region(0, len, BlockCodec::RansFp8);
+    assert_eq!(
+        pool_kind(&[ffp8(A - 4), ffp8(2 * A + 4)], STRIDE),
+        (PoolKind::Fused, 3 * A)
     );
     // One raw (incompressible) block among them: the pool holds raw experts.
     assert_eq!(

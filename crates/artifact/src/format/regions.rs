@@ -24,7 +24,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
 use super::compressed::BlockCodec;
-use super::expert::{ExpertNaming, F4_NAMING_V4};
+use super::expert::{ExpertNaming, F4_NAMING_V4, FP8_NAMING};
 use super::header::RoutedFmt;
 use super::set::{Blocks, ExpertSet, SetDims};
 use super::tensors::Safetensors;
@@ -399,12 +399,22 @@ impl SnapshotTable {
     }
 }
 
+/// What a `transformers` multimodal wrapper prefixes its decoder's tensor names with.
+pub const WRAPPED_DECODER: &str = "model.language_model.";
+
 impl ExpertSet {
     /// [`Self::open_snapshot`] under DeepSeek-V4's own tensor names
     /// ([`crate::quant::v4_expert_base`]), the trunk's routed experts.
     pub fn open_v4_snapshot(st: &Safetensors, d: SetDims) -> Result<Self> {
         let n = d.n_experts;
         Self::open_snapshot(st, &|l, e| crate::quant::v4_expert_base(l, e, n), d)
+    }
+
+    /// [`Self::open_snapshot_as`] for block-128 FP8 experts under the names a `transformers`
+    /// multimodal wrapper gives its decoder's: GLM-5.3-Flash's routed experts.
+    pub fn open_fp8_snapshot(st: &Safetensors, d: SetDims) -> Result<Self> {
+        let name = |l: usize, e: usize| format!("{WRAPPED_DECODER}layers.{l}.mlp.experts.{e}");
+        Self::open_snapshot_as(st, &name, &FP8_NAMING, d)
     }
 
     /// [`Self::open_snapshot_as`] for FP4 experts whose projections are spelled as DeepSeek-V4

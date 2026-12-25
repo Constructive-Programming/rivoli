@@ -1,5 +1,5 @@
 //! One routed layer file opened for the expert stream: the O_DIRECT fd, where its blocks
-//! live (a fixed v1 stride or a validated v2/v3/v4 index), and the [`ReadRegion`] each block
+//! live (a fixed v1 stride or a validated index), and the [`ReadRegion`] each block
 //! is read as.
 
 use anyhow::{Context, Result, ensure};
@@ -17,7 +17,7 @@ pub(super) struct LayerFile {
     expert_bytes: usize,
 }
 
-/// Where one layer file's blocks live: fixed v1 stride, or a validated v2/v3/v4 index table.
+/// Where one layer file's blocks live: fixed v1 stride, or a validated index table.
 enum LayerLayout {
     Fixed { hbytes: usize },
     Indexed(LayerIndex),
@@ -48,6 +48,17 @@ impl LayerFile {
         }
     }
 
+    /// The first block an indexed file stores verbatim.
+    pub(super) fn raw_block(&self) -> Option<usize> {
+        match &self.layout {
+            LayerLayout::Fixed { .. } => None,
+            LayerLayout::Indexed(i) => i
+                .entries
+                .iter()
+                .position(|e| e.flags == compressed::FLAG_RAW),
+        }
+    }
+
     /// Whether this file holds at least one compressed (zstd or rANS) block.
     pub(super) fn any_compressed(&self) -> bool {
         match &self.layout {
@@ -70,32 +81,33 @@ struct LayerOpen<'a> {
 /// What a layer file is opened as.
 #[derive(Clone, Copy)]
 enum Opening {
-    /// A routed set in its format's own block geometry; a v5 rANS-head copy is refused.
+    /// A routed set in its format's own block geometry; a snapshot's copy is refused.
     Routed,
-    /// A v5 rANS-head copy, required, whose blocks are each `expert_bytes` long — its snapshot's
+    /// A v5 or v6 copy of a snapshot, required, whose blocks are each `expert_bytes` long — its snapshot's
     /// slot image.
     Copy { expert_bytes: usize },
 }
 
 /// Open one layer file O_DIRECT and confront it with `want`: its 40-byte header where the
 /// format carries one ([`RoutedFmt::magic`]), its exact length for v1, or its validated index
-/// table for v2/v3/v4.
+/// table for v2 and up.
 ///
-/// A v5 rANS-head copy file is refused here: it holds a SNAPSHOT's slot layout, which `fmt`'s
+/// A v5 or v6 copy file is refused here: it holds a SNAPSHOT's slot layout, which `fmt`'s
 /// offsets do not describe, so opened as `fmt` it would stream every projection from the wrong
 /// place and fail no other check. [`open_copy_layer`] is its only opener.
 pub(super) fn open_layer(dir: &str, fmt: RoutedFmt, want: LayerDims) -> Result<LayerFile> {
     open_any(dir, fmt, want, Opening::Routed)
 }
 
-/// Open one v5 rANS-head copy file, whose blocks are each `expert_bytes` long — its snapshot's
-/// slot image — whatever `.f4`'s own block geometry says. Any other version is refused.
+/// Open one v5 or v6 copy file, whose blocks are each `expert_bytes` long — its snapshot's slot
+/// image — whatever `fmt`'s own block geometry says. Any other version is refused.
 pub(super) fn open_copy_layer(
     dir: &str,
+    fmt: RoutedFmt,
     want: LayerDims,
     expert_bytes: usize,
 ) -> Result<LayerFile> {
-    open_any(dir, RoutedFmt::F4, want, Opening::Copy { expert_bytes })
+    open_any(dir, fmt, want, Opening::Copy { expert_bytes })
 }
 
 fn open_any(dir: &str, fmt: RoutedFmt, want: LayerDims, opening: Opening) -> Result<LayerFile> {
@@ -142,8 +154,7 @@ impl LayerOpen<'_> {
         Ok(LayerLayout::Fixed { hbytes })
     }
 
-    /// A headed file's layout, from its header's version: fixed for v1, the index table for
-    /// v2/v3/v4.
+    /// A headed file's layout, from its header's version: fixed for v1, else the index table.
     fn headed(&self) -> Result<LayerLayout> {
         let path = self.path;
         // Header via a separate BUFFERED fd — the O_DIRECT one belongs to the streamer, and 40
@@ -163,14 +174,14 @@ impl LayerOpen<'_> {
         let h = ExpertHeader::from_bytes(&raw, self.fmt)?;
         check_header_dims(path, &h, self.want)?;
         let codec = h.layer_codec()?;
-        let is_copy = matches!(codec, Some(LayerCodec::RansHead(_)));
+        let is_copy = matches!(codec, Some(LayerCodec::RansHead(_) | LayerCodec::RansFp8));
         ensure!(
             is_copy == matches!(self.opening, Opening::Copy { .. }),
             "{path}: {}",
             if is_copy {
-                "a rANS-head (v5) copy file; open it beside its snapshot with ExpertSet::open_copy"
+                "a snapshot's copy (v5 or v6); open it beside its snapshot with ExpertSet::open_copy"
             } else {
-                "not a rANS-head (v5) copy file"
+                "not a snapshot's copy (v5 or v6)"
             }
         );
         let Some(codec) = codec else {

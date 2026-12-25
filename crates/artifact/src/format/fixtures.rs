@@ -224,6 +224,27 @@ pub(crate) struct Fp8Plant {
     pub(crate) dtype: Option<(&'static str, Dtype)>,
     /// Tensor declared with its two dimensions exchanged.
     pub(crate) transposed: Option<&'static str>,
+    /// Expert whose bytes no order-0 coder shrinks.
+    pub(crate) noisy: Option<usize>,
+}
+
+/// `n` FP8 bytes, never a NaN weight (`0x7F`, `0xFF`): seven values, which code well below their size even beside a small slot's
+/// record metadata,
+/// or full-range noise that does not.
+fn fp8_bytes(n: usize, seed: usize, noisy: bool) -> Vec<u8> {
+    let mut x = seed as u32 ^ 0x9E37_79B9;
+    (0..n)
+        .map(|k| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            match (noisy, (x >> 24) as u8) {
+                (false, _) => ((k * 7 + seed * 13) % 7) as u8,
+                (true, 0x7F | 0xFF) => 0,
+                (true, b) => b,
+            }
+        })
+        .collect()
 }
 
 impl Fp8Plant {
@@ -245,7 +266,10 @@ impl Fp8Plant {
         let width = if dtype == Dtype::F32 { 4 } else { 1 };
         (
             dtype,
-            TensorData::new(shape, bytes(o * i * width, seed, false)),
+            TensorData::new(
+                shape,
+                fp8_bytes(o * i * width, seed, self.noisy == Some(seed / 10)),
+            ),
         )
     }
 }

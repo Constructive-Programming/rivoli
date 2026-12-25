@@ -78,20 +78,22 @@ pub(crate) mod fixtures;
 /// justifies making them move. Adding a submodule is a file-layout decision; it is not an
 /// API change, and this block is what keeps the two separate.
 pub use compressed::{
-    CompressedLayerSpec, CompressedLayerStats, FLAG_RANS, FLAG_RAW, FLAG_ZSTD, INDEX_ENTRY_BYTES,
-    IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start, rans_head_record_len,
-    read_and_validate_index, write_compressed_expert_layer, write_rans_expert_layer,
+    CompressedLayerSpec, CompressedLayerStats, FLAG_RANS, FLAG_RANS_FP8, FLAG_RAW, FLAG_ZSTD,
+    INDEX_ENTRY_BYTES, IndexDims, IndexEntry, LayerCodec, LayerIndex, data_start,
+    rans_head_record_len, read_and_validate_index, write_compressed_expert_layer,
+    write_rans_expert_layer,
 };
 pub use expert::{ExpertNaming, F4_NAMING_K3, F4_NAMING_V4, F4Expert, FP8_NAMING};
 pub use header::{
-    EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, LayerDims, MXFP8_MAGIC, NVFP4_MAGIC, RoutedFmt,
-    VQ3_MAGIC,
+    EXPERT_HEADER_BYTES, ExpertHeader, F4_MAGIC, FP8_MAGIC, LayerDims, MXFP8_MAGIC, NVFP4_MAGIC,
+    RoutedFmt, VQ3_MAGIC,
 };
 pub use layer::{ExpertFile, LAYER_WINDOW, write_expert_layer};
 pub use meta::{ArtifactDirs, FormatMeta, I4Source, finish_artifact, require_aux};
 pub use mxfp8_repack::{LayerInputs, LayerShape, Mxfp8Expert, Mxfp8Layer, mxfp8_expert_prefix};
 pub use regions::{
-    ALIGN, AlignedBuf, DiskSpan, ReadRegion, ReadWindow, check_slot_fit, read_regions_into,
+    ALIGN, AlignedBuf, DiskSpan, ReadRegion, ReadWindow, WRAPPED_DECODER, check_slot_fit,
+    read_regions_into,
 };
 pub use repack::{ExpertShape, RoutedRepack};
 pub use set::{

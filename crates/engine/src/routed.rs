@@ -284,10 +284,10 @@ impl RoutedPool {
         self.geom.fmt
     }
 
-    /// True when this pool holds fused `FMX8` compressed MXFP8 records directly in RAM for
+    /// True when this pool holds fused rANS records (`FMX8` or `FFP8`) directly in RAM for
     /// zero-scratch GPU GEMV (`launch_moe_expert_range_mxfp8_rans_situ`).
-    pub fn is_fused_mxfp8_rans(&self) -> bool {
-        self.geom.kind() == geom::PoolKind::FusedMxfp8
+    pub fn is_fused_rans(&self) -> bool {
+        self.geom.kind() == geom::PoolKind::Fused
     }
     /// Maximum experts one `submit` call may carry (set by `PoolCfg::max_batch`).
     pub fn max_batch(&self) -> usize {

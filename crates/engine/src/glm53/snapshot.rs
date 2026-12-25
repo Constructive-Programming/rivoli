@@ -3,10 +3,10 @@
 
 use super::geometry::Dims;
 use anyhow::Result;
-use rivoli_artifact::format::{Dtype, ExpertSet, FP8_NAMING, Safetensors, SetDims};
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors, SetDims, WRAPPED_DECODER};
 
 /// The decoder's names all start here.
-pub const TRUNK: &str = "model.language_model.";
+pub const TRUNK: &str = WRAPPED_DECODER;
 pub const EMBED: &str = "model.language_model.embed_tokens.weight";
 pub const FINAL_NORM: &str = "model.language_model.norm.weight";
 pub const HEAD: &str = "lm_head.weight";
@@ -24,8 +24,7 @@ const WIDENED: [&str; 5] = [
 /// Every routed expert of the decoder, read in place.
 pub fn open_experts(st: &Safetensors, d: &Dims) -> Result<ExpertSet> {
     let dims = SetDims::new(d.dense..d.layers, d.moe.experts, d.hidden, d.moe.inter);
-    let name = |l: usize, e: usize| format!("{TRUNK}layers.{l}.mlp.experts.{e}");
-    ExpertSet::open_snapshot_as(st, &name, &FP8_NAMING, dims)
+    ExpertSet::open_fp8_snapshot(st, dims)
 }
 
 /// Is `name` placed? Not the experts, the router bias (host-side), the draft layers stored after

@@ -1,7 +1,7 @@
 //! Compressed-in-RAM routed pool: every expert block is a Wave32 rANS (`RAN4`) record
 //! smaller than the raw slot, so the arena stores compressed bytes and each layer decodes
-//! its selected experts into a per-layer scratch slot on demand. A fused MXFP8 pool keeps its
-//! `FMX8` records the same way with no scratch: its kernel decodes from the slot.
+//! its selected experts into a per-layer scratch slot on demand. A fused-rANS pool keeps its
+//! records the same way with no scratch: its kernel decodes from the slot.
 //!
 //! The pool's slots hold `pool_stride` bytes (the largest aligned `disk_len`) instead of
 //! the raw `stride`, which fits more experts in the same `--max-mem`. Each `submit`
@@ -137,7 +137,7 @@ impl PoolLayout {
         let kept = match geom.kind() {
             PoolKind::Raw => None,
             PoolKind::Rans => Some(("compressed-in-ram", gib(cfg.max_batch * geom.stride))),
-            PoolKind::FusedMxfp8 => Some(("fused-rans-in-ram", 0.0)),
+            PoolKind::Fused => Some(("fused-rans-in-ram", 0.0)),
         };
         if let Some((tag, sc_gib)) = kept {
             tracing::info!(
