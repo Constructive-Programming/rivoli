@@ -1004,6 +1004,7 @@ split; an edit to `indexer.rs` or `qsa/device.rs` shrinks it (§8).
   function body), or each of the seven other sourcing scripts gets a receipt line.
   *Done 2026-12-22:* all the shared cells went into `tests/smoke-qwen-lib.sh`; `smoke-lib.sh` is
   unchanged, so no other smoke owes a receipt. The line ranges above are those before the move.
+  *2026-12-25:* the cells GLM-5.3-Flash runs too have since moved on to `smoke-lib.sh`.
   `tests/ppl-gates.sh` needs no edit (cells `profile` and `p4`; `tf` is GLM-only).
   - **Smoke.** Parameters: id-file paths; the pinned id count (today the literal 32 passed twice at
     `smoke-qwen.sh:100`, as `pinned_ids_cell`'s n and as `--bench`; the function at `:60-72`

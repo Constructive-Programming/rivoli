@@ -87,7 +87,7 @@ Notes that change the intake:
 
 | family | item | why not a target |
 |---|---|---|
-| GLM | GLM-5.4 (loop transformer) | no open weights as of 2026-11-27 |
+| GLM | GLM-5.4 (loop transformer) | no open weights as of 2026-11-27. **Changed 2026-12-23:** weights released; not yet a target |
 | Qwen | Qwen4-Max, Qwen4 Plus/Flash/27B | Max is closed; open Qwen4 models have no date. **Moved 2026-12-10:** Qwen4-35B-A3B has open weights under Apache-2.0 and is in the target table at a pinned revision (owner direction 2026-12-09); the names left in this row stay watched |
 | Kimi | K3.1 Pro Highspeed | API-only; no weights |
 | DeepSeek | V4.1-Pro | announced, not launched |
@@ -339,6 +339,9 @@ block scale off by one; DSA top-k off by one; mHC stream count wrong; a pin floo
 accepts an allocation it cannot honour.
 
 ### F4 — GLM-5.3-Flash (second model up)
+
+*2026-12-25:* it decodes and serves, text only, with packed experts and drafting; the first-party full-size reference, parity
+and the 1M gate are owed. The record is `glm53-flash-port.md`.
 
 Scope: 34 KDA + 11 Gated DSA layers, mHC, FP8 block GEMM, no-RoPE positional path, vision,
 arm, gates. Uses F3 items 1–4; KDA is the shipped K3 kernel. Exit: anchor and defect

@@ -1,7 +1,7 @@
 ---
 status: closed-mixed
 scope: engine
-verdict: Three lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT: ExpertHeader v2 (CPU chunked zstd), ExpertHeader v3 (RAN4: 11-bit 4x-ILP GPU Wave32 rANS with LDS double-buffered stream ring, 96-105.5 GB/s raw / 174 GB/s R+W DRAM, 16.90 GB/s arena_repro +24% vs v1 raw, 8.20 tok/s Mini --max-mem 8), and ExpertHeader v4 (FMX8 + LDS ring: fused 11-bit 4x-ILP rANS + global_load_b128 LDS stream ring directly inside MXFP8 MoE GEMV, zero scratch VMM, 188.5 GB/s Mini-8exp / 215.1 GB/s Small-8exp = 98% of raw v1). On Inkling-2-Mini MXFP8 --max-mem 8, v4 FMX8+ring BEATS v1 raw by +20-25% (11.31 vs 9.05-9.49 tok/s, 540 vs 457 slots, 64/64 bit-identical; 20.94 tok/s all-resident = 95% of v1 raw). On Inkling-2-Small MXFP8 (483 vs 577 GiB on disk, -16.3%, 3,345 vs 2,806 slots), v4 FMX8+ring reaches 3.51 tok/s on 64-tok --max-mem 100 (+15-19% vs v1 raw 2.96-3.05 tok/s; ffn 116.0 ms, fetch-wait 157.7 ms vs 205.5 ms raw, 79.2% hit rate) and 2.74 tok/s at --max-mem 64, 2.48x faster than v2 CPU zstd, 32/32 bit-identical across A/B/64G/v3.
+verdict: Four lossless routed-expert codecs are BUILT, GATED, and BIT-EXACT: ExpertHeader v2 (CPU chunked zstd), ExpertHeader v3 (RAN4: 11-bit 4x-ILP GPU Wave32 rANS with LDS double-buffered stream ring, 96-105.5 GB/s raw / 174 GB/s R+W DRAM, 16.90 GB/s arena_repro +24% vs v1 raw, 8.20 tok/s Mini --max-mem 8), and ExpertHeader v4 (FMX8 + LDS ring: fused 11-bit 4x-ILP rANS + global_load_b128 LDS stream ring directly inside MXFP8 MoE GEMV, zero scratch VMM, 188.5 GB/s Mini-8exp / 215.1 GB/s Small-8exp = 98% of raw v1). On Inkling-2-Mini MXFP8 --max-mem 8, v4 FMX8+ring BEATS v1 raw by +20-25% (11.31 vs 9.05-9.49 tok/s, 540 vs 457 slots, 64/64 bit-identical; 20.94 tok/s all-resident = 95% of v1 raw). On Inkling-2-Small MXFP8 (483 vs 577 GiB on disk, -16.3%, 3,345 vs 2,806 slots), v4 FMX8+ring reaches 3.51 tok/s on 64-tok --max-mem 100 (+15-19% vs v1 raw 2.96-3.05 tok/s; ffn 116.0 ms, fetch-wait 157.7 ms vs 205.5 ms raw, 79.2% hit rate) and 2.74 tok/s at --max-mem 64, 2.48x faster than v2 CPU zstd, 32/32 bit-identical across A/B/64G/v3. ExpertHeader v6 (FFP8, 2026-12-25) is the same fused record for block-128 FP8 e4m3: on GLM-5.3-Flash 81.5-82.3% of raw and +23% decode at 110 GiB, +28% at 90 GiB, ids identical.
 ---
 
 # Lossless CPU-Decompressed Routed-Expert Streaming (`ExpertHeader v2`)
@@ -136,3 +136,15 @@ Two complementary GPU rANS accelerations were built in parallel worktrees and me
    - Wiring `RAN4`'s 512-`u16` per-wave LDS double-buffered stream ring (`global_load_b128` + `v_readfirstlane_b32` + branchless `v_cndmask_b32` renorm) into `FMX8` boosted fused kernel throughput **3.1–3.4×**: Mini-8exp **60.7 → 188.5 GB/s** (87% of raw v1), Small-8exp **63.0 → 215.1 GB/s** (**98% of raw v1** 219.1 GB/s).
    - Mini MXFP8 E2E: `--max-mem 8` **11.31 tok/s** (**+20–25%** vs 9.05–9.49 tok/s v1 raw; `ffn` 39.9 vs 38.3 ms), `--max-mem 64` all-resident **20.94 tok/s** (95% of v1 raw), **64/64 BIT-IDENTICAL**.
    - Small MXFP8 E2E: `--max-mem 100` **3.12–3.17 tok/s** at 32 tok (`ffn` **110.0–110.8 ms** vs 202.7–204.6 ms before ring and 343.9 ms `RAN3`; **2.48×** vs 1.28 tok/s v2 CPU zstd), `--max-mem 64` **2.74 tok/s**, **32/32 BIT-IDENTICAL**. On the matched 64-tok, `--max-mem 100`, `2q` arm vs `inkling2-port.md` v1 raw (2.96–3.05 tok/s, wall 327.7 ms = ffn 111.4 + fetch-wait 205.5): **3.51 tok/s**, wall **284.7 ms** = attend 2.3 + **ffn 116.0** + **fetch-wait 157.7 (-23.3%)** + head 8.7 ms, 19,149 hits / 5,043 misses (**79.2% hit rate**, +539 resident slots), prefix 32/32 bit-identical to the verified 32-tok run, witness CLEAN.
+
+## 7. `FFP8`: block-128 FP8 e4m3 experts (`ExpertHeader v6`) (2026-12-25)
+
+The `FMX8` record with an f32 scale per 128x128 block in place of the `ue8m0` scales, and its quads in the order the FP8 dot
+product reads its words (`crates/artifact/src/rans_fp8.rs`, `crates/kernels/src/rans_fp8.rs`; both formats share
+`rans_fused.rs`). First user: GLM-5.3-Flash, whose experts are read from the upstream snapshot, so `pack_snapshot` writes only
+a second copy of the experts and the snapshot stays the source (`--expert-copy DIR`).
+
+- Order-0 entropy of six real experts is 80.2%; conditioning on the row, the column or the matrix gains under 0.1 point. The
+  records are 81.5 to 82.3% of raw, layer by layer, all 12,384 byte-identical when unpacked.
+- Fused products over eight experts: gate and up 190 GB/s against 188 raw, down 148 against 207. Plain unpacking 84 GB/s.
+- Decode, 160 tokens, same ids: 4.25 against 3.45 tok/s at 110 GiB, 3.72 against 2.90 at 90 GiB (`glm53-flash-port.md` §4).
