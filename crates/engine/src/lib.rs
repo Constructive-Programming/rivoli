@@ -27,6 +27,8 @@ pub mod fetch;
 pub mod glimmer;
 #[cfg(feature = "rocm")]
 pub mod glm;
+// Ungated at the module and gated inside it, like `v4`: its geometry touches no device.
+pub mod glm53;
 /// Greedy decoding: the request's admission, the argmax pick and its refusal, and the one
 /// loop every synchronous arm runs.
 pub mod greedy;

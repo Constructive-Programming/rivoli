@@ -44,7 +44,8 @@ fn upstream() -> impl Iterator<Item = &'static str> {
 
 #[test]
 fn the_directory_holds_exactly_the_pinned_files_and_they_hash_as_pinned() {
-    common::pins::assert_directory(DIR, PINS, &[]);
+    // `anchor.md` is prose the docs registry gate owns; a byte pin would fight its corrections.
+    common::pins::assert_directory(DIR, PINS, &["anchor.md"]);
 }
 
 /// The shard table against its own header's totals, so a dropped or edited row reddens
