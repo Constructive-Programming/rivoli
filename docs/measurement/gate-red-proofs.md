@@ -4604,3 +4604,30 @@ chain's and the cut step's:
 **The linear-attention layer, `glm53_linear.rs`** (device, CLEAN). The layer is 5.0e-3 off the first party's output, where
 the first party's own bf16 run is 9.5e-2 off. The wrong models are planted in the test and must fail every run: rows
 reversed 1.63, the two gates swapped 1.17, one head's `dt_bias` for all 1.10.
+
+**The sparse-attention layer, `glm53_sparse.rs`** (device, CLEAN). The layer is 0.0354, 0.0274, 0.0326 and 0.0372 off the
+first party on the four layers, equal to the modelled bf16 roundings to seven digits. The wrong models are planted in the
+test and are red on all four: the index over the tail rows left out (22 rows), the gate and the key swapped, every head
+alike, the place in the group dropped, the group that straddles a cut lost. A ring one block short fails `0+4 cut to 1`.
+Red unplanted once: keys 1.056 off, and the defect was the test's, which uploaded bf16 weights as IEEE fp16.
+
+**The routed mixture, `glm53_moe.rs`** (device, CLEAN), in words of 512 off the reference: 146 when the pool gives hits
+before misses instead of the chosen order; 512 each for the bias kept in the weights, the 2.5 left out, the router on the
+quantised activation, and the SwiGLU without its clamp.
+
+**The arm's memory plan** (deviceless, each planted, seen, restored):
+
+| plant | failure |
+|---|---|
+| the state not charged to the budget | `unwrap_err()` on an `Ok` partition |
+| the state not named in the refusal | the message lacks `220000000 B of it the state and scratch at this --ctx` |
+| the function weights not widened | `left: (15233445880, 0) right: (15304224760, 0)` |
+| the draft layer 45 counted | `left: (15304224760, 243917824)` |
+| the routed experts counted as resident | `left: (319784349688, 0)` |
+
+**The server's framing** (deviceless): GLM-5.2's framing gives `not framed as GLM-5.3-Flash's string`; a reply read as if
+it began outside the think block gives `left: ("", "plan</think>Let me look.") right: ("plan", "Let me look.")`.
+
+**The gate scripts' classifiers** (`smoke-glm53.sh`, `determinism-glm53.sh`, `glm53-longctx.sh`): a wrong fragment reddens
+each refusal cell tried (`--mtp`, scales in RAM, the fetch ring, `--dspark`, bench 0); two id files that differ give exit 1
+under `--compare`; a missing `glm53-reference-load32.ids` gives exit 1, never a skip.
