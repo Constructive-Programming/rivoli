@@ -15,6 +15,31 @@
 use super::{Fp8W, matvec_bytes};
 use rivoli_core::num::e4m3_to_f32;
 
+/// How an fp8 MLP quantises its activations and combines gate/up. The spellings are not
+/// interchangeable: running one checkpoint's arithmetic on another's weights yields fluent
+/// wrong text, not a crash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExpertArith {
+    /// Power-of-two-ceiled scale of max(amax, 1e-4)·fl(1/448); unrounded f32 SwiGLU.
+    Pow2Prescaled,
+    /// [`Self::Pow2Prescaled`]'s scale; SwiGLU with the gate capped at `limit`, `up` held in
+    /// `±limit` and the product rounded once to bf16.
+    Pow2Clamped { limit: f32 },
+    /// fl(amax/448) by true division on a bf16 input; SwiGLU rbf16(rbf16(silu(g))·u).
+    AmaxDivBf16,
+}
+
+impl ExpertArith {
+    /// Whether the activation scale is `fl(amax/448)`. Such an activation is a code times an
+    /// arbitrary f32, so it does not fit bf16; under the power-of-two rule it does.
+    pub const fn divides_by_amax(self) -> bool {
+        match self {
+            Self::Pow2Prescaled | Self::Pow2Clamped { .. } => false,
+            Self::AmaxDivBf16 => true,
+        }
+    }
+}
+
 /// The `weight_scale_inv` grid extent covering `dim` weights: `ceil` in BOTH axes, so one
 /// rule states the tile grid's rows and its columns. Sibling of [`vq_groups`]/[`i4_groups`]
 /// /[`f4_groups`] — every format states its scale-grid arithmetic exactly once, because the

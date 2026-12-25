@@ -50,16 +50,7 @@ impl QwenMember for Qwen4Moe {
     const TEXT_MODEL_TYPE: &'static str = "qwen4_moe_text";
 }
 
-/// How a member's routed experts quantise activations and combine gate/up. The two spellings
-/// are not interchangeable: running one member's arithmetic on the other's weights yields
-/// fluent wrong text, not a crash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpertArith {
-    /// Power-of-two-ceiled scale of max(amax, 1e-4)·fl(1/448); unrounded f32 SwiGLU.
-    Pow2Prescaled,
-    /// fl(amax/448) by true division on a bf16 input; SwiGLU rbf16(rbf16(silu(g))·u).
-    AmaxDivBf16,
-}
+pub use crate::quant::ExpertArith;
 
 /// How far a member runs, relative to its config's native `max_position_embeddings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

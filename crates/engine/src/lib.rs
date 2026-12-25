@@ -18,6 +18,9 @@ macro_rules! rocm_mods {
     };
 }
 
+/// The pooled-block sparse-attention index: which blocks a query may attend, and the device
+/// state that scores and ranks them. Ungated at the module and gated inside it, like `v4`.
+pub mod block_index;
 #[cfg(feature = "rocm")]
 pub mod device;
 pub mod fetch;
@@ -62,6 +65,7 @@ pub mod routed;
 /// The routed-MoE machinery the two `.f4` arms share: one algorithm, per-arm inputs.
 #[cfg(feature = "rocm")]
 pub(crate) mod moe_shared;
+pub mod moe_table;
 pub mod prompt_store;
 pub mod score;
 pub mod seam;

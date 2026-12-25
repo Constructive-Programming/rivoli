@@ -26,7 +26,7 @@ use crate::v4::engine::{Cores, Fp8Bf16Gemv};
 use crate::v4::forward::{HcExpand, HcMix, SubNorm, hc_post, hc_pre, sub_norm};
 use crate::v41::geometry::FP8_BLOCK;
 use anyhow::{Context, Result, anyhow, ensure};
-use rivoli_artifact::quant::read_f32;
+use rivoli_artifact::quant::{ExpertArith, read_f32};
 use rivoli_backend::{
     DeviceGuard, ExpertDescF4, NULL_STREAM, launch_act_quant_f8_prefix,
     launch_embed_bf16_row_bcast, launch_gather_attn_shared_kv, launch_gemv_bf16,
@@ -620,7 +620,9 @@ impl DsparkDrafter {
         let call = SharedMlp {
             from_xq: fp8_gemv(s.xq.ptr().cast(), g.block, g.dim),
             inter: g.inter,
-            limit: g.swiglu_limit,
+            arith: ExpertArith::Pow2Clamped {
+                limit: g.swiglu_limit,
+            },
             g: s.shared_g.ptr_mut().cast(),
             u: s.shared_u.ptr_mut().cast(),
             out: s.sub.ptr_mut().cast(),

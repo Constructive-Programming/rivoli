@@ -78,7 +78,7 @@ use rivoli_artifact::qwen_config::member::{ExpertArith, FlashNext, Qwen4Moe, Qwe
 use rivoli_artifact::schema::parse_config;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{launch_gemm_fp8_bf16_rows, launch_gemv_fp8_bf16};
-use rivoli_engine::qwen::expert::{
+use rivoli_engine::moe_table::arith::{
     DeviceRows, expert_quantise, expert_quantise_on_grid, expert_swiglu,
 };
 use rivoli_engine::qwen::geometry::Dims;
@@ -176,6 +176,8 @@ fn quantised(by: Quantise, arith: ExpertArith, x: &[f32], k: usize) -> Vec<f32> 
             DeviceRows {
                 buf: d.ptr_mut(),
                 shape,
+                block: BLOCK,
+                stream: NULL_STREAM,
             },
         )
     }
@@ -307,7 +309,16 @@ impl<'w> DevWeights<'w> {
 fn device_swiglu(arith: ExpertArith, gate: &[f32], up: &[f32]) -> Vec<f32> {
     let (mut g, u) = (dev(&f32b(gate)), dev(&f32b(up)));
     // SAFETY: both buffers hold `gate.len()` f32; `back` joins the device before either drops.
-    unsafe { expert_swiglu(arith, g.ptr_mut(), u.ptr(), gate.len()) }.expect("expert_swiglu");
+    let rows = DeviceRows {
+        buf: g.ptr_mut(),
+        shape: Shape {
+            i_dim: gate.len(),
+            nrow: 1,
+        },
+        block: BLOCK,
+        stream: NULL_STREAM,
+    };
+    unsafe { expert_swiglu(arith, rows, u.ptr()) }.expect("expert_swiglu");
     f32v(&back(&g))
 }
 

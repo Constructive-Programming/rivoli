@@ -6,6 +6,8 @@
 //! shared expert and the three buffers the per-token loop reads and writes.
 
 mod dense;
+#[cfg(test)]
+mod dense_tests;
 pub(crate) use dense::{GateWeight, SharedMlp};
 
 use crate::device::{DeviceBuf, as_le_bytes};
@@ -14,6 +16,7 @@ use crate::routed::{ResolvedBatch, RoutedPool, Selection};
 use crate::secondary_moe::{SecondaryMoETier, TierDispatch, TierKernel, TierWeights};
 use crate::v4::engine::Fp8Bf16Gemv;
 use anyhow::{Result, anyhow};
+use rivoli_artifact::quant::ExpertArith;
 use rivoli_backend::gpustream::{HipStream, stream_signal};
 use rivoli_backend::{
     ExpertDescF4, NULL_STREAM, block_on, device_sync, launch_act_quant_f8_prefix,
@@ -746,7 +749,7 @@ impl MoeState {
                 stream: self.shared_stream.raw(),
             },
             inter: d.inter,
-            limit: d.limit,
+            arith: ExpertArith::Pow2Clamped { limit: d.limit },
             g: self.sh_g.ptr_mut().cast(),
             u: self.sh_u.ptr_mut().cast(),
             out: io.sub,

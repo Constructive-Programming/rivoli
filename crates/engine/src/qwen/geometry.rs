@@ -36,7 +36,7 @@ impl Speculative {
 }
 
 /// Composed widths derived once from `QwenTextConfig` and validated against kernel ceilings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dims {
     pub hidden: usize,
     pub hc_count: usize,

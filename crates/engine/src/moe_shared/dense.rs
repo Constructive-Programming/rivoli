@@ -2,12 +2,12 @@
 //! expert. The V4.1 engine calls them from [`super::MoeState`]; DSpark's drafter calls them
 //! directly, so one launch sequence serves both.
 
-use crate::resident::Fp8Mlp;
-use crate::v4::engine::Fp8Bf16Gemv;
+use crate::moe_table::arith::{DeviceRows, expert_activation};
+use crate::resident::{Fp8Mlp, Shape};
+use crate::v4::engine::{Cores, Fp8Bf16Gemv};
 use anyhow::Result;
-use rivoli_backend::{
-    NULL_STREAM, launch_act_quant_f8_prefix, launch_gemv_f32, launch_swiglu_clamped_bf16,
-};
+use rivoli_artifact::quant::ExpertArith;
+use rivoli_backend::{NULL_STREAM, launch_gemv_f32};
 
 /// The router's weight pointer (`[n_routed_experts, dim]` f32).
 #[derive(Clone, Copy)]
@@ -46,14 +46,15 @@ impl GateWeight {
     }
 }
 
-/// One shared-expert pass: its activation-side GEMV geometry (`from_xq`: the quantized input,
-/// `m`, `k = dim`, the fp8 block and the stream that orders the chain), and its buffers. The
-/// engine runs it on `shared_stream` beside the routed experts; DSpark on the null stream.
+/// One fp8 MLP pass (a shared expert, a dense layer): its activation-side GEMV geometry
+/// (`from_xq`: the quantized input, `m`, `k = dim`, the fp8 block and the stream that orders the
+/// chain), and its buffers. The V4.1 engine runs it on `shared_stream` beside the routed
+/// experts; DSpark on the null stream.
 #[derive(Clone, Copy)]
 pub(crate) struct SharedMlp {
     pub from_xq: Fp8Bf16Gemv,
     pub inter: usize,
-    pub limit: f32,
+    pub arith: ExpertArith,
     /// `[m, inter]` scratch each; `g` also carries the re-quantized SwiGLU into `down`.
     pub g: *mut f32,
     pub u: *mut f32,
@@ -62,8 +63,7 @@ pub(crate) struct SharedMlp {
 }
 
 impl SharedMlp {
-    /// gate/up, clamped SwiGLU, re-quantize (the prefix kernel at the caller's block, 32 on
-    /// every caller), down.
+    /// gate/up, the activation (SwiGLU, re-quantize at the caller's block), down.
     ///
     /// # Safety
     /// The buffers hold the sizes their fields name, the weights are resident placements, none
@@ -72,7 +72,7 @@ impl SharedMlp {
         let Self {
             from_xq,
             inter,
-            limit,
+            arith,
             g,
             u,
             out,
@@ -84,19 +84,33 @@ impl SharedMlp {
             stream,
             ..
         } = from_xq;
+        // The matrix cores read the activation as bf16, which `fl(amax/448)` codes do not fit.
+        let cores = if arith.divides_by_amax() {
+            Cores::Never
+        } else {
+            Cores::May
+        };
+        let gates = DeviceRows {
+            buf: g.cast(),
+            shape: Shape {
+                i_dim: inter,
+                nrow: m,
+            },
+            block,
+            stream,
+        };
         // SAFETY: forwarded from this function's own contract; one stream orders the chain.
         unsafe {
             for (w, dst) in [(w.gate, g), (w.up, u)] {
-                from_xq.proj(w, inter, dst)?;
+                from_xq.grouped((w, cores), (inter, 1), dst)?;
             }
-            launch_swiglu_clamped_bf16(g, u, m * inter, limit, g, stream)?;
-            launch_act_quant_f8_prefix(g, g, m, inter, inter, block, stream)?;
+            expert_activation(arith, gates, u.cast_const().cast())?;
             let from_g = Fp8Bf16Gemv {
                 x: g.cast_const(),
                 k: inter,
                 ..from_xq
             };
-            from_g.proj(w.down, dim, out)
+            from_g.grouped((w.down, cores), (dim, 1), out)
         }
     }
 }

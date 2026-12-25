@@ -694,7 +694,7 @@ impl QsaDeviceState {
     unsafe fn select_tile(&mut self, step: TileStep) -> Result<Vec<usize>> {
         let first = BlockSelect {
             pos: step.pos0,
-            q_roped: self.idx_q_tile.ptr().cast(),
+            q: self.idx_q_tile.ptr().cast(),
             blocks: self.sel_blocks_dev.ptr_mut().cast(),
             stream: step.ctx.stream,
         };

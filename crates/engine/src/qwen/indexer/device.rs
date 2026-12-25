@@ -12,39 +12,22 @@ use super::{
     AppendSpan, DeviceRopeSpan, IndexerGeom, RopeSchedule, TokenSelection, check_contiguous_append,
     select_tokens_for_query,
 };
+use crate::block_index::device::{BlockIndex, BlockSelect, ClosedBlock, RawRows, TileSelect};
 use crate::device::{DeviceBuf, as_le_bytes};
-use crate::qwen::qsa::QSA_TILE_ROWS_MAX;
 use anyhow::{Result, ensure};
 use rivoli_artifact::quant::read_f32;
-use rivoli_backend::abi::ScoreDims;
 use rivoli_backend::hip::{
-    ScoreBufs, device_sync, launch_index_pool_norm_f32, launch_index_score_blocks_f32,
-    launch_index_topk, launch_index_topk_rows, launch_rope_split_half, memcpy_dtod_async,
+    device_sync, launch_index_pool_norm_f32, launch_index_topk, launch_rope_split_half,
 };
 
-/// Blocks of raw keys the indexer keeps.
-pub(super) const PENDING_BLOCKS: usize = 2;
-
-/// Device-resident QSA indexer state for one QSA layer (under `rocm`), reusing
-/// `launch_index_pool_norm_f32`, `launch_rope_split_half`, and `launch_index_score_blocks_f32`.
+/// Device-resident QSA indexer state for one QSA layer (under `rocm`): a
+/// [`crate::block_index`] whose block key is the mean-pooled, zero-centred-RMSNormed and
+/// rotated key of its tokens.
 pub struct DeviceIndexerLayer {
     geom: IndexerGeom,
-    /// The raw keys of the last [`PENDING_BLOCKS`] blocks, a ring: a block that closes on a row
-    /// [`Self::truncate`] then drops is pooled again from here.
-    pending_raw: DeviceBuf,
-    block_keys: DeviceBuf,
-    /// The score matrix, `QSA_TILE_ROWS_MAX * max_blocks` f32 with row stride `n_comp` (the
-    /// call's complete-block count). Tile-sized, not row-sized: the single-query path is the
-    /// same launch with `s = 1`, so there is one score buffer and one weight table to keep in
-    /// step rather than two of each.
-    scores_dev: DeviceBuf,
-    /// `QSA_TILE_ROWS_MAX` copies of the `n_heads` score scale: the scorer indexes `w` by
-    /// `query · heads + head`, and replicating it HERE, once, is what keeps a tile's scoring
-    /// to one launch instead of a per-tile D2D copy.
-    uniform_w: DeviceBuf,
+    index: BlockIndex,
     scores_host: Vec<u8>,
     yarn_stage: Vec<u8>,
-    len: usize,
 }
 
 /// The operands of one batch indexer-key ingest.
@@ -57,105 +40,41 @@ pub struct IndexKeyRows {
     pub stream: *mut std::ffi::c_void,
 }
 
-/// The operands of one device block selection.
-pub struct BlockSelect {
-    pub pos: usize,
-    pub q_roped: *const f32,
-    pub blocks: *mut u32,
-    pub stream: *mut std::ffi::c_void,
-}
-
-/// The operands of one tile's batched block selection: `rows` consecutive queries starting at
-/// `first.pos`, each `n_heads · head_dim` f32 at `q_roped + r · q_width`, with `rows ·
-/// block_topk` u32 of room at `first.blocks`.
+/// Mean-pool + zero-centred RMSNorm a closed block's raw keys into its key.
 ///
-/// The tile IS a row's operands plus a height — the first row's [`BlockSelect`], with its
-/// `blocks` slab widened to the whole tile — so there is no second pointer triple to keep in
-/// step with the single-query one.
-pub struct TileSelect {
-    pub first: BlockSelect,
-    pub rows: usize,
+/// # Safety
+/// `k_norm_one_plus_w` is a live device pointer to `head_dim` f32 holding `1 + w_k`, and the
+/// block's raw rows are already copied on `stream`.
+unsafe fn pool_block(
+    geom: IndexerGeom,
+    b: ClosedBlock,
+    k_norm_one_plus_w: *const f32,
+    stream: *mut std::ffi::c_void,
+) -> Result<()> {
+    let (ratio, hd, eps) = (geom.compress_ratio, geom.head_dim, geom.norm_eps);
+    unsafe {
+        launch_index_pool_norm_f32(b.raw, k_norm_one_plus_w, 1, ratio, hd, eps, b.key, stream)
+    }
 }
-
-/// One `index_score_blocks_f32` call's extents: `(query rows, complete blocks)`.
-///
-/// A bare tuple, not a two-field struct: rustfmt expands a struct literal wider than 18
-/// columns at EVERY site, and the single-query path's launch then became a five-line block
-/// repeated three times — the duplication gate's exact complaint.
-type ScoreSpan = (usize, usize);
 
 impl DeviceIndexerLayer {
     /// Allocate per-layer device buffers sized for `geom`.
     pub fn new(geom: IndexerGeom) -> Result<Self> {
-        let hd = geom.head_dim;
-        let max_blocks = geom.max_blocks().max(1);
-        let tile = QSA_TILE_ROWS_MAX;
-        let mut uniform_w = DeviceBuf::new(tile * geom.n_heads * size_of::<f32>())?;
-        uniform_w.copy_in_at(
-            0,
-            as_le_bytes(&vec![geom.score_scale(); tile * geom.n_heads]),
-        )?;
         Ok(Self {
             geom,
-            pending_raw: DeviceBuf::new(
-                PENDING_BLOCKS * geom.compress_ratio * hd * size_of::<f32>(),
-            )?,
-            block_keys: DeviceBuf::new(max_blocks * hd * size_of::<f32>())?,
-            uniform_w,
-            scores_dev: DeviceBuf::new(tile * max_blocks * size_of::<f32>())?,
+            index: BlockIndex::new(geom.index_shape())?,
             scores_host: Vec::new(),
             yarn_stage: Vec::new(),
-            len: 0,
         })
     }
 
     pub fn reset(&mut self) {
-        self.len = 0;
+        self.index.reset();
     }
 
-    /// Drop the rows from `len` on. The raw keys of the block `len` leaves open must still be in the
-    /// ring, so at most one block's rows can go.
+    /// Drop the rows from `len` on, at most one block's.
     pub fn truncate(&mut self, len: usize) -> Result<()> {
-        ensure!(
-            len <= self.len && self.len - len <= self.geom.compress_ratio,
-            "QSA device indexer: cannot drop rows {len}..{}",
-            self.len
-        );
-        self.len = len;
-        Ok(())
-    }
-
-    /// Byte offset of position `pos`'s raw key in the ring.
-    fn pending_at(&self, pos: usize) -> usize {
-        pos % (PENDING_BLOCKS * self.geom.compress_ratio) * self.geom.head_dim * size_of::<f32>()
-    }
-
-    /// Mean-pool + zero-centred RMSNorm `pending_raw` into `block_keys[blk]`.
-    ///
-    /// # Safety
-    /// `k_norm_one_plus_w` is a live device pointer to `head_dim` f32 holding `1 + w_k`, and the
-    /// pending rows are already copied on `stream`.
-    unsafe fn pool_block(
-        &mut self,
-        blk: usize,
-        k_norm_one_plus_w: *const f32,
-        stream: *mut std::ffi::c_void,
-    ) -> Result<()> {
-        let (ratio, hd) = (self.geom.compress_ratio, self.geom.head_dim);
-        let dst_ptr = unsafe { self.block_keys.ptr_mut().cast::<f32>().add(blk * hd) };
-        let src = self.pending_at(blk * ratio);
-        unsafe {
-            launch_index_pool_norm_f32(
-                self.pending_raw.ptr().add(src).cast(),
-                k_norm_one_plus_w,
-                1,
-                ratio,
-                hd,
-                self.geom.norm_eps,
-                dst_ptr,
-                stream,
-            )
-        }
+        self.index.truncate(len)
     }
 
     /// Ingest one raw indexer key row (`head_dim * 4` bytes) at `pos == self.len`. When the
@@ -173,34 +92,24 @@ impl DeviceIndexerLayer {
     ) -> Result<bool> {
         let (k_norm_one_plus_w, stream) = k_norm_and_stream;
         let (ratio, hd) = (self.geom.compress_ratio, self.geom.head_dim);
-        let row_bytes = hd * size_of::<f32>();
         check_contiguous_append(
             "QSA device indexer",
-            AppendSpan::at(self.geom.rope, pos, 1, self.len),
+            AppendSpan::at(self.geom.rope, pos, 1, self.index.len()),
         )?;
-        ensure!(
-            raw_key_bytes.len() == row_bytes,
-            "QSA device indexer: raw key row {} B != {row_bytes} B",
-            raw_key_bytes.len()
-        );
-        self.pending_raw
-            .copy_in_at(self.pending_at(pos), raw_key_bytes)?;
-        self.len += 1;
-        if !self.len.is_multiple_of(ratio) {
+        let Some(block) = self.index.append_host_row(raw_key_bytes)? else {
             return Ok(false);
-        }
-        let blk = (self.len / ratio) - 1;
-        let start_tok = blk * ratio;
-        unsafe { self.pool_block(blk, k_norm_one_plus_w, stream)? };
+        };
+        let blk = block.id;
+        unsafe { pool_block(self.geom, block, k_norm_one_plus_w, stream)? };
         device_sync()?;
         unsafe {
             self.geom.rope.apply_device_heads_at(
-                &mut self.block_keys,
+                &mut self.index.keys,
                 DeviceRopeSpan {
-                    base_off_bytes: blk * row_bytes,
+                    base_off_bytes: blk * hd * size_of::<f32>(),
                     heads: 1,
                     head_dim: hd,
-                    pos: start_tok,
+                    pos: blk * ratio,
                 },
                 &mut self.yarn_stage,
             )?;
@@ -235,52 +144,30 @@ impl DeviceIndexerLayer {
             k_norm_one_plus_w,
             stream,
         } = args;
-        let (ratio, hd) = (self.geom.compress_ratio, self.geom.head_dim);
-        let row_bytes = hd * size_of::<f32>();
         ensure!(
             stream.is_null(),
             "QSA device indexer: block-key RoPE launches on the null stream; pass NULL_STREAM"
         );
-        ensure!(rows > 0, "QSA indexer: rows must be positive");
-        ensure!(
-            k_row_stride >= hd,
-            "QSA device indexer: key row stride {k_row_stride} < head_dim {hd}"
-        );
         check_contiguous_append(
             "QSA device indexer",
-            AppendSpan::at(self.geom.rope, pos0, rows, self.len),
+            AppendSpan::at(self.geom.rope, pos0, rows, self.index.len()),
         )?;
-        let mut first = usize::MAX;
-        for r in 0..rows {
-            let pos = pos0 + r;
-            let slot = self.pending_at(pos);
-            // SAFETY: source row `r` lies inside `rows * k_row_stride`, `slot` inside the ring.
-            unsafe {
-                memcpy_dtod_async(
-                    self.pending_raw.ptr_mut().add(slot),
-                    k_rows.add(r * k_row_stride).cast::<u8>(),
-                    row_bytes,
-                    stream,
-                )?;
-            }
-            self.len += 1;
-            if !self.len.is_multiple_of(ratio) {
-                continue;
-            }
-            let blk = (self.len / ratio) - 1;
-            if first == usize::MAX {
-                first = blk;
-            }
-            // SAFETY: the pending row is fully copied on `stream` before this launch, and the
-            // next row's copy is enqueued after it, so the buffer is never overwritten early.
-            unsafe { self.pool_block(blk, k_norm_one_plus_w, stream)? };
+        let geom = self.geom;
+        let raw = RawRows {
+            src: k_rows,
+            stride: k_row_stride,
+            rows,
+            stream,
+        };
+        // SAFETY: the caller's contract; `append_rows` orders each block's rows before its pool.
+        let closed = unsafe {
+            self.index
+                .append_rows(raw, |b| pool_block(geom, b, k_norm_one_plus_w, stream))?
+        };
+        if let Some(blocks) = &closed {
+            self.rope_completed_blocks(blocks.start, blocks.end)?;
         }
-        if first == usize::MAX {
-            return Ok(None);
-        }
-        let end = self.len / ratio;
-        self.rope_completed_blocks(first, end)?;
-        Ok(Some(first..end))
+        Ok(closed)
     }
 
     /// Apply the block-key RoPE to blocks `first..end` after their pool launches.
@@ -298,7 +185,7 @@ impl DeviceIndexerLayer {
                 for blk in first..end {
                     let at = blk * hd;
                     let pos = blk * ratio;
-                    let ptr = unsafe { self.block_keys.ptr_mut().cast::<f32>().add(at) };
+                    let ptr = unsafe { self.index.keys.ptr_mut().cast::<f32>().add(at) };
                     unsafe { launch_rope_split_half(ptr, 1, hd, rotary_dim, pos, theta)? };
                 }
                 Ok(())
@@ -309,7 +196,7 @@ impl DeviceIndexerLayer {
                 let bytes = (end - first) * row_bytes;
                 unsafe {
                     DeviceBuf::copy_out_raw(
-                        self.block_keys.ptr().add(base),
+                        self.index.keys.ptr().add(base),
                         bytes,
                         &mut self.yarn_stage,
                     )?;
@@ -321,7 +208,7 @@ impl DeviceIndexerLayer {
                         .rope
                         .apply_heads_in_place(&mut rows[at..at + hd], hd, blk * ratio)?;
                 }
-                self.block_keys.copy_in_at(base, as_le_bytes(&rows))
+                self.index.keys.copy_in_at(base, as_le_bytes(&rows))
             }
         }
     }
@@ -329,54 +216,11 @@ impl DeviceIndexerLayer {
     /// Shared cached-length guard for the single-query device selection entry points.
     fn check_cached(&self, pos: usize) -> Result<()> {
         ensure!(
-            pos < self.len,
+            pos < self.index.len(),
             "QSA device select: pos {pos} >= cached len {}",
-            self.len
+            self.index.len()
         );
         Ok(())
-    }
-
-    /// The null-stream refusal both selection entry points share: the score launch runs on
-    /// `stream` and `index_topk` on the null stream, so a non-null `stream` would race them.
-    fn null_stream(stream: *mut std::ffi::c_void, who: &str) -> Result<()> {
-        ensure!(
-            stream.is_null(),
-            "QSA device {who}: `index_topk` launches on the null stream; pass NULL_STREAM"
-        );
-        Ok(())
-    }
-
-    /// One `index_score_blocks_f32` launch into the tile-sized `scores_dev`: row `r`'s scores
-    /// at `r · span.1`. `s = 1` is the single-query path, so the callers differ only in the
-    /// span they pass.
-    ///
-    /// # Safety
-    /// `q` is `span.0 · n_heads · head_dim` live f32 ordered on `stream`; `stream` is null or
-    /// a live HIP stream.
-    unsafe fn score_rows(
-        &mut self,
-        q: *const f32,
-        span: ScoreSpan,
-        stream: *mut std::ffi::c_void,
-    ) -> Result<()> {
-        let (s, n_comp) = span;
-        unsafe {
-            launch_index_score_blocks_f32(
-                ScoreBufs {
-                    q,
-                    kv: self.block_keys.ptr().cast(),
-                    w: self.uniform_w.ptr().cast(),
-                    score: self.scores_dev.ptr_mut().cast(),
-                },
-                ScoreDims {
-                    s,
-                    n_comp,
-                    heads: self.geom.n_heads,
-                    hd: self.geom.head_dim,
-                },
-                stream,
-            )
-        }
     }
 
     /// Rank one score row into `blocks` with the DEVICE top-k: `min(block_topk, n_complete)`
@@ -411,84 +255,33 @@ impl DeviceIndexerLayer {
     /// agree on every reachable input.
     ///
     /// # Safety
-    /// `q_roped` is `n_heads * head_dim` live f32 normed and rotated at `pos`, ordered on
+    /// `args.q` is `n_heads * head_dim` live f32 normed and rotated at `pos`, ordered on
     /// `stream`; `blocks` is writable for `min(block_topk, n_complete)` u32.
     pub unsafe fn select_blocks_for_query(&mut self, args: BlockSelect) -> Result<usize> {
         let BlockSelect {
             pos,
-            q_roped,
+            q,
             blocks,
             stream,
         } = args;
-        Self::null_stream(stream, "select")?;
+        BlockIndex::null_stream(stream)?;
         self.check_cached(pos)?;
         let n_complete = self.geom.complete_blocks(pos + 1);
         if n_complete == 0 {
             return Ok(0);
         }
-        unsafe { self.score_rows(q_roped, (1, n_complete), stream)? };
-        let scores = self.scores_dev.ptr().cast::<f32>();
+        unsafe { self.index.score(q, (1, n_complete), stream)? };
+        let scores = self.index.scores.ptr().cast::<f32>();
         unsafe { self.topk_row(scores, n_complete, blocks) }
     }
 
-    /// Score `rows` RoPE'd queries in ONE launch, then select each row's blocks with the DEVICE
-    /// top-k and write the ascending block ids into `blocks` (`rows · block_topk` u32),
-    /// returning each row's count.
-    ///
-    /// One launch has one `n_comp`, so every row is scored against the TILE's complete-block
-    /// count — the last row's, `complete_blocks(pos0 + rows)`. The extra scores belong to
-    /// blocks the row cannot see; they are never selected, because row `r`'s top-k reads only
-    /// its own `0..complete_blocks(pos0 + r + 1)` prefix of the score row. Each row's selection
-    /// is therefore exactly [`Self::select_blocks_for_query`]'s, ties included.
-    ///
-    /// No D2H and no join: the caller batches the copies, as with the per-row path.
+    /// [`BlockIndex::select_tile`] over `rows` RoPE'd queries: each row's selection is exactly
+    /// [`Self::select_blocks_for_query`]'s, ties included.
     ///
     /// # Safety
-    /// `q_roped` is `rows · n_heads · head_dim` live f32 normed and rotated at `pos0 + r`,
-    /// ordered on `stream`; `blocks` is writable for `rows · block_topk` u32; `stream` must be
-    /// `NULL_STREAM` (both the score and the top-k launches run on the null stream).
+    /// [`BlockIndex::select_tile`]'s, with each query normed and rotated at its own position.
     pub unsafe fn select_blocks_for_tile(&mut self, args: TileSelect) -> Result<Vec<usize>> {
-        let TileSelect { first, rows } = args;
-        let BlockSelect {
-            pos: pos0,
-            q_roped,
-            blocks,
-            stream,
-        } = first;
-        Self::null_stream(stream, "tile select")?;
-        ensure!(
-            (1..=QSA_TILE_ROWS_MAX).contains(&rows),
-            "QSA device tile select: rows {rows} outside 1..={QSA_TILE_ROWS_MAX}"
-        );
-        ensure!(
-            pos0 + rows <= self.len,
-            "QSA device tile select: tile {pos0}..{} exceeds cached len {}",
-            pos0 + rows,
-            self.len
-        );
-        let n_comp = self.geom.complete_blocks(pos0 + rows);
-        if n_comp == 0 {
-            return Ok(vec![0; rows]);
-        }
-        unsafe { self.score_rows(q_roped, (rows, n_comp), stream)? };
-        unsafe {
-            launch_index_topk_rows(
-                self.scores_dev.ptr().cast(),
-                blocks,
-                pos0 + 1,
-                rows,
-                n_comp,
-                self.geom.compress_ratio,
-                self.geom.block_topk,
-            )?;
-        }
-        Ok((0..rows)
-            .map(|r| {
-                self.geom
-                    .block_topk
-                    .min(self.geom.complete_blocks(pos0 + r + 1))
-            })
-            .collect())
+        unsafe { self.index.select_tile(args) }
     }
 
     /// Score one RoPE'd query `[n_heads][head_dim]` at `pos` on device via
@@ -509,9 +302,10 @@ impl DeviceIndexerLayer {
             return select_tokens_for_query(self.geom, pos, &[]);
         }
         let n_complete = self.geom.complete_blocks(visible);
-        unsafe { self.score_rows(q_roped, (1, n_complete), stream)? };
+        unsafe { self.index.score(q_roped, (1, n_complete), stream)? };
         device_sync()?;
-        self.scores_dev
+        self.index
+            .scores
             .copy_out_prefix(&mut self.scores_host, n_complete * size_of::<f32>())?;
         let scores = read_f32(&self.scores_host);
         select_tokens_for_query(self.geom, pos, &scores)

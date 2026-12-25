@@ -96,7 +96,7 @@ appears that enum dispatch cannot fill.
   written. A reviewer flags the near-duplicates jscpd cannot see — reworded copies, copies
   across files, copies under a macro — as findings. Factored code needs no mention of the
   gate, and history belongs in the commit message, so a comment naming jscpd is either a
-  confession or a narrative and both are debt: **287** scanned lines name the duplication gate
+  confession or a narrative and both are debt: **286** scanned lines name the duplication gate
   (Rust and shell under `crates/` and `tests/`, as jscpd scans them; `crates/cli/build.rs` and `crates/cli/tests/docs.rs`, the gate's machinery, excluded), a
   ledger `docs.rs` derives at both ends — it refuses a rise and demands the number be
   lowered on a fall. The number may only go down; raising it, or renaming the gate in a

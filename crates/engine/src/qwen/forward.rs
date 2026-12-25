@@ -522,13 +522,13 @@ impl QwenEngine<'_> {
             )?;
             #[cfg(feature = "pred-probe")]
             self.capture(base, tokens, super::probe::ProbeStage::GatedShared)?;
-            let fold = super::decode_moe::RankFold {
+            let fold = crate::moe_table::decode::RankFold {
                 shared,
                 ranks: self.chunk.acc.ptr().cast(),
                 weights: self.chunk.weights.ptr().cast(),
                 out: self.chunk.moe_out.ptr_mut().cast(),
             };
-            fold.launch(rows, &self.d)?;
+            fold.launch(rows, (hid, self.d.top_k))?;
         }
         Ok(())
     }

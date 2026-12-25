@@ -15,10 +15,12 @@
 use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 
+use crate::block_index::{BlockIndexShape, BlockRule};
 use crate::v4::geometry::LayerKind;
 use crate::v4::select::{Extent, SelRule, scored_rows};
 
 mod rope;
+pub use crate::block_index::TokenSelection;
 #[cfg(feature = "rocm")]
 pub(crate) use rope::DeviceRopeSpan;
 pub use rope::{
@@ -133,50 +135,48 @@ impl IndexerGeom {
     pub const fn qk_width(self) -> usize {
         self.q_width() + self.k_width()
     }
+    /// Which tokens a query attends.
+    pub const fn rule(self) -> BlockRule {
+        BlockRule {
+            group: self.compress_ratio,
+            budget: self.block_topk,
+            max_ctx: self.rope.max_ctx(),
+        }
+    }
     /// Provably-dense ceiling: `token_budget + compress_ratio - 1` (2051 for budget 2048, ratio 4).
     pub const fn dense_token_ceiling(self) -> usize {
-        self.token_budget + self.compress_ratio - 1
+        self.rule().max_tokens()
     }
     pub const fn max_selected_tokens(self) -> usize {
         self.dense_token_ceiling()
     }
     pub const fn complete_blocks(self, visible: usize) -> usize {
-        visible / self.compress_ratio
+        self.rule().complete(visible)
     }
     pub const fn is_dense(self, visible: usize) -> bool {
-        self.complete_blocks(visible) <= self.block_topk
-    }
-    pub const fn max_blocks(self) -> usize {
-        self.rope.max_ctx() / self.compress_ratio
+        self.rule().is_dense(visible)
     }
     pub fn score_scale(self) -> f32 {
         (1.0 / (self.head_dim as f64).sqrt()) as f32
     }
 
-    /// Persistent per-QSA-layer indexer cache bytes: `pending_raw` (`compress_ratio * hd`),
-    /// `block_keys` (`max_blocks * hd`), the tile-sized `uniform_w`
-    /// (`QSA_TILE_ROWS_MAX * n_heads`) and `scores_dev` (`QSA_TILE_ROWS_MAX * max_blocks`),
-    /// and the host `scores_host` (`max_blocks`), all f32. Matches
-    /// [`DeviceIndexerLayer::new`].
-    pub const fn layer_cache_bytes(self) -> usize {
-        let max_blocks = self.max_blocks();
-        let blocks = if max_blocks == 0 { 1 } else { max_blocks };
-        let tile = crate::qwen::qsa::QSA_TILE_ROWS_MAX;
-        ((2 * self.compress_ratio + blocks) * self.head_dim
-            + tile * self.n_heads
-            + tile * blocks
-            + blocks)
-            * size_of::<f32>()
+    /// The device index's extents; a token's raw row is its un-normed key.
+    pub fn index_shape(self) -> BlockIndexShape {
+        BlockIndexShape {
+            rule: self.rule(),
+            heads: self.n_heads,
+            head_dim: self.head_dim,
+            raw_width: self.head_dim,
+            score_scale: self.score_scale(),
+            tile_rows: crate::qwen::qsa::QSA_TILE_ROWS_MAX,
+        }
     }
-}
 
-/// Selected token indices for one query row, strictly ascending.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenSelection {
-    /// Absolute token positions attended by this query, strictly ascending.
-    pub tokens: Vec<usize>,
-    /// True if every causally visible token `0..visible` was selected (dense regime).
-    pub is_dense: bool,
+    /// Persistent per-QSA-layer indexer cache bytes: the device index, and one host score row.
+    pub fn layer_cache_bytes(self) -> usize {
+        let shape = self.index_shape();
+        shape.bytes() + shape.key_slots() * size_of::<f32>()
+    }
 }
 
 /// Expand ascending selected block ids into the attended token set for query `pos`: every token
@@ -184,59 +184,13 @@ pub struct TokenSelection {
 ///
 /// This is the ONE expansion both selection paths share — [`select_tokens_for_query`] from a host
 /// score row, and [`DeviceIndexerLayer::select_blocks_for_query`] from the device top-k — so the
-/// tile path cannot drift from the sequential oracle's token order. Ids must be strictly
-/// ascending (both producers emit them that way); a duplicate or reversed list is refused rather
-/// than silently reordered.
+/// tile path cannot drift from the sequential oracle's token order.
 pub fn selection_from_blocks(
     geom: IndexerGeom,
     pos: usize,
     blocks: &[u32],
 ) -> Result<TokenSelection> {
-    expand_blocks(geom, pos, blocks.iter().copied())
-}
-
-/// Validate `pos` and return `(visible, complete_blocks)` — the shared prologue of both
-/// selection paths.
-fn query_extent(geom: IndexerGeom, pos: usize) -> Result<(usize, usize)> {
-    ensure!(
-        pos < geom.rope.max_ctx(),
-        "QSA select: pos {pos} >= max_ctx {}",
-        geom.rope.max_ctx()
-    );
-    let visible = pos + 1;
-    Ok((visible, geom.complete_blocks(visible)))
-}
-
-/// [`selection_from_blocks`]' body over any ascending block-id iterator, so the host path can
-/// hand its `-1`-padded row straight in without an intermediate `Vec`.
-fn expand_blocks(
-    geom: IndexerGeom,
-    pos: usize,
-    blocks: impl Iterator<Item = u32>,
-) -> Result<TokenSelection> {
-    let (visible, n_complete) = query_extent(geom, pos)?;
-    let ratio = geom.compress_ratio;
-    let mut tokens = Vec::with_capacity(geom.max_selected_tokens());
-    let mut prev: Option<usize> = None;
-    for b in blocks {
-        let b = b as usize;
-        ensure!(
-            b < n_complete,
-            "QSA select: block {b} is not complete at pos {pos} ({n_complete} complete)"
-        );
-        ensure!(
-            prev.is_none_or(|p| p < b),
-            "QSA select: block ids must be strictly ascending at pos {pos}, got {prev:?} then {b}"
-        );
-        prev = Some(b);
-        let base = b * ratio;
-        tokens.extend(base..base + ratio);
-    }
-    tokens.extend(n_complete * ratio..visible);
-    Ok(TokenSelection {
-        tokens,
-        is_dense: geom.is_dense(visible),
-    })
+    geom.rule().expand(pos, blocks.iter().copied())
 }
 
 /// Select the attended token indices for query at absolute position `pos` (`visible = pos + 1`)
@@ -250,7 +204,7 @@ pub fn select_tokens_for_query(
     pos: usize,
     scores: &[f32],
 ) -> Result<TokenSelection> {
-    let (visible, n_complete) = query_extent(geom, pos)?;
+    let (visible, n_complete) = geom.rule().extent(pos)?;
     let dense = geom.is_dense(visible);
 
     if !dense || !scores.is_empty() {
@@ -286,15 +240,8 @@ pub fn select_tokens_for_query(
     let block_row = rows
         .first()
         .ok_or_else(|| anyhow::anyhow!("QSA select: scored_rows returned no rows"))?;
-    expand_blocks(
-        geom,
-        pos,
-        block_row
-            .iter()
-            .copied()
-            .take_while(|&b| b >= 0)
-            .map(|b| b as u32),
-    )
+    let blocks = block_row.iter().copied().take_while(|&b| b >= 0);
+    geom.rule().expand(pos, blocks.map(|b| b as u32))
 }
 
 /// Zero-centred RMSNorm in f64 (reference) / f32 output: `x * rsqrt(mean(x^2) + eps) * (1 + w)`.
@@ -544,4 +491,6 @@ impl HostIndexerState {
 #[cfg(feature = "rocm")]
 mod device;
 #[cfg(feature = "rocm")]
-pub use device::{BlockSelect, DeviceIndexerLayer, IndexKeyRows, TileSelect};
+pub use crate::block_index::device::{BlockSelect, TileSelect};
+#[cfg(feature = "rocm")]
+pub use device::{DeviceIndexerLayer, IndexKeyRows};

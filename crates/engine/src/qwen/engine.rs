@@ -7,62 +7,16 @@ use super::ngram::NgramHasher;
 use super::pin::{AttnWeights, QwenPin};
 use super::qsa::{QsaDeviceState, QsaGeom};
 use crate::device::{DeviceBuf, as_le_bytes};
+use crate::moe_table::{ExpertRows, group_by_expert};
 use crate::resident::bproj_rows;
 use crate::seam::Fetched;
 use crate::telemetry::Phases;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_backend::NULL_STREAM;
-use rivoli_backend::hip::{
-    device_sync, launch_moe_gather_rows, launch_moe_scatter_rows, launch_topk_rows_i32,
-};
+use rivoli_backend::hip::{device_sync, launch_topk_rows_i32};
 use rivoli_core::num::{bf16_to_f32, f32_to_bf16};
 use rivoli_core::routing::softmax;
-
-/// One expert's selected rows in a chunk: `(row, rank)` pairs, in the order they were routed.
-pub(super) type ExpertRows = Vec<(u32, u32)>;
-
-type MoeMoveLaunch = unsafe fn(
-    *const f32,
-    *mut f32,
-    *const u32,
-    usize,
-    usize,
-    usize,
-    *mut std::ffi::c_void,
-) -> Result<()>;
-
-/// The dimensions one indexed expert move covers.
-struct MoveShape {
-    n: usize,
-    hid: usize,
-    top_k: usize,
-}
-
-/// The two indexed buffers and the shape one expert move covers.
-struct MoeMove {
-    src: *const f32,
-    dst: *mut f32,
-    pairs: *const u32,
-    shape: MoveShape,
-}
-
-/// One launch for both pair-list movers. The launcher is the helper's first argument because
-/// the liveness census recognizes that form.
-fn moe_move_with(launch: MoeMoveLaunch, m: MoeMove) -> Result<()> {
-    // SAFETY: the caller upholds the selected launcher's buffer and pair-list contract.
-    unsafe {
-        launch(
-            m.src,
-            m.dst,
-            m.pairs,
-            m.shape.n,
-            m.shape.hid,
-            m.shape.top_k,
-            NULL_STREAM,
-        )
-    }
-}
 
 /// One layer's persistent decode state — mirrors `pin::AttnWeights` so GDN and QSA cannot be
 /// cross-paired.
@@ -252,7 +206,7 @@ pub struct QwenEngine<'a> {
     pub(super) ffn_in: DeviceBuf,
     /// `[shared_inter]`: the shared expert's SwiGLU.
     pub(super) shared_mid: DeviceBuf,
-    pub(super) router: super::decode_moe::RouterTap,
+    pub(super) router: crate::moe_table::decode::RouterTap,
     /// `[top_k][moe_inter]` gates per row, then as many ups.
     pub(super) exp_gate_up: DeviceBuf,
     /// `[top_k][hidden]` per row.
@@ -332,7 +286,7 @@ fn ple_conv_host(w: *const f32, d: &Dims) -> Vec<f32> {
 struct EpochInput<'a> {
     base: usize,
     experts: &'a [usize],
-    groups: &'a [Vec<(u32, u32)>],
+    groups: &'a [ExpertRows],
 }
 
 impl<'a> QwenEngine<'a> {
@@ -383,7 +337,7 @@ impl<'a> QwenEngine<'a> {
 
             ffn_in: rows(2 * d.shared_inter + d.n_experts + 1)?,
             shared_mid: rows(d.shared_inter)?,
-            router: super::decode_moe::RouterTap::new(&d)?,
+            router: super::decode_moe::router_tap(&d)?,
             exp_gate_up: rows(2 * d.top_k * d.moe_inter)?,
             exp_out: rows(d.top_k * d.hidden)?,
             mtp,
@@ -511,11 +465,11 @@ impl<'a> QwenEngine<'a> {
     pub(super) fn moe_experts_chunk(&mut self, l: usize, base: usize, rows: usize) -> Result<()> {
         let (n_exp, top_k) = (self.d.n_experts, self.d.top_k);
         let mut groups = std::mem::take(&mut self.chunk_host.groups);
-        for g in &mut groups {
-            g.clear();
-        }
-        let shape = RouteShape { rows, n_exp, top_k };
-        group_selections(l, &self.chunk_host.sel_bytes, shape, &mut groups)?;
+        let sel = &self.chunk_host.sel_bytes[..rows * top_k * size_of::<i32>()];
+        let ids = sel
+            .chunks_exact(4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        group_by_expert(ids, top_k, &mut groups).with_context(|| format!("layer {l}"))?;
         let live: Vec<usize> = (0..n_exp).filter(|&e| !groups[e].is_empty()).collect();
         for epoch in live.chunks(top_k) {
             self.run_epoch(
@@ -547,61 +501,6 @@ impl<'a> QwenEngine<'a> {
         }
         Ok(())
     }
-
-    /// Gather selected activations or scatter one expert's down rows: the same uploaded pairs
-    /// drive both indexed copies, so there is no per-pair host launch loop.
-    pub(super) fn moe_move(&mut self, gather: bool, n: usize) -> Result<()> {
-        let (src, dst) = if gather {
-            (self.chunk.x_in.ptr(), self.chunk.sel_x.ptr_mut())
-        } else {
-            (self.chunk.sel_down.ptr(), self.chunk.acc.ptr_mut())
-        };
-        let m = MoeMove {
-            src: src.cast(),
-            dst: dst.cast(),
-            pairs: self.chunk.sel_idx.ptr().cast(),
-            shape: MoveShape {
-                n,
-                hid: self.d.hidden,
-                top_k: self.d.top_k,
-            },
-        };
-        if gather {
-            moe_move_with(launch_moe_gather_rows, m)
-        } else {
-            moe_move_with(launch_moe_scatter_rows, m)
-        }
-    }
-}
-
-/// A chunk's routing shape: its rows, its expert count, and the top-k width.
-#[derive(Clone, Copy)]
-struct RouteShape {
-    rows: usize,
-    n_exp: usize,
-    top_k: usize,
-}
-
-/// Group the chunk's `(row, rank)` selections by expert id, refusing an out-of-range id.
-fn group_selections(
-    l: usize,
-    sel: &[u8],
-    shape: RouteShape,
-    groups: &mut [Vec<(u32, u32)>],
-) -> Result<()> {
-    for r in 0..shape.rows {
-        for k in 0..shape.top_k {
-            let b = (r * shape.top_k + k) * size_of::<i32>();
-            let e = i32::from_le_bytes([sel[b], sel[b + 1], sel[b + 2], sel[b + 3]]);
-            ensure!(
-                e >= 0 && (e as usize) < shape.n_exp,
-                "layer {l}: top-k index {e} outside 0..{}",
-                shape.n_exp
-            );
-            groups[e as usize].push((r as u32, k as u32));
-        }
-    }
-    Ok(())
 }
 
 /// Decode little-endian f32 `bytes` into `dst`, refusing a ragged length.

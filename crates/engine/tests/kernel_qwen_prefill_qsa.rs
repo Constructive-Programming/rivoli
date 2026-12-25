@@ -312,7 +312,7 @@ fn select_one(
         unsafe {
             layer.select_blocks_for_query(BlockSelect {
                 pos,
-                q_roped: q_row,
+                q: q_row,
                 blocks,
                 stream: NULL,
             })
@@ -360,7 +360,7 @@ fn tile_blocks(
     let mut out = id_slab(rows, geom.block_topk);
     let first = BlockSelect {
         pos: pos0,
-        q_roped: q.ptr().cast(),
+        q: q.ptr().cast(),
         blocks: out.ptr_mut().cast(),
         stream: NULL,
     };
