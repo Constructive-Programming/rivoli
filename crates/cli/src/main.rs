@@ -155,9 +155,6 @@ fn main() -> Result<()> {
 /// `run` is [`open_and_run`] in the binary. It is a parameter so the door arms can be called
 /// from a unit test without a tokenizer or a device, over the vendored configs.
 fn dispatch(arch: Arch, a: &Args, run: impl FnOnce(ArchCfg<'_>) -> Result<()>) -> Result<()> {
-    if a.port.is_some() {
-        serve::ensure_framing(arch)?;
-    }
     // **Each arm owns its config for the whole run, because the engine borrows it.** The
     // arms are two lines apiece and then rejoin: `open_and_run` is the shared tail, so a
     // third architecture cannot acquire a second bench loop or a second `serve` call.

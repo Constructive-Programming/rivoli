@@ -1,7 +1,7 @@
 //! The reply half of one request's lifecycle: the SSE decode loop, the stream epilogue, the JSON
 //! body, and the per-request log line.
 
-use super::{Ask, Ctx, Framing, chatml, http, oai, split_channels, tool_calls, v41};
+use super::{Ask, Ctx, Framing, chatml, glm53, http, oai, split_channels, tool_calls, v41};
 use anyhow::{Result, bail};
 use rivoli_artifact::tokenizer::Tokenizer;
 use rivoli_engine::Decoded;
@@ -31,6 +31,7 @@ impl Generation {
                 Err(e) => (tok.decode_all(ids)?, Some(format!("{e:#}"))),
             },
             Framing::GlmChat
+            | Framing::Glm53
             | Framing::Glimmer
             | Framing::Inkling
             | Framing::Qwen
@@ -97,6 +98,8 @@ pub(super) fn read_back(generation: &Generation, ask: &Ask) -> ReadBack {
         // (D8: text level), which departs from the sibling's on purpose: a schema-typed argument
         // and a malformed block's refusal, among the recorded first-party cases.
         Framing::Qwen4Moe => return chatml::read_back(generation, ask),
+        // Read whole by its own parser too: it types arguments by the request's tool schemas.
+        Framing::Glm53 => return glm53::read_back(generation, ask),
         Framing::Qwen => tool_calls::parse_qwen_tool_calls,
         Framing::V41 => v41::v41_tool_calls,
         // GLM's `<tool_call>name<arg_key>…</arg_key>` parser. Glimmer and Inkling withhold

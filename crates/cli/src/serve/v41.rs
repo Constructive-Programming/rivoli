@@ -163,7 +163,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::super::reply::read_back;
-    use super::super::{Ask, tests::ask_for, tests::generated};
+    use super::super::{
+        Ask, tests::ask_for, tests::assert_wx_reply, tests::generated, tests::wx_request,
+    };
     use super::*;
     use rivoli_core::legality::Arch;
 
@@ -192,10 +194,7 @@ mod tests {
     /// GLM's), and `read_back` reads a V4.1 reply into reasoning, prose and one OpenAI call.
     #[test]
     fn v41_requests_frame_and_read_back_in_v41s_own_format() {
-        let body = json!({
-            "messages": [{"role": "developer", "content": "S"}, {"role": "user", "content": "q"}],
-            "tools": [{"type": "function", "function": {"name": "wx", "parameters": {}}}],
-        });
+        let body = wx_request();
         let prompt = v41_prompt(&body, args(body.get("tools"), false, None))
             .unwrap()
             .into_string();
@@ -207,15 +206,7 @@ mod tests {
         );
 
         let rb = read_back(&generated(REPLY), &ask(true));
-        assert_eq!(
-            (rb.reasoning.as_str(), rb.prose.as_str()),
-            ("plan", "Let me look.")
-        );
-        assert_eq!(
-            rb.calls,
-            vec![json!({"id": "call_X_0", "type": "function", "function": {
-                "name": "wx", "arguments": r#"{"city": "Paris", "days": 3}"#}})]
-        );
+        assert_wx_reply(&rb, r#"{"city": "Paris", "days": 3}"#);
     }
 
     /// Tools with no system message get a new empty one (the checkpoint template's rule), and

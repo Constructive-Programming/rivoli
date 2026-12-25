@@ -23,8 +23,11 @@ use super::super::{Framing, Opts, ask_from, tests::ask_for};
 use super::*;
 use qwen4_moe::{
     agrees, case_name, d3b_results, data_only, departure, expanded, field, recorded_ids,
-    reference_tokenizer, reply_rows, score_rows,
+    reply_rows, score_rows,
 };
+// Re-exported for the sibling framings' tests, which drive the request parse and need some
+// vocabulary to tokenize with.
+pub(in crate::serve) use qwen4_moe::reference_tokenizer;
 use rivoli_core::legality::Arch;
 use std::sync::{Arc, Mutex};
 

@@ -32,7 +32,7 @@
 //!
 //! Split by cohesion:
 //! - [`http`] — the HTTP/1.1 and SSE wire format, generic over `BufRead`/`Write`.
-//! - [`glimmer`] / [`inkling`] / [`v41`] — each model's own request framing and reply channels,
+//! - [`glimmer`] / [`inkling`] / [`v41`] / [`glm53`] — each model's own request framing and reply channels,
 //!   cut by MODEL (Glimmer's pair left `oai` at M11b, over the 800-line soft cap).
 //! - [`oai`] — the OpenAI chat-completion semantics: `messages` → template turns, tool-call
 //!   parsing, think splitting, streaming deltas. Pure functions, and where the tests are.
@@ -62,6 +62,7 @@
 
 mod chatml;
 mod glimmer;
+mod glm53;
 mod http;
 mod inkling;
 mod oai;
@@ -70,14 +71,14 @@ mod reply;
 mod tool_calls;
 mod v41;
 
-/// `--bench` frames its one-turn prompt through these, `think == false`: one renderer per
-/// template rather than a second copy of each one's options in `bench.rs`.
+/// `--bench` frames its one-turn prompt through these: one renderer per template rather than a
+/// second copy of each one's options in `bench.rs`.
 pub(crate) use {
-    chatml::chatml_prompt, glimmer::glimmer_prompt, inkling::inkling_prompt, oai::TemplateArgs,
-    qwen::qwen_prompt,
+    chatml::chatml_prompt, glimmer::glimmer_prompt, glm53::glm53_prompt, inkling::inkling_prompt,
+    oai::TemplateArgs, qwen::qwen_prompt,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reply::{finish, read_generation, report, stream_decode};
 use rivoli_artifact::tokenizer::{ChatOpts, Tokenizer, segment::Segment};
 use rivoli_core::legality::Arch;
@@ -296,7 +297,7 @@ fn frame_prompt(
     args: TemplateArgs<'_>,
 ) -> Result<(Vec<u32>, Framing)> {
     let turns = oai::messages_to_turns(body)?;
-    let framing = Framing::of(arch)?;
+    let framing = Framing::of(arch);
     let ids = match prompt_text(body, framing, args)? {
         Rendered::Text(text) => tok.encode(&text),
         Rendered::Marked(prompt) => tok.encode_prompt(&prompt),
@@ -339,6 +340,7 @@ fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result
         .map(Rendered::Text),
         Framing::V41 => v41::v41_prompt(body, args).map(Rendered::Marked),
         Framing::GlmChat => Ok(Rendered::GlmTurns),
+        Framing::Glm53 => glm53::glm53_prompt(body, args).map(Rendered::Text),
         // Qwen renders its OWN template (`qwen_encoding::render`) rather than falling into the
         // GLM group above: its `chat_template.jinja` carries a `reasoning_effort` axis and its
         // own tool-call markup, so the GLM renderer would frame the wrong turns.
@@ -364,6 +366,8 @@ fn prompt_text(body: &Value, framing: Framing, args: TemplateArgs<'_>) -> Result
 enum Framing {
     /// GLM's `[gMASK] <sop>` turns, built as a token-ID list; read back by `oai::split_think`.
     GlmChat,
+    /// GLM-5.3-Flash's own template, not GLM-5.2's ([`glm53`]); every reply starts in `<think>`.
+    Glm53,
     /// Muse Glimmer's `<|start|>…<|message|>…<|eot|>` string; read back by `split_glimmer`.
     Glimmer,
     /// Inkling 2's `<|message_model|><|content_*|>` string; read back by `split_inkling`.
@@ -378,20 +382,9 @@ enum Framing {
     V41,
 }
 
-/// Why a GLM-5.3-Flash artifact cannot serve. Deleted with its [`Framing::of`] arm when the
-/// encoder lands.
-pub(crate) const GLM5_NEXT_HAS_NO_CHAT_ENCODER: &str = "--port needs a chat encoding and this \
-     build has none for GLM-5.3-Flash: its chat_template.jinja is not GLM-5.2's, so serving it \
-     through that framing would send turns the model never saw. Use --bench or --ppl";
-
-/// Whether `arch` has a chat template to serve with, asked before the engine opens.
-pub(crate) fn ensure_framing(arch: Arch) -> Result<()> {
-    Framing::of(arch).map(drop)
-}
-
 impl Framing {
-    fn of(arch: Arch) -> Result<Self> {
-        Ok(match arch {
+    fn of(arch: Arch) -> Self {
+        match arch {
             Arch::MuseGlimmer => Self::Glimmer,
             // **Kimi-K3 takes GLM's framing as a KNOWN GAP, not a decision**: K3 ships no
             // template and `main` refuses `--port` for it. Closing it needs its own id-pinned
@@ -405,17 +398,19 @@ impl Framing {
             // `chat_template.jinja` (asserted by `inkling_pins.rs`), so one renderer and one
             // splitter serve both.
             Arch::Inkling2Loop | Arch::Inkling2 => Self::Inkling,
-            Arch::Glm5Next => bail!(GLM5_NEXT_HAS_NO_CHAT_ENCODER),
-        })
+            Arch::Glm5Next => Self::Glm53,
+        }
     }
 
     /// Whether the reply is read as starting inside `<think>`: the request's `requested` flag,
     /// except where the prompt's tail says it outright. The member's renderer closes the block
     /// at effort `off` whatever `enable_thinking` asked (`encoding_qwen4.py:309-316`), so its
-    /// readers take what the prompt ended with ([`chatml::leaves_think_open`]).
+    /// readers take what the prompt ended with ([`chatml::leaves_think_open`]). GLM-5.3-Flash's
+    /// template has no way to close it, so its replies always start inside.
     fn reply_think(self, tok: &Tokenizer, prompt: &[u32], requested: bool) -> Result<bool> {
         match self {
             Self::Qwen4Moe => chatml::leaves_think_open(tok, prompt),
+            Self::Glm53 => Ok(true),
             Self::GlmChat | Self::Glimmer | Self::Inkling | Self::Qwen | Self::V41 => Ok(requested),
         }
     }
@@ -445,6 +440,7 @@ fn split_channels(text: &str, ask: &Ask, complete: bool) -> (String, String) {
     match ask.framing {
         Framing::Glimmer => glimmer::split_glimmer(text, complete),
         Framing::V41 => v41::split_v41(text, ask.think, complete),
+        Framing::Glm53 => glm53::split(text),
         // Qwen's template closes reasoning with GLM's `</think>`, so one reader serves both.
         Framing::GlmChat | Framing::Qwen => {
             let (r, c) = oai::split_think(text, ask.think);
@@ -577,7 +573,7 @@ mod tests {
     // expected. `unwrap_used` stays denied.
     #![allow(clippy::expect_used)]
 
-    use super::reply::{Generation, read_back};
+    use super::reply::{Generation, ReadBack, read_back};
     use super::*;
 
     pub(super) fn ask_for(arch: Arch, think: bool, id: &str) -> Ask {
@@ -586,7 +582,7 @@ mod tests {
             ngen: 1,
             stream: false,
             think,
-            framing: Framing::of(arch).expect("the architecture has a chat template"),
+            framing: Framing::of(arch),
             tools: None,
             who: oai::Completion {
                 id: id.to_string(),
@@ -594,6 +590,25 @@ mod tests {
                 model: String::new(),
             },
         }
+    }
+
+    /// A request with a `developer` turn, a user turn and the one tool `wx`.
+    pub(super) fn wx_request() -> Value {
+        json!({
+            "messages": [{"role": "developer", "content": "S"}, {"role": "user", "content": "q"}],
+            "tools": [{"type": "function", "function": {"name": "wx", "parameters": {}}}],
+        })
+    }
+
+    /// A reply that reasoned `plan`, said `Let me look.` and called `wx` once, as completion `X`.
+    pub(super) fn assert_wx_reply(rb: &ReadBack, arguments: &str) {
+        assert_eq!(
+            (rb.reasoning.as_str(), rb.prose.as_str()),
+            ("plan", "Let me look.")
+        );
+        let call = json!({"id": "call_X_0", "type": "function", "function": {
+            "name": "wx", "arguments": arguments}});
+        assert_eq!(rb.calls, vec![call]);
     }
 
     /// A finished generation whose strict decode, where its framing asks for one, succeeded.

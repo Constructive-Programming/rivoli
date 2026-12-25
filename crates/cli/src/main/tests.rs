@@ -416,11 +416,3 @@ fn dispatched(arch: Arch, reference: &str, invocation: [&str; 2]) -> Result<Arch
     })?;
     opened.context("dispatch returned without opening an arm")
 }
-
-/// `--port` is refused before the engine opens while GLM-5.3-Flash has no chat encoder.
-#[test]
-fn glm5_next_cannot_serve_without_a_chat_encoder() {
-    let refused = dispatched(Arch::Glm5Next, "glm53-flash-reference", ["--port", "8080"]);
-    let refused = refused.expect_err("--port must be refused").to_string();
-    assert_eq!(refused, serve::GLM5_NEXT_HAS_NO_CHAT_ENCODER);
-}

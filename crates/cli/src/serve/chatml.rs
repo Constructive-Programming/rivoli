@@ -154,7 +154,7 @@ fn read(body: Result<String>, ask: &Ask) -> Result<ReadBack> {
 /// A parsed reply as the protocol carries it: an absent reasoning or content is the empty string
 /// (the JSON body omits an empty reasoning and nulls an empty content beside calls), and each
 /// call takes the OpenAI envelope every framing's calls take ([`ParsedCall::into_json`]).
-fn told(reply: Reply, id: &str) -> ReadBack {
+pub(super) fn told(reply: Reply, id: &str) -> ReadBack {
     let calls = reply
         .tool_calls
         .into_iter()
@@ -176,4 +176,4 @@ fn told(reply: Reply, id: &str) -> ReadBack {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
