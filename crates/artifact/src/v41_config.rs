@@ -33,30 +33,15 @@ pub const QUANT_BLOCK: usize = 32;
 /// export of the same model would be decoded as nibble pairs and produce noise.
 #[derive(Debug, Clone, Deserialize)]
 pub struct V41QuantConfig {
-    pub quant_method: String,
-    pub activation_scheme: String,
-    pub weight_block_size: Vec<usize>,
+    #[serde(flatten)]
+    pub scheme: schema::Fp8Dynamic,
     pub scale_fmt: String,
     pub expert_dtype: String,
 }
 
 impl V41QuantConfig {
     fn validate(&self) -> Result<()> {
-        pinned!(
-            "quantization_config.quant_method",
-            self.quant_method.as_str(),
-            "fp8"
-        );
-        pinned!(
-            "quantization_config.activation_scheme",
-            self.activation_scheme.as_str(),
-            "dynamic"
-        );
-        pinned!(
-            "quantization_config.weight_block_size",
-            self.weight_block_size.as_slice(),
-            [QUANT_BLOCK; 2]
-        );
+        self.scheme.ensure([QUANT_BLOCK; 2])?;
         pinned!(
             "quantization_config.scale_fmt",
             self.scale_fmt.as_str(),
@@ -578,7 +563,7 @@ mod v41_config_tests {
             [384_006_168, 384_016_682]
         );
         assert_eq!(cfg.text_config.rms_norm_eps, 1e-20);
-        assert_eq!(cfg.quantization_config.weight_block_size, [32, 32]);
+        assert_eq!(cfg.quantization_config.scheme.weight_block_size, [32, 32]);
         assert_eq!(cfg.quantization_config.expert_dtype, "fp4");
     }
 

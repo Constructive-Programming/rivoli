@@ -6,6 +6,108 @@
 use rivoli_artifact::census::Tsv;
 use std::path::Path;
 
+/// (stored name, bytes, FNV-1a 64 as 16 hex digits).
+pub type Pin = (&'static str, usize, &'static str);
+
+/// A vendored file of `dir`, read at run time.
+pub fn vendored(dir: &str, name: &str) -> Vec<u8> {
+    let path = Path::new(dir).join(name);
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Both ends: `dir`'s names, less `exempt`, against the table's, then every pinned file's bytes.
+/// The directory is walked at RUN time: a file added or removed after the test binary was built
+/// is exactly what the walk exists to see.
+pub fn assert_directory(dir: &str, pins: &[Pin], exempt: &[&str]) {
+    let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !exempt.contains(&name.as_str()))
+        .collect();
+    on_disk.sort();
+    // The walk's count, not the table's: with the equality below it is what makes an emptied
+    // table a failure rather than a loop that runs zero times.
+    assert!(!on_disk.is_empty(), "the walk found no file");
+    let pinned: Vec<&str> = pins.iter().map(|&(name, ..)| name).collect();
+    // Sorted name lists, compared whole: an unpinned file, a pin with no file and a row written
+    // twice all land here, and both lists are printed so the odd name is in the message.
+    assert_eq!(
+        on_disk, pinned,
+        "the vendored directory's names (left) against PINS (right), one row per file, in name \
+         order — pin what is unpinned, or it does not belong there"
+    );
+    for &(name, len, fnv) in pins {
+        assert_pin(name, &vendored(dir, name), len, fnv);
+    }
+    println!(
+        "  pins: {} files on disk, {} rows, each hashes as pinned",
+        on_disk.len(),
+        pins.len()
+    );
+}
+
+/// Every vendored upstream file (stored names, `.upstream` suffix stripped) byte-for-byte
+/// against the source file of its upstream name. Returns how many were compared.
+pub fn upstream_files_equal(
+    src: &Path,
+    dir: &str,
+    upstream: impl Iterator<Item = &'static str>,
+) -> usize {
+    upstream
+        .map(|stored| {
+            let path = src.join(stored.strip_suffix(".upstream").unwrap_or(stored));
+            let live = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // `assert!`, not `assert_eq!`: a mismatch must not print megabytes of vocabulary.
+            assert!(
+                live == vendored(dir, stored),
+                "{stored}: the vendored bytes differ from the source's {} ({} B there)",
+                path.display(),
+                live.len()
+            );
+        })
+        .count()
+}
+
+/// Every digest line against that shard's header in the source — its length and FNV-1a 64
+/// through the shared pin assertion, then its tensor count — after the two POPULATIONS are held
+/// equal by name: a count would let a line written twice stand in for a shard no line names.
+/// Columns: file, header-bytes, sha256, fnv1a64, tensors, then `cols - 5` more the caller owns.
+/// Returns how many headers were compared.
+pub fn shard_headers_equal(src: &Path, digest: &Tsv, cols: usize) -> usize {
+    let rows = digest.rows(cols).expect("the header digest parses");
+    let mut in_source: Vec<String> = std::fs::read_dir(src)
+        .unwrap_or_else(|e| panic!("{}: {e}", src.display()))
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".safetensors"))
+        .collect();
+    in_source.sort();
+    let in_digest: Vec<&str> = rows.iter().map(|r| r.str_at(0).unwrap()).collect();
+    assert_eq!(
+        in_source, in_digest,
+        "the source's .safetensors names (left) against the digest's lines (right), in name order"
+    );
+    for r in &rows {
+        let name = r.str_at(0).unwrap();
+        let header = safetensors_header(&src.join(name));
+        let want_len = r.u64_at(1, "header-bytes").unwrap() as usize;
+        assert_pin(name, &header, want_len, r.str_at(3).unwrap());
+        assert_eq!(
+            header_tensors(&header).len() as u64,
+            r.u64_at(4, "tensors").unwrap(),
+            "{name}: tensor count"
+        );
+    }
+    rows.len()
+}
+
+/// A safetensors header's tensor entries, `__metadata__` removed.
+pub fn header_tensors(header: &[u8]) -> serde_json::Map<String, serde_json::Value> {
+    let mut json: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(header).expect("header is a JSON object");
+    json.remove("__metadata__");
+    json
+}
+
 /// One file's pin: its length, and FNV-1a 64 over `bytes` against the 16-hex-digit pin. Length
 /// is checked too: a truncation changes both, and reporting only the hash makes a truncated
 /// fixture read as an edited one.

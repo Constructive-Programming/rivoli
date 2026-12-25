@@ -1,0 +1,148 @@
+# rivoli / docs/measurement/glm53-flash-reference/tensor-families.tsv
+# GLM-5.3-Flash (`glm5_next`) tensor census. Same 8-column contract and header idiom as
+# docs/measurement/qwen-reference/tensor-families.tsv, read by rivoli_artifact::census::Tsv.
+#
+# DERIVED, NOT TRANSCRIBED: every row is computed from the safetensors headers of all 62
+# shards at zai-org/GLM-5.3-Flash @ 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
+# (shard-headers.tsv beside this file). No tensor payload was read.
+#
+# Collapsing rule: `.layers.<n>.` -> `.layers.{L}.`, `.experts.<n>.` -> `.experts.{E}.`,
+# `.blocks.<n>.` -> `.blocks.{B}.`. Layer 45 (the MTP layer) keeps its literal index, so its
+# rows are apart from the decoder's. A pattern may have two rows when the layer's attention
+# family changes the shape (`self_attn.o_proj.weight`).
+#
+# family rows                              127
+# tensors, summed                          76108
+# bytes, summed                            328326771576
+# STATUS v1                  families 64  tensors 74001  bytes 319706118392
+# STATUS EXCLUDED-v1-MTP     families 38  tensors 1760  bytes 7493399168
+# STATUS EXCLUDED-v1-VISION  families 25  tensors 347  bytes 1127254016
+#
+# status	name-pattern	example	shape	dtype	count	bytes-per-tensor	total-bytes
+v1	lm_head.weight	lm_head.weight	154880x4096	BF16	1	1268776960	1268776960
+v1	model.language_model.embed_tokens.weight	model.language_model.embed_tokens.weight	154880x4096	BF16	1	1268776960	1268776960
+v1	model.language_model.layers.{L}.hc_attn_base	model.language_model.layers.0.hc_attn_base	24	F32	45	96	4320
+v1	model.language_model.layers.{L}.hc_attn_fn	model.language_model.layers.0.hc_attn_fn	24x16384	BF16	45	786432	35389440
+v1	model.language_model.layers.{L}.hc_attn_scale	model.language_model.layers.0.hc_attn_scale	3	F32	45	12	540
+v1	model.language_model.layers.{L}.hc_ffn_base	model.language_model.layers.0.hc_ffn_base	24	F32	45	96	4320
+v1	model.language_model.layers.{L}.hc_ffn_fn	model.language_model.layers.0.hc_ffn_fn	24x16384	BF16	45	786432	35389440
+v1	model.language_model.layers.{L}.hc_ffn_scale	model.language_model.layers.0.hc_ffn_scale	3	F32	45	12	540
+v1	model.language_model.layers.{L}.input_layernorm.weight	model.language_model.layers.0.input_layernorm.weight	4096	BF16	45	8192	368640
+v1	model.language_model.layers.{L}.mlp.down_proj.weight	model.language_model.layers.0.mlp.down_proj.weight	4096x12288	F8_E4M3	3	50331648	150994944
+v1	model.language_model.layers.{L}.mlp.down_proj.weight_scale_inv	model.language_model.layers.0.mlp.down_proj.weight_scale_inv	32x96	F32	3	12288	36864
+v1	model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight	model.language_model.layers.10.mlp.experts.0.down_proj.weight	4096x2048	F8_E4M3	12096	8388608	101468602368
+v1	model.language_model.layers.{L}.mlp.experts.{E}.down_proj.weight_scale_inv	model.language_model.layers.10.mlp.experts.0.down_proj.weight_scale_inv	32x16	F32	12096	2048	24772608
+v1	model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight	model.language_model.layers.10.mlp.experts.0.gate_proj.weight	2048x4096	F8_E4M3	12096	8388608	101468602368
+v1	model.language_model.layers.{L}.mlp.experts.{E}.gate_proj.weight_scale_inv	model.language_model.layers.10.mlp.experts.0.gate_proj.weight_scale_inv	16x32	F32	12096	2048	24772608
+v1	model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight	model.language_model.layers.10.mlp.experts.0.up_proj.weight	2048x4096	F8_E4M3	12096	8388608	101468602368
+v1	model.language_model.layers.{L}.mlp.experts.{E}.up_proj.weight_scale_inv	model.language_model.layers.10.mlp.experts.0.up_proj.weight_scale_inv	16x32	F32	12096	2048	24772608
+v1	model.language_model.layers.{L}.mlp.gate.e_score_correction_bias	model.language_model.layers.10.mlp.gate.e_score_correction_bias	288	F32	42	1152	48384
+v1	model.language_model.layers.{L}.mlp.gate.weight	model.language_model.layers.10.mlp.gate.weight	288x4096	BF16	42	2359296	99090432
+v1	model.language_model.layers.{L}.mlp.gate_proj.weight	model.language_model.layers.0.mlp.gate_proj.weight	12288x4096	F8_E4M3	3	50331648	150994944
+v1	model.language_model.layers.{L}.mlp.gate_proj.weight_scale_inv	model.language_model.layers.0.mlp.gate_proj.weight_scale_inv	96x32	F32	3	12288	36864
+v1	model.language_model.layers.{L}.mlp.shared_experts.down_proj.weight	model.language_model.layers.10.mlp.shared_experts.down_proj.weight	4096x2048	F8_E4M3	42	8388608	352321536
+v1	model.language_model.layers.{L}.mlp.shared_experts.down_proj.weight_scale_inv	model.language_model.layers.10.mlp.shared_experts.down_proj.weight_scale_inv	32x16	F32	42	2048	86016
+v1	model.language_model.layers.{L}.mlp.shared_experts.gate_proj.weight	model.language_model.layers.10.mlp.shared_experts.gate_proj.weight	2048x4096	F8_E4M3	42	8388608	352321536
+v1	model.language_model.layers.{L}.mlp.shared_experts.gate_proj.weight_scale_inv	model.language_model.layers.10.mlp.shared_experts.gate_proj.weight_scale_inv	16x32	F32	42	2048	86016
+v1	model.language_model.layers.{L}.mlp.shared_experts.up_proj.weight	model.language_model.layers.10.mlp.shared_experts.up_proj.weight	2048x4096	F8_E4M3	42	8388608	352321536
+v1	model.language_model.layers.{L}.mlp.shared_experts.up_proj.weight_scale_inv	model.language_model.layers.10.mlp.shared_experts.up_proj.weight_scale_inv	16x32	F32	42	2048	86016
+v1	model.language_model.layers.{L}.mlp.up_proj.weight	model.language_model.layers.0.mlp.up_proj.weight	12288x4096	F8_E4M3	3	50331648	150994944
+v1	model.language_model.layers.{L}.mlp.up_proj.weight_scale_inv	model.language_model.layers.0.mlp.up_proj.weight_scale_inv	96x32	F32	3	12288	36864
+v1	model.language_model.layers.{L}.post_attention_layernorm.weight	model.language_model.layers.0.post_attention_layernorm.weight	4096	BF16	45	8192	368640
+v1	model.language_model.layers.{L}.self_attn.A_log	model.language_model.layers.0.self_attn.A_log	64	F32	34	256	8704
+v1	model.language_model.layers.{L}.self_attn.b_proj.weight	model.language_model.layers.0.self_attn.b_proj.weight	64x4096	BF16	34	524288	17825792
+v1	model.language_model.layers.{L}.self_attn.dt_bias	model.language_model.layers.0.self_attn.dt_bias	8192	F32	34	32768	1114112
+v1	model.language_model.layers.{L}.self_attn.f_a_proj.weight	model.language_model.layers.0.self_attn.f_a_proj.weight	128x4096	BF16	34	1048576	35651584
+v1	model.language_model.layers.{L}.self_attn.f_b_proj.weight	model.language_model.layers.0.self_attn.f_b_proj.weight	8192x128	BF16	34	2097152	71303168
+v1	model.language_model.layers.{L}.self_attn.g_a_proj.weight	model.language_model.layers.0.self_attn.g_a_proj.weight	128x4096	BF16	34	1048576	35651584
+v1	model.language_model.layers.{L}.self_attn.g_b_proj.weight	model.language_model.layers.0.self_attn.g_b_proj.weight	8192x128	BF16	34	2097152	71303168
+v1	model.language_model.layers.{L}.self_attn.indexer.index_kpool_compress_ape	model.language_model.layers.11.self_attn.indexer.index_kpool_compress_ape	4x128	BF16	11	1024	11264
+v1	model.language_model.layers.{L}.self_attn.indexer.index_kpool_compress_gate	model.language_model.layers.11.self_attn.indexer.index_kpool_compress_gate	128x4096	BF16	11	1048576	11534336
+v1	model.language_model.layers.{L}.self_attn.indexer.k_norm.bias	model.language_model.layers.11.self_attn.indexer.k_norm.bias	128	BF16	11	256	2816
+v1	model.language_model.layers.{L}.self_attn.indexer.k_norm.weight	model.language_model.layers.11.self_attn.indexer.k_norm.weight	128	BF16	11	256	2816
+v1	model.language_model.layers.{L}.self_attn.indexer.weights_proj.weight	model.language_model.layers.11.self_attn.indexer.weights_proj.weight	32x4096	BF16	11	262144	2883584
+v1	model.language_model.layers.{L}.self_attn.indexer.wk.weight	model.language_model.layers.11.self_attn.indexer.wk.weight	128x4096	BF16	11	1048576	11534336
+v1	model.language_model.layers.{L}.self_attn.indexer.wq_b.weight	model.language_model.layers.11.self_attn.indexer.wq_b.weight	4096x1536	BF16	11	12582912	138412032
+v1	model.language_model.layers.{L}.self_attn.k_conv1d.weight	model.language_model.layers.0.self_attn.k_conv1d.weight	8192x1x4	BF16	34	65536	2228224
+v1	model.language_model.layers.{L}.self_attn.k_proj.weight	model.language_model.layers.0.self_attn.k_proj.weight	8192x4096	BF16	34	67108864	2281701376
+v1	model.language_model.layers.{L}.self_attn.kv_a_layernorm.weight	model.language_model.layers.11.self_attn.kv_a_layernorm.weight	512	BF16	11	1024	11264
+v1	model.language_model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight	model.language_model.layers.11.self_attn.kv_a_proj_with_mqa.weight	512x4096	F8_E4M3	11	2097152	23068672
+v1	model.language_model.layers.{L}.self_attn.kv_a_proj_with_mqa.weight_scale_inv	model.language_model.layers.11.self_attn.kv_a_proj_with_mqa.weight_scale_inv	4x32	F32	11	512	5632
+v1	model.language_model.layers.{L}.self_attn.kv_b_proj.weight	model.language_model.layers.11.self_attn.kv_b_proj.weight	32768x512	BF16	11	33554432	369098752
+v1	model.language_model.layers.{L}.self_attn.o_norm.weight	model.language_model.layers.0.self_attn.o_norm.weight	128	BF16	34	256	8704
+v1	model.language_model.layers.{L}.self_attn.o_proj.weight	model.language_model.layers.11.self_attn.o_proj.weight	4096x16384	F8_E4M3	11	67108864	738197504
+v1	model.language_model.layers.{L}.self_attn.o_proj.weight	model.language_model.layers.0.self_attn.o_proj.weight	4096x8192	BF16	34	67108864	2281701376
+v1	model.language_model.layers.{L}.self_attn.o_proj.weight_scale_inv	model.language_model.layers.11.self_attn.o_proj.weight_scale_inv	32x128	F32	11	16384	180224
+v1	model.language_model.layers.{L}.self_attn.q_a_layernorm.weight	model.language_model.layers.11.self_attn.q_a_layernorm.weight	1536	BF16	11	3072	33792
+v1	model.language_model.layers.{L}.self_attn.q_a_proj.weight	model.language_model.layers.11.self_attn.q_a_proj.weight	1536x4096	F8_E4M3	11	6291456	69206016
+v1	model.language_model.layers.{L}.self_attn.q_a_proj.weight_scale_inv	model.language_model.layers.11.self_attn.q_a_proj.weight_scale_inv	12x32	F32	11	1536	16896
+v1	model.language_model.layers.{L}.self_attn.q_b_proj.weight	model.language_model.layers.11.self_attn.q_b_proj.weight	16384x1536	F8_E4M3	11	25165824	276824064
+v1	model.language_model.layers.{L}.self_attn.q_b_proj.weight_scale_inv	model.language_model.layers.11.self_attn.q_b_proj.weight_scale_inv	128x12	F32	11	6144	67584
+v1	model.language_model.layers.{L}.self_attn.q_conv1d.weight	model.language_model.layers.0.self_attn.q_conv1d.weight	8192x1x4	BF16	34	65536	2228224
+v1	model.language_model.layers.{L}.self_attn.q_proj.weight	model.language_model.layers.0.self_attn.q_proj.weight	8192x4096	BF16	34	67108864	2281701376
+v1	model.language_model.layers.{L}.self_attn.v_conv1d.weight	model.language_model.layers.0.self_attn.v_conv1d.weight	8192x1x4	BF16	34	65536	2228224
+v1	model.language_model.layers.{L}.self_attn.v_proj.weight	model.language_model.layers.0.self_attn.v_proj.weight	8192x4096	BF16	34	67108864	2281701376
+v1	model.language_model.norm.weight	model.language_model.norm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-MTP	model.language_model.layers.45.eh_proj.weight	model.language_model.layers.45.eh_proj.weight	4096x8192	BF16	1	67108864	67108864
+EXCLUDED-v1-MTP	model.language_model.layers.45.enorm.weight	model.language_model.layers.45.enorm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-MTP	model.language_model.layers.45.hnorm.weight	model.language_model.layers.45.hnorm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-MTP	model.language_model.layers.45.input_layernorm.weight	model.language_model.layers.45.input_layernorm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.down_proj.weight	model.language_model.layers.45.mlp.experts.0.down_proj.weight	4096x2048	F8_E4M3	288	8388608	2415919104
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.down_proj.weight_scale_inv	model.language_model.layers.45.mlp.experts.0.down_proj.weight_scale_inv	32x16	F32	288	2048	589824
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.gate_proj.weight	model.language_model.layers.45.mlp.experts.0.gate_proj.weight	2048x4096	F8_E4M3	288	8388608	2415919104
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.gate_proj.weight_scale_inv	model.language_model.layers.45.mlp.experts.0.gate_proj.weight_scale_inv	16x32	F32	288	2048	589824
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.up_proj.weight	model.language_model.layers.45.mlp.experts.0.up_proj.weight	2048x4096	F8_E4M3	288	8388608	2415919104
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.experts.{E}.up_proj.weight_scale_inv	model.language_model.layers.45.mlp.experts.0.up_proj.weight_scale_inv	16x32	F32	288	2048	589824
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.gate.e_score_correction_bias	model.language_model.layers.45.mlp.gate.e_score_correction_bias	288	F32	1	1152	1152
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.gate.weight	model.language_model.layers.45.mlp.gate.weight	288x4096	BF16	1	2359296	2359296
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.down_proj.weight	model.language_model.layers.45.mlp.shared_experts.down_proj.weight	4096x2048	F8_E4M3	1	8388608	8388608
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.down_proj.weight_scale_inv	model.language_model.layers.45.mlp.shared_experts.down_proj.weight_scale_inv	32x16	F32	1	2048	2048
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.gate_proj.weight	model.language_model.layers.45.mlp.shared_experts.gate_proj.weight	2048x4096	F8_E4M3	1	8388608	8388608
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.gate_proj.weight_scale_inv	model.language_model.layers.45.mlp.shared_experts.gate_proj.weight_scale_inv	16x32	F32	1	2048	2048
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.up_proj.weight	model.language_model.layers.45.mlp.shared_experts.up_proj.weight	2048x4096	F8_E4M3	1	8388608	8388608
+EXCLUDED-v1-MTP	model.language_model.layers.45.mlp.shared_experts.up_proj.weight_scale_inv	model.language_model.layers.45.mlp.shared_experts.up_proj.weight_scale_inv	16x32	F32	1	2048	2048
+EXCLUDED-v1-MTP	model.language_model.layers.45.post_attention_layernorm.weight	model.language_model.layers.45.post_attention_layernorm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.index_kpool_compress_ape	model.language_model.layers.45.self_attn.indexer.index_kpool_compress_ape	4x128	BF16	1	1024	1024
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.index_kpool_compress_gate	model.language_model.layers.45.self_attn.indexer.index_kpool_compress_gate	128x4096	BF16	1	1048576	1048576
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.k_norm.bias	model.language_model.layers.45.self_attn.indexer.k_norm.bias	128	BF16	1	256	256
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.k_norm.weight	model.language_model.layers.45.self_attn.indexer.k_norm.weight	128	BF16	1	256	256
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.weights_proj.weight	model.language_model.layers.45.self_attn.indexer.weights_proj.weight	32x4096	BF16	1	262144	262144
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.wk.weight	model.language_model.layers.45.self_attn.indexer.wk.weight	128x4096	BF16	1	1048576	1048576
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.indexer.wq_b.weight	model.language_model.layers.45.self_attn.indexer.wq_b.weight	4096x1536	BF16	1	12582912	12582912
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.kv_a_layernorm.weight	model.language_model.layers.45.self_attn.kv_a_layernorm.weight	512	BF16	1	1024	1024
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.weight	model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.weight	512x4096	F8_E4M3	1	2097152	2097152
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.weight_scale_inv	model.language_model.layers.45.self_attn.kv_a_proj_with_mqa.weight_scale_inv	4x32	F32	1	512	512
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.kv_b_proj.weight	model.language_model.layers.45.self_attn.kv_b_proj.weight	32768x512	BF16	1	33554432	33554432
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.o_proj.weight	model.language_model.layers.45.self_attn.o_proj.weight	4096x16384	F8_E4M3	1	67108864	67108864
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.o_proj.weight_scale_inv	model.language_model.layers.45.self_attn.o_proj.weight_scale_inv	32x128	F32	1	16384	16384
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.q_a_layernorm.weight	model.language_model.layers.45.self_attn.q_a_layernorm.weight	1536	BF16	1	3072	3072
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.q_a_proj.weight	model.language_model.layers.45.self_attn.q_a_proj.weight	1536x4096	F8_E4M3	1	6291456	6291456
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.q_a_proj.weight_scale_inv	model.language_model.layers.45.self_attn.q_a_proj.weight_scale_inv	12x32	F32	1	1536	1536
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.q_b_proj.weight	model.language_model.layers.45.self_attn.q_b_proj.weight	16384x1536	F8_E4M3	1	25165824	25165824
+EXCLUDED-v1-MTP	model.language_model.layers.45.self_attn.q_b_proj.weight_scale_inv	model.language_model.layers.45.self_attn.q_b_proj.weight_scale_inv	128x12	F32	1	6144	6144
+EXCLUDED-v1-MTP	model.language_model.layers.45.shared_head.norm.weight	model.language_model.layers.45.shared_head.norm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.k_norm.weight	model.visual.blocks.0.attn.k_norm.weight	64	BF16	24	128	3072
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.proj.bias	model.visual.blocks.0.attn.proj.bias	1024	BF16	24	2048	49152
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.proj.weight	model.visual.blocks.0.attn.proj.weight	1024x1024	BF16	24	2097152	50331648
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.q_norm.weight	model.visual.blocks.0.attn.q_norm.weight	64	BF16	24	128	3072
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.qkv.bias	model.visual.blocks.0.attn.qkv.bias	3072	BF16	24	6144	147456
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.attn.qkv.weight	model.visual.blocks.0.attn.qkv.weight	3072x1024	BF16	24	6291456	150994944
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.down_proj.bias	model.visual.blocks.0.mlp.down_proj.bias	1024	BF16	24	2048	49152
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.down_proj.weight	model.visual.blocks.0.mlp.down_proj.weight	1024x4096	BF16	24	8388608	201326592
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.gate_proj.bias	model.visual.blocks.0.mlp.gate_proj.bias	4096	BF16	24	8192	196608
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.gate_proj.weight	model.visual.blocks.0.mlp.gate_proj.weight	4096x1024	BF16	24	8388608	201326592
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.up_proj.bias	model.visual.blocks.0.mlp.up_proj.bias	4096	BF16	24	8192	196608
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.mlp.up_proj.weight	model.visual.blocks.0.mlp.up_proj.weight	4096x1024	BF16	24	8388608	201326592
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.norm1.weight	model.visual.blocks.0.norm1.weight	1024	BF16	24	2048	49152
+EXCLUDED-v1-VISION	model.visual.blocks.{B}.norm2.weight	model.visual.blocks.0.norm2.weight	1024	BF16	24	2048	49152
+EXCLUDED-v1-VISION	model.visual.downsample.bias	model.visual.downsample.bias	4096	BF16	1	8192	8192
+EXCLUDED-v1-VISION	model.visual.downsample.weight	model.visual.downsample.weight	4096x1024x2x2	BF16	1	33554432	33554432
+EXCLUDED-v1-VISION	model.visual.merger.down_proj.weight	model.visual.merger.down_proj.weight	4096x10240	BF16	1	83886080	83886080
+EXCLUDED-v1-VISION	model.visual.merger.gate_proj.weight	model.visual.merger.gate_proj.weight	10240x4096	BF16	1	83886080	83886080
+EXCLUDED-v1-VISION	model.visual.merger.post_projection_norm.bias	model.visual.merger.post_projection_norm.bias	4096	BF16	1	8192	8192
+EXCLUDED-v1-VISION	model.visual.merger.post_projection_norm.weight	model.visual.merger.post_projection_norm.weight	4096	BF16	1	8192	8192
+EXCLUDED-v1-VISION	model.visual.merger.proj.weight	model.visual.merger.proj.weight	4096x4096	BF16	1	33554432	33554432
+EXCLUDED-v1-VISION	model.visual.merger.up_proj.weight	model.visual.merger.up_proj.weight	10240x4096	BF16	1	83886080	83886080
+EXCLUDED-v1-VISION	model.visual.patch_embed.proj.bias	model.visual.patch_embed.proj.bias	1024	BF16	1	2048	2048
+EXCLUDED-v1-VISION	model.visual.patch_embed.proj.weight	model.visual.patch_embed.proj.weight	1024x3x2x14x14	BF16	1	2408448	2408448
+EXCLUDED-v1-VISION	model.visual.post_layernorm.weight	model.visual.post_layernorm.weight	1024	BF16	1	2048	2048

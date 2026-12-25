@@ -32,7 +32,7 @@
 mod common;
 
 use rivoli_artifact::census::Tsv;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The vendored directory, walked at RUN time: a file added or removed after the test binary
 /// was built is exactly what the walk exists to see, and `include_bytes!` cannot see either.
@@ -103,39 +103,10 @@ fn upstream() -> impl Iterator<Item = &'static str> {
 /// the hashes the references carry by `crates/oracles/tests/w8a8_capture_scripts.rs`.
 const EXEMPT: [&str; 2] = ["anchor.md", "w8a8-capture"];
 
-fn vendored(name: &str) -> Vec<u8> {
-    let path = Path::new(DIR).join(name);
-    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
 /// Both ends: the directory's names against the table's, then every pinned file's bytes.
 #[test]
 fn the_directory_holds_exactly_the_pinned_files_and_they_hash_as_pinned() {
-    let mut on_disk: Vec<String> = std::fs::read_dir(DIR)
-        .unwrap_or_else(|e| panic!("{DIR}: {e}"))
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| !EXEMPT.contains(&name.as_str()))
-        .collect();
-    on_disk.sort();
-    // The walk's count, not the table's: with the equality below it is what makes an emptied
-    // table a failure rather than a loop that runs zero times.
-    assert!(!on_disk.is_empty(), "the walk found no file");
-    let pinned: Vec<&str> = PINS.iter().map(|&(name, ..)| name).collect();
-    // Sorted name lists, compared whole: an unpinned file, a pin with no file and a row written
-    // twice all land here, and both lists are printed so the odd name is in the message.
-    assert_eq!(
-        on_disk, pinned,
-        "the vendored directory's names (left) against PINS (right), one row per file, in name \
-         order — pin what is unpinned, or it does not belong there"
-    );
-    for &(name, len, fnv) in PINS {
-        common::pins::assert_pin(name, &vendored(name), len, fnv);
-    }
-    println!(
-        "  pins: {} files on disk, {} rows, each hashes as pinned",
-        on_disk.len(),
-        PINS.len()
-    );
+    common::pins::assert_directory(DIR, PINS, &EXEMPT);
 }
 
 /// The same pin over the COMPILED-IN vocabulary. A missing row panics: a table that stops naming
@@ -159,67 +130,14 @@ fn source() -> Option<PathBuf> {
     common::live::qwen4_moe_source("qwen4_moe live source half", &hole)
 }
 
-/// Every vendored upstream file byte-for-byte against the source file of its upstream name.
-/// Returns how many were compared.
-fn upstream_files_equal(src: &Path) -> usize {
-    upstream()
-        .map(|stored| {
-            let path = src.join(stored.strip_suffix(".upstream").unwrap_or(stored));
-            let live = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            // `assert!`, not `assert_eq!`: a mismatch must not print 4.6 MB of vocabulary.
-            assert!(
-                live == vendored(stored),
-                "{stored}: the vendored bytes differ from the source's {} ({} B there)",
-                path.display(),
-                live.len()
-            );
-        })
-        .count()
-}
-
-/// Every digest line against that shard's header in the source — its length and FNV-1a 64
-/// through the shared pin assertion, then its tensor count — after the two POPULATIONS are held
-/// equal by name: a count would let a line written twice stand in for a shard no line names
-/// (two shards here share header length 1976 and 12 tensors, so the sums would not move).
-/// Returns how many headers were compared.
-fn shard_headers_equal(src: &Path) -> usize {
-    let rows = SHARDS.rows(6).expect("the header digest parses");
-    let mut in_source: Vec<String> = std::fs::read_dir(src)
-        .unwrap_or_else(|e| panic!("{}: {e}", src.display()))
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".safetensors"))
-        .collect();
-    in_source.sort();
-    let in_digest: Vec<&str> = rows.iter().map(|r| r.str_at(0).unwrap()).collect();
-    assert_eq!(
-        in_source, in_digest,
-        "the source's .safetensors names (left) against the digest's lines (right), in name order"
-    );
-    for r in &rows {
-        let name = r.str_at(0).unwrap();
-        let header = common::pins::safetensors_header(&src.join(name));
-        let want_len = r.u64_at(1, "header-bytes").unwrap() as usize;
-        common::pins::assert_pin(name, &header, want_len, r.str_at(3).unwrap());
-        let json: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&header).expect("header is a JSON object");
-        let tensors = json.keys().filter(|k| *k != "__metadata__").count() as u64;
-        assert_eq!(
-            tensors,
-            r.u64_at(4, "tensors").unwrap(),
-            "{name}: tensor count"
-        );
-    }
-    rows.len()
-}
-
 /// The live half: the vendored upstream files and the header digest against the source checkout.
 #[test]
 fn the_vendored_set_equals_the_live_source() {
     let Some(src) = source() else {
         return;
     };
-    let files = upstream_files_equal(&src);
-    let shards = shard_headers_equal(&src);
+    let files = common::pins::upstream_files_equal(&src, DIR, upstream());
+    let shards = common::pins::shard_headers_equal(&src, &SHARDS, 6);
     // An emptied table and an emptied digest against a source without shards compare equal
     // above; this is where they stop.
     assert!(

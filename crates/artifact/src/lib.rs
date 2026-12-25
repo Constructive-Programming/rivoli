@@ -31,6 +31,7 @@ pub mod glimmer_config;
 /// builds a **string** that is tokenized afterwards. The old tree's own header says of that
 /// pair that "the two must not converge", so they do not share a module.
 pub mod glimmer_encoding;
+pub mod glm53_config;
 pub mod glm_config;
 /// Inkling 2's config schema — two members (Mini `inkling2_loop`, Small `inkling2`) over one
 /// shared text stack. A sibling of [`qwen_config`] rather than a member of it: the nesting and

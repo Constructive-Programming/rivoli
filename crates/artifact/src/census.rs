@@ -26,6 +26,7 @@
 //! are a converter (which must refuse, not panic) as well as three gates (which may `expect`
 //! under their own file allow).
 
+pub mod glm53;
 pub mod inkling;
 pub mod qwen;
 

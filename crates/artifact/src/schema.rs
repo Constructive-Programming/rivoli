@@ -349,6 +349,38 @@ pub(crate) fn ensure_no_attention_bias(attention_bias: bool) -> Result<()> {
     Ok(())
 }
 
+/// The part of `quantization_config` every dynamic-FP8 checkpoint declares, embedded with
+/// `#[serde(flatten)]`. The activation side is computed at run time from this claim and the
+/// block sizes the scale grids, so neither is visible in a shape.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Fp8Dynamic {
+    pub quant_method: String,
+    pub activation_scheme: String,
+    pub weight_block_size: Vec<usize>,
+}
+
+impl Fp8Dynamic {
+    /// fp8 with dynamic activation scales over `block`-shaped weight tiles.
+    pub(crate) fn ensure(&self, block: [usize; 2]) -> Result<()> {
+        pinned!(
+            "quantization_config.quant_method",
+            self.quant_method.as_str(),
+            "fp8"
+        );
+        pinned!(
+            "quantization_config.activation_scheme",
+            self.activation_scheme.as_str(),
+            "dynamic"
+        );
+        pinned!(
+            "quantization_config.weight_block_size",
+            self.weight_block_size.as_slice(),
+            block
+        );
+        Ok(())
+    }
+}
+
 /// The inherent `load(dir)` every [`ArchConfig`] carries: [`load_config`] over the artifact's
 /// `manifest.json`, falling back to a bare `config.json` for reading a raw checkpoint.
 ///

@@ -18,6 +18,8 @@
 // Meta-gate: a mutation that is wrongly ACCEPTED must panic loudly and name itself.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+/// GLM-5.3-Flash's vendored config and shard digest.
+pub mod glm53;
 /// The arming switches of the live cells: what an absent source and a mis-pointed one each do.
 pub mod live;
 /// The pin gates' recompute and the header-only safetensors read.
@@ -43,13 +45,28 @@ use serde_json::Value;
 /// the config struct directly would skip both the architecture check and `validate`, which are
 /// the two things under test.
 pub fn refusal<T: ArchConfig>(shipped: &str, pointer: &str, value: Value) -> String {
+    refusal_by(parses::<T>, shipped, pointer, value)
+}
+
+/// [`parse_config`] as the plain accept/refuse door [`refusal_by`] takes.
+fn parses<T: ArchConfig>(document: &str) -> anyhow::Result<()> {
+    parse_config::<T>(document).map(drop)
+}
+
+/// [`refusal`] over any load door, for a schema whose `Arch` variant does not exist yet.
+pub fn refusal_by(
+    parse: impl Fn(&str) -> anyhow::Result<()>,
+    shipped: &str,
+    pointer: &str,
+    value: Value,
+) -> String {
     let mut doc: Value = serde_json::from_str(shipped).unwrap();
     let slot = doc
         .pointer_mut(pointer)
         .unwrap_or_else(|| panic!("{pointer} is not a path in the shipped config"));
     *slot = value;
-    match parse_config::<T>(&doc.to_string()) {
-        Ok(_) => panic!("{pointer} was mutated to a wrong value and the config still parsed"),
+    match parse(&doc.to_string()) {
+        Ok(()) => panic!("{pointer} was mutated to a wrong value and the config still parsed"),
         Err(e) => format!("{e:#}"),
     }
 }
@@ -64,8 +81,17 @@ pub fn refusal<T: ArchConfig>(shipped: &str, pointer: &str, value: Value) -> Str
 /// jscpd reported the two loop tails as a clone the moment the second table existed, and the
 /// argument the tail carries is not one to have twice.
 pub fn each_refusal<T: ArchConfig>(shipped: &str, rows: &[(&str, Value, &str)]) {
+    each_refusal_by(parses::<T>, shipped, rows);
+}
+
+/// [`each_refusal`] over any load door.
+pub fn each_refusal_by(
+    parse: impl Fn(&str) -> anyhow::Result<()>,
+    shipped: &str,
+    rows: &[(&str, Value, &str)],
+) {
     for (pointer, value, want) in rows {
-        let err = refusal::<T>(shipped, pointer, value.clone());
+        let err = refusal_by(&parse, shipped, pointer, value.clone());
         assert!(
             err.contains(want),
             "{pointer} = {value} refused, but not for the reason under test\n  \

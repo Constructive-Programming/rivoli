@@ -61,11 +61,30 @@ const QWEN4_MOE_CKPT_REQUIRED: &str = "RIVOLI_QWEN4_MOE_CKPT_REQUIRED";
 /// says `not_examined` was not looked at. An empty value is unset, as it is for the REQUIRED
 /// switch; a value that names a directory without the source in it fails.
 pub fn qwen4_moe_source(what: &str, not_examined: &str) -> Option<PathBuf> {
-    let Some(dir) = std::env::var_os(QWEN4_MOE_CKPT).filter(|v| !v.is_empty()) else {
-        skip_unless_required(what, QWEN4_MOE_CKPT, QWEN4_MOE_CKPT_REQUIRED, not_examined);
+    checkpoint(
+        what,
+        (QWEN4_MOE_CKPT, QWEN4_MOE_CKPT_REQUIRED),
+        not_examined,
+    )
+}
+
+/// The GLM-5.3-Flash source checkout, on the same terms as [`qwen4_moe_source`].
+pub fn glm53_source(what: &str, not_examined: &str) -> Option<PathBuf> {
+    let switches = ("RIVOLI_GLM53_CKPT", "RIVOLI_GLM53_CKPT_REQUIRED");
+    checkpoint(what, switches, not_examined)
+}
+
+/// The source checkout named by `source_var`, or `None` after the visible SKIP.
+fn checkpoint(
+    what: &str,
+    (source_var, required_var): (&str, &str),
+    not_examined: &str,
+) -> Option<PathBuf> {
+    let Some(dir) = std::env::var_os(source_var).filter(|v| !v.is_empty()) else {
+        skip_unless_required(what, source_var, required_var, not_examined);
         return None;
     };
     let dir = PathBuf::from(dir);
-    require_probe(QWEN4_MOE_CKPT, &dir, "config.json");
+    require_probe(source_var, &dir, "config.json");
     Some(dir)
 }
