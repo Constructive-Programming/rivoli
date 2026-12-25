@@ -4,13 +4,14 @@
 //! slot a position reads; here they are one body over a [`Window`]. Contraction is off in the
 //! C, so nothing here is fused.
 
+use super::selected::{LOADS, Selected, TileWave, each_tile};
 use super::{Running, wave_total};
 use crate::gpu::{bid, bid_y, lds, tid};
 use crate::prelude::llvm::maxnum;
 use crate::prelude::reduce::sync_threads;
 use crate::prelude::rowview::Align16;
 use core::intrinsics::{exp, unchecked_div, unchecked_rem};
-use rivoli_abi::geom::{GQA_ACC, GQA_SELECTED_LOADS, GQA_THREADS, GQA_TILE};
+use rivoli_abi::geom::{GQA_ACC, GQA_THREADS, GQA_TILE};
 use rivoli_abi::kernarg::{Gqa, GqaBlock, GqaRing, GqaSelected};
 
 const ACC: usize = GQA_ACC as usize;
@@ -154,133 +155,84 @@ unsafe fn attend(g: Gqa, row: usize, win: Window) {
     st.finish(&g, at);
 }
 
-/// The rows of the token list a query row's selected blocks encode: every token of each block in
-/// ascending block order, then the causally visible tail no block covers yet.
-struct Selected {
-    blocks: *const u32,
-    ratio: i32,
-    /// Tokens the blocks cover, and the first position after the last complete block.
-    in_blocks: i32,
-    tail: i32,
-    total: i32,
+/// [`gqa_selected_attend`]'s wave: 16-byte loads of K and of V, tiles of `f32`.
+struct GqaWave {
+    g: Gqa,
+    kvh: usize,
+    threads: usize,
+    st: Online,
 }
 
-impl Selected {
+impl GqaWave {
+    /// Tile `p` of the two in LDS.
     #[inline(always)]
-    unsafe fn of(a: &GqaSelected, row: usize) -> Self {
-        let visible = a.pos0 + row as i32 + 1;
-        // SAFETY: `ratio > 0` (1001).
-        let complete = unchecked_div(visible, a.ratio);
-        let in_blocks = complete.min(a.block_topk) * a.ratio;
-        let tail = complete * a.ratio;
-        Self {
-            blocks: a.blocks.add(row * a.block_topk as usize),
-            ratio: a.ratio,
-            in_blocks,
-            tail,
-            total: in_blocks + visible - tail,
+    fn park(&self, p: usize) -> Tile {
+        let len = self.threads * 4 * LOADS;
+        // SAFETY: the launch requests two tiles of K and V (`GQA_SELECTED_LDS_PER_THREAD`).
+        let k = unsafe { lds::<f32>().add(p * 2 * len) };
+        Tile {
+            k,
+            v: unsafe { k.add(len) },
+            kvh: self.kvh,
         }
     }
-
-    /// The block id behind list entry `at`; any id when the entry is in the tail.
-    #[inline(always)]
-    unsafe fn block(&self, at: i32) -> i32 {
-        let at = at.min(self.in_blocks - 1).max(0);
-        *self.blocks.add(unchecked_div(at, self.ratio) as usize) as i32
-    }
-
-    /// The cache position of list entry `at`, whose block id is `block`.
-    #[inline(always)]
-    unsafe fn position(&self, at: i32, block: i32) -> usize {
-        let at = at.min(self.total - 1);
-        (if at < self.in_blocks {
-            block * self.ratio + unchecked_rem(at, self.ratio)
-        } else {
-            self.tail + at - self.in_blocks
-        }) as usize
-    }
 }
 
-/// The K/V loads one lane makes for a tile, sixteen bytes each.
-const LOADS: usize = GQA_SELECTED_LOADS as usize;
+impl TileWave for GqaWave {
+    type Load = ([f32; 4], [f32; 4]);
+    const PER_LOAD: usize = 4;
+
+    #[inline(always)]
+    fn shape(&self) -> (usize, usize) {
+        (self.threads, self.g.d as usize)
+    }
+
+    #[inline(always)]
+    unsafe fn load(&self, slot: usize, col: usize) -> Self::Load {
+        let at = (slot * self.g.hkv as usize + self.kvh) * self.g.d as usize + col;
+        (
+            *self.g.k.add(at).cast::<[f32; 4]>(),
+            *self.g.v.add(at).cast::<[f32; 4]>(),
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn store(&self, p: usize, at: usize, (k, v): Self::Load) {
+        let tile = self.park(p);
+        *tile.k.add(at).cast() = Align16(k);
+        *tile.v.add(at).cast() = Align16(v);
+    }
+
+    #[inline(always)]
+    unsafe fn fold(&mut self, p: usize, tt: usize) {
+        let tile = self.park(p);
+        fold(&self.g, tile, tt as i32, &mut self.st);
+    }
+}
 
 /// One block per (KV head, row), one wave per query head that reads it: `fold` and its order are
 /// [`attend`]'s over the same token list, so the bits are too.
 ///
 /// A row reads up to `block_topk * ratio` positions, 4 MiB of K and V a head at this family's
 /// widths. One wave a head loading them for itself, a `float` a lane, waits on one load at a time:
-/// 7 ms for a decoded token at 2,048 positions (gfx1151, 2026-12-24). So the group loads each tile
-/// ONCE for all its heads, sixteen bytes a load, and asks for the next tile before it folds this
-/// one: two parks, swapped at one barrier a tile. A wave past that barrier knows every other has
-/// folded the park it is about to fill.
+/// 7 ms for a decoded token at 2,048 positions (gfx1151, 2026-12-24). So the group shares its
+/// loads ([`each_tile`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "gpu-kernel" fn gqa_selected_attend(a: GqaSelected) {
     let g = a.gqa;
-    let (row, kvh, t) = (bid_y() as usize, bid() as usize, tid() as usize);
-    // SAFETY: `hkv > 0` and `hq % hkv == 0`, so `hq / hkv >= 1` (1001, 1003); `0 < d` and
-    // `d <= GQA_THREADS * GQA_ACC`, so a tile holds at least one position.
+    let (row, kvh) = (bid_y() as usize, bid() as usize);
+    // SAFETY: `hkv > 0` and `hq % hkv == 0`, so `hq / hkv >= 1` (1001, 1003).
     let group = unchecked_div(g.hq, g.hkv) as usize;
-    let threads = group * GQA_THREADS as usize;
-    let d = g.d as usize;
-    let per_tile = unchecked_div(threads * 4 * LOADS, d);
-    let sel = Selected::of(&a, row);
-
-    let park = |p: usize| {
-        let len = threads * 4 * LOADS;
-        let k = lds::<f32>().add(p * 2 * len);
-        Tile {
-            k,
-            v: k.add(len),
-            kvh,
-        }
+    let head = kvh * group + (tid() / GQA_THREADS) as usize;
+    let at = (row * g.hq as usize + head) * g.d as usize;
+    let mut wave = GqaWave {
+        g,
+        kvh,
+        threads: group * GQA_THREADS as usize,
+        st: Online::start(&g, at),
     };
-    // This lane's share of a tile: the tile's floats four at a time, `threads` apart.
-    let share = |s: usize| {
-        let at = (t + s * threads) * 4;
-        let tt = unchecked_div(at, d).min(per_tile - 1);
-        (at, tt, at - tt * d)
-    };
-    let shares: [(usize, usize, usize); LOADS] = [share(0), share(1)];
-    let ids = |j0: usize| shares.map(|(_, tt, _)| sel.block((j0 + tt) as i32));
-    let load = |j0: usize, ids: [i32; LOADS]| {
-        let one = |s: usize| {
-            let (_, tt, col) = shares[s];
-            let slot = sel.position((j0 + tt) as i32, ids[s]);
-            let at = (slot * g.hkv as usize + kvh) * d + col.min(d - 4);
-            (
-                *g.k.add(at).cast::<[f32; 4]>(),
-                *g.v.add(at).cast::<[f32; 4]>(),
-            )
-        };
-        [one(0), one(1)]
-    };
-    let store = |tile: Tile, got: [([f32; 4], [f32; 4]); LOADS]| {
-        for ((at, _, _), (k, v)) in shares.into_iter().zip(got) {
-            *tile.k.add(at).cast() = Align16(k);
-            *tile.v.add(at).cast() = Align16(v);
-        }
-    };
-
-    let head = kvh * group + t / GQA_THREADS as usize;
-    let at = (row * g.hq as usize + head) * d;
-    let mut st = Online::start(&g, at);
-
-    let mut ahead = ids(per_tile);
-    store(park(0), load(0, ids(0)));
-    let (mut j0, mut p) = (0usize, 0usize);
-    let total = sel.total as usize;
-    while j0 < total {
-        sync_threads();
-        let next = load(j0 + per_tile, ahead);
-        ahead = ids(j0 + 2 * per_tile);
-        for tt in 0..per_tile.min(total - j0) {
-            fold(&g, park(p), tt as i32, &mut st);
-        }
-        p ^= 1;
-        store(park(p), next);
-        j0 += per_tile;
-    }
-    st.finish(&g, at);
+    each_tile(&Selected::of(&a.sel, row), &mut wave);
+    wave.st.finish(&g, at);
 }
 
 /// Causal: `[pos − win + 1, pos]` INCLUSIVE of `pos` (trap 14), the whole prefix at `win` 0.

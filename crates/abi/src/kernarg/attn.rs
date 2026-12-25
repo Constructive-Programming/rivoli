@@ -97,19 +97,44 @@ pub struct GqaRing {
 }
 const _: () = assert!(size_of::<GqaRing>() == 64);
 
-/// `gqa_selected_attend` — causal rows over the token list encoded by ascending indexer blocks.
-/// Row `r` is at `pos0 + r`; its visible block count is `(pos0 + r + 1) / ratio`, clamped to
-/// `block_topk`, and each selected block contributes `ratio` consecutive tokens before the tail.
+/// The tokens each row of a selected attend reads, as ascending indexer blocks. Row `r` is at
+/// `pos0 + r`; its visible block count is `(pos0 + r + 1) / ratio`, clamped to `block_topk`, and
+/// each selected block contributes `ratio` consecutive tokens before the tail. `blocks` is
+/// `[rows][block_topk]`; an entry past a row's count is not used.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GqaSelected {
-    pub gqa: Gqa,
+pub struct SelectedBlocks {
     pub blocks: *const u32,
     pub pos0: i32,
     pub ratio: i32,
     pub block_topk: i32,
 }
+const _: () = assert!(size_of::<SelectedBlocks>() == 24);
+
+/// `gqa_selected_attend` — causal rows over their [`SelectedBlocks`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GqaSelected {
+    pub gqa: Gqa,
+    pub sel: SelectedBlocks,
+}
 const _: () = assert!(size_of::<GqaSelected>() == 80);
+
+/// `latent_selected_attend` — `out`/`q` `[rows][h][d]` over their [`SelectedBlocks`] of one bf16
+/// cache `[tokens][d]` that every head reads as both K and V.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LatentSelected {
+    pub out: *mut f32,
+    pub q: *const f32,
+    pub latents: *const u16,
+    pub sel: SelectedBlocks,
+    pub h: i32,
+    /// `LATENT_DIM`, or refused.
+    pub d: i32,
+    pub scale: f32,
+}
+const _: () = assert!(size_of::<LatentSelected>() == 64);
 
 /// `gqa_block_attend` — bidirectional, row 0 at `q_offset`, over `kv_len` linear rows.
 #[repr(C)]

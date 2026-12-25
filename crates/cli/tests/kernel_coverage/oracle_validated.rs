@@ -79,6 +79,9 @@ pub(super) const ORACLE_VALIDATED: &[(&str, &str)] = &[
     // real widths, adversarial inputs and explicit red proofs.
     ("index_topk_rows", "kernel_qwen_indexer_topk_rows.rs"),
     ("gqa_selected_attend", "qwen_qsa_tile.rs"),
+    // Absorbed queries over selected groups of a shared bf16 latent cache: no C twin, scored
+    // against an f64 oracle at ten times the operator's own fp32 floor.
+    ("latent_selected_attend", "kernel_latent_selected_attend.rs"),
     // The member's decode-step kernels (2026-12-24): no C twin; `kernel_decode_ops.rs` compares each
     // bit for bit with the host arithmetic or the shipped kernels it replaces.
     ("gemv_fp8_bf16_table", "kernel_decode_ops.rs"),

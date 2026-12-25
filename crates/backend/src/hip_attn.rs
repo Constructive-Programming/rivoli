@@ -34,8 +34,8 @@ use crate::launch::{
 use rivoli_abi::kernarg::{
     AppendKv, CompressDecode, CompressPrefill, DeltaInputs, Deposit, Fp8KvB, GateHeads, GatedDelta,
     GatherAttn, GatherRope, Gdn, Gqa, GqaBlock, GqaRing, GqaSelected, HeadRoute, IndexAppend,
-    IndexScore, MhaAttend, MlaAbsorb, MlaIo, MlaValue, PoolNorm, PoolPush, ShortConv, TopK,
-    TopKRows,
+    IndexScore, MhaAttend, MlaAbsorb, MlaIo, MlaValue, PoolNorm, PoolPush, SelectedBlocks,
+    ShortConv, TopK, TopKRows,
 };
 
 // Doc links only — see the same block in `hip_linalg.rs` for why these are imports and not
@@ -253,7 +253,7 @@ launchers! {
     /// # Safety
     /// `q`/`out` are `tq · hq · d` f32, `k`/`v` are the full cache with `hkv · d` f32 per token,
     /// and `blocks` is `tq · block_topk` u32, all live until `stream` completes.
-    launch_gqa_selected_attend => rivoli_gqa_selected_attend(Rows(tq as i32), GqaSelected { gqa: Gqa { q, k, v, out, hq: hq as i32, hkv: hkv as i32, d: d as i32, win: 0, scale }, blocks, pos0: pos0 as i32, ratio: ratio as i32, block_topk: block_topk as i32 }, stream), "gqa_selected_attend" (
+    launch_gqa_selected_attend => rivoli_gqa_selected_attend(Rows(tq as i32), GqaSelected { gqa: Gqa { q, k, v, out, hq: hq as i32, hkv: hkv as i32, d: d as i32, win: 0, scale }, sel: SelectedBlocks { blocks, pos0: pos0 as i32, ratio: ratio as i32, block_topk: block_topk as i32 } }, stream), "gqa_selected_attend" (
         q: *const f32,
         k: *const f32,
         v: *const f32,

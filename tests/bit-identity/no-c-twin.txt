@@ -28,6 +28,7 @@ grouped_dyn_conv_f32
 index_topk_rows
 kv_scatter
 l2_clip
+latent_selected_attend
 log_scaled_l2_clip
 message_gate
 moe_combine_rows

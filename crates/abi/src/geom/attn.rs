@@ -32,14 +32,29 @@ pub const GQA_TILE: u32 = 16;
 /// GQA: per-lane accumulator/query registers; caps `d` at `GQA_THREADS * GQA_ACC` (1002).
 pub const GQA_ACC: u32 = 8;
 // The C's static_assert: the largest admitted `d` keeps the tile inside gfx1151's 64 KiB.
-/// `gqa_selected_attend`: 16-byte loads of K, and of V, a lane makes for a tile.
-pub const GQA_SELECTED_LOADS: u32 = 2;
-/// `gqa_selected_attend`: LDS per lane — K and V of two tiles.
-pub const GQA_SELECTED_LDS_PER_THREAD: u32 = 2 * 2 * GQA_SELECTED_LOADS * 16;
+const _: () = assert!(2 * GQA_TILE * GQA_THREADS * GQA_ACC * F32 <= 65536);
+
+/// The selected attends: 16-byte loads a lane makes for a tile of each operand it reads.
+pub const SELECTED_LOADS: u32 = 2;
+/// The selected attends: LDS per lane and operand, two tiles of it.
+pub const SELECTED_LDS_PER_THREAD: u32 = 2 * SELECTED_LOADS * 16;
+/// `gqa_selected_attend`: LDS per lane — K and V.
+pub const GQA_SELECTED_LDS_PER_THREAD: u32 = 2 * SELECTED_LDS_PER_THREAD;
 /// `gqa_selected_attend`: the most query heads one KV head serves in 64 KiB of LDS.
 pub const GQA_SELECTED_GROUP_MAX: u32 = 65536 / (GQA_SELECTED_LDS_PER_THREAD * GQA_THREADS);
 
-const _: () = assert!(2 * GQA_TILE * GQA_THREADS * GQA_ACC * F32 <= 65536);
+/// `latent_selected_attend`: the latent width.
+pub const LATENT_DIM: u32 = 512;
+/// `latent_selected_attend`: query heads to a workgroup, one wave each — how many heads one read
+/// of a latent serves.
+pub const LATENT_HEADS: u32 = 16;
+/// `latent_selected_attend`: its workgroup.
+pub const LATENT_THREADS: u32 = LATENT_HEADS * WAVE;
+/// `latent_selected_attend`: columns of the query, and of the output, a lane holds in registers.
+pub const LATENT_ACC: u32 = LATENT_DIM / WAVE;
+// A tile is whole latents, and two of them fit gfx1151's 64 KiB of LDS a workgroup.
+const _: () = assert!((LATENT_THREADS * SELECTED_LOADS * 8).is_multiple_of(LATENT_DIM));
+const _: () = assert!(LATENT_THREADS * SELECTED_LDS_PER_THREAD <= 65536);
 
 /// `mha_attend`'s block, and its LDS tree's leaf count.
 pub const MHA_THREADS: u32 = 256;

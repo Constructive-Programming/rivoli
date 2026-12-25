@@ -187,6 +187,7 @@ column is a query, and a query can be wrong.
 | `gather_attn_shared_kv` | `gather_attn_shared_kv` | attn/dense.rs | · | **✓** | · | · | · | v41/attn; v41/dspark/forward :: attend_launch, attend_project |
 | `gqa_attend` | `gqa_attend` | attn/gqa.rs | · | · | · | **✓** | **✓** | glimmer/forward :: attention; qwen/qsa/device :: attend_and_project_out |
 | `gqa_selected_attend` | *(no C twin)* | attn/gqa.rs | · | · | · | · | **✓** | qwen/qsa/device :: step_token, attend_tile |
+| `latent_selected_attend` | *(no C twin)* | attn/selected.rs | · | · | · | · | · | *(uncalled — see the uncalled table)* |
 | `gqa_block_attend` | `gqa_block_attend` | attn/gqa.rs | · | · | · | **✓** | · | glimmer/drafter/step :: attend |
 | `mha_attend` | `mha_attend` | attn/dense.rs | · | · | **✓** | · | · | k3/forward :: mla_attention |
 | `act_quant_f4_rotated` | `act_quant_f4_rotated` | blockindex.rs | · | **✓** | · | · | · | v41/attn :: index_ingest, index_query |
@@ -276,7 +277,7 @@ column is a query, and a query can be wrong.
 | `bf16_scale_inplace_f32` | *(no C twin)* | headtail.rs | · | **✓** | · | · | **✓** | v41/attn :: fold_weight_scale; qwen/expert :: expert_quantise |
 | `rans_decode` | *(no C twin)* | rans.rs | · | · | · | · | · | engine/fetch/stream :: decode_rans_to_slot |
 
-## The 15 that no production code calls
+## The 16 that no production code calls
 
 Classified with primary evidence. A launcher here is either **wired** (name the milestone),
 **superseded** (delete it and its kernel body), or **pending a deferred chain** — the fourth
@@ -301,6 +302,7 @@ in `gate-red-proofs.md` §17 (2026-09-10).
 | `index_head_route` | indexer.rs | **pending M13** | as above |
 | `index_pool_push` | indexer.rs | **pending M13** | as above |
 | `layernorm` | indexer.rs | **pending M13** | used only by that pipeline ("`k_norm` … feeds `layernorm` below"); no other module imports it |
+| `latent_selected_attend` | attn/selected.rs | **wired by the GLM-5.3-Flash engine arm** | the attention of that model's 11 sparse layers over the absorbed query and one bf16 latent cache; the kernel lands with its oracle (`kernel_latent_selected_attend.rs`) before the arm that calls it |
 | `rmsnorm_centered_rows_f32` | prefill_ops.rs | **superseded** | QSA's tile path now calls `rmsnorm_centered_cycle_rows` (through `qwen/forward.rs::cycle_norm`, from `branch_norm` and `qwen/qsa/device.rs::norm_tile_rows`), which applies the cycle weight without materialising the repeated table |
 | `rope_split_half_rows` | prefill_ops.rs | **superseded** | QSA's tile path calls `rope_split_half_tile` (`qwen/qsa/device.rs::rope_tile`), the row-batched successor with the same split-half arithmetic and no per-row launch loop |
 | `mxfp8_dequant` | activation.rs | **inkling S4, ahead of an arm that has not chosen on-device decode** | MXFP8 expert decode (row-wise `[1,32]` raw-exponent scale, T1); oracle-validated via `kernel_inkling_dequant.rs` against `rivoli_artifact::inkling_dequant::Mxfp8`. The same offline route covers it: `convert_inkling` dequantizes MXFP8 experts to bf16 with the NVFP4 ones, so a bf16 Small artifact would never call this kernel either — it stays oracle-validated for an on-device MXFP8 decode (S6) rather than being the one S6 is assumed to take |

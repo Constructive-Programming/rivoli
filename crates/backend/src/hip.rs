@@ -55,6 +55,7 @@ pub use crate::hip_activation::*;
 pub use crate::hip_attn::*;
 pub use crate::hip_blocks::*;
 pub use crate::hip_decode_ops::*;
+pub use crate::hip_latent::*;
 pub use crate::hip_linalg::*;
 pub use crate::hip_prefill_gemm::*;
 pub use crate::hip_prefill_gr::*;

@@ -7,6 +7,7 @@
 //! |---------|-------------------------------------------|------------------------------------|
 //! | `mla`   | `mla_latent_attend`, `mla_attend_combine` | flash over the fp8 latent cache, split-KV + combine |
 //! | `gqa`   | `gqa_attend`, `gqa_block_attend`          | flash, one wave per (row, head)    |
+//! | `selected` | `latent_selected_attend` (no C twin), the tile loop it shares with `gqa_selected_attend` | flash over selected blocks |
 //! | `dense` | `gather_attn_shared_kv`, `mha_attend`     | two-pass softmax staged in LDS     |
 //!
 //! **Fusion.** The MLA half of the C is compiled under hipcc's `-ffp-contract=fast-honor-
@@ -20,6 +21,7 @@
 mod dense;
 mod gqa;
 mod mla;
+mod selected;
 
 use crate::prelude::llvm::wave_shuffle;
 use crate::prelude::reduce::{WAVE, lane_id, wave_sum};

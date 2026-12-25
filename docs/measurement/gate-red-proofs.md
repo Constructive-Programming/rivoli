@@ -4526,3 +4526,20 @@ store skipped, 255 of 255 stale, asserted on every run.
 **Barrier census:** `gemm_bf16` now has one barrier against hipcc's none, pinned in `DIVERGE`. The `kvcompress` launcher
 plant unfuses all eight folds and the tail. Judged on the device from commit `33b3231b`: exactly `gemm_bf16` red, the other
 65 rows identical; the clean run after it 66 of 66.
+
+## 44. GLM-5.3-Flash: kernels (2026-12-25)
+
+**`kernel_latent_selected_attend.rs`.** Six planted kernels, each rebuilt and run on the device under the witness (all
+CLEAN). Each reddens `every_case_is_inside_its_bar_of_the_f64_oracle` and only that test:
+
+| plant | worst error against the 1.4e-4 bar |
+|---|---|
+| a row's own token dropped | 1.94 |
+| the next token visible | `inf` |
+| the last lane pairing of the maximum lost | 2.07 |
+| the running sum not rescaled when the maximum moves | 0.87 |
+| a tile reads the block ids of the tile before | 1.90 |
+| every workgroup takes heads 0 to 15 | 1.0 |
+
+The unplanted kernel's worst cases are 4.3e-6 (spread logits, bar 1.4e-4), 1.3e-5 (sharp, 7.2e-4) and 1.0e-3 (offset by
+4096, 5.8e-2). `qwen_qsa_tile` and `kernel_qwen_qsa_group` stay green over the shared tile loop.

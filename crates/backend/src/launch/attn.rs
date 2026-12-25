@@ -8,12 +8,13 @@ use super::{Checked2, Rows, any_nonpositive, refuse_first, run_2d};
 use crate::module::{Geometry, Kernel, LdsBytes};
 use rivoli_abi::geom::{
     GATHER_ATTN_ACC, GATHER_ATTN_THREADS, GQA_ACC, GQA_SELECTED_GROUP_MAX,
-    GQA_SELECTED_LDS_PER_THREAD, GQA_THREADS, GQA_TILE, MHA_THREADS, MLA_ACC_REGS,
-    MLA_ATTEND_THREADS, MLA_COMBINE_LDS_BYTES, MLA_COMBINE_THREADS, MLA_HB, MLA_MAX_SPLITS,
-    MLA_TILE, WAVE,
+    GQA_SELECTED_LDS_PER_THREAD, GQA_THREADS, GQA_TILE, LATENT_DIM, LATENT_HEADS, LATENT_THREADS,
+    MHA_THREADS, MLA_ACC_REGS, MLA_ATTEND_THREADS, MLA_COMBINE_LDS_BYTES, MLA_COMBINE_THREADS,
+    MLA_HB, MLA_MAX_SPLITS, MLA_TILE, SELECTED_LDS_PER_THREAD, WAVE,
 };
 use rivoli_abi::kernarg::{
-    GatherAttn, Gqa, GqaBlock, GqaRing, GqaSelected, MhaAttend, MlaAttend, MlaCombine, MlaIo,
+    GatherAttn, Gqa, GqaBlock, GqaRing, GqaSelected, LatentSelected, MhaAttend, MlaAttend,
+    MlaCombine, MlaIo, SelectedBlocks,
 };
 use std::{ffi::c_void, ptr::null_mut};
 
@@ -22,6 +23,7 @@ static MLA_ATTEND_COMBINE: Kernel<MlaCombine> = Kernel::new(c"mla_attend_combine
 static GATHER_ATTN_SHARED_KV: Kernel<GatherAttn> = Kernel::new(c"gather_attn_shared_kv");
 static GQA_ATTEND: Kernel<GqaRing> = Kernel::new(c"gqa_attend");
 static GQA_SELECTED_ATTEND: Kernel<GqaSelected> = Kernel::new(c"gqa_selected_attend");
+static LATENT_SELECTED_ATTEND: Kernel<LatentSelected> = Kernel::new(c"latent_selected_attend");
 static GQA_BLOCK_ATTEND: Kernel<GqaBlock> = Kernel::new(c"gqa_block_attend");
 static MHA_ATTEND: Kernel<MhaAttend> = Kernel::new(c"mha_attend");
 
@@ -175,11 +177,17 @@ fn gqa_ring_checked(tq: Rows, a: &GqaRing) -> Checked2 {
     gqa_checked(g, tq, [bad_args, ring_on_global || short])
 }
 
+/// A negative `pos0`, a last row past `int`, or an empty selection (1001).
+fn selection_refused(Rows(tq): Rows, s: &SelectedBlocks) -> bool {
+    s.pos0.checked_add(tq).is_none()
+        || any_nonpositive(&[s.pos0.saturating_add(1), s.ratio, s.block_topk])
+}
+
 /// `gqa_selected_attend`'s own checks after [`gqa_checked`]'s: a `d` its 16-byte loads do not tile
 /// (1002), and more query heads to a KV head than its LDS holds (1004). One block per KV head and
 /// row, a wave per query head of the group.
 fn gqa_selected_checked(tq: Rows, a: &GqaSelected) -> Checked2 {
-    let bad = any_nonpositive(&[a.pos0.saturating_add(1), a.ratio, a.block_topk]);
+    let bad = selection_refused(tq, &a.sel);
     let (mut geom, rows) = gqa_checked(&a.gqa, tq, [bad, false])?;
     let group = geom.blocks / a.gqa.hkv as u32;
     geom.blocks = a.gqa.hkv as u32;
@@ -190,6 +198,23 @@ fn gqa_selected_checked(tq: Rows, a: &GqaSelected) -> Checked2 {
         (group > GQA_SELECTED_GROUP_MAX, 1004),
     ])?;
     Ok((geom, rows))
+}
+
+/// `latent_selected_attend`'s refusals: extents and the selection (1001), a width that is not the
+/// kernel's (1002), heads that do not fill their workgroups (1003).
+fn latent_selected_checked(rows: Rows, a: &LatentSelected) -> Checked2 {
+    let bad = any_nonpositive(&[rows.0, a.h, a.d]) || selection_refused(rows, &a.sel);
+    refuse_first([
+        (bad, 1001),
+        (a.d != LATENT_DIM as i32, 1002),
+        (a.h % LATENT_HEADS as i32 != 0, 1003),
+    ])?;
+    let geom = Geometry {
+        blocks: a.h as u32 / LATENT_HEADS,
+        threads: LATENT_THREADS,
+        lds: LdsBytes(LATENT_THREADS * SELECTED_LDS_PER_THREAD),
+    };
+    Ok((geom, rows.0 as u32))
 }
 
 /// `gqa_block_attend`'s own checks: `kv_len ≤ 0`, `q_offset < 0`, and `win ≤ 0` — a
@@ -213,6 +238,9 @@ hosts! {
     /// # Safety
     /// The `launch_gqa_selected_attend` contract.
     rivoli_gqa_selected_attend(tq: Rows; GqaSelected) => run_2d(GQA_SELECTED_ATTEND, gqa_selected_checked);
+    /// # Safety
+    /// The `launch_latent_selected_attend` contract.
+    rivoli_latent_selected_attend(rows: Rows; LatentSelected) => run_2d(LATENT_SELECTED_ATTEND, latent_selected_checked);
     /// # Safety
     /// The `launch_gqa_block_attend` contract.
     rivoli_gqa_block_attend(tq: Rows; GqaBlock) => run_2d(GQA_BLOCK_ATTEND, gqa_block_checked);
