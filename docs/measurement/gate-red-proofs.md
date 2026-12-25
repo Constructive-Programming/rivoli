@@ -4667,3 +4667,9 @@ agrees: another expert's record, and an unpack slot that still holds its neighbo
 
 `tests/glm53-mtp-lossless.sh` against a stub binary: 0 when equal, 2 when no draft was accepted, 1 when ids differ, and 0 for
 `--expect-red=zh` on a planted difference in that prompt.
+
+**The contention witness began too early** (`tests/gpu-witness.sh`). `run_arm` sampled from the moment it queued, so a tenant
+that rightly held the lock before the arm read as a foreign one: three clean arms were discarded on 2026-12-25. It now samples
+once the arm holds the lock. With a stand-in tenant (no device): queued behind a lock holder gave exit 3 before and gives 0; beside
+a tenant that never took the lock gives 3 before and after; the arm's own exit code 7 passes through. The error was only ever a
+false discard, never a false clean arm.

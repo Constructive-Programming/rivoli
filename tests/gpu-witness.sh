@@ -32,6 +32,9 @@ descends_from() { # $1 = candidate pid, $2 = ancestor pid
 }
 
 witness() { # $1 = out-file, $2 = arm pid; runs until killed
+    # The arm creates the file once it holds the lock. Until then the tenant on the device is the
+    # lock's rightful holder (2026-12-25: such a holder had discarded three arms queued behind it).
+    until [ -e "$1" ]; do sleep 0.1; done
     while :; do
         find /sys/class/kfd/kfd/proc/ -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null |
             while read -r p; do
@@ -135,11 +138,11 @@ run_arm() { # $1 = arm name, $2 = stdout file, $3 = stderr file, rest = command.
     # diagnostics reach the terminal instead of being buried in the arm's log.
     local wfile="$SCRATCH/witness-$1" wpid apid rc=0
     arm_guards "$1"
-    : >"$wfile"
+    rm -f "$wfile"
     ARM_LOAD_BEFORE=$(host_load)
     # The REAL binary: the agent harness also has an in-process `flock` builtin whose synthetic
     # job id is not an OS pid, and this witness's /proc ancestry check depends on the real one.
-    /usr/bin/flock "$LOCK" "${@:4}" >"$2" 2>"$3" &
+    /usr/bin/flock "$LOCK" sh -c ': >"$0"; exec "$@"' "$wfile" "${@:4}" >"$2" 2>"$3" &
     apid=$!
     witness "$wfile" "$apid" &
     wpid=$!
