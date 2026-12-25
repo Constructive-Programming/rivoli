@@ -4576,3 +4576,31 @@ Three names cited in earlier sections changed the same day: `QWEN_FORMAT_IS_FP8`
 
 **The recurrent carry, `recurrent_carry/tests.rs`** (deviceless): the save removed gives `1 of 2 rows` wrong; a replay from
 row 0 gives `2 of 3 rows` wrong; a second rollback allowed fails on `unwrap_err()`.
+
+**The new kernels' suites** (device, witness CLEAN on every arm). Unplanted, the worst error is 1.84 roundings for the
+grouped product's dot, 1.40 for the layer norm and 2.08 for the pooling softmax, where a test fails at ten:
+
+| plant | failure |
+|---|---|
+| every group reads slice 0 | `kernel_gemm_bf16_grouped`: `per group`, 24 words of 32 wrong at the smallest shape |
+| the layer norm ignores its row stride | `kernel_layernorm_rows`: `gap`, 160 words written that are no row's |
+| the layer norm's store not rounded to bf16 | `word 0 is -0.7819391 against Exact { value: -0.7819390668133328, ..` |
+| the pooling weights not rounded | `kernel_softmax_pool4`: `1.0390625e0 is none of [1.03125]` |
+| the learned place bias not added | the same test: `6.875e-1 is none of [1.03125]` |
+| the gate clamped from below too | `kernel_silu_mul_bf16`: `every gate, u = 1 clamped at 10` off the spec |
+| a NaN turned into the clamp's bound | the same test, and `every up, g = 3 clamped at 10` |
+
+The unrounded store is judged by the bf16 grid, not by distance: its value is nearer to the exact one than the right answer.
+
+**Several rows a launch, `kernel_recurrent_rows.rs`** (device, CLEAN). Each plant reddens the row-by-row comparison, the
+chain's and the cut step's:
+
+| plant | words off the row-by-row run |
+|---|---|
+| the convolution's taps one token late | 8,191 of 8,192 |
+| half of the recurrence's norm dropped | 1,040,255 |
+| every row starts from the first row's state | 746,032 |
+
+**The linear-attention layer, `glm53_linear.rs`** (device, CLEAN). The layer is 5.0e-3 off the first party's output, where
+the first party's own bf16 run is 9.5e-2 off. The wrong models are planted in the test and must fail every run: rows
+reversed 1.63, the two gates swapped 1.17, one head's `dt_bias` for all 1.10.
