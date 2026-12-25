@@ -205,6 +205,12 @@ judge_lengths() { # $1 = A's ids, $2 = B's ids, $3 = ngen; reports on stderr, re
     return "$rc"
 }
 
+# The comparator alone, for a wrapper holding two green runs' ids to each other.
+if [ "${1:-}" = "--compare" ]; then
+    compare_ids "${2:?--compare <a.ids> <b.ids>}" "${3:?--compare <a.ids> <b.ids>}"
+    exit
+fi
+
 if [ "${1:-}" = "--self-test" ]; then
     # DEVICELESS RED PROOF of the comparator. It does not prove the engine is nondeterministic
     # (the 512-token arm does that, and did); it proves that when two id streams differ this
@@ -322,6 +328,7 @@ if compare_ids "$SCRATCH/a.ids" "$SCRATCH/b.ids"; then
     echo "       flags:  $ARM_FLAGS --max-mem $MEM ${FIX_FLAGS:-<none>}"
     echo "       prompt: $PLEN bytes, md5 $PMD5"
     echo "       This BOUNDS the divergence rate at this length; it does not prove determinism."
+    [ -z "${DETERMINISM_IDS_OUT:-}" ] || cp "$SCRATCH/a.ids" "$DETERMINISM_IDS_OUT" || exit 2
     exit 0
 fi
 cat >&2 <<EOF

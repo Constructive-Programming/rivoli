@@ -21,24 +21,14 @@ smoke_setup smoke-qwen4-moe 18178 "$@"
 qwen_refusal_cells "directly from safetensors shards"
 [ -z "$REFUSALS_ONLY" ] || { smoke_done; exit 0; }
 
-# --- refusals the engine gives with the device open (tests/smoke-qwen-lib.sh) ---
+# --- refusals the engine gives with the device open (tests/smoke-lib.sh) ---
 refuse_open ctx-ceiling "exceeds 1048576" --ctx 1048577 --bench 1
 # The URL names no server on purpose: an unreachable store is a warning, not the refusal.
 echo 'postgresql://127.0.0.1:1/none' >"$SCRATCH/store.url"
 refuse_open prompt-store "needs a V4.1 run with --dspark" --ctx 512 --port "$PORT" --prompt-store "$SCRATCH/store.url"
 
-# --- the reply ends on a stop id: a short prompt ends short of a large budget ---
-cell "end of reply before the token budget"
-decode stop --max-mem "$MEM" --ctx 4096 --prompt "Reply with the single word: hi" --bench 2048 \
-    --dump-ids "$SCRATCH/stop.ids" || red stop "decode failed rc=$? — see stop.err"
-STOPPED=$(count_ids "$SCRATCH/stop.ids")
-[ "$STOPPED" -gt 0 ] && [ "$STOPPED" -lt 2048 ] || red stop "no end of reply: $STOPPED ids of a 2048 budget"
-python3 -c '
-import re, sys
-_, closed, reply = open(sys.argv[1], encoding="utf-8").read().rpartition("</think>")
-sys.exit(not (closed and re.fullmatch(r"\W*hi\W*", reply, re.I)))
-' "$SCRATCH/stop.out" || red stop "the reply after </think> is not the word asked for — see stop.out"
-ok "stopped after $STOPPED of 2048 tokens"
+# --- the reply ends on a stop id (tests/smoke-lib.sh) ---
+end_of_reply_cell
 
 # --- serve: model list, both thinking modes, ordered stream, a tool round trip, a refusal ---
 SMOKE_SERVE_WITNESSED=1 smoke_serve_up --max-mem "$MEM" --ctx 4096 --port "$PORT"
@@ -74,49 +64,24 @@ smoke_chat tool-answer "$TOOL_ANSWER" "
 assert '18' in (msg.get('content') or ''), f'the reply does not use the tool result: {msg!r}'" \
     "tool result read back into the reply"
 
-STATUS=$(curl -s --max-time 60 -o "$SCRATCH/effort.json" -w '%{http_code}' \
-    -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"reasoning_effort":"medium"}') ||
-    red serve "the reasoning_effort request failed"
-[ "$STATUS" = 400 ] || red serve "reasoning_effort medium answered $STATUS, want 400"
-grep -qF "unsupported reasoning_effort value" "$SCRATCH/effort.json" ||
-    red serve "the 400 does not name reasoning_effort — see effort.json"
-ok "reasoning_effort medium refused with 400, naming the field"
+smoke_bad_effort medium "unsupported reasoning_effort value"
 smoke_serve_down
 
 # --- `--attn` inertness above the indexer's dense regime (tests/smoke-qwen-lib.sh) ---
 attn_sparse_ab_cell "toggles nothing"
 
-# --- a prefill of more than one chunk (4096 tokens) runs and decodes; that its text is right is
+# --- a prefill of more than one chunk (4096 tokens); that its text is right is
 # tests/qwen4-moe-longctx.sh's claim ---
-cell "prefill across a chunk boundary"
-write_attn_ab_prompt "$SCRATCH/long-prompt.txt" 240
-decode long --max-mem "$MEM" --ctx 8192 --prompt-file "$SCRATCH/long-prompt.txt" --bench 8 \
-    --dump-ids "$SCRATCH/long.ids" || red long "decode failed rc=$? — see long.err"
-LONG=$(prefill_tokens "$SCRATCH/long.err")
-[ "${LONG:-0}" -gt 4096 ] || red long "measured prefill '${LONG:-absent}' is not over one 4096-token chunk"
-[ "$(count_ids "$SCRATCH/long.ids")" -eq 8 ] || red long "expected 8 ids, got [$(ids_of "$SCRATCH/long.ids")]"
-ok "prefill of $LONG tokens decoded 8 ids"
+long_prefill_cell 4096
 
-# --- 32 first-party reference ids (tests/smoke-qwen-lib.sh). Longer text is tests/qwen4-moe-parity.sh's:
+# --- 32 first-party reference ids (tests/smoke-lib.sh). Longer text is tests/qwen4-moe-parity.sh's:
 # past a near-tie in the reference's own logits, equal ids are no predicate ---
 # The README conversation's user text; `<think>` in it is text, not a control token.
-# Both files name their prompt on a `# prompt-ids` line, and the two lines must be equal: the ids of
-# another prompt are no reference.
 REF="$(dirname "$0")/qwen4-moe-reference-load32.ids"
-load32_cell() { # $1 cell, rest = extra rivoli args
-    local name=$1 want
-    shift
-    cell "$name against the first-party load32 reference"
-    pinned_ids_cell "$name" "$REF" 32 --max-mem "$MEM" --ctx 512 --bench 32 \
-        --prompt "Write a Python function to merge two sorted linked lists. <think>" "$@"
-    want=$(grep '^# prompt-ids [0-9]' "$REF") || red "$name" "$REF names no prompt ids"
-    grep -qxF -- "$want" "$SCRATCH/$name.ids" || red "$name" "the engine ran another prompt than the reference: want [$want]"
-    ok "32/32 ids match the load32 reference"
-}
-load32_cell load32
+PROMPT="Write a Python function to merge two sorted linked lists. <think>"
+load32_cell load32 "$REF" "$PROMPT"
 # Speculative decode with the artifact's drafter/ changes no id.
-load32_cell load32-mtp --mtp
+load32_cell load32-mtp "$REF" "$PROMPT" --mtp
 # A run that never drafted has the plain ids and proves nothing.
 grep -q 'SPECULATIVE (MTP): .* [1-9][0-9]* of ' "$SCRATCH/load32-mtp.err" || red load32-mtp "no draft was accepted"
 

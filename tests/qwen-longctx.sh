@@ -209,14 +209,17 @@ ok "generated deterministic $SIZE haystack ($HAY_BYTES bytes, needle at ~10% dep
 cell "longctx-${SIZE,,}-prefill-decode-needle"
 PEAK_GTT_FILE="$SCRATCH/peak-gtt.bytes"
 
-# The 1M KV floor, DERIVED from the artifact's own config rather than picked: Qwen's
+# The 1M KV floor, DERIVED from the artifact's own config rather than picked. Sparse attention
+# over a latent cache (`deepseek_sparse_attention`): per token and layer a bf16 latent row, and per
+# pooled block one f32 index key (`crates/engine/src/glm53/geometry.rs::state_bytes`).
+# The recurrent layers' state does not grow with the context. Qwen's
 # `full_attention` (QSA) layers keep K and V in `QsaDeviceState` as f32, so the slab `--ctx CTX`
 # must allocate is `qsa_layers x 2 x CTX x (num_key_value_heads x head_dim) x 4` bytes (~48 GiB
 # at 2 x 256 x 12 x 1M). Requiring that growth is what makes the witness an oracle: "some GTT
 # moved" is already satisfied by the weight residency alone. Parsed with the SAME rule the
 # artifact loader uses (`crates/artifact/src/schema.rs::config_path`: manifest.json when present,
 # else config.json), so the gate reads the file the engine reads.
-KV_FLOOR=$(python3 - "$ARTIFACT" "$CTX" <<'EOF'
+read -r KV_FLOOR KV_WHAT < <(python3 - "$ARTIFACT" "$CTX" <<'EOF'
 import json, os, sys
 
 art, ctx = sys.argv[1], int(sys.argv[2])
@@ -225,15 +228,22 @@ if not os.path.exists(path):
     path = os.path.join(art, "config.json")
 d = json.load(open(path, encoding="utf-8"))
 t = d.get("text_config", d)
-qsa = [x for x in (t.get("layer_types") or []) if x == "full_attention"]
-assert qsa, f"{path}: no full_attention layer_types — cannot derive the QSA K/V floor"
-kv_width = int(t["num_key_value_heads"]) * int(t["head_dim"])
-print(len(qsa) * 2 * ctx * kv_width * 4)
+kinds = t.get("layer_types") or []
+sparse = kinds.count("deepseek_sparse_attention")
+if sparse:
+    pool = int(t["index_kpool"])
+    block = int(t["index_head_dim"]) * 4
+    print(sparse * (ctx * int(t["kv_lora_rank"]) * 2 + ctx // pool * block), "bf16 latent and index over the sparse layers")
+else:
+    qsa = kinds.count("full_attention")
+    assert qsa, f"{path}: no full_attention layer_types — cannot derive the QSA K/V floor"
+    kv_width = int(t["num_key_value_heads"]) * int(t["head_dim"])
+    print(qsa * 2 * ctx * kv_width * 4, "f32 K/V over the full_attention layers")
 EOF
-) || { echo "FAIL: could not derive the $SIZE KV floor from $ARTIFACT's config (manifest.json/config.json)" >&2; exit 2; }
+) && [ -n "$KV_FLOOR" ] || { echo "FAIL: could not derive the $SIZE KV floor from $ARTIFACT's config (manifest.json/config.json)" >&2; exit 2; }
 [ -n "$KV_FLOOR" ] && [ "$KV_FLOOR" -gt 0 ] ||
     { echo "FAIL: derived $SIZE KV floor is empty or zero — the memory witness would be vacuous" >&2; exit 2; }
-echo "   derived $SIZE KV floor: $((KV_FLOOR >> 20)) MiB (f32 K/V over the full_attention layers)"
+echo "   derived $SIZE KV floor: $((KV_FLOOR >> 20)) MiB ($KV_WHAT)"
 rc=0
 (
     run_arm "longctx-${SIZE,,}" "$SCRATCH/longctx.out" "$SCRATCH/longctx.err" \
@@ -261,7 +271,7 @@ fi
 # generated` line is deliberately NOT a fallback: that N is `bench_input`'s framed prompt length,
 # computed before the engine runs, so it reports what the CLI intended rather than what the
 # engine prefilled.
-NTOK=$(grep -oE 'PREFILL \([^)]*\): [0-9]+ tokens' "$SCRATCH/longctx.err" |
+NTOK=$(grep -oE 'PREFILL( \([^)]*\))?: [0-9]+ tokens' "$SCRATCH/longctx.err" |
     grep -oE '[0-9]+ tokens' | awk '{print $1}' | head -1 || true)
 [ -n "$NTOK" ] ||
     red "longctx-${SIZE,,}" "stderr reported no 'PREFILL (<label>): N tokens' line — the completed prefill cannot be proven, and the CLI's own prompt count is not a substitute"
@@ -282,7 +292,7 @@ if grep -qiE '\b(nan|inf|-inf)\b' "$SCRATCH/longctx.err"; then
 fi
 
 # Extract prefill and decode timings for the record (no tok/s claim).
-PREFILL_S=$(grep -oE 'PREFILL \([^)]*\): [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
+PREFILL_S=$(grep -oE 'PREFILL( \([^)]*\))?: [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
 DECODE_S=$(grep -oE 'DECODE: [0-9]+ tokens in [0-9.]+ ?s' "$SCRATCH/longctx.err" | head -1 || true)
 read -r GTT_BEFORE PEAK_GTT <"$PEAK_GTT_FILE"
 echo "   timing (recorded, no tok/s claim): ${PREFILL_S:-prefill=?} | ${DECODE_S:-decode=?}"
@@ -291,7 +301,7 @@ echo "   memory witness: GTT pre-arm=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT
 MEMORY="memory witnessed"
 [ "$CTX" -eq 1048576 ] || MEMORY="memory NOT examined below 1M"
 [ "$CTX" -ne 1048576 ] || [ "$PEAK_GTT" -ge $((GTT_BEFORE + KV_FLOOR)) ] ||
-    red "longctx-${SIZE,,}" "memory witness saw $(( (PEAK_GTT - GTT_BEFORE) >> 20 )) MiB of GTT growth, below the derived $SIZE KV floor $((KV_FLOOR >> 20)) MiB (pre=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB) — the device did not allocate the $SIZE QSA K/V slab"
+    red "longctx-${SIZE,,}" "memory witness saw $(( (PEAK_GTT - GTT_BEFORE) >> 20 )) MiB of GTT growth, below the derived $SIZE KV floor $((KV_FLOOR >> 20)) MiB (pre=$((GTT_BEFORE >> 20)) MiB, peak=$((PEAK_GTT >> 20)) MiB) — the device did not allocate the $SIZE cache ($KV_WHAT)"
 
 # Needle check: normalize prompt trailing newlines consistently before stripping the prompt prefix,
 # and require the trimmed completion to equal NEEDLE_VAL exactly (never a substring match).

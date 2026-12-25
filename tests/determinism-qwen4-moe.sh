@@ -9,10 +9,5 @@
 # The length floor is the GLM one, taken unchanged: this member has no measured rate of its own.
 set -euo pipefail
 
-export DETERMINISM_GATE=determinism-qwen4-moe
-export DETERMINISM_ARM_FLAGS='--ctx 4096'
-body=$(dirname "$0")/determinism-glm.sh
-[ "${1:-}" != --self-test ] || exec "$body" --self-test
-for mem in ${3:-100 20}; do
-    "$body" "${1:-/var/db/rivoli/qwen4-35b-a3b-fp8-art}" "${2:-512}" "$mem"
-done
+source "$(dirname "$0")/smoke-lib.sh"
+determinism_member determinism-qwen4-moe /var/db/rivoli/qwen4-35b-a3b-fp8-art "100 20" "$@"

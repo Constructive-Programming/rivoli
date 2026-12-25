@@ -14,7 +14,7 @@ use super::weights::{AttnPin, FfnPin, LayerPin};
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::greedy::{HeadOut, greedy_arm};
 use crate::resident::PinCfg;
-use crate::seam::Fetched;
+use crate::seam::{Fetched, PrefillProgress};
 use crate::telemetry::{Phase, Phases};
 use crate::v4::forward::{Embed, Hc, HcGeom, HcOut, SubNorm, hc_pre, join_layer};
 use anyhow::{Result, ensure};
@@ -314,34 +314,27 @@ impl Glm53Engine {
         self.prof.lap(Phase::Head, t);
         self.head.argmax(&mut self.prof, None)
     }
-
-    /// `ids` in passes of `Dims::rows`, and the pick after the last of them.
-    fn feed(&mut self, ids: &[u32]) -> Result<u32> {
-        ensure!(!ids.is_empty(), "no tokens to run");
-        let mut last = 0;
-        for ids in ids.chunks(self.d.rows) {
-            self.pass(ids)?;
-            last = ids.len() - 1;
-        }
-        self.pick(last)
-    }
 }
 
 greedy_arm!(Glm53Engine {
     fn prefill(&mut self, prompt: &[u32], progress: bool) -> Result<u32> {
         self.reset()?;
-        if progress {
-            let passes = prompt.len().div_ceil(self.d.rows);
-            tracing::info!("prefill: {} tokens in {passes} passes", prompt.len());
+        let progress = PrefillProgress::new("glm53", prompt.len(), self.d.rows, progress);
+        let mut last = 0;
+        for ids in prompt.chunks(self.d.rows) {
+            self.pass(ids)?;
+            last = ids.len() - 1;
+            progress.done(self.seen);
         }
-        self.feed(prompt)
+        self.pick(last)
     }
     fn prefill_note(&self, f0: Fetched, _tokens: usize) -> String {
         format!(" ({} hits / {} misses so far)", f0.hits, f0.misses)
     }
     fn step(&mut self, cur: u32, pos: usize) -> Result<u32> {
         ensure!(pos == self.seen, "a step at {pos} after {} tokens", self.seen);
-        let next = self.feed(&[cur])?;
+        self.pass(&[cur])?;
+        let next = self.pick(0)?;
         self.pin.routed.flush_trace()?;
         Ok(next)
     }

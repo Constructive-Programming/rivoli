@@ -12,6 +12,9 @@
 #   smoke_serve_up <rivoli args…>                # sets SPID
 #   smoke_chat <stem> <body> <check> <ok>  (or smoke_chat_channels) ; smoke_stream ;
 #   smoke_serve_down
+#   refuse_open ; pinned_ids_cell ; load32_cell ; end_of_reply_cell ; long_prefill_cell <pass tokens> ;
+#   smoke_models_list ; smoke_stream_ordered [body] ; smoke_bad_effort <word> <fragment>
+#   determinism_member ; longctx_member       # the per-member wrappers of the two shared gates
 #   smoke_done                                # the --expect-red trailer + SMOKE GREEN
 #
 # Extracted 2026-12-10 from five smoke scripts that each carried a copy of every function here
@@ -223,6 +226,208 @@ smoke_serve_down() {
         witness_join serve "$SCRATCH/witness-serve"
     fi
     ok "server shut down"
+}
+
+# A refusal the engine gives with the device open, so a witnessed GPU arm.
+refuse_open() { # $1 cell, $2 stderr fragment, rest = rivoli args
+    local name=$1 frag=$2 rc=0
+    shift 2
+    cell "refuse: $name"
+    # The timeout ends a run that wrongly starts serving.
+    run_arm "$name" "$SCRATCH/$name.out" "$SCRATCH/$name.err" \
+        timeout 1200 "$BIN" "$ARTIFACT" --max-mem "$MEM" "$@" || rc=$?
+    [ "$rc" -ne 0 ] || red "$name" "expected a refusal, got exit 0"
+    grep -qF -- "$frag" "$SCRATCH/$name.err" || red "$name" "refused (rc=$rc) but without the expected message: '$frag'"
+    ok "refused with the engine's own message"
+}
+# A decode pinned to a recorded reference: the reference must exist and hold `n` ids (missing is
+# RED — a gate that skips when its oracle is absent cannot fail when the oracle is deleted), the
+# witnessed arm must dump exactly `n`, and they must equal the reference id for id.
+pinned_ids_cell() { # $1 cell, $2 reference file, $3 n, rest = rivoli args before --dump-ids
+    local name=$1 ref=$2 n=$3 want got
+    shift 3
+    [ -f "$ref" ] ||
+        red "$name" "reference ids file missing: $ref — must be produced by the checkpoint/reference lane, never skipped"
+    want=$(ids_of "$ref")
+    [ "$(echo "$want" | wc -w)" -eq "$n" ] || red "$name" "reference file $ref must contain $n ids, found [$want]"
+    decode "$name" "$@" --dump-ids "$SCRATCH/$name.ids" ||
+        red "$name" "decode failed rc=$? — see $name.err"
+    got=$(ids_of "$SCRATCH/$name.ids")
+    [ "$(echo "$got" | wc -w)" -eq "$n" ] || red "$name" "expected $n generated ids, got [$got]"
+    [ "$got" = "$want" ] || red "$name" "ids [$got] != reference [$want]"
+}
+
+# An engine's prefill count, from its seam log line
+# `PREFILL ({label}): {n} tokens in {s} s | {misses} expert reads`, label-agnostic. Empty when
+# the line is absent, so the caller reds rather than reading a blank as zero.
+prefill_tokens() { # $1 = stderr file; prints nothing when the line is absent
+    # `|| true` on the whole pipeline: with `set -o pipefail` an absent line (first grep exits 1)
+    # or a `head -1` that closes the pipe early would otherwise abort the script through `set -e`.
+    grep -oE 'PREFILL( \([^)]*\))?: [0-9]+ tokens' "$1" 2>/dev/null |
+        grep -oE '[0-9]+ tokens' | awk '{print $1}' | head -1 || true
+}
+
+# A deterministic prompt of numbered sentences, as long as the caller's claim needs.
+write_numbered_prompt() { # $1 = out file, $2 = sentence count
+    python3 - "$1" "$2" <<'EOF'
+import sys
+
+out_path, count = sys.argv[1], int(sys.argv[2])
+topics = [
+    "memory", "bandwidth", "latency", "cache", "expert", "block", "stream",
+    "kernel", "budget", "window", "index", "score", "token", "layer",
+    "delta", "state", "residual", "router", "prefix", "shard",
+]
+with open(out_path, "w", encoding="utf-8") as f:
+    for i in range(count):
+        t0 = topics[i % 20]
+        t1 = topics[(i + 5) % 20]
+        t2 = topics[(i + 11) % 20]
+        f.write(
+            f"Entry {i:05d}: the {t0} subsystem transfers {t1} state across {t2} "
+            f"boundaries while maintaining causal alignment.\n"
+        )
+EOF
+}
+
+# smoke_serve_up only greps models.json for an id; this asserts the payload's shape.
+smoke_models_list() {
+    python3 - "$SCRATCH/models.json" <<'EOF' || red serve "/v1/models payload malformed — see models.json"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("object") == "list", f"unexpected object: {d.get('object')!r}"
+data = d.get("data") or []
+assert len(data) >= 1 and data[0].get("id"), f"missing model id: {d!r}"
+EOF
+    ok "/v1/models payload is a list naming the model"
+}
+
+# A stream held to its frame order: content, one terminal finish_reason, then [DONE] last.
+smoke_stream_ordered() { # $1 = request body (stream on); the default ends inside 4 tokens without thinking
+    local body=${1:-'{"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"enable_thinking":false,"stream":true}'}
+    curl -sfN --max-time 1200 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
+        -H 'Content-Type: application/json' \
+        -d "$body" \
+        >"$SCRATCH/stream.sse" || red serve "stream completion failed"
+    python3 - "$SCRATCH/stream.sse" <<'EOF' || red serve "stream SSE frame sequence malformed — see stream.sse"
+import json, sys
+
+raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+data_lines = [line[len("data: "):] for line in raw.splitlines() if line.startswith("data: ")]
+assert len(data_lines) >= 2, f"expected >= 2 SSE data frames (content + finish + [DONE]), got {len(data_lines)}"
+assert data_lines[-1] == "[DONE]", f"last SSE frame must be [DONE], got {data_lines[-1]!r}"
+assert "[DONE]" not in data_lines[:-1], "found [DONE] before the final SSE frame"
+
+content_parts = []
+finish_indices = []
+for idx, payload in enumerate(data_lines[:-1]):
+    frame = json.loads(payload)
+    choices = frame.get("choices") or []
+    assert len(choices) == 1, f"frame {idx}: expected 1 choice, got {len(choices)}"
+    choice = choices[0]
+    delta = choice.get("delta")
+    assert isinstance(delta, dict), f"frame {idx}: delta must be an object, got {delta!r}"
+    c = delta.get("content")
+    if isinstance(c, str) and c:
+        assert not finish_indices, f"frame {idx}: content arrived after terminal finish frame"
+        content_parts.append(c)
+    fr = choice.get("finish_reason")
+    if fr is not None:
+        finish_indices.append((idx, fr))
+
+joined = "".join(content_parts)
+assert len(joined) > 0, "SSE stream emitted no non-empty content delta"
+assert len(finish_indices) == 1, f"expected exactly 1 terminal finish frame, got {finish_indices!r}"
+assert finish_indices[0][0] == len(data_lines) - 2, (
+    f"terminal finish frame must immediately precede [DONE] (idx {len(data_lines) - 2}), got {finish_indices[0]}"
+)
+print("   stream content:", repr(joined), "finish_reason:", repr(finish_indices[0][1]))
+EOF
+    ok "stream: ordered SSE frames (content + terminal finish_reason + [DONE] last)"
+}
+
+# The reply ends on a stop id: a short prompt ends short of a large budget, on the word asked for
+# after `</think>`.
+end_of_reply_cell() { # no args: 4096 context, 2048-token budget
+    local stopped
+    cell "end of reply before the token budget"
+    decode stop --max-mem "$MEM" --ctx 4096 --prompt "Reply with the single word: hi" --bench 2048 \
+        --dump-ids "$SCRATCH/stop.ids" || red stop "decode failed rc=$? — see stop.err"
+    stopped=$(count_ids "$SCRATCH/stop.ids")
+    [ "$stopped" -gt 0 ] && [ "$stopped" -lt 2048 ] || red stop "no end of reply: $stopped ids of a 2048 budget"
+    python3 -c '
+import re, sys
+_, closed, reply = open(sys.argv[1], encoding="utf-8").read().rpartition("</think>")
+sys.exit(not (closed and re.fullmatch(r"\W*hi\W*", reply, re.I)))
+' "$SCRATCH/stop.out" || red stop "the reply after </think> is not the word asked for — see stop.out"
+    ok "stopped after $stopped of 2048 tokens"
+}
+
+# A prefill of more than one pass runs and decodes; that its text is right is the long-context
+# gate's claim.
+long_prefill_cell() { # $1 = tokens in one pass, the prompt must measure over it
+    local long
+    cell "prefill across a pass boundary"
+    write_numbered_prompt "$SCRATCH/long-prompt.txt" 240
+    decode long --max-mem "$MEM" --ctx 8192 --prompt-file "$SCRATCH/long-prompt.txt" --bench 8 \
+        --dump-ids "$SCRATCH/long.ids" || red long "decode failed rc=$? — see long.err"
+    long=$(prefill_tokens "$SCRATCH/long.err")
+    [ "${long:-0}" -gt "$1" ] || red long "measured prefill '${long:-absent}' is not over one $1-token pass"
+    [ "$(count_ids "$SCRATCH/long.ids")" -eq 8 ] || red long "expected 8 ids, got [$(ids_of "$SCRATCH/long.ids")]"
+    ok "prefill of $long tokens decoded 8 ids"
+}
+
+# 32 ids against a vendored first-party reference. Both files name their prompt on a `# prompt-ids`
+# line, and the two lines must be equal: the ids of another prompt are no reference.
+load32_cell() { # $1 cell, $2 reference file, $3 prompt, rest = extra rivoli args
+    local name=$1 ref=$2 prompt=$3 want
+    shift 3
+    cell "$name against the first-party load32 reference"
+    pinned_ids_cell "$name" "$ref" 32 --max-mem "$MEM" --ctx 512 --bench 32 --prompt "$prompt" "$@"
+    want=$(grep '^# prompt-ids [0-9]' "$ref") || red "$name" "$ref names no prompt ids"
+    grep -qxF -- "$want" "$SCRATCH/$name.ids" || red "$name" "the engine ran another prompt than the reference: want [$want]"
+    ok "32/32 ids match the load32 reference"
+}
+
+# A reasoning effort the member does not take is a 400 naming the field, not a silent default.
+smoke_bad_effort() { # $1 = the refused word, $2 = fragment the 400 body must carry
+    local status
+    status=$(curl -s --max-time 60 -o "$SCRATCH/effort.json" -w '%{http_code}' \
+        -X POST "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+        -d '{"messages":[{"role":"user","content":"Hi"}],"max_tokens":4,"reasoning_effort":"'"$1"'"}') ||
+        red serve "the reasoning_effort request failed"
+    [ "$status" = 400 ] || red serve "reasoning_effort $1 answered $status, want 400"
+    grep -qF -- "$2" "$SCRATCH/effort.json" ||
+        red serve "the 400 does not name reasoning_effort — see effort.json"
+    ok "reasoning_effort $1 refused with 400, naming the field"
+}
+
+# A member's determinism gate: tests/determinism-glm.sh with its artifact and flags, once per budget.
+# DETERMINISM_IDS_DIR, when set, keeps each green budget's ids as `<dir>/<budget>.ids`.
+determinism_member() { # $1 gate name, $2 default artifact, $3 default budgets, rest = the wrapper's "$@"
+    local gate=$1 artifact=$2 budgets=$3 body mem
+    shift 3
+    export DETERMINISM_GATE=$gate DETERMINISM_ARM_FLAGS='--ctx 4096'
+    body=$(dirname "${BASH_SOURCE[0]}")/determinism-glm.sh
+    [ "${1:-}" != --self-test ] || exec "$body" --self-test
+    for mem in ${3:-$budgets}; do
+        DETERMINISM_IDS_OUT=${DETERMINISM_IDS_DIR:+$DETERMINISM_IDS_DIR/$mem.ids} \
+            "$body" "${1:-$artifact}" "${2:-512}" "$mem"
+    done
+}
+
+# A member's long-context gate: tests/qwen-longctx.sh with its artifact and, by default, a 32k window.
+longctx_member() { # $1 name, $2 default artifact, $3 default token budget, $4 tokens per haystack sentence, rest = "$@"
+    export LONGCTX_NAME=$1
+    export LONGCTX_CTX=${LONGCTX_CTX:-32768}
+    # These members think, so the answer comes late, after `</think>`.
+    export LONGCTX_THINKS=1
+    export LONGCTX_NGEN=${LONGCTX_NGEN:-$3}
+    export LONGCTX_SENTENCES=${LONGCTX_SENTENCES:-$(((LONGCTX_CTX - LONGCTX_NGEN - 1024) / $4))}
+    export LONGCTX_MIN_PREFILL=${LONGCTX_MIN_PREFILL:-$((LONGCTX_SENTENCES * ($4 - 1)))}
+    export LONGCTX_ARTIFACT=${LONGCTX_ARTIFACT:-$2}
+    shift 4
+    exec "$(dirname "${BASH_SOURCE[0]}")/qwen-longctx.sh" "$@"
 }
 
 # Every cell green. Under --expect-red that is the failure: the gate did not see the plant.
