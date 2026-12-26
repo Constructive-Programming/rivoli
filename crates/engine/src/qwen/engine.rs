@@ -2,16 +2,17 @@
 //! PLE dilated conv state, n-gram hasher, and per-token device scratch.
 
 use super::gdn::{GdnScratch, GdnState};
-use super::geometry::{ChunkGeom, Dims, STEP_ROWS, check_context};
+use super::geometry::{ChunkGeom, Dims, PREFILL_CHUNK, STEP_ROWS, check_context};
 use super::ngram::NgramHasher;
 use super::pin::{AttnWeights, QwenPin};
 use super::qsa::{QsaDeviceState, QsaGeom};
 use crate::device::{DeviceBuf, as_le_bytes};
-use crate::moe_table::{ExpertRows, group_by_expert};
+use crate::moe_table::ExpertRows;
+use crate::moe_table::stream::ExpertStream;
 use crate::resident::bproj_rows;
 use crate::seam::Fetched;
 use crate::telemetry::Phases;
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, ensure};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{device_sync, launch_topk_rows_i32};
@@ -47,7 +48,6 @@ pub(super) struct PrefillBufs {
     pub(super) sg: DeviceBuf,
     pub(super) weights: DeviceBuf,
     pub(super) sel: DeviceBuf,
-    pub(super) sel_idx: DeviceBuf,
     pub(super) sel_x: DeviceBuf,
     pub(super) sel_gate: DeviceBuf,
     pub(super) sel_up: DeviceBuf,
@@ -87,7 +87,6 @@ impl PrefillBufs {
             sg: DeviceBuf::new(g.sg * f)?,
             weights: DeviceBuf::new(g.weights * f)?,
             sel: DeviceBuf::new(g.sel * f)?,
-            sel_idx: DeviceBuf::new(g.sel_idx * f)?,
             sel_x: DeviceBuf::new(g.sel_x * f)?,
             sel_gate: DeviceBuf::new(g.sel_gate * f)?,
             sel_up: DeviceBuf::new(g.sel_up * f)?,
@@ -211,6 +210,8 @@ pub struct QwenEngine<'a> {
     pub(super) exp_gate_up: DeviceBuf,
     /// `[top_k][hidden]` per row.
     pub(super) exp_out: DeviceBuf,
+    /// Steps the routed experts of a decode step or a prefill chunk through the pin's pool.
+    pub(super) experts: ExpertStream,
 
     /// The draft head's loop state, when the pin carries one.
     pub(super) mtp: Option<crate::speculative::Speculator>,
@@ -283,12 +284,6 @@ fn ple_conv_host(w: *const f32, d: &Dims) -> Vec<f32> {
     host
 }
 
-struct EpochInput<'a> {
-    base: usize,
-    experts: &'a [usize],
-    groups: &'a [ExpertRows],
-}
-
 impl<'a> QwenEngine<'a> {
     /// Construct a `QwenEngine` from a built `QwenPin`, validated config, and `max_ctx`.
     pub fn new(pin: QwenPin, cfg: &'a QwenTextConfig, max_ctx: usize) -> Result<Self> {
@@ -300,7 +295,7 @@ impl<'a> QwenEngine<'a> {
         let f = size_of::<f32>();
         let ngram_hasher = NgramHasher::new(cfg)?;
         let n_heads = ngram_hasher.n_heads();
-        // The chunk scratch is charged to the P6 floor by `plan_partition` from this same
+        // The chunk scratch is charged to the P6 floor by `pin::plan_pool` from this same
         // `ChunkGeom`, so a budget that cannot hold it was refused before this allocation.
         let chunk_geom = ChunkGeom::new(&d);
 
@@ -340,6 +335,7 @@ impl<'a> QwenEngine<'a> {
             router: super::decode_moe::router_tap(&d)?,
             exp_gate_up: rows(2 * d.top_k * d.moe_inter)?,
             exp_out: rows(d.top_k * d.hidden)?,
+            experts: ExpertStream::new(PREFILL_CHUNK * d.top_k)?,
             mtp,
 
             head: crate::greedy::HeadOut::with_rows(cfg.vocab, STEP_ROWS)?,
@@ -369,7 +365,6 @@ impl<'a> QwenEngine<'a> {
                 LayerState::Qsa(s) => s.reset(),
             }
         }
-        self.pin.pool.begin_batch();
         self.ngram_hasher.reset();
         self.ple_conv_hist.fill(0.0);
         self.undo = None;
@@ -449,56 +444,6 @@ impl<'a> QwenEngine<'a> {
             check_router_sum(l, top_k, sum)?;
         }
         self.chunk.weights.copy_in_at(0, as_le_bytes(weights))?;
-        Ok(())
-    }
-
-    /// Run the routed experts of one chunk: gather each expert's selected rows, run the FP8
-    /// block-128 SwiGLU over them, and scatter each row's `down_proj` into its rank slot.
-    ///
-    /// **The pool's protection epoch is per expert GROUP, not per layer.** `Fp8ExpertPool` sizes
-    /// its slab `top_k + pinned.len()` and admits misses only into the `top_k` slots beyond the
-    /// pinned prefix, so an epoch that tried to hold a whole layer's ~512 selected experts would
-    /// exhaust the pool (it bails rather than evicting a protected slot). Each epoch therefore
-    /// carries at most `top_k` experts and retires their GEMVs with one `device_sync` before the
-    /// next `begin_batch` rotates the protection set — the same invariant decode's per-layer
-    /// epoch holds, sized to the slots the partition actually grants.
-    pub(super) fn moe_experts_chunk(&mut self, l: usize, base: usize, rows: usize) -> Result<()> {
-        let (n_exp, top_k) = (self.d.n_experts, self.d.top_k);
-        let mut groups = std::mem::take(&mut self.chunk_host.groups);
-        let sel = &self.chunk_host.sel_bytes[..rows * top_k * size_of::<i32>()];
-        let ids = sel
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        group_by_expert(ids, top_k, &mut groups).with_context(|| format!("layer {l}"))?;
-        let live: Vec<usize> = (0..n_exp).filter(|&e| !groups[e].is_empty()).collect();
-        for epoch in live.chunks(top_k) {
-            self.run_epoch(
-                l,
-                EpochInput {
-                    base,
-                    experts: epoch,
-                    groups: &groups,
-                },
-            )?;
-        }
-        self.chunk_host.groups = groups;
-        Ok(())
-    }
-
-    /// One protection epoch: retire the previous epoch's GEMVs before the pool may overwrite a
-    /// slot they read, open the epoch's protection, then run each of its experts over the rows
-    /// that selected it.
-    fn run_epoch(&mut self, l: usize, input: EpochInput<'_>) -> Result<()> {
-        let EpochInput {
-            base,
-            experts,
-            groups,
-        } = input;
-        device_sync()?;
-        self.pin.pool.begin_batch();
-        for &e in experts {
-            self.run_expert_group(l, base, (e, &groups[e]))?;
-        }
         Ok(())
     }
 }

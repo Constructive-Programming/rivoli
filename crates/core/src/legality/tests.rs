@@ -439,7 +439,7 @@ fn qwen_flash_next_row_is_the_s6_truth() {
         (EXPERT_FORMAT_IS_FP8_BLOCK128, "FP8"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "GatedDeltaNet"),
         (QWEN_ATTN_IS_GDN_PLUS_QSA, "toggles nothing"),
-        (QWEN_TRACE_NOT_AVAILABLE, "directly from safetensors shards"),
+        (QWEN_TRACE_NOT_AVAILABLE, "does not hand its router"),
     ]);
 }
 

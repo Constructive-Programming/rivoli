@@ -23,7 +23,7 @@
 //!
 //! The consumer is the engine's per path (`qwen/expert.rs`): the decode case runs one
 //! `gemv_fp8_bf16` per routed expert at `m = 1`, as `fp8_proj` does, and the prefill case one
-//! `gemm_fp8_bf16_rows` per distinct expert over the rows routed to it, as `run_expert_group`
+//! `gemm_fp8_bf16_rows` per distinct expert over the rows routed to it, as `moe_experts_chunk`
 //! does. The up input is quantised once over the token rows before the gather (the engine's
 //! `x_in`), the down input per launch after it (the engine's gathered SwiGLU output). One
 //! difference is kept and argued: the golden's up grid is the fused `[gate | up]` one, launched
@@ -103,7 +103,7 @@ const PROJECTIONS: [&str; 2] = ["up", "down"];
 
 /// The engine's two routed-expert bodies (`qwen/expert.rs`): decode's loop over the selected
 /// experts, one `m = 1` GEMV each (`fp8_proj`), and prefill's one row-batched GEMM per expert
-/// over the rows routed to it (`run_expert_group`).
+/// over the rows routed to it (`moe_experts_chunk`).
 #[derive(Clone, Copy)]
 enum Body {
     Decode,

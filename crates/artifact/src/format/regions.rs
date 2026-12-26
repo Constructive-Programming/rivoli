@@ -428,6 +428,12 @@ impl ExpertSet {
         Self::open_snapshot_as(st, &name, &FP8_NAMING, d)
     }
 
+    /// [`Self::open_fp8_snapshot`] over the named `files` alone, each layer's experts in one of
+    /// them: a converted artifact, whose directory holds more than the snapshot's tensors.
+    pub fn open_fp8_files(files: &[std::path::PathBuf], d: SetDims) -> Result<Self> {
+        Self::open_fp8_snapshot(&Safetensors::open_files(files)?, d)
+    }
+
     /// [`Self::open_snapshot_as`] for FP4 experts whose projections are spelled as DeepSeek-V4
     /// spells them ([`F4_NAMING_V4`]).
     pub fn open_snapshot(

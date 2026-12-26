@@ -14,9 +14,8 @@
 //! missing ordering, and its green would mean nothing.
 //!
 //! **The other direction** ([`overwritten_under_a_reader`]): a null-stream kernel that is still
-//! queued when `copy_in_at` overwrites its input has to read the OLD bytes. Chunked prefill's
-//! `run_expert_group` (`qwen/expert.rs`) relies on it: it reuses one index buffer for every
-//! expert, with no join between one expert's scatter and the next expert's upload.
+//! queued when `copy_in_at` overwrites its input has to read the OLD bytes: a caller may reuse one
+//! buffer for successive launches with no join between a launch and the next upload.
 #![cfg(feature = "rocm")]
 // A failed alloc, readback or stream creation in a device test should abort the test loudly;
 // there is no caller to propagate it to.
@@ -185,8 +184,7 @@ fn overwritten_under_a_reader(stream: *mut c_void) -> Vec<StaleRow> {
         .collect()
 }
 
-/// If this goes red, `run_expert_group` needs one upload of every group's pairs per chunk, or a
-/// join per group.
+/// If this goes red, every reuse of an uploaded buffer needs a join before the next upload.
 #[test]
 fn an_overwrite_waits_for_a_queued_null_stream_reader() {
     let rows = overwritten_under_a_reader(NULL_STREAM);

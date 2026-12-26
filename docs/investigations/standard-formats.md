@@ -180,7 +180,8 @@ for the snapshot. 1214 is back on hot storage, and the device gates now default 
 3. **Kimi-K3**: one region per expert, resident set already byte-copied; the smallest
    change. Checkpoint is cold-only today.
 4. **Qwen3.8-Flash-Next**: cross-shard experts and BF16 scale grids; `qwen/pool.rs`
-   already reads named fp8 tensors.
+   already reads named fp8 tensors. *(2026-12-26: `ExpertSet::open_fp8_files` does, and the file
+   is deleted.)*
 5. **Glimmer + drafters**: bf16 only; `glimmer/pin.rs` already memcpys from mmapped
    safetensors.
 6. **Inkling 2 Small / Mini**: lossless arms only (MXFP8 or NVFP4 source); the de-interleave

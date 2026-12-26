@@ -24,7 +24,7 @@
 //! children, split by cohesion: [`mod geom`](geom) is the static layout read once from the
 //! artifact (key packing, slot pointers, read-region table), re-exported below so every
 //! `crate::routed::X` path is unchanged; [`mod trace`](trace) is the whole `--trace` v2
-//! capture; [`mod preload`](preload) is the startup fill of a set that fits the pool entirely —
+//! capture; [`mod preload`](preload) is the startup fill, of the whole set or of what fits —
 //! the one path that places bytes without a demand miss; [`mod compressed`](compressed) sizes
 //! a compressed-in-RAM pool and its decode scratch; [`mod resolve`](resolve) turns one batch's
 //! slots into descriptors and cold reads. What is left here is the mutable part: the arena,
@@ -61,8 +61,9 @@ use trace::open_trace;
 /// why `submit` `ensure!`s against it rather than trusting a caller. The GLM loop sizes
 /// its descriptor buffer from a RUNTIME `top_k · MAXROW + n_shared` (17 for GLM:
 /// 8 · 2 + 1), not from this; the pin checks that value against this one at startup so
-/// the friendly message arrives before the run rather than during it.
-pub const MAX_BATCH: usize = 32;
+/// the friendly message arrives before the run rather than during it. The widest batch is a
+/// drafting step's: four rows of ten picks.
+pub const MAX_BATCH: usize = 40;
 
 /// [`RoutedPool::new`]'s knobs, bundled: every field is a startup-time decision (INV-1's
 /// shape — nothing here can vary per token), and bundling them is what keeps `new` and
@@ -445,6 +446,13 @@ impl RoutedPool {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn wait_on(&self, t: Ticket, stream_raw: *mut std::ffi::c_void) -> Result<()> {
         self.fetch.wait(t, stream_raw)
+    }
+
+    /// Block the host until `tickets` have landed. Owed before the null stream may be left waiting
+    /// for them: an upload queued on it next can hold the device's copy engine while it waits, and
+    /// the copies out of the bounce arena, queued behind it there, are what it waits for.
+    pub fn settle(&self, tickets: &[Ticket]) -> Result<()> {
+        self.fetch.settle(tickets)
     }
 
     /// The pool's slot stride — what the divergence probe's decoy buffer must match so a

@@ -3,12 +3,12 @@
 //! weight matrices in the other, in w1/w2/w3 order (not slot order), behind an odd-length
 //! filler so no region starts on a block boundary, the last one ending at end-of-file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use super::super::Dtype;
 use super::super::expert::{F4_NAMING_V4, F4Expert, FP8_NAMING};
 use super::super::fixtures::{
     DIMS, FILE_ORDER, FP8_DIMS, Fp8Plant, fixture_dims, open_snapshot_fixture as open, tmpdir,
     write_fixture, write_fp8_fixture,
 };
+use super::super::{Dtype, SafeWriter};
 use super::*;
 
 /// The six projections read through the regions land where the six slot offsets say, and
@@ -227,6 +227,43 @@ fn fp8_snapshot_slots_hold_every_tensor() {
         RoutedFmt::Fp8.geometry(4096, 2048),
         (25_174_016, 25_171_968)
     );
+}
+
+/// A converted artifact: a file a layer, each expert's tensors together in projection order, beside
+/// files that are not the experts'. Every expert is one read, and its slot holds its tensors.
+#[test]
+fn a_converted_expert_is_one_read() {
+    let dir = tmpdir("regions_converted");
+    let (layers, experts) = (2, 3);
+    let base = |l: usize, e: usize| format!("{WRAPPED_DECODER}layers.{l}.mlp.experts.{e}");
+    let mut files = Vec::new();
+    for l in 0..layers {
+        let mut w = SafeWriter::new();
+        for e in 0..experts {
+            let tensors = FP8_NAMING.tensors(FP8_DIMS.0, FP8_DIMS.1);
+            for (t, spec) in tensors.iter().enumerate() {
+                let seed = 100 * l + 10 * e + t;
+                let (dtype, data) = Fp8Plant::default().tensor(spec, seed);
+                w.add(format!("{}.{}", base(l, e), spec.0), dtype, data);
+            }
+        }
+        files.push(std::path::PathBuf::from(format!(
+            "{dir}/L{l:02}.safetensors"
+        )));
+        w.write(files[l].to_str().unwrap()).unwrap();
+    }
+    std::fs::write(format!("{dir}/other.safetensors"), "not a tensor file").unwrap();
+    let dims = SetDims::new(0..layers, experts, FP8_DIMS.0, FP8_DIMS.1);
+    let set = ExpertSet::open_fp8_files(&files, dims).unwrap();
+    let st = Safetensors::open_files(&files).unwrap();
+    let picks: Vec<_> = (0..layers)
+        .flat_map(|l| (0..experts).map(move |e| (l, e)))
+        .map(|(l, e)| (l, e, base(l, e)))
+        .collect();
+    for (l, e, _) in &picks {
+        assert_eq!(set.read_regions(*l, *e).unwrap().len(), 1, "({l}, {e})");
+    }
+    assert_eq!(fp8_slots_agree(&st, &set, FP8_DIMS, &picks), 36);
 }
 
 /// Six tensors in GLM-5.3-Flash's file order, `scale` and `weight` bytes each, of which the up

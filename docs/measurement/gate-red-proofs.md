@@ -4341,7 +4341,7 @@ refusal cells only when this was written; §43-quater adds the rest.
 
 Receipts as in §43-ter.
 
-**The pin floor.** `floor_terms` names each part of the memory floor, and a deviceless test recomputes each part from the
+**The pin floor.** `floor_terms` (`state_terms` since 2026-12-26) names each part of the memory floor, and a deviceless test recomputes each part from the
 config's shapes alone, for both members at 4,096 and 1,048,576 tokens. Writing it found two wrong charges: the replicated
 norm rows of the QSA layers (104,857,600 B on Qwen4-35B-A3B, 176,160,768 B on the sibling), which no buffer holds, and one
 hidden row too many in the trunk scratch, beside a gate scalar that was not charged. Plants, each one exact edit on a
@@ -4711,3 +4711,23 @@ reasoning beside the answer`: the reply is 8 tokens, `</think>` and the seven of
 nothing was lost; the cell now asks what the model does think about. `bit-identity.sh --census` was red on `gemm_bf16`,
 `0/2, 0/2; want 0/1, 0/1`: the kernel has had a second body since the register-tile change, with a barrier of its own, and the
 pinned count had not followed. Its device row was bit-identical throughout.
+
+**The shared expert stream and a pool filled up front** (`crates/engine/src/moe_table/stream/tests.rs`,
+`glm53_moe.rs::a_pool_filled_in_table_order_evicts_and_keeps_the_bits`, `format/regions/tests.rs::a_converted_expert_is_one_read`;
+each planted in a scratch copy, seen, 2026-12-26). A review found the first by reading: a decode step of the Qwen members queued the
+quantisation of its rows after its last join, and a missing expert's stream waited for the disk only. The device
+gate `tests/qwen4-moe-mtp-lossless.sh` found the second unplanted: its 20 GiB arm hung, twice, for more than an hour each until it was stopped. A
+watcher in a scratch build showed two reads of the fourth step never landing while the null stream waited for them and the host
+sat in the n-gram rows' upload behind that wait. The explanation, that the upload held the copy engine the reads needed, is
+inferred; with the host waiting for the reads first, the same command finished in all three runs.
+
+| plant | failure |
+|---|---|
+| the missing experts' stream does not wait for the rows | `0 held: f32 values differ from the resident step`, left 1919, right 0 |
+| the same, only when some of the picks are resident | `4 held: f32 values differ from the resident step`, left 1006, right 0 |
+| the host does not wait for the reads before the null stream does | `DEADLOCK: the step's reads never landed`, aborted after 30 s |
+| the first eight experts of the fill never read | `lru, pass 0: 512 of 512 elements differ` |
+| the fill starts one expert late | `lru: not the first experts`, left 31, right 32 |
+| adjacent tensors not joined into one read | `a tensor run would land at byte 98328 of the set's slot` |
+
+With only the first expert left out, the fill's test stayed green: no pass picks that expert before it is evicted.

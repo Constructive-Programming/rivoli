@@ -175,7 +175,8 @@ mod placed {
     use super::*;
     use rivoli_artifact::format::Dtype;
     use rivoli_engine::device::DeviceBuf;
-    use rivoli_engine::glm53::pin::{Pin, PinSpec, expert_mlp};
+    use rivoli_engine::glm53::pin::{Pin, PinSpec};
+    use rivoli_engine::moe_table::stream::expert_mlp;
     use rivoli_engine::resident::{Fp8Weight, PinCfg};
     use rivoli_engine::routed::slot_at;
 

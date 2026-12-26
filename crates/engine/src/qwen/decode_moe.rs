@@ -1,15 +1,17 @@
 //! The decode step's MoE sublayer, for the step's one to [`STEP_ROWS`] token rows: every projection
 //! that reads the sublayer input in one launch, the router read back while the device runs the
-//! shared expert, then the selected experts as one batch. Each stage's arithmetic is the per-expert chain's, bit for bit.
+//! shared expert, then the selected experts: the resident ones at once, the missing ones as they
+//! land. Each stage's arithmetic is the per-expert chain's, bit for bit.
 
 use super::engine::{QwenEngine, check_router_sum, f32_from_le, normalized_weight};
 use super::geometry::{Dims, STEP_ROWS};
-use crate::moe_table::decode::{RankFold, RouterTap, TableRun, TapShape};
+use crate::moe_table::decode::{RankFold, RouterTap, TapShape};
+use crate::moe_table::stream::{Source, TableIo, expert_mlp};
 use crate::resident::bproj_rows;
 use anyhow::Result;
 use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{launch_sigmoid_scale_f32, launch_swiglu};
-use rivoli_core::routing::{softmax, topk_into};
+use rivoli_core::routing::{extend_union, softmax, topk_into};
 
 /// Width of the stacked projection of a sublayer input row: gate, up, router, expert gate.
 fn inputs_width(d: &Dims) -> usize {
@@ -36,9 +38,6 @@ impl QwenEngine<'_> {
     pub(super) fn moe_sublayer(&mut self, l: usize, rows: usize) -> Result<()> {
         self.moe_shared_and_router(l, rows)?;
         let routed = self.moe_route(l, rows)?;
-        // One protection epoch per layer. The tap has landed, so every launch of the previous
-        // layer has retired and its experts may be evicted; this layer's stay until the next tap.
-        self.pin.pool.begin_batch();
         self.moe_routed_experts(l, rows, &routed)
     }
 
@@ -99,29 +98,32 @@ impl QwenEngine<'_> {
     /// onto its shared expert's.
     fn moe_routed_experts(&mut self, l: usize, rows: usize, routed: &Routed) -> Result<()> {
         let (hid, top_k) = (self.d.hidden, self.d.top_k);
-        let mut experts = Vec::with_capacity(routed.experts.len());
-        for (i, &e) in routed.experts.iter().enumerate() {
-            let x = self.x_in.ptr().cast::<f32>().wrapping_add(i / top_k * hid);
-            experts.push((self.pin.pool.resolve(l, e)?, x));
-        }
+        let mut union = Vec::with_capacity(routed.experts.len());
+        extend_union(&mut union, routed.experts.iter().copied());
         let weights = self.router.publish(l, &routed.weights);
-        let out = self.exp_out.ptr_mut();
-        let run = TableRun {
-            experts: &experts,
-            gate_up: self.exp_gate_up.ptr_mut(),
-            down: out,
-            stream: NULL_STREAM,
+        let io = TableIo {
+            x: self.x_in.ptr().cast(),
+            inner: self.exp_gate_up.ptr_mut(),
+            down: self.exp_out.ptr_mut(),
+            // The prefill's: no chunk is in flight during a step.
+            ranks: self.chunk.acc.ptr_mut().cast(),
+            dims: (hid, self.d.moe_inter),
+            top_k,
+            arith: self.d.expert_arith,
         };
-        let fold = RankFold {
-            shared: self.tmp_h.ptr().cast(),
-            ranks: out.cast_const().cast(),
-            weights,
-            out: self.sub.ptr_mut().cast(),
-        };
-        // SAFETY: `exp_gate_up` is two rows of `moe_inter` per expert, `exp_out` one of `hidden`;
-        // the slots stay resident until the next layer's `begin_batch`.
+        let src = Source::untraced(&mut self.pin.pool, l);
+        let picks = (&routed.experts[..], &union[..]);
+        // SAFETY: `exp_gate_up` is two rows of `moe_inter` per pick, `exp_out` one of `hidden`,
+        // `acc` more rows than a step's. The tap has landed, so every launch of the previous layer
+        // has retired and its experts may be evicted.
         unsafe {
-            run.launch(self.d.expert_arith)?;
+            let ranks = self.experts.table(src, picks, (io, expert_mlp))?;
+            let fold = RankFold {
+                shared: self.tmp_h.ptr().cast(),
+                ranks,
+                weights,
+                out: self.sub.ptr_mut().cast(),
+            };
             fold.launch(rows, (hid, top_k))
         }
     }

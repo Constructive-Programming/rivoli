@@ -1,4 +1,5 @@
-//! Preload a routed set that fits the pool ENTIRELY, so decode runs with zero misses.
+//! Preload a routed set at startup: all of it where it fits the pool, so decode runs with zero
+//! misses, or as much as fits ([`RoutedPool::preload_fitting`]).
 //!
 //! [`RoutedPool::submit`](super::RoutedPool::submit) fills the pool the way a cache wants
 //! to be filled — on demand, one layer's picks at a time. That is the right shape for the
@@ -17,10 +18,13 @@
 //!
 //! Three rules this module exists to keep:
 //!
-//! 1. **All or nothing.** A partial preload would admit keys into the policy before the
-//!    run's own first access and so change which keys 2Q's admission order evicts later —
+//! 1. **All or nothing, unless the caller asks for a prefix.** A partial preload would admit keys
+//!    into the policy before the run's own first access and so change which keys 2Q's admission
+//!    order evicts later —
 //!    a bytes/token change on the STREAMING arm, bought by an optimization for the
 //!    resident one. `preload_all` returns `Ok(0)` unless the whole set fits.
+//!    [`RoutedPool::preload_fitting`] is the prefix: a warm start for an arm that wants its first
+//!    tokens served from memory, whose experts are evicted like any other once decode misses.
 //! 2. **`--trace` keeps its cold misses.** The capture exists to record the demand path,
 //!    and the `trace`-feature poison fill exists to make a read-before-write loud; a
 //!    preload would empty both. A capturing run skips the preload entirely.
@@ -70,7 +74,7 @@ impl RoutedPool {
         if total == 0 || self.preload_bypassed() {
             return Ok(0);
         }
-        // The precondition, and the reason a partial preload is never attempted: with
+        // The precondition of the whole-set claim: with
         // `total · stride` inside the budget the policy's `evict_until_fits` cannot find a
         // victim (every policy sheds only while `resident + incoming > budget`) and the
         // arena's gap cannot close, so the whole set is placed with zero evictions and
@@ -79,16 +83,33 @@ impl RoutedPool {
         if total.saturating_mul(self.geom.pool_stride()) > self.arena.budget() {
             return Ok(0);
         }
-        let started = Instant::now();
         let population: Vec<(usize, usize)> = all_experts(&self.geom).collect();
-        self.place_all(&population)?;
+        self.preload(&population)
+    }
+
+    /// Place and fill as many experts as the budget holds, in table order, whole set or not.
+    /// Returns how many; `0` under the runs [`Self::preload_all`] also leaves cold.
+    pub fn preload_fitting(&mut self) -> Result<usize> {
+        if self.preload_bypassed() {
+            return Ok(0);
+        }
+        let fit = self.arena.budget() / self.geom.pool_stride();
+        let population: Vec<(usize, usize)> = all_experts(&self.geom).take(fit).collect();
+        self.preload(&population)
+    }
+
+    /// Place and fill `population`, which the budget holds.
+    fn preload(&mut self, population: &[(usize, usize)]) -> Result<usize> {
+        let started = Instant::now();
+        let (n, total) = (population.len(), self.geom.total_experts());
+        self.place_all(population)?;
         // The population check, and it runs BEFORE a byte is written: a key evicted during
         // placement would have handed its slot to a later key, so filling the read list
         // first would write one expert's bytes into another's slot.
         ensure!(
-            self.slot_of.len() == total,
-            "routed pool preload placed {} of {total} experts under a budget that holds the \
-             whole set — a key was evicted, so the byte accounting disagrees with the policy",
+            self.slot_of.len() == n,
+            "routed pool preload placed {} of {n} experts under a budget that holds \
+             them all — a key was evicted, so the byte accounting disagrees with the policy",
             self.slot_of.len(),
         );
         // A preload is placement, not a demand access: `hits`/`misses` are what the p4 arms
@@ -106,16 +127,16 @@ impl RoutedPool {
         // stream does not order, so a fill or copy still in flight would land on top of the real
         // bytes. One join for the whole set, where `admit_misses` joins once per batch.
         rivoli_backend::device_sync()?;
-        let reads = self.read_list(&population)?;
+        let reads = self.read_list(population)?;
         fill_slots(&reads, self.geom.pool_stride())?;
         self.mark_all_loaded();
         let secs = started.elapsed().as_secs_f64().max(1e-6);
-        let gib = (total as f64 * self.geom.pool_stride() as f64) / (1u64 << 30) as f64;
+        let gib = (n as f64 * self.geom.pool_stride() as f64) / (1u64 << 30) as f64;
         tracing::info!(
-            "routed pool preload: all {total} routed experts loaded in {secs:.2} s ({:.1} GiB/s)",
+            "routed pool preload: {n} of {total} routed experts loaded in {secs:.2} s ({:.1} GiB/s)",
             gib / secs,
         );
-        Ok(total)
+        Ok(n)
     }
 
     /// Place every expert in the policy and the arena, before a single byte is read.

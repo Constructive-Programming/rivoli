@@ -121,10 +121,9 @@ pub(super) const QWEN_ATTN_IS_GDN_PLUS_QSA: &str = "--attn names how attention S
      indexer's block budget, a top-k block selection beyond it). The flag toggles nothing; the \
      run proceeds with the checkpoint's native selection";
 
-pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace captures the v2 binary routed-expert pool stream, \
-     and this architecture streams its FP8 experts directly from safetensors shards rather than \
-     through the v2 binary pool. Accepting it would write an empty file whose emptiness reads as \
-     a measurement";
+pub(super) const QWEN_TRACE_NOT_AVAILABLE: &str = "--trace records each routed-expert access beside the \
+     router's scores, and this architecture does not hand its router's scores to the pool. \
+     Accepting it would write lines without candidates, which read as a measurement";
 
 pub(super) const GLM5_NEXT_ATTN_IS_THE_CHECKPOINTS: &str = "--attn names how attention SELECTS the \
      rows it reads, and this architecture does not offer the choice: 34 of its 45 layers are KDA \

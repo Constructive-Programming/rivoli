@@ -566,7 +566,8 @@ impl Safetensors {
         Self::open_files(&paths)
     }
 
-    fn open_files(paths: &[std::path::PathBuf]) -> Result<Self> {
+    /// mmap + index the named files.
+    pub fn open_files(paths: &[std::path::PathBuf]) -> Result<Self> {
         let mut mmaps = Vec::with_capacity(paths.len());
         let mut index = HashMap::new();
         for path in paths {

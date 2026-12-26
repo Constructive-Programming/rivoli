@@ -8,6 +8,10 @@
 //! structurally unciteable), and eval. Instrument features live here, each
 //! behind a feature AND a flag, never an env var.
 
+// A device test in here takes the pool helper of `tests/common`, which names the crate.
+#[cfg(all(test, feature = "rocm"))]
+extern crate self as rivoli_engine;
+
 /// Declare `rocm`-gated submodules of an engine arm without repeating `#[cfg(feature = "rocm")]`.
 macro_rules! rocm_mods {
     ($($m:ident),+ $(,)?) => {

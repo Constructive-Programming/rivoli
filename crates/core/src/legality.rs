@@ -537,7 +537,7 @@ fn deepseek_v41(flag: Flag) -> Outcome {
 /// The Qwen row, shared by both members (Qwen3.8-Flash-Next's arm live since S6). `--mode` and
 /// `--attn` fall back loudly because the checkpoint owns both the FP8 block-128 expert format and
 /// the gated-delta / QSA attention schedule; `--cache-policy`, `--max-mem` and `--ctx` are
-/// supported; `--trace` refuses (no v2 binary pool trace). `--mtp` is supported: an artifact without
+/// supported; `--trace` refuses (the arm does not hand its router's scores to the pool). `--mtp` is supported: an artifact without
 /// `drafter/` is refused later, when the pin is built (`--mtp needs the artifact's drafter/`). The
 /// texts name no member's counts: `the_shared_qwen_texts_name_no_member`.
 fn qwen(flag: Flag) -> Outcome {

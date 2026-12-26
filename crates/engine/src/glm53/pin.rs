@@ -5,8 +5,8 @@ use super::moe::TABLE_PICKS;
 use super::snapshot::{EMBED, FINAL_NORM, HEAD, expert_dims, open_experts, placed_bytes};
 use super::weights::LayerPin;
 use crate::moe_table::record::Fp8Record;
-use crate::resident::{Fp8Mlp, Fp8Weight, PinCfg};
-use crate::routed::{ExpertSlot, ProjSlot};
+use crate::resident::PinCfg;
+use crate::routed::ExpertSlot;
 use crate::seam::ExpertSource;
 use crate::v4::f4_pin::{ModelNames, Opened, SnapshotDims, SnapshotPin};
 use anyhow::{Result, bail, ensure};
@@ -83,23 +83,6 @@ impl Pin {
                 .map(|l| LayerPin::place(&mut from, cfg, d, l))
                 .collect()
         })
-    }
-}
-
-/// A streamed expert's slot as the MLP its launchers take, every projection between `hidden` and
-/// `inter`.
-pub fn expert_mlp(slot: ExpertSlot, hidden: usize, inter: usize) -> Fp8Mlp {
-    let weight = |p: ProjSlot, o_dim, i_dim| Fp8Weight {
-        packed: p.packed,
-        scale: p.scale.cast(),
-        block: FP8_BLOCK,
-        o_dim,
-        i_dim,
-    };
-    Fp8Mlp {
-        gate: weight(slot.gate, inter, hidden),
-        up: weight(slot.up, inter, hidden),
-        down: weight(slot.down, hidden, inter),
     }
 }
 

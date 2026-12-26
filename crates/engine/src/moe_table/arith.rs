@@ -9,7 +9,8 @@
 
 use crate::resident::Shape;
 use anyhow::Result;
-use rivoli_artifact::quant::ExpertArith;
+use rivoli_artifact::quant::{ExpertArith, FP8_BLOCK};
+use rivoli_backend::NULL_STREAM;
 use rivoli_backend::hip::{
     launch_act_quant_f8_amax_prefix, launch_act_quant_f8_prefix, launch_bf16_scale_inplace_f32,
     launch_silu_mul_bf16, launch_silu_mul_clamped_bf16, launch_swiglu, launch_swiglu_clamped_bf16,
@@ -37,6 +38,18 @@ pub struct DeviceRows {
     pub shape: Shape,
     pub block: usize,
     pub stream: *mut c_void,
+}
+
+impl DeviceRows {
+    /// `nrow` rows of `i_dim` from `buf` as fp8 matrices read them, on the null stream.
+    pub(crate) fn fp8(buf: *mut u8, [nrow, i_dim]: [usize; 2]) -> Self {
+        Self {
+            buf,
+            shape: Shape { i_dim, nrow },
+            block: FP8_BLOCK,
+            stream: NULL_STREAM,
+        }
+    }
 }
 
 /// `launch` in place over `rows`.

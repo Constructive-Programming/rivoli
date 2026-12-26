@@ -5,12 +5,11 @@ use super::dense::SharedMlp;
 use crate::device::{DeviceBuf, as_le_bytes};
 use crate::moe_table::arith::DeviceRows;
 use crate::moe_table::arith::expert_quantise;
+use crate::resident::Fp8Mlp;
 use crate::resident::Fp8Weight;
-use crate::resident::{Fp8Mlp, Shape};
 use crate::v4::engine::Fp8Bf16Gemv;
 use rivoli_artifact::quant::ExpertArith;
 use rivoli_artifact::quant::FP8_BLOCK;
-use rivoli_backend::NULL_STREAM;
 
 const DIM: usize = 256;
 const INTER: usize = 384;
@@ -67,15 +66,7 @@ fn an_amax_scaled_mlp_is_row_exact_at_prefill_height() {
         .map(|i| ((i * 7919 % 1009) as f32 - 504.0) * 0.0137)
         .collect();
     let mut x = dev(&x);
-    let rows = DeviceRows {
-        buf: x.ptr_mut(),
-        shape: Shape {
-            i_dim: DIM,
-            nrow: ROWS,
-        },
-        block: FP8_BLOCK,
-        stream: NULL_STREAM,
-    };
+    let rows = DeviceRows::fp8(x.ptr_mut(), [ROWS, DIM]);
     // SAFETY: `x` holds `ROWS · DIM` f32.
     unsafe { expert_quantise(ExpertArith::AmaxDivBf16, rows) }.expect("quantise");
     let (gate, up, down) = (matrix(1), matrix(5), matrix(11));

@@ -2,23 +2,22 @@
 //!
 //! Places the resident BF16 trunk (embeddings, lm_head, GDN/QSA projections, hyper-connections,
 //! shared experts, router gates, PLE projections) plus widened F32 norms/conv kernels into a
-//! single `DeviceTier`, opens the safetensors-backed [`Fp8ExpertPool`] sized by
-//! `rivoli_core::residency::partition` (P6), and opens the mmap-backed [`NgramTable`].
+//! single `DeviceTier`, opens the evicting [`RoutedPool`] over the converted expert files in what
+//! the budget leaves (P6), and opens the mmap-backed [`NgramTable`].
 //!
-//! Impossible budgets are refused at the door via `partition()` before any device allocation.
+//! Impossible budgets are refused at the door by [`PoolPlan::decide`] before any device allocation.
 
 use super::gdn::GdnWeights;
-use super::geometry::{Dims, Speculative, floor_terms};
+use super::geometry::{Dims, PREFILL_CHUNK, Speculative, state_terms};
 use super::ngram::NgramTable;
-use super::pool::{Fp8ExpertPool, PoolPolicyCfg};
 use super::qsa::QsaDeviceWeights;
 use crate::device::{DeviceTier, as_le_bytes};
-use crate::resident::{Bf16Weight, PinCfg, place_bf16, stream_units};
+use crate::resident::{Batch, Bf16Weight, PinCfg, PoolPlan, log_residency, place_bf16};
+use crate::routed::{PoolCfg, RoutedGeom, RoutedPool};
 use anyhow::{Context as _, Result, ensure};
-use rivoli_artifact::format::{Dtype, Safetensors};
+use rivoli_artifact::format::{Dtype, ExpertSet, Safetensors, SetDims};
 use rivoli_artifact::qwen_config::QwenTextConfig;
 use rivoli_core::num::bf16_to_f32;
-use rivoli_core::residency::{Bytes, Partition, Refusal, partition};
 
 /// Alignment + BF16→F32 widening slack on top of `resident.safetensors`.
 const PIN_SLACK: usize = 64 << 20;
@@ -109,7 +108,7 @@ pub struct MtpWeights {
     pub mixer: FinalMixerWeights,
 }
 
-/// Complete Qwen3.8-Flash-Next weight pin: resident tier, FP8 expert pool, and n-gram table.
+/// Complete Qwen3.8-Flash-Next weight pin: resident tier, routed expert pool, and n-gram table.
 pub struct QwenPin {
     /// Owns the VMM every weight pointer this pin hands out points into: never read, and it must
     /// outlive them, so it is a field rather than a local in [`QwenPin::build`].
@@ -123,15 +122,18 @@ pub struct QwenPin {
     /// The decoder's layers, then the draft layer when `mtp` is there.
     pub layers: Vec<QwenLayerPin>,
     pub mtp: Option<MtpWeights>,
-    pub pool: Fp8ExpertPool,
+    /// Every expert, evicting: whatever the budget holds, warm from the first layers on.
+    pub pool: RoutedPool,
+    /// Owns the descriptors `pool` reads through.
+    _experts: ExpertSet,
     pub ngram: NgramTable,
 }
 
 impl QwenPin {
     /// Open `dir`, compute the P6 residency partition against `pin.capacity` and `max_ctx`
-    /// (charging resident weights, GDN recurrent state, QSA KV + indexer caches, scratch, and
-    /// `top_k` streaming slots), refuse impossible budgets before allocating, then place weights
-    /// and open the FP8 expert pool and n-gram table.
+    /// (charging resident weights, GDN recurrent state, QSA KV + indexer caches, scratch, one
+    /// step's experts and the fetch ring), refuse impossible budgets before allocating, then place
+    /// weights, fill the expert pool and open the n-gram table.
     pub fn build(
         dir: &str,
         cfg: &QwenTextConfig,
@@ -151,7 +153,10 @@ impl QwenPin {
         };
         let tier_cap = len(&res_path)? + draft_len + PIN_SLACK;
 
-        let placement = plan_partition(cfg, pin, (max_ctx, speculative), tier_cap)?;
+        let extent = (max_ctx, speculative);
+        let experts = open_experts(dir, cfg, speculative)?;
+        let geom = RoutedGeom::new(&experts)?;
+        let plan = plan_pool(cfg, pin, extent, (&experts, &geom, tier_cap))?;
 
         let st = Safetensors::open_file(&res_path).with_context(|| format!("open {res_path}"))?;
         let mut tier = DeviceTier::new(tier_cap)?;
@@ -181,13 +186,8 @@ impl QwenPin {
             false => None,
         };
 
-        let policy_cfg = PoolPolicyCfg {
-            pinned: &placement.pinned,
-            cache_policy: pin.cache_policy,
-            two_q: pin.two_q,
-            speculative,
-        };
-        let pool = Fp8ExpertPool::open(dir, cfg, policy_cfg)?;
+        let mut pool = RoutedPool::new(plan, geom)?;
+        pool.preload_fitting()?;
         let ngram = NgramTable::open(dir, cfg, ngram_scale)?;
 
         Ok(Self {
@@ -200,6 +200,7 @@ impl QwenPin {
             layers,
             mtp,
             pool,
+            _experts: experts,
             ngram,
         })
     }
@@ -214,52 +215,50 @@ fn ngram_scale(st: &Safetensors, host: usize) -> Result<f32> {
     )
 }
 
-/// Compute and log the P6 residency partition against `pin.capacity` before any device allocation.
+/// The routed experts `convert_qwen` wrote: one file a layer, the draft layer's under `drafter/`.
+fn open_experts(dir: &str, cfg: &QwenTextConfig, speculative: Speculative) -> Result<ExpertSet> {
+    let layers = 0..speculative.moe_layers(cfg);
+    let file = |l: usize| {
+        let sub = if l < cfg.n_layers { "" } else { "drafter/" };
+        format!("{dir}/{sub}L{l:02}.experts.safetensors").into()
+    };
+    let files: Vec<std::path::PathBuf> = layers.clone().map(file).collect();
+    let dims = SetDims::new(layers, cfg.num_experts, cfg.hidden, cfg.moe_inter);
+    ExpertSet::open_fp8_files(&files, dims).with_context(|| format!("routed experts of {dir}"))
+}
+
+/// Compute and log the pool's share of `pin.capacity` before any device allocation.
 ///
 /// The prefill's chunk scratch is charged with the rest: a budget that cannot hold it is refused
 /// now, not by an OOM in the middle of a prompt.
-fn plan_partition(
+fn plan_pool<'a>(
     cfg: &QwenTextConfig,
-    pin: PinCfg<'_>,
-    (max_ctx, speculative): (usize, Speculative),
-    tier_cap: usize,
-) -> Result<Partition> {
-    let slot_unit = Fp8ExpertPool::slot_bytes(cfg.hidden, cfg.moe_inter);
+    pin: PinCfg<'a>,
+    extent: (usize, Speculative),
+    (experts, geom, tier_cap): (&ExpertSet, &RoutedGeom, usize),
+) -> Result<PoolCfg<'a>> {
     // The n-gram table is exempt from the floor. The pin is a function of FREE memory (P6), and
     // the table is a read-only file mapping: the kernel takes its clean pages back under pressure
     // and rereads them, which costs time and never text (P4). Charging it would unpin experts, or
     // refuse a budget that runs, for memory the run can always give up. The chunk walk's host
     // staging (`ChunkHost`, about 0.1 GiB) is not charged either: it is anonymous memory of a fixed
     // size, which the operating system's share outside the budget holds.
-    let slot = Bytes(slot_unit as u64);
-    let terms = floor_terms(cfg, (max_ctx, speculative), Bytes(tier_cap as u64), slot)?;
-    let total_experts = speculative.moe_layers(cfg) * cfg.num_experts;
-    let units = stream_units(total_experts, slot_unit);
-    let placement = partition(&units, Bytes(pin.capacity as u64), terms.floor())
-        .map_err(|r: Refusal| anyhow::anyhow!("{r} (qwen pin, --max-mem)"))?;
-
-    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let streaming = speculative.streaming_slots(cfg);
-    let n_slots = streaming + placement.pinned.len();
+    let state = state_terms(cfg, extent)?;
+    let batch = Batch::union(cfg.top_k, extent.1.step_rows(), 0, geom.pool_stride())?;
+    let (placement, pool) = PoolPlan::for_set("qwen", experts, tier_cap, batch)
+        .with_state(state.total())
+        .decide(pin, geom)?;
+    let pinned = (placement.pinned.len(), batch.unit_bytes);
+    log_residency("qwen", tier_cap, experts, pinned);
+    let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
     tracing::info!(
-        "qwen partition: {} of {} FP8 experts pinned resident ({} total slots = {} streaming + {} pinned, \
-         policy {}, resident {:.2} GiB, KV+state {:.2} GiB, scratch {:.2} GiB)",
-        placement.pinned.len(),
-        total_experts,
-        n_slots,
-        streaming,
-        placement.pinned.len(),
-        pin.cache_policy,
-        gib(terms.resident.0),
-        gib(terms.kv_and_state.0),
-        gib(terms.trunk_scratch.0 + terms.qsa_scratch.0),
+        "qwen state: KV+state {:.2} GiB, scratch {:.2} GiB, chunk scratch {:.3} GiB for \
+         C={PREFILL_CHUNK} rows",
+        gib(state.kv_and_state),
+        gib(state.trunk_scratch + state.qsa_scratch),
+        gib(state.chunk_scratch),
     );
-    tracing::info!(
-        "qwen chunk scratch: {:.3} GiB for C={} rows (layer-major prefill, charged to the floor)",
-        gib(terms.chunk_scratch.0),
-        super::geometry::PREFILL_CHUNK,
-    );
-    Ok(placement)
+    Ok(pool)
 }
 
 /// Widen a BF16 tensor from `st` into f32 and place it into `tier`.

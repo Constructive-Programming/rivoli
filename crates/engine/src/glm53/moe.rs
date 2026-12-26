@@ -146,39 +146,14 @@ impl Routes {
     }
 }
 
-/// Where pick `i` of a pass goes: `(row, rank)`.
-pub fn place(i: usize, top_k: usize) -> (u32, u32) {
-    ((i / top_k) as u32, (i % top_k) as u32)
-}
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 mod tests {
     use super::*;
-    use crate::glm53::geometry::tests::shipped;
-
-    /// The scratch against the shapes written out: a decode step, and the widest tile, over raw slots
-    /// and over records.
-    #[test]
-    fn the_scratch_is_its_shapes() {
-        let cfg = shipped();
-        let held = |rows, h| MoeExtents::new(&Dims::new(&cfg, 4096, rows).unwrap(), h).bytes();
-        let bytes = |rows| held(rows, Held::Raw);
-        let step = 4096 + 288 + 4096 + 8 * 4096 + 4096 + 2 * 12_288 + 16 * 2048 + 8 * 4096;
-        assert_eq!(bytes(1), step * 4);
-        let rows = 2048 * (4096 + 288 + 4096 + 8 * 4096);
-        let tile = 256 * (4096 + 2 * 12_288 + 4096);
-        assert_eq!(bytes(2048), (rows + tile + 64 * 2048) * 4);
-        // A pool of records adds the one raw slot a tile unpacks into.
-        for rows in [1, 2048] {
-            assert_eq!(held(rows, Held::Records) - bytes(rows), 25_174_016);
-        }
-    }
 
     /// Four experts, two picks. The bias puts expert 0 first though it scores lowest, and its
     /// weight is still the score's.
     #[test]
-    fn the_bias_moves_the_choice_and_not_the_weights() {
+    fn the_bias_moves_the_choice_and_not_the_weights() -> Result<()> {
         let g = MoeGeom {
             experts: 4,
             top_k: 2,
@@ -191,19 +166,16 @@ mod tests {
             .flat_map(f32::to_le_bytes)
             .collect();
         let mut routes = Routes::new(g);
-        routes.push(&logits, &[1.0, 0.0, 0.0, 0.0]).unwrap();
-        routes.push(&logits, &[0.0; 4]).unwrap();
+        routes.push(&logits, &[1.0, 0.0, 0.0, 0.0])?;
+        routes.push(&logits, &[0.0; 4])?;
         // The tie of experts 2 and 3 goes to the lower id.
         assert_eq!(routes.experts, [0, 1, 1, 2]);
         let want = [0.625, 1.875, 1.5, 1.0];
         for (got, want) in routes.weights.iter().zip(want) {
             assert!((got - want).abs() < 1e-6, "{got} against {want}");
         }
-        assert_eq!(
-            [0, 1, 2, 3].map(|i| place(i, 2)),
-            [(0, 0), (0, 1), (1, 0), (1, 1)]
-        );
         routes.clear();
         assert!(routes.experts.is_empty() && routes.weights.is_empty());
+        Ok(())
     }
 }

@@ -249,7 +249,7 @@ fn fp8_bytes(n: usize, seed: usize, noisy: bool) -> Vec<u8> {
 
 impl Fp8Plant {
     /// `(dtype, shape and bytes)` of the tensor `spec` names, content distinct per `seed`.
-    fn tensor(
+    pub(crate) fn tensor(
         &self,
         spec: &(String, Dtype, [usize; 2]),
         seed: usize,

@@ -248,6 +248,7 @@ fn sparse(cfg: &Glm53TextConfig, max_ctx: usize, rows: usize) -> SparseGeom {
 #[allow(clippy::unwrap_used)] // tests: panic-on-failure is the idiom
 pub(super) mod tests {
     use super::*;
+    use crate::glm53::moe::{Held, MoeExtents};
     use rivoli_artifact::glm53_config::Glm53Config;
 
     pub fn shipped() -> Glm53TextConfig {
@@ -305,5 +306,24 @@ pub(super) mod tests {
         let decode = (4096 + 1536 + 512 + 256 + 512) + (4096 + 32 + 1024 + 16_384 + 65_536);
         assert_eq!(at(4096, 1).total(), decode * 4);
         assert!(Dims::new(&cfg, 1_048_577, 1).is_err());
+    }
+
+    /// The scratch against the shapes written out: a decode step, and the widest tile, over raw slots
+    /// and over records.
+    #[test]
+    fn the_mixtures_scratch_is_its_shapes() -> anyhow::Result<()> {
+        let cfg = shipped();
+        let held = |rows, h| anyhow::Ok(MoeExtents::new(&Dims::new(&cfg, 4096, rows)?, h).bytes());
+        let bytes = |rows| held(rows, Held::Raw);
+        let step = 4096 + 288 + 4096 + 8 * 4096 + 4096 + 2 * 12_288 + 16 * 2048 + 8 * 4096;
+        assert_eq!(bytes(1)?, step * 4);
+        let rows = 2048 * (4096 + 288 + 4096 + 8 * 4096);
+        let tile = 256 * (4096 + 2 * 12_288 + 4096);
+        assert_eq!(bytes(2048)?, (rows + tile + 64 * 2048) * 4);
+        // A pool of records adds the one raw slot a tile unpacks into.
+        for rows in [1, 2048] {
+            assert_eq!(held(rows, Held::Records)? - bytes(rows)?, 25_174_016);
+        }
+        Ok(())
     }
 }

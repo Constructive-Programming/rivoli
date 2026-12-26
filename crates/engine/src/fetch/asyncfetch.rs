@@ -367,6 +367,18 @@ impl AsyncFetch {
         self.slot_tl[usize::from(t.slot)].completed() >= t.value
     }
 
+    /// Block the host until every one of `tickets` has landed.
+    pub fn settle(&self, tickets: &[Ticket]) -> Result<()> {
+        while !tickets.iter().all(|&t| self.landed(t)) {
+            ensure!(
+                !self.poisoned.load(Ordering::Acquire),
+                "AsyncFetch poisoned while waiting for its reads"
+            );
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
     /// Take a staging slot whose previous read's bounce copy has retired.
     ///
     /// This is the reuse gate the old per-batch `queued = 0` reset skipped: an integer

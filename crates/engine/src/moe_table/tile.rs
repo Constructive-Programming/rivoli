@@ -16,8 +16,8 @@ use std::ffi::c_void;
 type MoveLaunch =
     unsafe fn(*const f32, *mut f32, *const u32, usize, usize, usize, *mut c_void) -> Result<()>;
 
-/// The device buffers of one expert group, on the null stream: the upload of the next group's
-/// `pairs` is ordered behind this group's launches only there.
+/// The device buffers of one expert group, on the null stream, which orders the next group's use of
+/// them behind this group's.
 #[derive(Clone, Copy)]
 pub(crate) struct ExpertTile {
     /// `[rows][hidden]`: the chunk's activations, already quantised.
@@ -38,6 +38,14 @@ pub(crate) struct ExpertTile {
 }
 
 impl ExpertTile {
+    /// The same buffers for the group whose pairs start at pair `at`.
+    pub(crate) fn group(self, at: usize) -> Self {
+        Self {
+            pairs: self.pairs.wrapping_add(2 * at),
+            ..self
+        }
+    }
+
     /// Gather the `n` selected activation rows.
     ///
     /// # Safety

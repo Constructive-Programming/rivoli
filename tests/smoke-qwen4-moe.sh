@@ -18,7 +18,7 @@ smoke_setup smoke-qwen4-moe 18178 "$@"
 [ -d "$ARTIFACT" ] || { echo "FAIL: artifact dir missing: $ARTIFACT" >&2; exit 2; }
 
 # --- refusals that run before any weight is placed ---
-qwen_refusal_cells "directly from safetensors shards"
+qwen_refusal_cells "does not hand its router"
 [ -z "$REFUSALS_ONLY" ] || { smoke_done; exit 0; }
 
 # --- refusals the engine gives with the device open (tests/smoke-lib.sh) ---

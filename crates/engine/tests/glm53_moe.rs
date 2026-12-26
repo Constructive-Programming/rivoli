@@ -463,6 +463,29 @@ fn small_pools_give(all: &[Vec<f32>], rig: &mut Rig, disk: &Snapshot) {
     }
 }
 
+/// A pool filled up front with the first experts it has room for counts no access for them, evicts
+/// them for the ones it lacks, and gives the whole pool's bits.
+#[test]
+fn a_pool_filled_in_table_order_evicts_and_keeps_the_bits() {
+    let world = World::draw();
+    let disk = Snapshot::write(&world, "glm53-moe-filled");
+    let mut rig = Rig::new(&world);
+    let all = play_whole(&mut rig, &disk);
+    for policy in ["lru", "2q", "arc"] {
+        let mut pool = disk.pool_under(policy, 2 * BATCH);
+        assert_eq!(pool.preload_fitting().unwrap(), 2 * BATCH, "{policy}");
+        assert_eq!(pool.hits() + pool.misses(), 0, "{policy}: counted a fill");
+        let filled = (0..2 * BATCH).filter(|&e| pool.resident(0, e)).count();
+        assert_eq!(filled, 2 * BATCH, "{policy}: not the first experts");
+        let passes = STEPS.iter().cloned();
+        let got: Vec<_> = passes.map(|(l, r)| rig.mixture(&mut pool, l, r)).collect();
+        all_bits(&all[..STEPS.len()], &got, policy);
+        assert!(pool.hits() > 0 && pool.misses() > 0, "{policy}: one-sided");
+        let kept = (0..2 * BATCH).filter(|&e| pool.resident(0, e)).count();
+        assert!(kept < filled, "{policy}: a filled expert was never evicted");
+    }
+}
+
 /// A pool of records gives the raw pool's bits at every size, and the two planted defects do not.
 /// Every row picks [`FAVOURITE`], so each defect must reach every pass it is about.
 #[test]

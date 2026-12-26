@@ -4,8 +4,8 @@
 //!
 //! **Prefill is layer-major and the decode step is not.** A prompt walks
 //! [`PREFILL_CHUNK`]-row chunks; inside a chunk every row walks layer 0, then every row walks
-//! layer 1, and so on, so each routed expert a layer's router selects is streamed and used by
-//! all of its rows before the next layer rotates the pool's protection set. Decode keeps the
+//! layer 1, and so on, so each routed expert a layer's router selects is loaded once and used by
+//! all of its rows before the next layer's experts can evict it. Decode keeps the
 //! per-token walk (`forward`), which is what the recorded ids and every single-row kernel were
 //! pinned against; the two paths share the same arithmetic row for row, and
 //! `tests/qwen_prefill.rs` scores that on the real artifact.
@@ -25,7 +25,7 @@ impl QwenEngine<'_> {
     ///
     /// `chunk` is bounded by [`PREFILL_CHUNK`] because the chunk scratch is sized for it: a
     /// larger chunk is REFUSED rather than run into a short buffer, and the budget that cannot
-    /// hold the full chunk was already refused at the P6 door (`plan_partition`).
+    /// hold the full chunk was already refused at the P6 door (`plan_pool`).
     ///
     /// Refusals are the sequential path's: an empty prompt, and a prompt that leaves no room to
     /// generate under `--ctx`.
