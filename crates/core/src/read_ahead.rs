@@ -1,5 +1,8 @@
 //! The reads a pool started on a guess, before the layer that may want them has chosen.
 //!
+//! The reads of a selection join the list when a guess is made while they are in flight
+//! ([`ReadAhead::follow`]).
+//!
 //! The policy counts such an expert as resident from the moment its slot is placed, and its bytes
 //! land later. Until they have, three things hold, and this is their one author:
 //! - its slot is no one else's: every batch opens with it pinned ([`ReadAhead::open_batch`]);
@@ -49,6 +52,19 @@ impl<T: Copy> ReadAhead<T> {
                 claimed: false,
             }));
         self.started += (self.reads.len() - before) as u64;
+    }
+
+    /// List the reads of a selection, which counted them itself. One already listed stays as it is.
+    pub fn follow(&mut self, reads: impl IntoIterator<Item = (u32, T)>) {
+        for (key, ticket) in reads {
+            if self.ticket(key).is_none() {
+                self.reads.push(Early {
+                    key,
+                    ticket,
+                    claimed: true,
+                });
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

@@ -720,8 +720,9 @@ impl Drop for RoutedPool {
         if started > 0 {
             tracing::info!(
                 "routed pool read ahead: {started} experts, {claimed} of the misses and at most {} for \
-                 nothing; {} slots moved with their read in flight; {} staging stalls",
+                 nothing; {} slots moved, {} with their read in flight; {} staging stalls",
                 started - claimed,
+                self.relocs,
                 self.moved_in_flight,
                 self.slot_stalls(),
             );

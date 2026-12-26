@@ -9,8 +9,9 @@
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::Dtype;
 use super::header::RoutedFmt;
-use super::{Dtype, tensors::Safetensors};
+use super::tensors::{SafeWriter, Safetensors, TensorData};
 use crate::quant::{FP8_BLOCK, f4_groups, f4_row_bytes, vq_expert_layout};
 
 // ── `.f4` repack (DeepSeek-V4-Flash's native FP4 routed experts) ────────────────
@@ -105,6 +106,22 @@ impl ExpertNaming {
         match self.fmt {
             RoutedFmt::Fp8 => [[o, i], [o.div_ceil(FP8_BLOCK), i.div_ceil(FP8_BLOCK)]],
             _ => [[o, f4_row_bytes(i)], [o, f4_groups(i)]],
+        }
+    }
+}
+
+impl SafeWriter<'_> {
+    /// Add the expert under `base`: its [`ExpertNaming::tensors`], each with what `bytes` gives
+    /// for its slot, name and shape.
+    pub fn add_expert(
+        &mut self,
+        base: &str,
+        tensors: Vec<(String, Dtype, [usize; 2])>,
+        mut bytes: impl FnMut(usize, &str, [usize; 2]) -> Vec<u8>,
+    ) {
+        for (slot, (name, dtype, shape)) in tensors.into_iter().enumerate() {
+            let data = TensorData::new(shape.to_vec(), bytes(slot, &name, shape));
+            self.add(format!("{base}.{name}"), dtype, data);
         }
     }
 }

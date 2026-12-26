@@ -75,8 +75,10 @@ pub struct MoeTrunkWeights {
     pub shared_down: Bf16Weight,
     /// `[1, hidden]` bf16 sigmoid gate over the shared expert output.
     pub shared_expert_gate: Bf16Weight,
-    /// `shared_gate`, `shared_up`, `router`, `shared_expert_gate`: what reads the sublayer input.
+    /// `router`, `shared_gate`, `shared_up`, `shared_expert_gate`: what reads the sublayer input.
     pub inputs: Bf16Weight,
+    /// `inputs`, then the next decoder layer's `router`; `None` where no decoder layer follows.
+    pub inputs_and_next: Option<Bf16Weight>,
 }
 
 /// Per-layer attention weight family.
@@ -168,19 +170,17 @@ impl QwenPin {
         let ngram_scale = ngram_scale(&st, d.ple_host)?;
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
-            layers.push(place_layer(
-                &mut tier,
-                &st,
-                l,
-                cfg.layer_is_sparse_attention(l)?,
-            )?);
+        for (l, moe) in place_moe_trunks(&mut tier, &st, 0..cfg.n_layers)? {
+            let sparse = cfg.layer_is_sparse_attention(l)?;
+            layers.push(place_layer(&mut tier, &st, (l, sparse), moe)?);
         }
         let mtp = match speculative.0 {
             true => {
                 let st = Safetensors::open_file(&draft_path)
                     .with_context(|| format!("open {draft_path}"))?;
-                layers.push(place_layer(&mut tier, &st, cfg.n_layers, true)?);
+                for (l, moe) in place_moe_trunks(&mut tier, &st, cfg.n_layers..cfg.n_layers + 1)? {
+                    layers.push(place_layer(&mut tier, &st, (l, true), moe)?);
+                }
                 Some(place_mtp(&mut tier, &st)?)
             }
             false => None,
@@ -343,8 +343,8 @@ fn place_ple(tier: &mut DeviceTier, st: &Safetensors, host: usize) -> Result<Ple
 fn place_layer(
     tier: &mut DeviceTier,
     st: &Safetensors,
-    l: usize,
-    sparse_attention: bool,
+    (l, sparse_attention): (usize, bool),
+    moe: MoeTrunkWeights,
 ) -> Result<QwenLayerPin> {
     let p = format!("model.language_model.layers.{l}");
     let attn_hc = place_hc(tier, st, &format!("{p}.attn_hyper_connection"))?;
@@ -353,7 +353,7 @@ fn place_layer(
         attn_hc,
         mlp_hc,
         attn: place_attention(tier, st, &p, sparse_attention)?,
-        moe: place_moe_trunk(tier, st, &format!("{p}.mlp"))?,
+        moe,
     })
 }
 
@@ -410,19 +410,43 @@ fn place_attention(
     })
 }
 
-/// The router, the shared expert and its gate under `m`.
-fn place_moe_trunk(tier: &mut DeviceTier, st: &Safetensors, m: &str) -> Result<MoeTrunkWeights> {
-    let mut place = |n: &str| place_bf16(tier, st, &format!("{m}.{n}.weight"));
-    let shared_gate = place("shared_expert.gate_proj")?;
-    let shared_up = place("shared_expert.up_proj")?;
-    let router = place("gate")?;
-    let shared_expert_gate = place("shared_expert_gate")?;
-    Ok(MoeTrunkWeights {
-        router,
-        shared_gate,
-        shared_up,
-        shared_down: place("shared_expert.down_proj")?,
-        shared_expert_gate,
-        inputs: Bf16Weight::stacked(&[shared_gate, shared_up, router, shared_expert_gate])?,
-    })
+/// The router, the shared expert and its gate of each of `layers`. What reads a sublayer input is
+/// placed back to back over all of them, so that a layer's launch can run on into the next router.
+fn place_moe_trunks(
+    tier: &mut DeviceTier,
+    st: &Safetensors,
+    layers: std::ops::Range<usize>,
+) -> Result<Vec<(usize, MoeTrunkWeights)>> {
+    let mut place = |l: usize, n: &str| {
+        place_bf16(
+            tier,
+            st,
+            &format!("model.language_model.layers.{l}.mlp.{n}.weight"),
+        )
+    };
+    let mut inputs = Vec::with_capacity(layers.len());
+    for l in layers.clone() {
+        inputs.push([
+            place(l, "gate")?,
+            place(l, "shared_expert.gate_proj")?,
+            place(l, "shared_expert.up_proj")?,
+            place(l, "shared_expert_gate")?,
+        ]);
+    }
+    let trunk = |(i, l): (usize, usize)| {
+        let own @ [router, shared_gate, shared_up, shared_expert_gate] = inputs[i];
+        let all = Bf16Weight::stacked(&own)?;
+        let next = inputs.get(i + 1).map(|n| Bf16Weight::stacked(&[all, n[0]]));
+        let trunk = MoeTrunkWeights {
+            router,
+            shared_gate,
+            shared_up,
+            shared_down: place(l, "shared_expert.down_proj")?,
+            shared_expert_gate,
+            inputs: all,
+            inputs_and_next: next.transpose()?,
+        };
+        Ok((l, trunk))
+    };
+    layers.enumerate().map(trunk).collect()
 }

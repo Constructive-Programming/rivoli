@@ -201,7 +201,8 @@ pub struct QwenEngine<'a> {
     pub(super) gdn_sc: GdnScratch,
 
     // MoE scratch.
-    /// `[shared gate | shared up | router | expert gate]`, the stacked projection's output row.
+    /// `[router | shared gate | shared up | expert gate]`, then the next layer's router: the stacked
+    /// projection's output row.
     pub(super) ffn_in: DeviceBuf,
     /// `[shared_inter]`: the shared expert's SwiGLU.
     pub(super) shared_mid: DeviceBuf,
@@ -303,7 +304,10 @@ impl<'a> QwenEngine<'a> {
         let rows = |width: usize| DeviceBuf::new(STEP_ROWS * width * f);
         let mut hc_none = DeviceBuf::new(d.hc_count * f)?;
         hc_none.copy_in_at(0, as_le_bytes(&vec![0.0f32; d.hc_count]))?;
-        let mtp = pin.mtp.is_some().then(crate::speculative::Speculator::default);
+        let mtp = pin
+            .mtp
+            .is_some()
+            .then(crate::speculative::Speculator::default);
 
         Ok(Self {
             pin,
@@ -330,7 +334,7 @@ impl<'a> QwenEngine<'a> {
 
             gdn_sc: GdnScratch::new(&d)?,
 
-            ffn_in: rows(2 * d.shared_inter + d.n_experts + 1)?,
+            ffn_in: rows(d.inputs_width() + d.n_experts)?,
             shared_mid: rows(d.shared_inter)?,
             router: super::decode_moe::router_tap(&d)?,
             exp_gate_up: rows(2 * d.top_k * d.moe_inter)?,

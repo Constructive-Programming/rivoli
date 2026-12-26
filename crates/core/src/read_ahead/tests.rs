@@ -52,3 +52,16 @@ fn a_guessed_read_is_one_miss_behind_its_own_ticket() {
     assert_eq!(ahead.retire(|_| false, |_| true), [7]);
     assert!(ahead.is_empty() && ahead.counts() == [2, 1]);
 }
+
+/// A selection's own reads are pinned and ticketed like a guess's, but it counted them itself; and a
+/// guess it claimed keeps its entry.
+#[test]
+fn a_followed_read_is_listed_and_not_counted() {
+    let mut ahead = ReadAhead::default();
+    ahead.start([(7, 70)]);
+    assert!(ahead.claim(7));
+    ahead.follow([(7, 71), (9, 90)]);
+    assert_eq!([7, 9].map(|k| ahead.ticket(k)), [Some(70), Some(90)]);
+    assert!(!ahead.claim(9), "its selection counted the miss");
+    assert_eq!((ahead.len(), ahead.counts()), (2, [1, 1]));
+}

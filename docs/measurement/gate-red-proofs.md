@@ -4731,3 +4731,17 @@ inferred; with the host waiting for the reads first, the same command finished i
 | adjacent tensors not joined into one read | `a tensor run would land at byte 98328 of the set's slot` |
 
 With only the first expert left out, the fill's test stayed green: no pass picks that expert before it is evicted.
+
+**Reads behind a running step** (`moe_table/stream/tests.rs::reads_for_the_next_layer_leave_a_running_step_its_experts`,
+`read_ahead/tests.rs::a_followed_read_is_listed_and_not_counted`; planted in `routed/ahead.rs`, seen, restored, 2026-12-26):
+
+| plant | failure |
+|---|---|
+| the running step's experts are not pinned | `an expert of the running step was evicted` |
+| its reads in flight are not listed | `a read of the running step was not listed as in flight`; in one of three earlier runs also `[0, 1024]` f32 values that differ |
+| both, before the test asked for either | `34 slots: f32 values that differ`, 1536, 1528 and 1536 in three steps |
+
+Four earlier forms of the first test stayed green under each plant. The walks visited every layer equally often, and then the
+policy evicts oldest first and never reaches the running step. A simulation of the policy alone found the walk that does: six
+layers until the pool keeps them, then six new ones. A review by reading found that
+a `trace` build could poison a slot that a queued launch still reads; there the device is now joined first. No run has shown it.

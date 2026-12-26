@@ -80,11 +80,17 @@ impl RoutedPool {
         // arena's gap cannot close, so the whole set is placed with zero evictions and
         // zero relocations. Under it, `place_all`'s population check is unreachable — and
         // it is still there, because that is the claim this function is trusted on.
-        if total.saturating_mul(self.geom.pool_stride()) > self.arena.budget() {
+        if !self.holds_all() {
             return Ok(0);
         }
         let population: Vec<(usize, usize)> = all_experts(&self.geom).collect();
         self.preload(&population)
+    }
+
+    /// Does the budget hold every expert of the set?
+    pub fn holds_all(&self) -> bool {
+        let every = self.geom.total_experts();
+        every.saturating_mul(self.geom.pool_stride()) <= self.arena.budget()
     }
 
     /// Place and fill as many experts as the budget holds, in table order, whole set or not.

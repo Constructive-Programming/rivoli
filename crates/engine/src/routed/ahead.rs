@@ -26,10 +26,21 @@
 //! selection is submitted as ever, and an expert of it that was read ahead comes back behind its
 //! read's own ticket. [`ReadAhead`](rivoli_core::read_ahead::ReadAhead) keeps the reads that have
 //! not landed.
+//!
+//! **Behind a layer that still runs.** A caller that guesses a whole layer earlier has that layer's
+//! launches queued, on slots whose bytes may still be on their way. It names them as [`Busy`]: they
+//! are pinned through the admissions, and the missing ones are listed with the reads in flight, so a
+//! move copies one behind its read. The admissions join the device after a move, so no launch loses
+//! the slot it was given.
 
-use super::{ExpertSlot, MAX_BATCH, ResolvedBatch, RoutedPool, Selection, expert_key, slot_at};
+use super::{
+    ExpertSlot, MAX_BATCH, ResolvedBatch, RoutedPool, Selection, Ticket, expert_key, slot_at,
+};
 use anyhow::{Context, Result, ensure};
 use rivoli_backend::{NULL_STREAM, device_sync};
+
+/// A selection whose launches are queued: its layer, its experts, and their tickets.
+pub type Busy<'a> = (usize, &'a [usize], &'a [Ticket]);
 
 impl RoutedPool {
     /// [`Self::submit_holding`] holding nothing: the one-batch-at-a-time protocol.
@@ -70,8 +81,13 @@ impl RoutedPool {
     /// used. Reads as many as leave room for the selection to come, in the arena and in the fetch
     /// ring; a pool of one batch reads nothing.
     ///
-    /// As at a submit, no launch may still read a slot.
-    pub fn read_ahead(&mut self, layer: usize, guess: &[usize]) -> Result<()> {
+    /// As at a submit, no launch may still read a slot, but for `busy`'s, which are all queued: the
+    /// selection last submitted.
+    pub fn read_ahead(
+        &mut self,
+        (layer, guess): (usize, &[usize]),
+        busy: Option<Busy<'_>>,
+    ) -> Result<()> {
         ensure!(
             self.scratch.is_none() && guess.len() <= MAX_BATCH,
             "read_ahead of {} experts, of {MAX_BATCH} at most, over raw slots or records",
@@ -80,14 +96,13 @@ impl RoutedPool {
         for &e in guess {
             self.geom.addressable(layer, e)?;
         }
-        self.settle_ahead((layer, &[]), 0)?;
-        self.open_batch()?;
+        let picks = self.keep_busy(busy)?;
         let resident = |&e: &usize| self.resident(layer, e);
         let (held, mut due): (Vec<usize>, Vec<usize>) = guess.iter().partition(|e| resident(e));
         for &e in &held {
             self.policy.pin(expert_key(layer, e));
         }
-        due.truncate(self.room_ahead(held.len()));
+        due.truncate(self.room_ahead(held.len() + picks));
         let keys: Vec<u32> = due.iter().map(|&e| expert_key(layer, e)).collect();
         self.admit_misses(&keys)?;
         let sel = Selection {
@@ -101,6 +116,26 @@ impl RoutedPool {
         self.pending_loaded.clear();
         self.ahead.start(keys.into_iter().zip(reads.tickets));
         Ok(())
+    }
+
+    /// Open a batch in which `busy`'s experts stay where the launches find them. Returns how many.
+    fn keep_busy(&mut self, busy: Option<Busy<'_>>) -> Result<usize> {
+        let (layer, picks, tickets) = busy.unwrap_or_default();
+        self.settle_ahead((layer, &[]), picks.len())?;
+        let keys = picks.iter().map(|&e| expert_key(layer, e));
+        if busy.is_some() {
+            // `trace` poisons a slot as it is placed, on the null stream and ahead of the join that
+            // follows a move: no launch may still read one.
+            #[cfg(feature = "trace")]
+            device_sync()?;
+            // The list's to mark loaded: this batch opens before they land.
+            self.pending_loaded.clear();
+            let reads = keys.clone().zip(tickets.iter().copied());
+            self.ahead.follow(reads.filter(|(_, t)| !t.is_resident()));
+        }
+        self.open_batch()?;
+        keys.for_each(|k| self.policy.pin(k));
+        Ok(picks.len())
     }
 
     /// The experts [`Self::read_ahead`] may read beside `held` pinned ones, the reads still in

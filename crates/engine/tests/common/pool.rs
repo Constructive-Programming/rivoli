@@ -20,12 +20,18 @@ pub fn lru_pool(geom: RoutedGeom, budget: usize, max_batch: usize) -> RoutedPool
 }
 
 /// [`lru_pool`] under another eviction `policy`.
-pub fn pool_under(
+pub fn pool_under(policy: &str, geom: RoutedGeom, room: (usize, usize)) -> RoutedPool {
+    pool_reading(None, policy, geom, room)
+}
+
+/// [`pool_under`] with a fetch ring of `ring`, more than its batches need.
+pub fn pool_reading(
+    ring: Option<usize>,
     policy: &str,
     geom: RoutedGeom,
     (budget, max_batch): (usize, usize),
 ) -> RoutedPool {
-    let fetch = geom.fetch_shape(max_batch).charge(None);
+    let fetch = geom.fetch_shape(max_batch).charge(ring);
     let cfg = PoolCfg {
         budget,
         top_k: 1,

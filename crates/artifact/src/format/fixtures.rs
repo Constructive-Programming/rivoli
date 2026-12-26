@@ -68,12 +68,12 @@ impl F4Fixture {
         let dir = tmpdir(&format!("f4_{tag}"));
         let (expert_in, moe_inter) = (64, 32);
         let mut w = SafeWriter::new();
-        for (j, (name, dtype, shape)) in nm.tensors(expert_in, moe_inter).into_iter().enumerate() {
+        w.add_expert("e", nm.tensors(expert_in, moe_inter), |j, name, shape| {
             // `name[1]` is '1' | '3' | '2', which keeps the three projections distinct —
             // in particular w1 != w3, which have identical shapes.
             let (slot, t) = (j / 2, usize::from(name.as_bytes()[1]));
             let n = shape[0] * shape[1];
-            let bytes: Vec<u8> = if j % 2 == 0 {
+            if j % 2 == 0 {
                 (0..n).map(|k| ((k * 7 + t) % 251) as u8).collect()
             } else {
                 // 100..=149 — inside the band the SHIPPED artifact actually uses
@@ -87,13 +87,8 @@ impl F4Fixture {
                     scale[k] = b;
                 }
                 scale
-            };
-            w.add(
-                format!("e.{name}"),
-                dtype,
-                TensorData::new(shape.to_vec(), bytes),
-            );
-        }
+            }
+        });
         w.write(&format!("{dir}/e.safetensors")).unwrap();
         Self {
             dir,

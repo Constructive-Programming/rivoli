@@ -1159,3 +1159,26 @@ tokens, default prompt, `--ctx 4096`, old and new build in turn, three arms each
 | `--max-mem 40` | 4.39 | 10.82 | 22,634, 4,714 |
 
 The start-up fill takes 7.7 s for 19,247 experts at 100 GiB and 2.4 s for 6,151 at 40.
+
+**Reads one layer ahead (2026-12-26).** While layer *l* runs, layer *l+1*'s router scores layer *l*'s feed-forward input, and the
+missing ones of as many experts as a row picks start loading behind layer *l*'s launches. The real router decides alone, so the
+output does not change. The routers sit back to back with the other matrices that read the same input, so the guess is a
+longer launch, not another one. Same set-up as above, three arms each, in turn, every witness empty, ids identical:
+
+| arm | off, tok/s | on, tok/s | mean | reads started, used, misses left |
+|---|---|---|---|---|
+| `--max-mem 100` | 13.39, 13.58, 13.39 | 13.11, 13.75, 13.90 | +1%, inside the spread | 907, 402, 1,336 |
+| `--max-mem 40` | 10.15, 10.68, 10.65 | 11.34, 11.71, 11.68 | +10% | 3,411, 1,665, 4,460 |
+
+A used early read still counts as a miss. How the shape was chosen, one or two arms each:
+
+- **How well a guess names the experts.** Over 63 decoded tokens, the ten best of layer *l+1*'s router held this share of its misses
+  (100 and 40 GiB): from the streams just before its attention 62% and 71%; one feed-forward and one attention earlier 63% and 67%;
+  one attention earlier again 51% and 60%.
+- **The exact guess costs more than it saves at 100 GiB.** Its hyper-connection collapse and router took 7.6 ms a token, measured with no
+  reads started, of about 73. A guess from layer *l*'s own input names fewer (about 45% of its reads are used, against 60%) and
+  cost 3.2 ms as a launch of its own, which only broke even; inside the projection launch no cost was seen.
+- **GLM-5.3-Flash's place for the guess, just before attention, lost here** at 100 GiB (13.30 against 12.05 to 12.52 tok/s): these layers' attention is too
+  short to hide a read.
+- **A larger fetch ring does not help.** The ring of 16 leaves room for at most six guesses; 32 started 21% more reads and was not
+  faster at 40 GiB (11.50 against 11.58 tok/s).

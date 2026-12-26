@@ -19,6 +19,9 @@
 //!   evicted, one that moves is copied on the null stream behind them, and the launches still to
 //!   come take the new slot from `reslot`.
 //!
+//! - a step's reads for the layer after start behind its own launches, and name the experts these
+//!   read ([`RoutedPool::read_ahead`]), which the pool then neither evicts nor overwrites.
+//!
 //! **Why the missing picks read finished rows.** Their stream does not wait for the null stream by
 //! itself, and a caller may queue the rows' quantisation there after its last join. So it first
 //! waits for everything queued before the call ([`MissLane::follow`]).
@@ -30,6 +33,7 @@
 use super::ExpertRows;
 use super::decode::{TableExpert, TableRun};
 use crate::device::as_le_bytes;
+use crate::fetch::asyncfetch::Ticket;
 use crate::resident::{Fp8Mlp, Fp8Weight};
 use crate::routed::{ExpertSlot, ProjSlot, ResolvedBatch, RoutedPool};
 use anyhow::{Result, ensure};
@@ -62,6 +66,9 @@ pub(crate) struct Source<'a> {
     pub layer: usize,
     /// The router's scores, for the pool's access trace; empty on an arm that writes none.
     pub choice: &'a [f32],
+    /// Likely experts of the layer after, in the order they matter: a step starts their reads once
+    /// its own launches are queued. Empty for no guess.
+    pub next: &'a [usize],
 }
 
 impl<'a> Source<'a> {
@@ -71,7 +78,18 @@ impl<'a> Source<'a> {
             pool,
             layer,
             choice: &[],
+            next: &[],
         }
+    }
+
+    /// Start the reads of [`Self::next`] behind this layer's `picks`, whose launches are queued.
+    fn read_next(&mut self, picks: &[usize], tickets: &[Ticket]) -> Result<()> {
+        if self.next.is_empty() {
+            return Ok(());
+        }
+        let busy = (self.layer, picks, tickets);
+        self.pool
+            .read_ahead((self.layer + 1, self.next), Some(busy))
     }
 }
 
@@ -209,7 +227,7 @@ impl ExpertStream {
     /// may evict (module header), nor the pairs of the previous pass.
     pub(crate) unsafe fn table<E: TableExpert>(
         &mut self,
-        src: Source<'_>,
+        mut src: Source<'_>,
         (picks, union): (&[usize], &[usize]),
         (io, read): (TableIo, fn(ExpertSlot, usize, usize) -> E),
     ) -> Result<*const f32> {
@@ -234,6 +252,7 @@ impl ExpertStream {
         unsafe {
             io.run(&on_hand, 0, NULL_STREAM)?;
             if misses.is_empty() {
+                src.read_next(union, &self.now.tickets)?;
                 // Launch order is rank order.
                 return Ok(io.down.cast_const().cast());
             }
@@ -242,10 +261,11 @@ impl ExpertStream {
                 src.pool.wait_on(t, lane)?;
             }
             let launched = io.run(&late, hits.len(), lane);
+            let ahead = src.read_next(union, &self.now.tickets);
             src.pool.settle(&self.now.tickets)?;
             // Also after a failure: what did launch still reads slots the next submit may evict.
             self.miss.join()?;
-            launched?;
+            launched.and(ahead)?;
             let order = hits.iter().chain(&misses);
             let pairs: Vec<_> = order.map(|&i| super::place(i, top_k)).collect();
             self.publish_pairs(0, &pairs);

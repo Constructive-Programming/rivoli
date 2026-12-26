@@ -146,10 +146,17 @@ impl Dims {
         ))
     }
 
+    /// Width of the stacked projection of a feed-forward input row: router, shared gate, shared up,
+    /// expert gate.
+    pub fn inputs_width(&self) -> usize {
+        self.n_experts + 2 * self.shared_inter + 1
+    }
+
     /// Bytes of the decode step's non-QSA activation scratch, [`STEP_ROWS`] rows of nearly all of
     /// it (hyper-connections, GDN, MoE, head logits). PLE runs in the prefill's tile buffers.
     pub fn trunk_scratch_bytes(&self, vocab: usize) -> usize {
-        let ffn_in = 2 * self.shared_inter + self.n_experts + 1;
+        // The next layer's router included.
+        let ffn_in = self.inputs_width() + self.n_experts;
         // hc stream, rhat, mix
         let row = self.hc_stream * 3
             // [low | inject], low after its SiLU, scale
@@ -523,7 +530,7 @@ mod tests {
 
     fn trunk_by_shape(t: &QwenTextConfig) -> u64 {
         let (qkv, value) = gdn_widths(t);
-        let ffn = 2 * t.shared_expert_intermediate_size + t.num_experts + 1;
+        let ffn = 2 * t.shared_expert_intermediate_size + 2 * t.num_experts + 1;
         f32s(&[
             // Residual stream, rhat, mix.
             &[4, 3, t.hc_count, t.hidden],
@@ -535,7 +542,8 @@ mod tests {
             // The normed heads per row, then one row's convolved QKV and its heads.
             &[5, value],
             &[qkv],
-            // Shared gate and up, router and shared gate scalar as one projection; its host copy.
+            // Shared gate and up, two layers' routers and the shared gate scalar as one projection;
+            // its host copy.
             &[4, 2, ffn],
             &[4, t.shared_expert_intermediate_size],
             &[4, t.top_k, 2 * t.moe_inter + t.hidden],

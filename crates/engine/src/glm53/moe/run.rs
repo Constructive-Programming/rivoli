@@ -211,7 +211,7 @@ impl MoeScratch {
         for logits in logit_rows(&self.tap, self.d.moe.experts, n)? {
             extend_union(&mut guess, self.routes.lead(logits, &pin.bias)?);
         }
-        pool.read_ahead(layer, &guess)
+        pool.read_ahead((layer, &guess), None)
     }
 
     /// `xq`, the rows every fp8 matrix reads: a copy of `x`, rounded to bf16 and quantised.
@@ -345,6 +345,7 @@ fn source<'a>(routes: &'a Routes, pool: &'a mut RoutedPool, layer: usize) -> Sou
         pool,
         layer,
         choice: routes.choice(),
+        next: &[],
     }
 }
 

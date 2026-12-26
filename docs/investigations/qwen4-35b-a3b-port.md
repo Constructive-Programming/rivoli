@@ -2437,3 +2437,18 @@ Arms 1–3 can share one lease (estimate 70–115 min, so over one hour: owner w
     A drafting step now counts an expert that several rows pick once, so its hit counts are not comparable with the old ones.
   - **Two defects, both fixed in the shared code.** A review found that a missing expert could read its row before the row was quantised. The lossless gate then hung at 20 GiB. Both are in `gate-red-proofs.md` §44, with the plants.
   - Gates: teacher-forced NLL byte-equal to the old build for both members and V4.1; `qwen_prefill`; both smokes; `tests/qwen4-moe-mtp-lossless.sh`; determinism; the deviceless battery (1,149 passed). GLM-5.3-Flash, which shares the schedule: `glm53_moe`, `glm53_snapshot`, its smoke and its lossless gate. All GREEN, witnesses empty. Parity was not run again, since no scored value moved.
+- **2026-12-26, Round 29 — reads one layer ahead.** While a layer runs, the next layer's router scores its input and the likely missing experts start loading; how and why is in [qwen-flash-next-port.md](qwen-flash-next-port.md). With every expert resident nothing is guessed.
+  - **Speed**, the same set-up, three arms each, every witness empty, ids identical:
+
+    | arm | off, tok/s | on, tok/s | mean |
+    |---|---|---|---|
+    | `--max-mem 20` | 20.21, 20.25, 20.12 | 21.52, 22.03, 21.93 | +8% |
+    | the same with `--mtp` | 26.13, 26.65, 25.79 | 27.54, 27.31, 26.76 | +4% |
+    | `--max-mem 100`, nothing guessed | 24.26, 25.56, 24.76 | 25.35, 25.56, 24.75 | +1%, inside the spread |
+    | the same with `--mtp` | 32.15, 32.17, 32.76 | 33.24, 32.44, 32.60 | +1%, inside the spread |
+
+    The 100 GiB arms ran while the load average fell from 46 to 13, so they show only that no slowdown is visible. `--mtp` at 20 GiB, run again
+    with the committed source while another job loaded the machine: off 25.87, 25.80, 25.83, 26.05; on 25.78, 26.65, 26.76, 26.75
+    (+2%). One earlier arm of the committed source gave 18.23; it did not come back in these four, and its cause was not found.
+
+  - Gates: teacher-forced NLL byte-equal to the old build for both members and V4.1; `qwen_prefill`, `qwen_expert_chain`, `qwen_qsa`, `qwen_qsa_tile` and `h2d_ordering`; both smokes; `tests/qwen4-moe-mtp-lossless.sh`; determinism; the deviceless battery (1,150 passed). GLM-5.3-Flash, which shares the schedule: `glm53_moe`, `glm53_snapshot`, its smoke and its lossless gate. All GREEN, witnesses empty. Parity was not run again, since no scored value moved.
