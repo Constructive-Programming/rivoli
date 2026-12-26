@@ -40,10 +40,12 @@ def stop_ids(reference):
 # lengths: the tokens of each shared text. index: the file that names a model directory's tensors.
 # max_margin: the largest reference margin at which the first party changes its own top token between two of
 # its own valid runs, so an engine's split at or below it says nothing about the engine.
+# accepted: single splits above it that the owner accepted, (prompt, position, reference id, engine id, margin).
+# Each is that one split and no other, and is red once a reply reaches its position without it.
 Member = collections.namedtuple(
     'Member', 'name windows prompts revision provenance pipeline arithmetic execution lengths index stops forced '
-    'max_margin',
-    defaults=(EXECUTION, (TOKENS,) * WINDOW_TEXTS, 'manifest.json', stop_ids('qwen4-35b-a3b-reference'), False, 1.125))
+    'max_margin accepted',
+    defaults=(EXECUTION, (TOKENS,) * WINDOW_TEXTS, 'manifest.json', stop_ids('qwen4-35b-a3b-reference'), False, 1.125, ()))
 MEMBERS = {m.name: m for m in (
     Member(
         'qwen-flash-next', 24, 0, '236dfdf285828023ca3bcd3f37366c58a3469b13',
@@ -70,7 +72,10 @@ MEMBERS = {m.name: m for m in (
         index='model.safetensors.index.json', stops=stop_ids('glm53-flash-reference'), forced=True,
         # The top-k summed in the opposite order, w09-law position 0; over 11,868 positions of windows and
         # replies, that run and the bf16 one (docs/investigations/glm53-flash-port.md, section 5).
-        max_margin=2.6539535522460938),
+        max_margin=2.6539535522460938,
+        # Owner ruling 2026-12-26 (the same section): the first party gives 315 there a probability of 0.037,
+        # 0.0004 and 0.27 in three valid runs.
+        accepted=(('p4-plan', 211, 3868, 315, 2.7644729614257812),)),
 )}
 
 
@@ -266,13 +271,20 @@ def split_reasons(member, refs, run, name):
         print(f'   {name}: no split in {len(ref)} ids')
     table = margins(member, refs, name)
     judged = splits if member.forced else splits[:1]
-    return [r for r in (split_reason(member, name, split, table[split[0]]) for split in judged) if r]
+    reasons = [split_reason(member, name, split, table[split[0]]) for split in judged]
+    reasons += [f'{name}: the accepted split at position {at} is gone, drop it from the member table'
+                for cell, at, ref_id, got_id, _ in member.accepted
+                if cell == name and at < len(got) and (at, ref_id, got_id) not in splits]
+    return [r for r in reasons if r]
 
 
 def split_reason(member, name, split, row):
     """Print one split; return why it is a defect, or None."""
     (at, ref_id, got_id), (runner_up, margin) = split, row
     print(f'   {name}: split at position {at}: reference {ref_id}, engine {got_id}, reference margin {margin:.6f}')
+    if (name, at, ref_id, got_id, margin) in member.accepted:
+        print(f'   {name}: position {at} is an accepted exception to the bound {member.max_margin}')
+        return None
     if margin > member.max_margin:
         return f'{name}: split at position {at} where the reference margin is {margin:.6f} > {member.max_margin}'
     if got_id == 'end' and runner_up not in member.stops:

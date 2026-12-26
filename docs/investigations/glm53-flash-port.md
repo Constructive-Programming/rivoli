@@ -1,7 +1,7 @@
 ---
 status: live
 scope: glm
-verdict: DECODES AND SERVES; THE FULL-SIZE PARITY GATE PASSES ITS NLL HALF AND IS RED ON ONE REPLY POSITION. GLM-5.3-Flash (HF glm5_next, zai-org/GLM-5.3-Flash @ 46a050bec13002ad29ee795c16e61cf4fa3c4a9c, 45 text layers = 34 Kimi-delta linear + 11 indexed sparse latent attention without RoPE, 4-stream hyper-connected residual, 288 experts top-8, block-128 FP8) runs from its upstream snapshot in place, 283.59 GiB of experts streamed over 14.27 GiB resident. Paired dNLL against first-party W8A8 on 9,787 positions is +0.0025 [-0.0033, +0.0082], inside ln(1.01); of 2,048 reply positions one differs at a reference margin of 2.764 over the pre-registered 2.654. Losslessly packed experts (82% of raw), drafting with the checkpoint's own extra layer and expert reads started before attention keep the ids; at 100 GiB, 4.38 tok/s plain and 5.08 with --mtp. Owed: a ruling on that position, and the 1M gate.
+verdict: DECODES AND SERVES; PASSES THE FULL-SIZE PARITY GATE WITH ONE ACCEPTED EXCEPTION. GLM-5.3-Flash (HF glm5_next, zai-org/GLM-5.3-Flash @ 46a050bec13002ad29ee795c16e61cf4fa3c4a9c, 45 text layers = 34 Kimi-delta linear + 11 indexed sparse latent attention without RoPE, 4-stream hyper-connected residual, 288 experts top-8, block-128 FP8) runs from its upstream snapshot in place, 283.59 GiB of experts streamed over 14.27 GiB resident. Paired dNLL against first-party W8A8 on 9,787 positions is +0.0025 [-0.0033, +0.0082], inside ln(1.01); of 2,048 reply positions one differs at a reference margin of 2.764 over the pre-registered 2.654, accepted by the owner as a documented exception. Losslessly packed experts (82% of raw), drafting with the checkpoint's own extra layer and expert reads started before attention keep the ids; at 100 GiB, 4.38 tok/s plain and 5.08 with --mtp. Owed: the 1M gate.
 ---
 
 # GLM-5.3-Flash (`glm5_next`): the port record
@@ -52,7 +52,7 @@ was decided, and what is measured. Identity, tensor families and the shard heade
 | `tests/glm53-mtp-lossless.sh`: `--mtp` ids equal to plain greedy, 5 prompts at 100 and 40 GiB | green 2026-12-26 |
 | `tests/determinism-glm53.sh` at 100 and 40 GiB, `tests/glm53-longctx.sh` at 32k (27,205 tokens in 514.9 s, needle exact) | green 2026-12-26, packed experts |
 | `tests/smoke-glm53.sh`: 21 cells, the refusals, the server's two channels, 32 reference ids | green 2026-12-26, packed experts |
-| `tests/glm53-parity.sh`: full-size first-party W8A8 reference | NLL half green, RED on one of 2,048 reply positions (§5) |
+| `tests/glm53-parity.sh`: full-size first-party W8A8 reference | green 2026-12-26 with one accepted exception among 2,048 reply positions (§5) |
 
 ## 4. Measured
 
@@ -142,7 +142,7 @@ By that rule the bound is 2.239 (653 of 9,787 top tokens change between the two 
 engine's own, with other margins, so both first-party variants are also run on the same nine replies, and the bound is the
 largest margin of a change in either variant over windows and replies together.
 
-**The result: the NLL half passes, the gate is RED on one reply position** (2026-12-26, the binary of commit 45ad1fed with
+**The result: the NLL half passes, and one reply position is over the bound** (2026-12-26, the binary of commit 45ad1fed with
 teacher forcing, packed experts, every arm's witness CLEAN):
 
 | 40 windows, 9,787 positions, against the fp32 reference | mean dNLL, 95% interval | top tokens changed | p99 of the absolute dNLL |
@@ -158,3 +158,8 @@ engine takes, 315, has probability 0.037 in the reference, 0.0004 in the bf16 ru
 runner-up at a margin of 0.62. That is evidence for the model's own sensitivity and against a defect at that place, but it is
 not what the rule asks, and the rule is not moved after the result. Also on record: above 1.125 the engine has 7 differences
 on the replies, each first-party variant 2; on the windows it has 9, they have 11 and 8.
+
+**Ruling** (owner, 2026-12-26): a documented exception for that one split. The bound stays 2.654. The scorer's member table names
+the split by prompt, position, both ids and margin, so any other split over the bound is RED, and so is the exception itself
+once a reply reaches that position without it. The Python environment the capture ran in was then deleted; a changed engine
+reply needs it rebuilt from the pins in `w8a8-capture/` and the greedy cells captured again.

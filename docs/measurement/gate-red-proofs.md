@@ -4690,7 +4690,8 @@ on the device, each planted in the kernel or its launcher, seen, restored, 2026-
 reference margin is 2.764473 > 2.6539535522460938`, exit 1, with the pooled NLL inside its band. The standing red proofs are the
 cases of `crates/cli/tests/qwen_parity_score/forced.rs`, run on every `cargo test`: a missing and an extra reference row, a missing
 engine row, a first and a second split just above the member's bound, an early stop on another member's stop id, and a changed
-engine reply each redden with their own message, and two splits exactly on the bound hold.
+engine reply each redden with their own message, and two splits exactly on the bound hold. The owner accepted that one split the
+same day; its cases there: it holds as recorded, and is red at a margin 1e-6 larger, with another engine id, and when it is gone.
 
 **Expert reads ahead of the router** (`crates/core/src/read_ahead/tests.rs`, `glm53_moe.rs::a_guess_does_not_change_the_bits`;
 planted, seen, restored, 2026-12-26):

@@ -31,7 +31,7 @@ table, not something encoded in code names.
 | Inkling 2 Small | ✓ | ✓ | ✓ | ✓ | logits 1.5e-5[^small-ref] | 17/17 | F4 paired-dNLL bar[^small-f4] |
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref], dNLL in band[^qw-par], 1M context[^qw-1m] | 14/14 | — |
 | Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ | dNLL in band[^q4-par], 1M context[^q4-1m] | 21/21 | — |
-| GLM-5.3-Flash | —[^g53-conv] | ✓ | ✓ | ✓ | dNLL in band, one reply position out[^g53-par] | 21/21 | reply margin, 1M context |
+| GLM-5.3-Flash | —[^g53-conv] | ✓ | ✓ | ✓ | dNLL in band, one accepted exception[^g53-par] | 21/21 | 1M context |
 
 ✓ built and passing · ✗ refused at startup with the reason · — not built or not measured.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
@@ -170,7 +170,8 @@ multi-token-prediction head is refused at startup with the reason. The repositor
 [^g53-par]: Paired dNLL against the first-party FP8 path on 40 texts, 9,787 positions: mean +0.0025,
     95% interval [−0.0033, +0.0082], inside the ±ln(1.01) band. On eight greedy replies, 2,048
     positions, 66 choices differ, and one of them where the reference is surer (2.76) than the 2.65 at
-    which it still contradicts itself. That check therefore fails. 2026-12-26.
+    which it still contradicts itself: a documented exception, since the reference is unsettled at that
+    position itself. 2026-12-26.
 
 [^qw-1m]: A 1,023,568-token prompt prefilled, and a number planted a tenth of the way in
     returned exactly. The prefill took 22.9 hours, 2026-12-02.

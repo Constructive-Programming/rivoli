@@ -200,7 +200,7 @@ appears that enum dispatch cannot fill.
   `tests/smoke-glm53.sh`. Red proofs §44. On-demand (GPU), not CI.
 - **glm53 parity** — `tests/glm53-parity.sh` (the body and scorer of `tests/qwen-parity.sh`): paired dNLL on 40
   windows inside ±ln(1.01) against a vendored first-party W8A8 capture, and eight greedy replies. The capture was
-  forced on the engine's own replies, so every difference is judged, against the member's own margin bound; a changed
+  forced on the engine's own replies, so every difference is judged, against the member's own margin bound and its one owner-accepted split; a changed
   engine reply is RED until the greedy cells are captured again. Red proofs §44. On-demand (GPU), not CI.
 - **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
   every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts

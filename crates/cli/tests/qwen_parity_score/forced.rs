@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const PROMPT: &str = "p4-plan";
+/// This member's one accepted split, in [`PROMPT`], restated: position, reference id, engine id, margin.
+const ACCEPTED: (usize, &str, &str, f64) = (211, "3868", "315", 2.7644729614257812);
 /// This member's `max_margin` in the scorer, restated: a moved bound must redden here, not follow.
 const BOUND: f64 = 2.6539535522460938;
 /// The first of this checkpoint's own `eos_token_id`s; `STOP_ID` is the sibling's and ends nothing here.
@@ -51,7 +53,10 @@ pub fn sandbox(tag: usize) -> Sandbox {
         keep_rows(&sb.refs(&format!("{cell}.nll")), length - 1);
         sb.replay(cell);
     }
+    let (at, reference, engine, margin) = ACCEPTED;
+    sb.engine_says(PROMPT, |ids| ids[at] = engine.to_string());
     prompts.into_iter().for_each(|cell| bind(&sb, cell));
+    prefer(&sb, (at, reference), margin, engine);
     sb
 }
 
@@ -78,10 +83,15 @@ fn bind(sb: &Sandbox, cell: &str) {
 
 /// The reference chooses another id than the engine at `at`, `margin` above `runner_up`.
 fn prefer_other(sb: &Sandbox, at: usize, margin: f64, runner_up: &str) {
-    set_row(&sb.refs(&format!("{PROMPT}.ids")), at, OTHER_ID);
+    prefer(sb, (at, OTHER_ID), margin, runner_up);
+}
+
+/// The reference chooses `id` at `at`, `margin` above `runner_up`.
+fn prefer(sb: &Sandbox, (at, id): (usize, &str), margin: f64, runner_up: &str) {
+    set_row(&sb.refs(&format!("{PROMPT}.ids")), at, id);
     let row = [
         &at.to_string(),
-        OTHER_ID,
+        id,
         &(margin + 1.0).to_string(),
         runner_up,
         "1",
@@ -149,6 +159,33 @@ pub const CASES: &[super::Case] = &[
             split(s, 90, BOUND + 1e-6);
         },
         Red("split at position 90 where the reference margin is 2.653955"),
+    ),
+    (
+        "forced: the accepted split",
+        GLM,
+        |_| (),
+        Green("position 211 is an accepted exception to the bound 2.6539535522460938"),
+    ),
+    (
+        "forced: the accepted split at a larger margin",
+        GLM,
+        |s| replace(&s.refs("p4-plan.top2"), ".7644729614", ".7644739614"),
+        Red("split at position 211 where the reference margin is 2.764474"),
+    ),
+    (
+        "forced: another engine id where a split is accepted",
+        GLM,
+        |s| {
+            s.engine_says(PROMPT, |ids| ids[ACCEPTED.0] = OTHER_ID.to_string());
+            bind(s, PROMPT);
+        },
+        Red("split at position 211 where the reference margin is 2.764473"),
+    ),
+    (
+        "forced: the accepted split is gone",
+        GLM,
+        |s| prefer(s, (ACCEPTED.0, ACCEPTED.2), 0.5, OTHER_ID),
+        Red("the accepted split at position 211 is gone"),
     ),
     (
         "forced: early stop, runner-up a stop id of another member",
