@@ -4527,6 +4527,14 @@ store skipped, 255 of 255 stale, asserted on every run.
 plant unfuses all eight folds and the tail. Judged on the device from commit `33b3231b`: exactly `gemm_bf16` red, the other
 65 rows identical; the clean run after it 66 of 66.
 
+## 43-decies. Drafting on Qwen3.8-Flash-Next (2026-12-26)
+
+**`tests/qwen-mtp-lossless.sh`** under `--expect-red`, 64 tokens, with the first plant of §43-nonies (`GdnState::keep`
+skipped): red on all ten `--mtp` arms, first difference at token 2 (`zh`), 3 (`cross`), 4 (`prose`), 12 (`long`) and 13
+(`code`), at the same token at 100 and 40 GiB. Its first clean run stopped at setup, exit 2: this member's `prose` reply
+ends by itself after 75 tokens and the gate wanted 256. The gate now takes a `prose` reply that ended after at least 64,
+and the drafted run has to end at the same token. Clean: ten of ten arms identical, 2,198 ids.
+
 ## 44. GLM-5.3-Flash: kernels (2026-12-25)
 
 **`kernel_latent_selected_attend.rs`.** Six planted kernels, each rebuilt and run on the device under the witness (all

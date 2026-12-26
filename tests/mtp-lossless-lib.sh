@@ -37,7 +37,8 @@ mtp_lossless() {
         case $prompt in long | cross) CTX=8192 ;; esac
         MAXMEM=100
         arm "plain-$prompt" --prompt "${prompts[$prompt]}"
-        require_full "plain-$prompt"
+        # Qwen3.8's prose reply ends by itself after 75 ids: the drafted one has to end there too.
+        [ "$prompt" = prose ] && [ "$(n_ids plain-prose)" -ge 64 ] || require_full "plain-$prompt"
         for MAXMEM in 100 "$streaming"; do
             name=mtp-$prompt-$MAXMEM
             arm "$name" --prompt "${prompts[$prompt]}" --mtp

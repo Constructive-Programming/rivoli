@@ -1,7 +1,7 @@
 ---
 status: live
 scope: qwen
-verdict: S0 THROUGH S6 ARE BUILT; S7 IS GREEN, 1M ENGINE ACCEPTANCE AND PARITY INCLUDED (parity since 2026-12-23), S8 closeout is PENDING -- the four-track merge landed 2026-09-02 and S6 was built 2026-12-01. The Qwen3.8-Flash-Next (qwen4_exp) port has its reference bytes vendored at a pinned revision and hash-gated in tree, its math extracted from primary sources, a fifth Arch that now decodes, a CPU-measured first-party anchor with vendored goldens, per-operator tolerances taken from fp32-vs-fp64 floors on both weight draws and a defect matrix that reddens where it should (S2, docs/measurement/qwen-reference/anchor.md), device-scored kernels with a both-ends census (S3, crates/engine/tests/kernel_qwen_*.rs), a config type, a name census and a converter with exact ensure! counts (S4, crates/cli/src/bin/convert_qwen.rs), the chat template hand-ported with id-pinned rendering and refusal cases (S5), and the arm (S6, crates/engine/src/qwen/): GDN, QSA and PLE n-gram paths, hyper-connections, a safetensors FP8 expert pool, decode, the legality cutover (--mode/--attn fall back loudly, --mtp/--trace refuse with their own fragments), --prompt-file, the Qwen serve/tool parser and tests/smoke-qwen.sh. The converted artifact /var/db/rivoli/qwen38-flash-next-rivoli was produced successfully: 48 expert shards, 128 n-gram shards, resident set, 181,955,247,052 B on disk, converter census 152089 tensors / 185502232570 B. A live fill_u32 bug (element count passed where bytes are required) left 1920 of 2560 shared-output floats stale; fixed, the 45-token n-gram prompt reproduces the first-party ids 1919 15673 13822 264 3050 41052 24460 1669 (8/8), and the deviceless golden crates/engine/tests/qwen_ngram.rs pins the EOS rule (the current EOS token's bigram/trigram read earlier tokens; reset applies to the next token). An independent review found and fixed a pool race by opening one protection epoch per MoE layer instead of rotating during resolve. Full cargo test --workspace --locked --no-default-features is GREEN; both clippy arms are GREEN after the S7 batching edits. The 1M engine arm prefilled 1,023,568 tokens in 82,330.0 s, returned exact needle 739184625 with 9 finite ids, and peaked at 115,167,449,088 B GTT; the post-arm script broke after a live edit, so script exit 0 is not claimed (the saved checks passed). Since 2026-12-26 the experts stream through the shared evicting pool with parallel direct reads: 13.7 tok/s at 100 GiB and 10.8 at 40, from 8.1 and 4.4, same ids. S8 closeout remains unclaimed; PPL profile and P4 are GREEN (profile other 6.086%, remainder 0.020 ms; strict 773/773 NLLs byte-identical across 115→70 GiB), determinism is GREEN (773/773 ids, NLLs and top-2 rows byte-identical A=A'), full smoke is GREEN (13 cells, evidence /var/cache/rivoli/scratch/smoke-qwen.9xofSG), and parity is GREEN against first-party W8A8 experts with an fp32 pipeline (24 texts, 6,120 positions, dNLL mean -0.00002, 95% CI [-0.0057,+0.0057] inside +-0.00995); the red runs of 2026-12-03 and 2026-12-04 were scored against a bf16 reference that quantised no activation, and stay recorded in the worklog with the rejected alternatives.
+verdict: S0 THROUGH S6 ARE BUILT; S7 IS GREEN, 1M ENGINE ACCEPTANCE AND PARITY INCLUDED (parity since 2026-12-23), S8 closeout is PENDING -- the four-track merge landed 2026-09-02 and S6 was built 2026-12-01. The Qwen3.8-Flash-Next (qwen4_exp) port has its reference bytes vendored at a pinned revision and hash-gated in tree, its math extracted from primary sources, a fifth Arch that now decodes, a CPU-measured first-party anchor with vendored goldens, per-operator tolerances taken from fp32-vs-fp64 floors on both weight draws and a defect matrix that reddens where it should (S2, docs/measurement/qwen-reference/anchor.md), device-scored kernels with a both-ends census (S3, crates/engine/tests/kernel_qwen_*.rs), a config type, a name census and a converter with exact ensure! counts (S4, crates/cli/src/bin/convert_qwen.rs), the chat template hand-ported with id-pinned rendering and refusal cases (S5), and the arm (S6, crates/engine/src/qwen/): GDN, QSA and PLE n-gram paths, hyper-connections, a safetensors FP8 expert pool, decode, the legality cutover (--mode/--attn fall back loudly, --trace refuses with its own fragment), --prompt-file, the Qwen serve/tool parser and tests/smoke-qwen.sh. The converted artifact /var/db/rivoli/qwen38-flash-next-rivoli was produced successfully: 48 expert shards, 128 n-gram shards, resident set, 181,955,247,052 B on disk, converter census 152089 tensors / 185502232570 B. A live fill_u32 bug (element count passed where bytes are required) left 1920 of 2560 shared-output floats stale; fixed, the 45-token n-gram prompt reproduces the first-party ids 1919 15673 13822 264 3050 41052 24460 1669 (8/8), and the deviceless golden crates/engine/tests/qwen_ngram.rs pins the EOS rule (the current EOS token's bigram/trigram read earlier tokens; reset applies to the next token). An independent review found and fixed a pool race by opening one protection epoch per MoE layer instead of rotating during resolve. Full cargo test --workspace --locked --no-default-features is GREEN; both clippy arms are GREEN after the S7 batching edits. The 1M engine arm prefilled 1,023,568 tokens in 82,330.0 s, returned exact needle 739184625 with 9 finite ids, and peaked at 115,167,449,088 B GTT; the post-arm script broke after a live edit, so script exit 0 is not claimed (the saved checks passed). Since 2026-12-26 the experts stream through the shared evicting pool with parallel direct reads: 13.7 tok/s at 100 GiB and 10.8 at 40, from 8.1 and 4.4, same ids; with the checkpoint's draft layer (`--mtp`) 20.7 and 14.7, same ids. S8 closeout remains unclaimed; PPL profile and P4 are GREEN (profile other 6.086%, remainder 0.020 ms; strict 773/773 NLLs byte-identical across 115→70 GiB), determinism is GREEN (773/773 ids, NLLs and top-2 rows byte-identical A=A'), full smoke is GREEN (13 cells, evidence /var/cache/rivoli/scratch/smoke-qwen.9xofSG), and parity is GREEN against first-party W8A8 experts with an fp32 pipeline (24 texts, 6,120 positions, dNLL mean -0.00002, 95% CI [-0.0057,+0.0057] inside +-0.00995); the red runs of 2026-12-03 and 2026-12-04 were scored against a bf16 reference that quantised no activation, and stay recorded in the worklog with the rejected alternatives.
 ---
 
 # Qwen3.8-Flash-Next (`qwen4_exp`): the port, in tree
@@ -321,7 +321,8 @@ script EXISTS (`tests/smoke-qwen.sh`), its layer-1 n-gram cell reproduces the fi
 2026-12-24:** `QWEN_MTP_NOT_LOADED` is deleted. `--mtp` is `Support` on this row and drafts with the
 artifact's `drafter/`; the artifact on this box was converted before the converter wrote one, so the
 engine refuses it at open (`--mtp needs the artifact's drafter/`), which is what the smoke's cell
-asks for. **CORRECTED
+asks for. **CORRECTED 2026-12-26:** the artifact has its `drafter/` now, and the smoke's cell decodes
+with it. **CORRECTED
 2026-12-03:** the 1M engine acceptance is green (1,023,568 tokens, exact needle, 9 finite ids,
 memory witnessed), although the post-arm script broke after a live edit and script exit 0 is
 not claimed. The full smoke run, S7's parity/ppl/determinism battery and S8's closeout remain
@@ -1182,3 +1183,26 @@ A used early read still counts as a miss. How the shape was chosen, one or two a
   short to hide a read.
 - **A larger fetch ring does not help.** The ring of 16 leaves room for at most six guesses; 32 started 21% more reads and was not
   faster at 40 GiB (11.50 against 11.58 tok/s).
+
+**Drafting (2026-12-26).** `convert_qwen --from 47 --to 48` wrote the checkpoint's extra layer to `drafter/` (2.7 GB). The artifact
+is otherwise unchanged: the layer-47 file and the tokenizer the same run wrote equal the artifact's byte for byte. Same set-up as
+above, plain and `--mtp` in turn, three arms each, every witness empty, ids identical in all twelve, 41 of 64 drafts accepted:
+
+| arm | plain, tok/s | `--mtp`, tok/s | mean |
+|---|---|---|---|
+| `--max-mem 100` | 13.71, 13.52, 13.67 | 20.85, 20.47, 20.71 | +52% |
+| `--max-mem 40` | 11.72, 11.39, 11.55 | 14.55, 14.78, 14.85 | +27% |
+
+**The draft's range follows the text.** Drafts came from the first 65,536 ids. Of a 256-token Chinese reply 199 ids are above that,
+so 10% of the drafts were accepted and `--mtp` was slower than plain decoding. Drafts now come from the whole vocabulary while at
+least two of the model's last eight tokens are above. 128 tokens, 40 GiB, one arm each, ids identical:
+
+| arm | first 65,536 ids | whole vocabulary | by the text |
+|---|---|---|---|
+| Qwen3.8-Flash-Next, Chinese | 8.18 tok/s, 10.5% accepted | 48.1% accepted | 15.27 tok/s, 48.1% accepted |
+| Qwen3.8-Flash-Next, code | 14.06, 51.7% | 51.7% | 13.79, 51.7% |
+| Qwen4-35B-A3B, Chinese | 37.58, 49.3% | 58.4% | 39.99, 56.4% |
+| Qwen4-35B-A3B, code | 39.08, 54.5% | 58.4% | 39.58, 54.5% |
+
+The middle column's speeds are left out, because the machine was busy during some of its arms. Its head took about 4 ms a token more, on
+every text.

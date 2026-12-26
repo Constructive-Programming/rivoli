@@ -216,6 +216,7 @@ pub struct QwenEngine<'a> {
 
     /// The draft head's loop state, when the pin carries one.
     pub(super) mtp: Option<crate::speculative::Speculator>,
+    pub(super) rare_ids: super::mtp::RareIds,
 
     // Head & argmax.
     pub(super) head: crate::greedy::HeadOut,
@@ -341,6 +342,7 @@ impl<'a> QwenEngine<'a> {
             exp_out: rows(d.top_k * d.hidden)?,
             experts: ExpertStream::new(PREFILL_CHUNK * d.top_k)?,
             mtp,
+            rare_ids: Default::default(),
 
             head: crate::greedy::HeadOut::with_rows(cfg.vocab, STEP_ROWS)?,
             stepped: false,
@@ -375,6 +377,7 @@ impl<'a> QwenEngine<'a> {
         if let Some(spec) = &mut self.mtp {
             spec.reset();
         }
+        self.rare_ids = Default::default();
         self.stepped = false;
         Ok(())
     }

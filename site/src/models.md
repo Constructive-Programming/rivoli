@@ -15,7 +15,7 @@ table, not something encoded in code names.
 | Muse Glimmer | 30B dense | — | GQA, SWA[^gl] | BF16, FP8[^fp8] | 6.7 / 7.5[^gl-tps] | [6](https://artificialanalysis.ai/models/muse-glimmer)[^gl-ii] |
 | Inkling 2 Mini | 26B / 5.4B | 128 (8) | SWA + full, sinks[^ink] | BF16, FP8, MXFP8, MXFP4[^ink-fmt] | 24.2 / 21.8[^mini-tps] | [20](https://artificialanalysis.ai/models/inkling-2-mini) |
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
-| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 13.6 / 11.6[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
+| Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 20.7 / 13.6 / 11.6[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
 | Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 32.9 / 25.6 / 21.8[^q4-tps] | — |
 | GLM-5.3-Flash | — | 288+1 (8) | KDA + sparse[^g53] | FP8[^fp8] | 5.1 / 4.4[^g53-tps] | — |
 
@@ -37,8 +37,8 @@ table, not something encoded in code names.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
 Every model runs text only: vision towers are left out of the artifact. Speculative decoding
 runs only where it is verified to emit the target's own greedy ids: Muse Glimmer's DFlash
-drafter, DeepSeek-V4.1's three DSpark draft layers, and the extra layer that Qwen4-35B-A3B and
-GLM-5.3-Flash carry in the checkpoint itself (`--mtp`). Every other model's
+drafter, DeepSeek-V4.1's three DSpark draft layers, and the extra layer that Qwen3.8-Flash-Next,
+Qwen4-35B-A3B and GLM-5.3-Flash carry in the checkpoint itself (`--mtp`). Every other model's
 multi-token-prediction head is refused at startup with the reason. The repository's `docs/` hold the evidence for every row; see the [docs index](https://github.com/Constructive-Programming/rivoli/blob/main/docs/00-orientation/INDEX.md).
 
 [^aa]: Parameter counts (total / active per token) and Intelligence Index scores as
@@ -69,9 +69,9 @@ multi-token-prediction head is refused at startup with the reason. The repositor
 
 [^v41-tps]: Release 1214, greedy, 64 tokens, `--max-mem 100 --ctx 2048`, primary GPU only: 7.55
     and 7.76 tok/s on a prose prompt, 7.89 and 7.99 on a code prompt, 2026-12-24. DSpark is not
-    measured on 1214: the test machine has no secondary GPU at present. On the earlier 1017
-    release, with the drafter on a secondary GPU, `--dspark` reached 9.0 tok/s on a code prompt
-    and 11.7 on the default prompt against 6.4 and 6.3 greedy, 2026-12-08.
+    measured on 1214. On the earlier 1017 release, with the drafter on a secondary GPU, `--dspark`
+    reached 9.0 tok/s on a code prompt and 11.7 on the default prompt against 6.4 and 6.3 greedy,
+    2026-12-08.
 
 [^v41]: Shared-K=V MQA with 4 KV-compressor sources, 8 indexer sources, layer-20 candidate-block mask, and two Engram n-gram tables, 188.8 GiB together, streamed from NVMe via `pread`.
 
@@ -137,9 +137,10 @@ multi-token-prediction head is refused at startup with the reason. The repositor
 [^qw-par]: Paired dNLL against the first-party FP8 path on 24 texts, 6,120 positions: mean
     −0.00002, 95% interval [−0.0057, +0.0057], inside the ±ln(1.01) band. 2026-12-23.
 
-[^qw-tps]: `--max-mem 100` / `--max-mem 40`, streaming at both, 64 tokens, default prompt,
-    `--ctx 4096`, 2026-12-26: 13.11, 13.75 and 13.90 tok/s at 100 GiB; 11.34, 11.71 and 11.68 at 40. The
-    build before it, in turn with these: 13.45 and 10.49 on average, the same ids.
+[^qw-tps]: `--max-mem 100` with speculative decoding (`--mtp`) / the same without it / `--max-mem 40`
+    without it, streaming at both, 64 tokens, default prompt, `--ctx 4096`, 2026-12-26: 20.85, 20.47 and
+    20.71 tok/s; 13.71, 13.52 and 13.67; 11.72, 11.39 and 11.55. At 40 GiB with drafting: 14.55, 14.78
+    and 14.85. The ids are identical in all arms.
 
 [^q4-p]: From the model's name, not from Artificial Analysis.
 

@@ -24,9 +24,28 @@ use rivoli_backend::hip::{
     fill_u32, launch_embed_bf16_row_bcast, launch_gated_residual_write_rows, memcpy_dtod_async,
 };
 
-/// The ids a draft is picked among: the tokenizer numbers its merges by how often they occur, so
-/// the first ones carry nearly all text, and a draft outside them only costs the draft.
+/// The ids a draft is picked among while the text stays inside them: English prose and code nearly
+/// always do, and a draft outside them only costs the draft. Of a Chinese reply 199 ids of 256 are
+/// above (Qwen3.8-Flash-Next), so there the whole vocabulary is worth its 4 ms a token.
 const DRAFT_IDS: usize = 65536;
+
+/// Which of the model's last eight tokens were outside [`DRAFT_IDS`], the newest in bit 0.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RareIds(u8);
+
+impl RareIds {
+    fn see(self, tok: u32) -> Self {
+        Self(self.0 << 1 | u8::from(tok as usize >= DRAFT_IDS))
+    }
+
+    /// The head's rows a draft is picked from. Code has a lone id above now and then, hence two.
+    fn draft_width(self, vocab: usize) -> usize {
+        match self.0.count_ones() {
+            0 | 1 => DRAFT_IDS.min(vocab),
+            _ => vocab,
+        }
+    }
+}
 
 /// Where [`QwenEngine::fuse`] works: the decode step's buffers or a prefill chunk's.
 struct FuseBufs {
@@ -110,7 +129,7 @@ impl QwenEngine<'_> {
             unsafe { memcpy_dtod_async(first, first.add((rows - 1) * len), len, NULL_STREAM)? };
         }
         let mixer: FinalMixerWeights = self.mtp_weights()?.mixer;
-        let width = DRAFT_IDS.min(self.cfg.vocab);
+        let width = self.rare_ids.draft_width(self.cfg.vocab);
         self.head_rows(mixer, 1, width)?;
         // While the device drafts: the verify step will read this token's rows.
         self.prefetch_ngrams(ahead, next[rows - 1])?;
@@ -162,8 +181,11 @@ impl Drafts for QwenEngine<'_> {
 
     fn draft(&mut self, unread: Unread, depth: usize) -> Result<Vec<u32>> {
         let cur = unread.0.last().copied();
+        self.rare_ids = unread.0.iter().fold(self.rare_ids, |r, &t| r.see(t));
         let mut ahead = self.ngram_hasher.clone();
-        let drafts = chain(depth, unread, |next, at| self.draft_one(next, at, &mut ahead))?;
+        let drafts = chain(depth, unread, |next, at| {
+            self.draft_one(next, at, &mut ahead)
+        })?;
         // The last draft, or `cur` when there is no room for one.
         if let Some(last) = drafts.last().copied().or(cur) {
             self.prefetch_ngrams(&mut ahead, last)?;
@@ -179,5 +201,24 @@ impl Drafts for QwenEngine<'_> {
 
     fn keep(&mut self, kept: usize, pos: usize, rows: usize) -> Result<()> {
         self.keep_rows(kept, Span { pos, rows })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_vocabulary_is_drafted_from_while_two_of_eight_ids_are_rare() {
+        let width = |toks: &[u32]| {
+            let seen = toks.iter().fold(RareIds::default(), |r, &t| r.see(t));
+            seen.draft_width(151_936)
+        };
+        assert_eq!(width(&[]), DRAFT_IDS);
+        assert_eq!(width(&[65_535, 65_536, 7]), DRAFT_IDS);
+        assert_eq!(width(&[65_536, 7, 113_234]), 151_936);
+        assert_eq!(width(&[65_536, 65_536, 1, 2, 3, 4, 5, 6, 7]), DRAFT_IDS);
+        assert_eq!(RareIds(0xff).draft_width(1000), 1000);
+        assert_eq!(RareIds(0).draft_width(1000), 1000);
     }
 }

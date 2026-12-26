@@ -14,14 +14,14 @@
 # **Missing reference is RED, never a skip.** `tests/qwen-bench32.ids` and `tests/qwen-ngram.ids`
 # are produced by the checkpoint/reference lane (S7). While absent, those cells MUST fail loudly
 # so this script cannot pass vacuously.
-# **Cell ordering is load-bearing.** Refusals run first (only `--mtp`'s opens the GPU), then the layer-1 n-gram finite
-# decode cell, then the pinned bench32 cell and the paired sparse `--attn` A/B cell, then serve.
+# **Cell ordering is load-bearing.** Refusals run first, then the layer-1 n-gram finite
+# decode cell, then the pinned bench32 cell (plain, then `--mtp`) and the paired sparse `--attn` A/B cell, then serve.
 # The legality refusals touch no device memory, so `--expect-red` red-proofs on their fragments
 # complete in seconds.
 #
 # **Expected legality contract after S6 flips Qwen's row in `crates/core/src/legality.rs`:**
-#   - `--mtp`: Support; this member's artifact has no drafter/, so the engine refuses it when it
-#     builds the pin ("--mtp needs the artifact's drafter/")
+#   - `--mtp`: Support; the artifact's drafter/ holds the checkpoint's extra layer, and drafting
+#     with it changes no id
 #   - `--trace`: Refuse quoting `QWEN_TRACE_NOT_AVAILABLE` ("does not hand its router")
 #   - `--mode` (`int3-vq | int4 | hybrid`): FallbackLoudly (checkpoint owns FP8 expert format)
 #   - `--attn` (`dense | streaming | dsa | misa`): FallbackLoudly (QSA indexer is native; flag
@@ -49,18 +49,15 @@ IDS_REF=${QWEN_BENCH32_IDS:-$HERE/qwen-bench32.ids}
 NGRAM_IDS_REF=${QWEN_NGRAM_IDS:-$HERE/qwen-ngram.ids}
 
 # Expected stderr fragments from `crates/core/src/legality/messages.rs` for Qwen's post-S6 row.
-# Default quotes `crates/engine/src/qwen/pin.rs`'s `--mtp` error, `QWEN_TRACE_NOT_AVAILABLE`, and `QWEN_ATTN_IS_GDN_PLUS_QSA`
+# Default quotes `QWEN_TRACE_NOT_AVAILABLE` and `QWEN_ATTN_IS_GDN_PLUS_QSA`
 # ("toggles nothing"). Override via env only if testing a pre-flip or reworded const; a wrong
 # fragment MUST redden the gate.
-MTP_FRAG=${QWEN_MTP_FRAG:-"--mtp needs the artifact's drafter/"}
 TRACE_FRAG=${QWEN_TRACE_FRAG:-"does not hand its router"}
 ATTN_INERT_FRAG=${QWEN_ATTN_INERT_FRAG:-"toggles nothing"}
 
 # --- refusal cells. `--mode` falls back loudly, so `--trace` is reached directly: this arm does
-# not hand its router's scores to the pool, which the trace records. The `--mtp` refusal
-# comes from the engine with the device open, so it is a witnessed arm.
+# not hand its router's scores to the pool, which the trace records.
 qwen_refusal_cells "$TRACE_FRAG"
-refuse_open mtp "$MTP_FRAG" --mtp --bench 1
 # --- layer-1 n-gram injection cell: crosses bigram + trigram + dilated conv taps -----
 # Qwen's PLE hashed n-gram table is hosted at `layer_idx = 1` (`ple_layer_ids: [2]`, one-indexed).
 # Its dilated depthwise conv has kernel_size=4, dilation=3 -> state width (4-1)*3 = 9, reading
@@ -79,6 +76,11 @@ ok "8/8 layer-1 n-gram ids match $NGRAM_IDS_REF"
 cell "bench 32 against tests/qwen-bench32.ids"
 pinned_ids_cell bench32 "$IDS_REF" 32 --max-mem "$MEM" --ctx 2048 --bench 32
 ok "32/32 ids match $IDS_REF"
+cell "bench 32 with --mtp against the same ids"
+pinned_ids_cell bench32-mtp "$IDS_REF" 32 --max-mem "$MEM" --ctx 2048 --bench 32 --mtp
+# A run that never drafted has the plain ids and proves nothing.
+grep -q 'SPECULATIVE (MTP): .* [1-9][0-9]* of ' "$SCRATCH/bench32-mtp.err" || red bench32-mtp "no draft was accepted"
+ok "32/32 ids match with drafts accepted"
 
 # --- `--attn` inertness on the sparse path (tests/smoke-qwen-lib.sh) ------------------------
 attn_sparse_ab_cell "$ATTN_INERT_FRAG"
