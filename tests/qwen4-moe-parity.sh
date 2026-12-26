@@ -5,7 +5,5 @@
 #   tests/qwen4-moe-parity.sh [--expect-red[=FRAGMENT]] [artifact-dir] [max-mem-GiB]
 set -euo pipefail
 
-export QWEN_PARITY_MEMBER=qwen4-moe
-flag=()
-case ${1:-} in --expect-red*) flag=("$1"); shift ;; esac
-exec "$(dirname "$0")/qwen-parity.sh" "${flag[@]}" "${1:-/var/db/rivoli/qwen4-35b-a3b-fp8-art}" "${2:-100}"
+source "$(dirname "$0")/smoke-lib.sh"
+parity_member qwen4-moe /var/db/rivoli/qwen4-35b-a3b-fp8-art "$@"

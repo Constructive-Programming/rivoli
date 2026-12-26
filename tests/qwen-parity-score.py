@@ -4,6 +4,12 @@ the predicates. Deviceless; the last stderr line is the reason of a red.
 
   qwen-parity-score.py census <member> <fixture-dir>                      print the required cells
   qwen-parity-score.py score <member> <fixture-dir> <run-dir> <cell...>   judge the engine's files
+  qwen-parity-score.py show <member> <field>                              print one value of the member table
+  qwen-parity-score.py load32 <member> <cell-dir> <out-file>              a scored cell as the smoke gate's 32 ids
+
+A member's greedy reference is of one of two kinds. A sequential one is the reference's own reply, and
+says nothing past the first difference. A forced one is the reference's choice at every position of the
+engine's reply, so every difference is judged, and it holds for that reply alone.
 
 The counts, the band and the margin bound were fixed before any window was scored
 (docs/investigations/qwen4-35b-a3b-port.md, Round 20). They are constants here, never arguments, so
@@ -11,6 +17,7 @@ no invocation can shrink the sample and still pass.
 """
 import collections
 import hashlib
+import itertools
 import json
 import math
 import pathlib
@@ -20,13 +27,23 @@ import sys
 TOKENS = 256
 WINDOW_TEXTS, PROMPT_TEXTS = 40, 8  # the shared texts; a member scores the first `windows` of them
 BAND = math.log(1.01)
-MAX_SPLIT_MARGIN = 1.125
-# Every member with prompts ends a reply on one of these (the checkpoint's own generation config).
-STOP_IDS = json.loads((pathlib.Path(__file__).resolve().parent.parent / 'docs/measurement/qwen4-35b-a3b-reference'
-                       / 'generation_config.json').read_text(encoding='utf-8'))['eos_token_id']
+LOAD_IDS = 32  # what the smoke gate's load32 cell decodes
 EXECUTION = 'execution=sequential use_cache=True past_key_values, one input token per forward'
 
-Member = collections.namedtuple('Member', 'name windows prompts revision provenance pipeline arithmetic')
+
+def stop_ids(reference):
+    """The ids that end a reply, from the checkpoint's own generation config."""
+    config = pathlib.Path(__file__).resolve().parent.parent / 'docs/measurement' / reference / 'generation_config.json'
+    return json.loads(config.read_text(encoding='utf-8'))['eos_token_id']
+
+
+# lengths: the tokens of each shared text. index: the file that names a model directory's tensors.
+# max_margin: the largest reference margin at which the first party changes its own top token between two of
+# its own valid runs, so an engine's split at or below it says nothing about the engine.
+Member = collections.namedtuple(
+    'Member', 'name windows prompts revision provenance pipeline arithmetic execution lengths index stops forced '
+    'max_margin',
+    defaults=(EXECUTION, (TOKENS,) * WINDOW_TEXTS, 'manifest.json', stop_ids('qwen4-35b-a3b-reference'), False, 1.125))
 MEMBERS = {m.name: m for m in (
     Member(
         'qwen-flash-next', 24, 0, '236dfdf285828023ca3bcd3f37366c58a3469b13',
@@ -40,6 +57,20 @@ MEMBERS = {m.name: m for m in (
         'expert_arithmetic=first-party W8A8: e4m3 dynamic activations (amax/448 per 128) x e4m3 weights '
         '(128x128 scales), finegrained-fp8 batched_mm, fp32 in and fp32 out; everything outside the '
         'routed experts fp32, cast from bf16 after the load; n-gram table e4m3, its scale fp32'),
+    Member(
+        'glm53-flash', 40, 8, '46a050bec13002ad29ee795c16e61cf4fa3c4a9c',
+        'PROVENANCE=first-party W8A8, fp32 pipeline, layer-major scoring reference', 'pipeline=fp32',
+        'expert_arithmetic=first-party W8A8: e4m3 dynamic activations (amax/448 per 128) x e4m3 weights '
+        '(128x128 scales), finegrained-fp8 batched_mm for the routed experts and matmul_2d for the FP8 '
+        'linears, fp32 in and fp32 out; everything else fp32, cast from bf16 after the load',
+        execution='execution=layer-major use_cache=False, each sequence whole in one forward per layer, batch 1',
+        # Each text whole under tokenizer.json (sha256 19e77364) of that revision, no special tokens (2026-12-25).
+        lengths=(253, 240, 252, 255, 246, 254, 254, 253, 253, 214, 253, 236, 254, 254, 245, 253, 254, 244, 255, 204,
+                 252, 229, 253, 254, 243, 248, 254, 252, 253, 200, 252, 232, 242, 256, 247, 253, 254, 254, 251, 222),
+        index='model.safetensors.index.json', stops=stop_ids('glm53-flash-reference'), forced=True,
+        # The top-k summed in the opposite order, w09-law position 0; over 11,868 positions of windows and
+        # replies, that run and the bf16 one (docs/investigations/glm53-flash-port.md, section 5).
+        max_margin=2.6539535522460938),
 )}
 
 
@@ -101,6 +132,14 @@ def header_values(path, key):
     return [x.removeprefix(key) for x in split_file(path)[0] if x.startswith(key)]
 
 
+def corpus_values(path, pattern):
+    return [x for corpus in header_values(path, 'corpus=') for x in re.findall(pattern, corpus)]
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def prompt_ids(path):
     lines = header_values(path, 'prompt-ids ')
     demand(len(lines) == 1, f'{path}: {len(lines)} prompt-ids lines, want 1')
@@ -111,27 +150,35 @@ def check_header(path, member):
     header = split_file(path)[0]
     revisions = set(re.findall(r'\brev=(\S+)', '\n'.join(header)))
     demand(revisions == {member.revision}, f'wrong header: {path} names revision {sorted(revisions)}')
-    for want in (EXECUTION, member.arithmetic, member.provenance):
+    for want in (member.execution, member.arithmetic, member.provenance):
         got = {x for x in header if x.startswith(re.match(r'\w+', want)[0])}
         demand(got == {want}, f'wrong header: {path} says {sorted(got)}, want {want!r}')
     got = {x.split()[0] for x in header if x.startswith('pipeline')}
     demand(got == {member.pipeline}, f'wrong header: {path} says {sorted(got)}, want {member.pipeline!r}')
 
 
-def check_window(folder, refs, name):
+def check_window(folder, refs, name, length):
     ids, nll = refs / f'{name}.ids', refs / f'{name}.nll'
-    demand(len(ids_of(ids)) == TOKENS, f'short fixture: {ids} has not {TOKENS} ids')
-    demand(len(column(nll, float)) == TOKENS - 1, f'short fixture: {nll} has not {TOKENS - 1} rows')
+    demand(len(ids_of(ids)) == length, f'short fixture: {ids} has not {length} ids')
+    demand(len(column(nll, float)) == length - 1, f'short fixture: {nll} has not {length - 1} rows')
     # A reference holds only for the text it was scored on.
-    text = hashlib.sha256((folder / f'{name}.txt').read_bytes()).hexdigest()
+    text = sha256_of(folder / f'{name}.txt')
     for path in (ids, nll):
-        stated = [x for corpus in header_values(path, 'corpus=') for x in re.findall(r'\bsha256=(\S+)', corpus)]
-        demand(stated == [text], f'wrong header: {path} was scored on another text than {name}.txt')
+        demand(corpus_values(path, r'\bsha256=(\S+)') == [text], f'wrong header: {path} was scored on another text than {name}.txt')
 
 
-def margins(refs, name):
+def reply_length(member, path):
+    """The ids of the reply a reference is about: its own, or the engine's that it was forced on."""
+    if not member.forced:
+        return len(ids_of(path))
+    stated = corpus_values(path, r'\btokens=(\d+)')
+    demand(len(stated) == 1, f'wrong header: {path} does not say how long the scored text is')
+    return int(stated[0]) - len(prompt_ids(path))
+
+
+def margins(member, refs, name):
     """(runner-up id, top-two margin) of the reference at every position it can be left at. Where it ended
-    its reply, the stop id's own row is in the header, not in the rows."""
+    the reply, the stop id's own row is in the header, not in the rows."""
     path = refs / f'{name}.top2'
     ids, rows = ids_of(refs / f'{name}.ids'), split_file(path)[1]
     out = []
@@ -148,7 +195,8 @@ def margins(refs, name):
                 out.append((stop['top2'][2], stop['top2'][1] - stop['top2'][3]))
     except (ValueError, IndexError, KeyError, TypeError) as err:
         sys.exit(f'malformed fixture {path}: {err!r}')
-    demand(len(out) == min(TOKENS, len(ids) + 1), f'short fixture: {path} covers {len(out)} positions of {len(ids)} ids')
+    want = min(TOKENS, reply_length(member, refs / f'{name}.ids') + 1)
+    demand(len(out) == want, f'short fixture: {path} covers {len(out)} positions of {len(ids)} ids')
     return out
 
 
@@ -161,25 +209,25 @@ def census(member, folder):
         same_names(f'{refs}/*{suffix}', stems(refs, suffix), want)
         for name in want:
             check_header(refs / f'{name}{suffix}', member)
-    for name in windows:
-        check_window(folder, refs, name)
+    for name, length in zip(windows, member.lengths):
+        check_window(folder, refs, name, length)
     all_different([refs / f'{n}.nll' for n in windows], lambda p: tuple(column(p, float)))
     for name in prompts:
         prompt_ids(refs / f'{name}.ids')
-        margins(refs, name)
+        margins(member, refs, name)
     return windows, prompts
 
 
 def pooled_reason(refs, run, windows):
-    """Print the pooled paired dNLL; return why it is not an equivalence, or None."""
+    """Print the pooled paired dNLL of the windows, {name: tokens}; return why it is not an equivalence, or None."""
     if not windows:
         return 'no window was scored'
     d = []
-    for name in windows:
+    for name, length in windows.items():
         ref, got = (column(where / f'{name}.nll', float) for where in (refs, run))
         got_ids = ids_of(run / f'{name}.ids')
-        demand(len(ref) == len(got) == len(got_ids) == TOKENS - 1,
-               f'{name}: rows ref={len(ref)} engine={len(got)} ids={len(got_ids)}, want {TOKENS - 1}')
+        demand(len(ref) == len(got) == len(got_ids) == length - 1,
+               f'{name}: rows ref={len(ref)} engine={len(got)} ids={len(got_ids)}, want {length - 1}')
         delta = [b - a for a, b in zip(ref, got)]
         print(f'   {name}: N={len(delta)} mean dNLL={sum(delta) / len(delta):+.8f}')
         d.extend(delta)
@@ -196,27 +244,38 @@ def pooled_reason(refs, run, windows):
     return None
 
 
-def split_reason(refs, run, name):
-    """Print where the engine first leaves the reference; return why that is a defect, or None. The end
-    of a reply is a choice like any other, so an early or late stop is a split at that position, and an
-    early one is a near-tie only if a stop id is what the reference nearly chose. What the engine writes
-    after a split is not judged: the reference has no row for it."""
+def split_reasons(member, refs, run, name):
+    """Print where the engine leaves the reference; return why each of those is a defect. The end of a
+    reply is a choice like any other, so an early or late stop is a split at that position, and an early
+    one is a near-tie only if a stop id is what the reference nearly chose. After the first split a
+    sequential reference has no row for what the engine writes; a forced one has."""
     ref_path, got_path = refs / f'{name}.ids', run / f'{name}.ids'
     if prompt_ids(ref_path) != prompt_ids(got_path):
-        return f'{name}: prompt ids differ from the reference'
+        return [f'{name}: prompt ids differ from the reference']
+    if member.forced:
+        scored = [x for path in (ref_path, refs / f'{name}.top2') for x in header_values(path, 'engine_ids_sha256=')]
+        if scored != [sha256_of(got_path)] * 2:
+            return [f'{name}: the engine\'s reply has changed since the reference was scored on it (sha256 '
+                    f'{" ".join(sorted(set(scored)))}): recapture the greedy cells on {got_path}']
     ref, got = ids_of(ref_path), ids_of(got_path)
     demand(re.findall(r'\btokens=(\d+)', split_file(got_path)[0][0]) == [str(len(got))] and len(got) <= TOKENS,
            f'{got_path}: {len(got)} ids do not match its header')
-    if ref == got:
+    pairs = enumerate(itertools.zip_longest(ref, got, fillvalue='end'))
+    splits = [(at, ref_id, got_id) for at, (ref_id, got_id) in pairs if ref_id != got_id]
+    if not splits:
         print(f'   {name}: no split in {len(ref)} ids')
-        return None
-    at = next((i for i, (a, b) in enumerate(zip(ref, got)) if a != b), min(len(ref), len(got)))
-    ref_id, got_id = (ids[at] if at < len(ids) else 'end' for ids in (ref, got))
-    runner_up, margin = margins(refs, name)[at]
+    table = margins(member, refs, name)
+    judged = splits if member.forced else splits[:1]
+    return [r for r in (split_reason(member, name, split, table[split[0]]) for split in judged) if r]
+
+
+def split_reason(member, name, split, row):
+    """Print one split; return why it is a defect, or None."""
+    (at, ref_id, got_id), (runner_up, margin) = split, row
     print(f'   {name}: split at position {at}: reference {ref_id}, engine {got_id}, reference margin {margin:.6f}')
-    if margin > MAX_SPLIT_MARGIN:
-        return f'{name}: split at position {at} where the reference margin is {margin:.6f} > {MAX_SPLIT_MARGIN}'
-    if got_id == 'end' and runner_up not in STOP_IDS:
+    if margin > member.max_margin:
+        return f'{name}: split at position {at} where the reference margin is {margin:.6f} > {member.max_margin}'
+    if got_id == 'end' and runner_up not in member.stops:
         return f'{name}: the engine ended its reply at position {at}, where the reference runner-up {runner_up} is no stop id'
     return None
 
@@ -225,9 +284,9 @@ def score(member, folder, run, cells):
     refs = folder / member.name
     windows, prompts = census(member, folder)
     demand(len(set(cells)) == len(cells) and set(cells) <= {*windows, *prompts}, 'a scored cell is unknown or repeated')
-    reasons = [pooled_reason(refs, run, [n for n in windows if n in cells])]
+    reasons = [pooled_reason(refs, run, {n: tokens for n, tokens in zip(windows, member.lengths) if n in cells})]
     ran = [n for n in prompts if n in cells]
-    reasons += [split_reason(refs, run, n) for n in ran]
+    reasons += [r for n in ran for r in split_reasons(member, refs, run, n)]
     if len(cells) != len(windows) + len(prompts):
         reasons.append(f'debug subset: {len(cells)} of {len(windows) + len(prompts)} cells, never a verdict')
     reasons = [r for r in reasons if r]
@@ -235,11 +294,35 @@ def score(member, folder, run, cells):
     print(f'   {len(windows)} windows and {len(ran)} greedy prompts held')
 
 
+def load32(member, cell, out):
+    """Write the smoke gate's reference from a forced cell: the engine's reply, where the reference chose
+    each of its ids. `cell` is the capture's directory, which keeps the engine's file as <name>.txt."""
+    ref_path, got_path = cell / f'{cell.name}.ids', cell / f'{cell.name}.txt'
+    check_header(ref_path, member)
+    demand(header_values(ref_path, 'engine_ids_sha256=') == [sha256_of(got_path)] and prompt_ids(ref_path) == prompt_ids(got_path),
+           f'{ref_path} was not scored on {got_path}')
+    ref, got = ids_of(ref_path), ids_of(got_path)
+    demand(len(got) == LOAD_IDS <= len(ref), f'{cell}: {len(got)} engine ids and {len(ref)} reference ids, want {LOAD_IDS}')
+    splits = [f'{at} (reference {a}, engine {b})' for at, (a, b) in enumerate(zip(ref, got)) if a != b]
+    demand(not splits, f'{cell}: the reference disagrees at position {", ".join(splits)}: no reference written')
+    first, *header = [x for x in ref_path.read_text(encoding='utf-8').splitlines() if x.startswith('#')]
+    first = re.sub(r'\btokens=\d+', f'tokens={LOAD_IDS}', first)
+    cut = f'# cut=the first {LOAD_IDS} of {len(ref)} rows, equal to the engine reply they were scored on'
+    out.write_text('\n'.join([first, *header, cut, *map(str, got)]) + '\n', encoding='utf-8')
+    print(f'wrote {out}: {LOAD_IDS} ids')
+
+
 if __name__ == '__main__':
-    command, name, fixtures, *rest = sys.argv[1:]
+    command, name, *rest = sys.argv[1:]
     demand(name in MEMBERS, f'unknown member {name!r}, have {sorted(MEMBERS)}')
+    member, paths = MEMBERS[name], [pathlib.Path(x) for x in rest]
     if command == 'census':
-        print('\n'.join(cell for cells in census(MEMBERS[name], pathlib.Path(fixtures)) for cell in cells))
+        print('\n'.join(cell for cells in census(member, *paths) for cell in cells))
+    elif command == 'score':
+        score(member, *paths[:2], rest[2:])
+    elif command == 'load32':
+        load32(member, *paths)
     else:
-        demand(command == 'score', f'unknown command {command!r}')
-        score(MEMBERS[name], pathlib.Path(fixtures), pathlib.Path(rest[0]), rest[1:])
+        demand(command == 'show', f'unknown command {command!r}')
+        value = getattr(member, *rest)
+        print(value if isinstance(value, str) else json.dumps(value))

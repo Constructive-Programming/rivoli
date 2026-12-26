@@ -14,7 +14,7 @@
 #   smoke_serve_down
 #   refuse_open ; pinned_ids_cell ; load32_cell ; end_of_reply_cell ; long_prefill_cell <pass tokens> ;
 #   smoke_models_list ; smoke_stream_ordered [body] ; smoke_bad_effort <word> <fragment>
-#   determinism_member ; longctx_member       # the per-member wrappers of the two shared gates
+#   determinism_member ; longctx_member ; parity_member   # the per-member wrappers of the shared gates
 #   smoke_done                                # the --expect-red trailer + SMOKE GREEN
 #
 # Extracted 2026-12-10 from five smoke scripts that each carried a copy of every function here
@@ -435,6 +435,15 @@ longctx_member() { # $1 name, $2 default artifact, $3 default token budget, $4 t
     export LONGCTX_ARTIFACT=${LONGCTX_ARTIFACT:-$2}
     shift 4
     exec "$(dirname "${BASH_SOURCE[0]}")/qwen-longctx.sh" "$@"
+}
+
+# A member's parity gate: tests/qwen-parity.sh with its row of the scorer's table and its model directory.
+parity_member() { # $1 member, $2 default model directory, rest = the wrapper's "$@"
+    local flag=() artifact=$2
+    export QWEN_PARITY_MEMBER=$1
+    shift 2
+    case ${1:-} in --expect-red*) flag=("$1"); shift ;; esac
+    exec "$(dirname "${BASH_SOURCE[0]}")/qwen-parity.sh" "${flag[@]}" "${1:-$artifact}" "${2:-100}"
 }
 
 # Every cell green. Under --expect-red that is the failure: the gate did not see the plant.

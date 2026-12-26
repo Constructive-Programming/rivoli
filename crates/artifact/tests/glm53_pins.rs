@@ -45,7 +45,8 @@ fn upstream() -> impl Iterator<Item = &'static str> {
 #[test]
 fn the_directory_holds_exactly_the_pinned_files_and_they_hash_as_pinned() {
     // `anchor.md` is prose the docs registry gate owns; a byte pin would fight its corrections.
-    common::pins::assert_directory(DIR, PINS, &["anchor.md"]);
+    // Our own capture scripts are held to the references' hashes by `w8a8_capture_scripts.rs`.
+    common::pins::assert_directory(DIR, PINS, &["anchor.md", "w8a8-capture"]);
 }
 
 /// The shard table against its own header's totals, so a dropped or edited row reddens

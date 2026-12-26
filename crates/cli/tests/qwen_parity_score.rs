@@ -10,6 +10,8 @@
 #![allow(clippy::expect_used)] // meta-gate: a broken harness must panic loudly, not degrade
 
 mod common;
+#[path = "qwen_parity_score/forced.rs"]
+mod forced;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -18,7 +20,9 @@ use Want::{Green, Red};
 
 const MOE: &str = "qwen4-moe";
 const SIB: &str = "qwen-flash-next";
-/// The scorer's `MAX_SPLIT_MARGIN`, restated: a moved bound must redden here, not follow.
+/// The member whose greedy reference is forced on the engine's reply; `forced.rs` builds its fixtures.
+const GLM: &str = "glm53-flash";
+/// The sibling's `max_margin` in the scorer, restated: a moved bound must redden here, not follow.
 const BOUND: f64 = 1.125;
 /// The first of the checkpoint's `eos_token_id`s.
 const STOP_ID: &str = "248046";
@@ -30,7 +34,8 @@ enum Want {
     Red(&'static str),
 }
 
-type Case = (&'static str, &'static str, fn(&mut Sandbox), Want);
+type Change = fn(&mut Sandbox);
+type Case = (&'static str, &'static str, Change, Want);
 
 /// One case's own fixtures and run directory. Real copies: an edit through a link would rewrite
 /// the committed fixtures.
@@ -95,6 +100,27 @@ fn rows(path: &Path) -> Vec<String> {
     let body = read(path);
     let data = body.lines().filter(|l| !l.starts_with('#'));
     data.map(str::to_string).collect()
+}
+
+fn header_len(body: &str) -> usize {
+    body.lines().take_while(|l| l.starts_with('#')).count()
+}
+
+/// Keep the header and the first `n` rows.
+fn keep_rows(path: &Path, n: usize) {
+    let body = read(path);
+    let want = header_len(&body) + n;
+    let kept: Vec<&str> = body.lines().take(want).collect();
+    assert_eq!(kept.len(), want, "{} has fewer rows", path.display());
+    write(path, &unlines(kept));
+}
+
+fn set_row(path: &Path, at: usize, row: &str) {
+    edit(path, |body| {
+        let mut lines: Vec<&str> = body.lines().collect();
+        lines[header_len(body) + at] = row;
+        unlines(lines)
+    });
 }
 
 fn remove(path: &Path) {
@@ -230,14 +256,8 @@ impl Sandbox {
         found.unwrap_or_else(|| panic!("{cell}: no .top2 row of the wanted kind"))
     }
 
-    fn set_row(&self, cell: &str, at: usize, columns: &[String]) {
-        let path = self.refs(&format!("{cell}.top2"));
-        let old = &rows(&path)[at];
-        replace(
-            &path,
-            &format!("\n{old}\n"),
-            &format!("\n{}\n", columns.join(" ")),
-        );
+    fn set_top2(&self, cell: &str, at: usize, columns: &[String]) {
+        set_row(&self.refs(&format!("{cell}.top2")), at, &columns.join(" "));
     }
 
     /// The engine takes the reference's runner-up at `at`.
@@ -247,11 +267,7 @@ impl Sandbox {
 
     /// Cut the reference reply to the ids before `at`, ending by choice with this top-two margin.
     fn reference_ends(&self, cell: &str, at: usize, margin: f64) {
-        let top2 = self.refs(&format!("{cell}.top2"));
-        edit(&top2, |body| {
-            let head = body.lines().take_while(|l| l.starts_with('#')).count();
-            unlines(body.lines().take(head + at))
-        });
+        keep_rows(&self.refs(&format!("{cell}.top2")), at);
         let ids = self.refs(&format!("{cell}.ids"));
         let stop =
             format!(r#"# stop={{"position": {at}, "top2": [{STOP_ID}, {margin}, 11, 0.0]}}"#);
@@ -281,7 +297,7 @@ fn split_on_the_bound(sb: &mut Sandbox) {
     for (i, value) in [(2, BOUND + 1.0), (4, 1.0), (5, BOUND)] {
         columns[i] = value.to_string();
     }
-    sb.set_row("p4-plan", at, &columns);
+    sb.set_top2("p4-plan", at, &columns);
     sb.take_runner_up("p4-plan", at, &columns);
 }
 
@@ -293,7 +309,7 @@ fn stop_early(sb: &mut Sandbox, wanted: fn(&[String]) -> bool) {
 fn stop_early_on_a_stop_runner_up(sb: &mut Sandbox) {
     let (at, mut columns) = sb.find_row("p4-plan", near);
     columns[3] = STOP_ID.to_string();
-    sb.set_row("p4-plan", at, &columns);
+    sb.set_top2("p4-plan", at, &columns);
     sb.engine_says("p4-plan", |ids| ids.truncate(at));
 }
 
@@ -308,44 +324,60 @@ fn keep_cells(sb: &mut Sandbox, keep: impl Fn(usize, &str) -> bool) {
         .retain(|c| keep(index.next().expect("an index"), c));
 }
 
-const CASES: &[Case] = &[
+const fn unedited(member: &'static str, held: &'static str) -> Case {
+    ("unedited replay", member, |_| {}, Green(held))
+}
+
+/// What holds for every member, whatever its texts and its kind of reference.
+const EVERY_MEMBER: &[(&str, Change, Want)] = &[
     (
-        "green member",
-        MOE,
-        |_| {},
-        Green("40 windows and 8 greedy prompts held"),
-    ),
-    (
-        "green sibling",
-        SIB,
-        |_| {},
-        Green("24 windows and 0 greedy prompts held"),
-    ),
-    (
-        "offset outside, member",
-        MOE,
+        "offset above",
         |s| s.shift_nll(|_| 0.02),
         Red("outside +/-"),
     ),
     (
-        "offset outside, sibling",
-        SIB,
+        "offset below",
         |s| s.shift_nll(|_| -0.02),
         Red("outside +/-"),
     ),
     // alternating signs: a mean near zero under a spread the sample cannot resolve
     (
-        "underpowered, member",
-        MOE,
+        "underpowered",
         |s| s.shift_nll(alternating(1.0)),
         Red("underpowered dNLL"),
     ),
     (
-        "underpowered, sibling",
-        SIB,
-        |s| s.shift_nll(alternating(-1.0)),
-        Red("underpowered dNLL"),
+        "short nll",
+        |s| drop_last_line(&s.refs("w09-law.nll")),
+        Red("short fixture"),
     ),
+    (
+        "engine row missing",
+        |s| drop_last_line(&s.run("w10-data.nll")),
+        Red("w10-data: rows ref="),
+    ),
+    (
+        "text edited after scoring",
+        |s| edit(&s.fixture("w03-math.txt"), |b| format!("{b}edited\n")),
+        Red("another text"),
+    ),
+    (
+        "wrong execution header",
+        |s| {
+            replace(&s.refs("w02-code.nll"), "execution=", "execution=chunked ");
+        },
+        Red("wrong header"),
+    ),
+    (
+        "one window dropped",
+        |s| keep_cells(s, |i, _| i != 23),
+        Red("debug subset: "),
+    ),
+];
+
+const CASES: &[Case] = &[
+    unedited(MOE, "40 windows and 8 greedy prompts held"),
+    unedited(SIB, "24 windows and 0 greedy prompts held"),
     (
         "missing window text",
         MOE,
@@ -389,12 +421,6 @@ const CASES: &[Case] = &[
             copy(&s.fixture("w05-dialogue.txt"), &s.fixture("w06-howto.txt"));
         },
         Red("duplicate fixture"),
-    ),
-    (
-        "short nll",
-        MOE,
-        |s| drop_last_line(&s.refs("w09-law.nll")),
-        Red("short fixture"),
     ),
     (
         "short greedy ids",
@@ -468,18 +494,6 @@ const CASES: &[Case] = &[
         Red("malformed row"),
     ),
     (
-        "text edited after scoring, member",
-        MOE,
-        |s| edit(&s.fixture("w03-math.txt"), |b| format!("{b}edited\n")),
-        Red("another text"),
-    ),
-    (
-        "text edited after scoring, sibling",
-        SIB,
-        |s| edit(&s.fixture("w03-math.txt"), |b| format!("edited\n{b}")),
-        Red("another text"),
-    ),
-    (
         "reference names no text hash",
         SIB,
         |s| drop_lines(&s.refs("w03-math.nll"), "corpus="),
@@ -551,17 +565,14 @@ const CASES: &[Case] = &[
         |s| keep_cells(s, |i, c| i == 0 || c.starts_with('p')),
         Red("debug subset: 9 of 48"),
     ),
-    (
-        "one window dropped",
-        SIB,
-        |s| keep_cells(s, |i, _| i != 23),
-        Red("debug subset: 23 of 24"),
-    ),
 ];
 
 /// Why the case did not come out as the table says, if it did not.
 fn judge(tag: usize, &(name, member, change, want): &Case) -> Option<String> {
-    let mut sb = Sandbox::new(tag, member);
+    let mut sb = match member {
+        GLM => forced::sandbox(tag),
+        _ => Sandbox::new(tag, member),
+    };
     change(&mut sb);
     let out = sb.score();
     let (code, fragment, said) = match want {
@@ -572,7 +583,7 @@ fn judge(tag: usize, &(name, member, change, want): &Case) -> Option<String> {
     (!held).then(|| {
         let err = String::from_utf8_lossy(&out.stderr);
         format!(
-            "{name}: want exit {code} with {fragment:?}, got {}:\n{err}",
+            "{name} ({member}): want exit {code} with {fragment:?}, got {}:\n{err}",
             out.status
         )
     })
@@ -580,8 +591,13 @@ fn judge(tag: usize, &(name, member, change, want): &Case) -> Option<String> {
 
 #[test]
 fn the_scorer_holds_its_predicates() {
+    let shared = EVERY_MEMBER.iter().flat_map(|&(name, change, want)| {
+        [MOE, SIB, GLM].map(|member| (name, member, change, want))
+    });
+    let own = CASES.iter().chain(forced::CASES).copied();
+    let cases: Vec<Case> = shared.chain(own).collect();
     let verdicts: Vec<Option<String>> = std::thread::scope(|scope| {
-        let running: Vec<_> = CASES
+        let running: Vec<_> = cases
             .iter()
             .enumerate()
             .map(|(tag, case)| scope.spawn(move || judge(tag, case)))
@@ -593,7 +609,7 @@ fn the_scorer_holds_its_predicates() {
     });
     let examined = verdicts.len();
     assert!(
-        examined > 0 && examined == CASES.len(),
+        examined > 0 && examined == cases.len(),
         "examined {examined} cases"
     );
     let wrong: Vec<String> = verdicts.into_iter().flatten().collect();

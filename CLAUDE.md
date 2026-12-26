@@ -198,6 +198,10 @@ appears that enum dispatch cannot fill.
   (`tests/mtp-lossless-lib.sh`) for GLM-5.3-Flash at 100 and 40 GiB. Its other gates are
   `tests/determinism-glm53.sh` (`EXPERT_COPY=<dir>` for the packed experts), `tests/glm53-longctx.sh` and
   `tests/smoke-glm53.sh`. Red proofs §44. On-demand (GPU), not CI.
+- **glm53 parity** — `tests/glm53-parity.sh` (the body and scorer of `tests/qwen-parity.sh`): paired dNLL on 40
+  windows inside ±ln(1.01) against a vendored first-party W8A8 capture, and eight greedy replies. The capture was
+  forced on the engine's own replies, so every difference is judged, against the member's own margin bound; a changed
+  engine reply is RED until the greedy cells are captured again. Red proofs §44. On-demand (GPU), not CI.
 - **dspark lossless** — `tests/dspark-lossless.sh [--expect-red[=PROMPT]] [min-conf ...]`:
   every `--dspark` arm's ids equal to the target's own greedy ids at 256 tokens, on two prompts
   and each min-conf (default 0.85 and 0.7); first differing position printed, a 0-id compare is
@@ -241,7 +245,7 @@ appears that enum dispatch cannot fill.
   `docs/reference/kernel-inventory.md`'s table, both ends (DERIVED since 2026-11-18 — no
   hand-bumped floor), and `every_rust_kernel_has_a_gate_row_and_a_launchers_row` holds every
   Rust kernel (`touch_region` excepted, argued at `UNROWED`) to a bit-identity `ROWS` entry
-  that binds its C twin and a `=>` row; **66/66/0** as measured 2026-09-08 by `cargo test -p rivoli --no-default-features --test kernel_coverage -- --nocapture` (the figure stood at 61 for four milestones and nobody re-counted it — the same prose-drift class §13 caught in its own row count; `docs/reference/kernel-inventory.md` enumerates the same population row by row), and it rose past 61 when M17c's
+  that binds its C twin and a `=>` row; **125/125/0** as measured 2026-12-26 by `cargo test -p rivoli --no-default-features --test kernel_coverage -- --nocapture` (the figure stood at 61 for four milestones and at 66 for three months, and nobody re-counted it — the same prose-drift class §13 caught in its own row count; `docs/reference/kernel-inventory.md` enumerates the same population row by row), and it rose past 61 when M17c's
   `gqa_block_attend` landed with its launcher and `kernel_glimmer_block_attend.rs`. Its
   DEFERRED row opened and closed the table's **third** turn within one commit — the census
   REFUSED the stale row rather than letting it stand, which is the both-ends check doing what
