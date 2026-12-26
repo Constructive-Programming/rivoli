@@ -296,10 +296,11 @@ fi
 # body), Rust unrolls the block-size constant's tree (one per level): L1's `s_barrier 2 → 9`,
 # L4's `20 against 6` (rust-kernels.md §5). Pinned exactly, so a plant that removes one of the
 # unrolled barriers still reddens the row. `hash_rows`' hipcc elides one invalidate after a
-# barrier; `sync_threads` always emits it.
+# barrier; `sync_threads` always emits it. `gemm_bf16`'s hipcc shares nothing between lanes; Rust has a
+# body for few rows and one for tiles, each with one barrier a window (1 -> 2 on 2026-12-26).
 DIVERGE='argmax_reduce 2 2 9 9
 attn_res 3 3 10 10
-gemm_bf16 0 0 1 1
+gemm_bf16 0 0 2 2
 hash_rows 2 1 9 9
 kv_compress_decode 9 9 16 16
 kv_compress_prefill 8 8 15 15
