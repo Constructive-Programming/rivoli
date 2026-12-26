@@ -4691,3 +4691,22 @@ reference margin is 2.764473 > 2.6539535522460938`, exit 1, with the pooled NLL 
 cases of `crates/cli/tests/qwen_parity_score/forced.rs`, run on every `cargo test`: a missing and an extra reference row, a missing
 engine row, a first and a second split just above the member's bound, an early stop on another member's stop id, and a changed
 engine reply each redden with their own message, and two splits exactly on the bound hold.
+
+**Expert reads ahead of the router** (`crates/core/src/read_ahead/tests.rs`, `glm53_moe.rs::a_guess_does_not_change_the_bits`;
+planted, seen, restored, 2026-12-26):
+
+| plant | failure |
+|---|---|
+| a read in flight handed out as resident | `Raw, 1 rows, right, pass 0: 512 of 512 elements differ` |
+| a slot moved without waiting for the read into it | `Raw, 1 rows, another layer, pass 41: 512 of 512 elements differ` |
+| the slot of a read in flight not pinned | `lru: evicted in flight, by 4` (deviceless; it stayed green on the device) |
+| the second use of a read counted as a miss | left `[true, true, false]`, right `[true, false, false]` |
+
+The first form of the check that a slot moves in flight asked it of every arm and was red on `Records, 1 rows`: how many move
+depends on when the reads land. It is asked of the whole sweep.
+
+**Two reds of 2026-12-26 that were the gates' own.** `smoke-glm53.sh` asked for reasoning beside `17 x 3` and was red, `expected
+reasoning beside the answer`: the reply is 8 tokens, `</think>` and the seven of the answer, at low and at high effort, so
+nothing was lost; the cell now asks what the model does think about. `bit-identity.sh --census` was red on `gemm_bf16`,
+`0/2, 0/2; want 0/1, 0/1`: the kernel has had a second body since the register-tile change, with a barrier of its own, and the
+pinned count had not followed. Its device row was bit-identical throughout.

@@ -16,12 +16,21 @@ pub fn scratch_dir(tag: &str) -> PathBuf {
 
 /// An LRU pool of `budget` bytes taking batches of `max_batch`, with the smallest ring they need.
 pub fn lru_pool(geom: RoutedGeom, budget: usize, max_batch: usize) -> RoutedPool {
+    pool_under("lru", geom, (budget, max_batch))
+}
+
+/// [`lru_pool`] under another eviction `policy`.
+pub fn pool_under(
+    policy: &str,
+    geom: RoutedGeom,
+    (budget, max_batch): (usize, usize),
+) -> RoutedPool {
     let fetch = geom.fetch_shape(max_batch).charge(None);
     let cfg = PoolCfg {
         budget,
         top_k: 1,
         max_batch,
-        policy: "lru",
+        policy,
         two_q: TwoQSplit::default(),
         trace: None,
         arena_refresh: false,

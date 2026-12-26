@@ -45,6 +45,11 @@ pub trait HybridPolicy {
     /// MRU is NOT enough: `hit` already promotes the access to its tier's MRU end, and a
     /// big/skewed batch can still drain a whole tier past that end.
     fn protect(&mut self, k: u32) {
+        self.pin(k);
+    }
+    /// Keep `k` from eviction for the rest of this batch and leave its recency alone: for a key
+    /// that nothing has used.
+    fn pin(&mut self, k: u32) {
         self.geom().pinned.insert(k);
     }
     /// Undo [`Self::protect`] for `keys`, for a caller whose other keys stay protected across
@@ -379,7 +384,7 @@ impl HybridPolicy for HybridTwoQ {
         place_in_tier(admit_into!(self, a1in, am), k, tier, evicted)
     }
     fn protect(&mut self, k: u32) {
-        self.b.pinned.insert(k);
+        self.pin(k);
         // A1in is a FIFO and `get` leaves hits in place, so also move an actively-used
         // key to the young end (the 2Q recency intent, beyond the batch pin).
         if self.a1in.contains(k) {
@@ -495,7 +500,7 @@ impl HybridPolicy for HybridArc {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::cache::TwoQSplit;
@@ -557,9 +562,7 @@ mod tests {
     /// An unprotected key is evictable again, and the keys still protected are not.
     #[test]
     fn unprotect_frees_one_key_and_leaves_the_rest() {
-        for name in ["lru", "2q", "arc"] {
-            let strides = TierStrides { cold: 1, hot: 1 };
-            let mut p = policy_for(name, 2, strides, TwoQSplit::default()).unwrap();
+        for (name, mut p) in each_policy(2, TierStrides { cold: 1, hot: 1 }) {
             for k in [1, 2] {
                 p.admit(k);
             }
@@ -583,11 +586,14 @@ mod tests {
     /// The strides every test here runs at: 3-byte COLD slots, 4-byte HOT ones.
     const STRIDES: TierStrides = TierStrides { cold: 3, hot: 4 };
 
-    fn each_policy() -> Vec<(&'static str, Box<dyn HybridPolicy>)> {
+    pub(crate) fn each_policy(
+        budget: usize,
+        strides: TierStrides,
+    ) -> Vec<(&'static str, Box<dyn HybridPolicy>)> {
         ["lru", "2q", "arc"]
             .iter()
             .map(|&n| {
-                let p = policy_for(n, 100, STRIDES, TwoQSplit::default());
+                let p = policy_for(n, budget, strides, TwoQSplit::default());
                 (n, p.expect("known policy"))
             })
             .collect()
@@ -595,7 +601,7 @@ mod tests {
 
     #[test]
     fn byte_budget_and_residency_hold_for_all() {
-        for (name, mut p) in each_policy() {
+        for (name, mut p) in each_policy(100, STRIDES) {
             let mut s = Spec::new(100, 3, 4);
             // churny skewed workload well past capacity: a small hot core + rotating tail
             for i in 0..2000u32 {

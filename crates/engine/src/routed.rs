@@ -50,6 +50,7 @@ use rivoli_backend::{NULL_STREAM, memcpy_dtod_async};
 use rivoli_core::arena::{AllocOutcome, Arena, Reloc};
 use rivoli_core::cache;
 use rivoli_core::hybrid::HybridPolicy;
+use rivoli_core::read_ahead::ReadAhead;
 use rivoli_core::residency::FetchCharge;
 use std::collections::HashMap;
 use trace::open_trace;
@@ -174,6 +175,11 @@ pub struct RoutedPool {
     /// every byte of L's batch has landed. Deferring this way avoids plumbing a
     /// completion callback through the layer loop.
     pending_loaded: Vec<u32>,
+    /// The reads [`RoutedPool::read_ahead`] started that may not have landed; empty on every arm
+    /// that does not call it.
+    ahead: ReadAhead<Ticket>,
+    /// Slots moved while their guessed read was in flight, each behind that read.
+    moved_in_flight: u64,
     /// Largest selection one `submit` may carry (from `PoolCfg::max_batch`).
     max_batch: usize,
     /// Uncompressed decode destination for compressed-in-RAM pools (none otherwise).
@@ -266,6 +272,8 @@ impl RoutedPool {
             key_at: HashMap::new(),
             loaded: std::collections::HashSet::new(),
             pending_loaded: Vec::new(),
+            ahead: ReadAhead::default(),
+            moved_in_flight: 0,
             window: Vec::new(),
             max_batch: cfg.max_batch,
             scratch: layout.scratch,
@@ -414,6 +422,11 @@ impl RoutedPool {
         // wait before moving a slot on the null stream.
         if self.scratch.is_some() {
             rivoli_backend::device_sync()?;
+        }
+        // A guessed read may still be on its way into the slot: the copy goes behind it.
+        if let Some(t) = self.ahead.ticket(moved) {
+            self.moved_in_flight += u64::from(!self.fetch.landed(t));
+            self.fetch.wait(t, NULL_STREAM)?;
         }
         let src = self.ptr(r.hot, r.from) as *const u8;
         let dst = self.ptr(r.hot, r.to);
@@ -581,28 +594,37 @@ impl RoutedPool {
             "submit: {} experts exceeds the {MAX_BATCH}-slot batch scratch",
             sel.experts.len()
         );
-        // New batch: the previous layer's reads have all landed (its awaits + its
-        // end-of-layer sync), so its misses become `loaded` now; then clear the
-        // policy's per-batch pin set — `touch_hits`'s protect() and `admit_misses`'s
-        // admit() pin every touched key so a later miss's eviction can't reclaim it.
-        {
-            let done = std::mem::take(&mut self.pending_loaded);
-            if !done.is_empty() && self.scratch.is_some() {
-                rivoli_backend::device_sync()?;
-            }
-            for k in done {
-                self.mark_loaded(k);
-            }
-        }
-        self.policy.begin_batch();
+        self.settle_ahead((sel.layer, sel.experts), hold.len())?;
+        self.open_batch()?;
         for &e in hold {
             self.policy.protect(expert_key(sel.layer, e));
         }
         self.write_trace(sel, choice)?;
         let mut is_hit = [false; MAX_BATCH];
         self.touch_hits(sel, &mut is_hit);
-        self.admit_misses(sel, &is_hit)?;
+        let picks = sel.experts.iter().zip(is_hit);
+        let missing = picks.filter_map(|(&e, hit)| (!hit).then_some(expert_key(sel.layer, e)));
+        let missing: Vec<u32> = missing.collect();
+        self.misses += missing.len() as u64;
+        self.admit_misses(&missing)?;
         self.resolve(sel, &is_hit, out)
+    }
+
+    /// New batch: the previous layer's reads have all landed (its awaits + its
+    /// end-of-layer sync), so its misses become `loaded` now; then clear the
+    /// policy's per-batch pin set — `touch_hits`'s protect() and `admit_misses`'s
+    /// admit() pin every touched key so a later miss's eviction can't reclaim it. The reads
+    /// started ahead have not all landed: they stay pinned.
+    fn open_batch(&mut self) -> Result<()> {
+        let done = std::mem::take(&mut self.pending_loaded);
+        if !done.is_empty() && self.scratch.is_some() {
+            rivoli_backend::device_sync()?;
+        }
+        for k in done {
+            self.mark_loaded(k);
+        }
+        self.ahead.open_batch(&mut *self.policy);
+        Ok(())
     }
 
     /// Touch every hit first, so a later miss's admit can't evict it. The physical slot
@@ -612,14 +634,17 @@ impl RoutedPool {
         for (i, &e) in sel.experts.iter().enumerate() {
             let key = expert_key(sel.layer, e);
             if self.policy.hit(key) {
-                self.hits += 1;
+                // The first use of an expert read ahead is the miss its read was for.
+                let paid = self.ahead.claim(key);
+                self.misses += u64::from(paid);
+                self.hits += u64::from(!paid);
                 // THE CHECK. A hit hands the kernel a slot pointer and a resolved
                 // RESIDENT ticket, so nothing downstream waits. If the bytes never
                 // landed, the kernel reads uninitialised memory (NaN) or another
                 // expert's weights (finite, wrong, silent). Reported once per
                 // occurrence rather than fataling, so a run keeps going and the
                 // pattern is visible.
-                if !self.is_loaded(key) {
+                if self.ahead.ticket(key).is_none() && !self.is_loaded(key) {
                     tracing::error!(
                         "READ-BEFORE-WRITE: layer={} expert={e} counted as a cache HIT \
                          but its bytes never landed since admission. The kernel is \
@@ -635,15 +660,11 @@ impl RoutedPool {
     }
 
     /// Allocate the misses (evict + place + compact). Slots may relocate.
-    fn admit_misses(&mut self, sel: Selection<'_>, is_hit: &[bool; MAX_BATCH]) -> Result<()> {
+    fn admit_misses(&mut self, misses: &[u32]) -> Result<()> {
         let relocs_before = self.relocs;
-        let mut misses =
-            (sel.experts.iter().zip(is_hit)).filter_map(|(&e, &hit)| (!hit).then_some(e));
-        let n_miss = misses.clone().count();
-        self.misses += n_miss as u64;
         // Held until after the join: an error from a later admission must not skip the join
         // for the copies earlier admissions already enqueued.
-        let admitted = misses.try_for_each(|e| self.alloc(expert_key(sel.layer, e)));
+        let admitted = misses.iter().try_for_each(|&k| self.alloc(k));
         // The poison fills in `alloc` run on the DEFAULT stream; the reaper's
         // bounce->slot copies run on a `hipStreamNonBlocking` fetch stream, which does
         // not synchronise with it. Unordered, a fill could land AFTER the read and
@@ -661,7 +682,7 @@ impl RoutedPool {
         // and reader of a new one starts after this returns. `hipDeviceSynchronize` waits for
         // every stream, the null stream included. Once per batch is enough, also for a chain
         // (A to B, then C to A): the null stream runs its copies in order.
-        let trace_join = cfg!(feature = "trace") && n_miss > 0;
+        let trace_join = cfg!(feature = "trace") && !misses.is_empty();
         if self.relocs != relocs_before || trace_join {
             rivoli_backend::device_sync()?;
         }
@@ -687,5 +708,15 @@ impl Drop for RoutedPool {
             per_miss(disk),
             per_miss(ram),
         );
+        let [started, claimed] = self.ahead.counts();
+        if started > 0 {
+            tracing::info!(
+                "routed pool read ahead: {started} experts, {claimed} of the misses and at most {} for \
+                 nothing; {} slots moved with their read in flight; {} staging stalls",
+                started - claimed,
+                self.moved_in_flight,
+                self.slot_stalls(),
+            );
+        }
     }
 }

@@ -17,6 +17,7 @@ table, not something encoded in code names.
 | Inkling 2 Small | 594B / 17B | 384 (8) | SWA + full, sinks[^ink] | MXFP8, FP8, MXFP4[^small-fmt] | 6.4–7.5 / 3.3[^small-tps] | [31](https://artificialanalysis.ai/models/inkling-2-small) |
 | Qwen3.8-Flash-Next | 180B / 6B | 512+1 (10) | GDN + sparse[^qw] | FP8[^fp8] | 7.7 / 4.8[^qw-tps] | [28](https://artificialanalysis.ai/models/qwen3-8-flash-next) |
 | Qwen4-35B-A3B | 35B / 3B[^q4-p] | 256 (8) | GDN + sparse[^q4] | FP8[^fp8] | 33.8 / 24.5 / 13.8[^q4-tps] | — |
+| GLM-5.3-Flash | — | 288+1 (8) | KDA + sparse[^g53] | FP8[^fp8] | 5.1 / 4.4[^g53-tps] | — |
 
 ## Pipeline and verification
 
@@ -30,14 +31,15 @@ table, not something encoded in code names.
 | Inkling 2 Small | ✓ | ✓ | ✓ | ✓ | logits 1.5e-5[^small-ref] | 17/17 | F4 paired-dNLL bar[^small-f4] |
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓[^qw-ppl] | n-gram 8/8 ids[^qw-ref], dNLL in band[^qw-par], 1M context[^qw-1m] | 14/14 | — |
 | Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ | dNLL in band[^q4-par], 1M context[^q4-1m] | 21/21 | — |
+| GLM-5.3-Flash | —[^g53-conv] | ✓ | ✓ | ✓ | dNLL in band, one reply position out[^g53-par] | 21/21 | reply margin, 1M context |
 
 ✓ built and passing · ✗ refused at startup with the reason · — not built or not measured.
 "ids" means greedy token ids identical to the first-party reference on the pinned prompt.
 Every model runs text only: vision towers are left out of the artifact. Speculative decoding
-runs only where its drafter is converted as a separate artifact and verified to emit the
-target's own greedy ids: Muse Glimmer's DFlash drafter and DeepSeek-V4.1's three DSpark draft
-layers. Every other model's multi-token-prediction head is refused at startup with the
-reason. The repository's `docs/` hold the evidence for every row; see the [docs index](https://github.com/Constructive-Programming/rivoli/blob/main/docs/00-orientation/INDEX.md).
+runs only where it is verified to emit the target's own greedy ids: Muse Glimmer's DFlash
+drafter, DeepSeek-V4.1's three DSpark draft layers, and the extra layer that Qwen4-35B-A3B and
+GLM-5.3-Flash carry in the checkpoint itself (`--mtp`). Every other model's
+multi-token-prediction head is refused at startup with the reason. The repository's `docs/` hold the evidence for every row; see the [docs index](https://github.com/Constructive-Programming/rivoli/blob/main/docs/00-orientation/INDEX.md).
 
 [^aa]: Parameter counts (total / active per token) and Intelligence Index scores as
     published by [Artificial Analysis](https://artificialanalysis.ai/) on its v5.0.2 index,
@@ -154,6 +156,21 @@ reason. The repository's `docs/` hold the evidence for every row; see the [docs 
     −0.0001, 95% interval [−0.0065, +0.0063], inside the ±ln(1.01) band. The first 32 greedy ids
     of the reference prompt are identical; longer replies leave the reference at near-ties.
     2026-12-23.
+
+[^g53]: Hybrid: 34 Kimi Delta Attention (linear) layers and 11 indexed sparse-attention layers over a
+    512-wide latent, with a shared expert beside the routed ones and four residual streams.
+
+[^g53-conv]: No converter needed: the engine reads the Hugging Face snapshot in place. `pack_snapshot`
+    can write a lossless packed copy of the experts, 82% of their size, for `--expert-copy`.
+
+[^g53-tps]: `--max-mem 100`, packed experts streamed from NVMe, with speculative decoding (`--mtp`) /
+    without it. 160 tokens, a code prompt, `--ctx 4096`, 2026-12-26: 5.10, 5.08 and 5.06 tok/s; 4.42, 4.36
+    and 4.36. The text is identical in all arms.
+
+[^g53-par]: Paired dNLL against the first-party FP8 path on 40 texts, 9,787 positions: mean +0.0025,
+    95% interval [−0.0033, +0.0082], inside the ±ln(1.01) band. On eight greedy replies, 2,048
+    positions, 66 choices differ, and one of them where the reference is surer (2.76) than the 2.65 at
+    which it still contradicts itself. That check therefore fails. 2026-12-26.
 
 [^qw-1m]: A 1,023,568-token prompt prefilled, and a number planted a tenth of the way in
     returned exactly. The prefill took 22.9 hours, 2026-12-02.

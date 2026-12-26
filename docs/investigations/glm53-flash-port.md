@@ -1,7 +1,7 @@
 ---
 status: live
 scope: glm
-verdict: DECODES AND SERVES, NOT YET SCORED AGAINST A FULL-SIZE REFERENCE. GLM-5.3-Flash (HF glm5_next, zai-org/GLM-5.3-Flash @ 46a050bec13002ad29ee795c16e61cf4fa3c4a9c, 45 text layers = 34 Kimi-delta linear + 11 indexed sparse latent attention without RoPE, 4-stream hyper-connected residual, 288 experts top-8, block-128 FP8) runs from its upstream snapshot in place, 283.59 GiB of experts streamed over 14.27 GiB resident. Every sublayer is scored on the device against a first-party tiny-model anchor; the full model has no first-party ids or NLLs yet, because that needs the ROCm Python environment rebuilt, so tests/smoke-glm53.sh is red at its reference cell by design. First decode 3.43 tok/s at 90 GiB over 48 tokens. Owed: the first-party W8A8 reference and the parity gate, the 1M gate, drafting with the checkpoint's own extra layer. The expert weights code to 80.2% at order 0, and the lossless compressed pool is the first speed work.
+verdict: DECODES AND SERVES; THE FULL-SIZE PARITY GATE PASSES ITS NLL HALF AND IS RED ON ONE REPLY POSITION. GLM-5.3-Flash (HF glm5_next, zai-org/GLM-5.3-Flash @ 46a050bec13002ad29ee795c16e61cf4fa3c4a9c, 45 text layers = 34 Kimi-delta linear + 11 indexed sparse latent attention without RoPE, 4-stream hyper-connected residual, 288 experts top-8, block-128 FP8) runs from its upstream snapshot in place, 283.59 GiB of experts streamed over 14.27 GiB resident. Paired dNLL against first-party W8A8 on 9,787 positions is +0.0025 [-0.0033, +0.0082], inside ln(1.01); of 2,048 reply positions one differs at a reference margin of 2.764 over the pre-registered 2.654. Losslessly packed experts (82% of raw), drafting with the checkpoint's own extra layer and expert reads started before attention keep the ids; at 100 GiB, 4.38 tok/s plain and 5.08 with --mtp. Owed: a ruling on that position, and the 1M gate.
 ---
 
 # GLM-5.3-Flash (`glm5_next`): the port record
@@ -48,9 +48,10 @@ was decided, and what is measured. Identity, tensor families and the shard heade
 | `glm53_flash_anchor.rs`: first-party tiny model, bf16 and W8A8, defect matrix | green, deviceless |
 | kernels, linear layer, sparse layer, mixture, snapshot: device suites | green 2026-12-25, witness CLEAN |
 | chat encoder against the first party's template rendered in a sandbox | green, deviceless |
-| the shared code against the other members: Qwen3.8, Qwen4 and V4.1 teacher-forced NLLs before and after | byte-identical on 773, 773 and 766 tokens (up to the kernels' commit) |
+| the shared code against the other members: Qwen3.8, Qwen4 and V4.1 teacher-forced NLLs before and after | byte-identical on 773, 773 and 766 tokens, last on 2026-12-26 with the prefill kernels and the early reads in |
 | `tests/glm53-mtp-lossless.sh`: `--mtp` ids equal to plain greedy, 5 prompts at 100 and 40 GiB | green 2026-12-26 |
 | `tests/determinism-glm53.sh` at 100 and 40 GiB, `tests/glm53-longctx.sh` at 32k (27,205 tokens in 514.9 s, needle exact) | green 2026-12-26, packed experts |
+| `tests/smoke-glm53.sh`: 21 cells, the refusals, the server's two channels, 32 reference ids | green 2026-12-26, packed experts |
 | `tests/glm53-parity.sh`: full-size first-party W8A8 reference | NLL half green, RED on one of 2,048 reply positions (§5) |
 
 ## 4. Measured
@@ -97,6 +98,20 @@ experts, 232 GB, at about 8 GB/s: what is left is mostly the disk.
 | prose | 3 | 4.96 | 60.4% |
 
 One draft is kept: deeper ones gain on code and lose on prose, because each further row brings experts of its own to read.
+
+**Reads that start before attention** (2026-12-26, packed experts, 100 GiB, 160 tokens, the code prompt, off and on
+alternated, every witness CLEAN, one text md5 in all twelve arms). Before a mixture layer's attention its own router scores the
+streams as they stand, and the missing ones of the four best experts a row start loading. The real router decides alone:
+
+| mode | off, tok/s | on, tok/s | mean |
+|---|---|---|---|
+| plain | 4.17, 4.11, 4.08 | 4.42, 4.36, 4.36 | +6.3% |
+| `--mtp` | 4.83, 4.78, 4.81 | 5.10, 5.08, 5.06 | +5.7% |
+
+At 90 GiB four is also the best depth: six gives +5% plain and +1% with drafts, eight gives nothing, because wrong guesses
+take slots and bandwidth (15% of four's reads are not used while listed, 24% of six's, 34% of eight's). Passes wider than one
+submit are left alone; they already read one batch ahead. Three parity windows (694 positions) and four of the replies are
+byte-identical with and without the early reads.
 
 ## 5. The full-size reference and the parity gate
 

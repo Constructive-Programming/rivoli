@@ -199,7 +199,7 @@ impl RoutedGeom {
 
     /// The reads (and staging slots) a miss costs: the fewest any expert takes, and the most that
     /// one layer's experts take beyond that together. A batch is of one layer, so the two bound it.
-    fn reads(&self) -> (usize, usize) {
+    pub(super) fn reads(&self) -> (usize, usize) {
         let counts: Vec<usize> = self.at.windows(2).map(|w| w[1] - w[0]).collect();
         let least = counts.iter().copied().min().unwrap_or(0);
         let extra = |layer: &[usize]| layer.iter().map(|n| n - least).sum();

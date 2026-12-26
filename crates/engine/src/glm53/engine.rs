@@ -17,13 +17,14 @@ use crate::resident::PinCfg;
 use crate::seam::{Fetched, PrefillProgress};
 use crate::telemetry::{Phase, Phases};
 use crate::v4::forward::{Embed, Hc, HcGeom, HcOut, SubNorm, hc_pre, join_layer};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use rivoli_artifact::glm53_config::Glm53TextConfig;
 use rivoli_backend::{
     NULL_STREAM, launch_gemv_bf16, launch_rmsnorm_batch, rivoli_hc_blend_only,
 };
 use std::time::Instant;
 
+mod ahead;
 mod draft;
 pub use draft::DRAFTS;
 use draft::Drafter;
@@ -139,6 +140,17 @@ impl Streams {
         ensure!(rc == 0, "the streams' mean failed with status {rc}");
         Ok(())
     }
+}
+
+/// What the hyper-connection of a layer's attention or feed-forward half reads.
+fn sub_norm(layer: &LayerPin, ffn: bool) -> Result<SubNorm> {
+    let Residual::Streams(mix) = &layer.residual else {
+        bail!("the layer has no residual streams");
+    };
+    Ok(SubNorm {
+        w: mix[usize::from(ffn)],
+        norm: layer.norm[usize::from(ffn)],
+    })
 }
 
 /// Bytes of one `[hidden]` row.
@@ -270,10 +282,21 @@ impl Glm53Engine {
         );
         // SAFETY: `h[0]` holds `rows >= ids.len()` rows of every stream.
         unsafe { embed.run(ids, to) }?;
+        let n = ids.len();
+        self.guess(0, n)?;
         for l in 0..self.d.layers {
-            self.halves(|e, ffn| e.sublayer(l, ids.len(), ffn))?;
+            self.halves(|e, ffn| match ffn {
+                false => {
+                    e.read_ahead(l, n)?;
+                    e.sublayer(l, n, false)
+                }
+                true => {
+                    e.sublayer(l, n, true)?;
+                    e.guess(l + 1, n)
+                }
+            })?;
         }
-        self.seen += ids.len();
+        self.seen += n;
         Ok(())
     }
 
@@ -295,15 +318,8 @@ impl Glm53Engine {
 
     /// One half of layer `l` inside its hyper-connection.
     fn sublayer(&mut self, l: usize, n: usize, ffn: bool) -> Result<()> {
-        let (geom, half) = (self.geom(), usize::from(ffn));
-        let layer = self.pin.layer(l)?;
-        let Residual::Streams(mix) = &layer.residual else {
-            bail!("layer {l} has no residual streams");
-        };
-        let w = SubNorm {
-            w: mix[half],
-            norm: layer.norm[half],
-        };
+        let geom = self.geom();
+        let w = sub_norm(self.pin.layer(l)?, ffn).with_context(|| format!("layer {l}"))?;
         self.streams.collapse(geom, n, w)?;
         let span = Span {
             pos0: self.seen,

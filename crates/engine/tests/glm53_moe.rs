@@ -16,6 +16,10 @@
 //! records themselves in a table launch and through the unpack slot in a tile. Two defects are
 //! planted in the operands: another expert's record, and an unpack slot left as the expert before.
 //!
+//! **Reads ahead.** The same rows after a guess give the same bits: a right guess, one of another
+//! row, one of another layer whose reads the next submit must keep and move, and one the pool has
+//! no room for.
+//!
 //! The tiny vendored snapshot is not used: it holds four experts at a hidden width of one fp8 block
 //! and its goldens have no activation quantisation.
 //!
@@ -28,7 +32,7 @@ mod common;
 
 use common::{
     BF16_WAVE, DeviceBuf, Gemv, Lcg, assert_bits, back, dev, draws, f32b, f32v, glm53_dims,
-    lru_pool, rbf16, scratch_dir, serial_fold, u16b, w8a8_qdq, zeros,
+    pool_under, rbf16, scratch_dir, serial_fold, u16b, w8a8_qdq, zeros,
 };
 use rivoli_artifact::format::copy::{stamp_revision, write_copy_layer};
 use rivoli_artifact::format::{
@@ -320,9 +324,13 @@ impl Snapshot {
 
     /// A pool of `slots` experts.
     fn pool(&self, slots: usize) -> RoutedPool {
+        self.pool_under("lru", slots)
+    }
+
+    fn pool_under(&self, policy: &str, slots: usize) -> RoutedPool {
         let geom = RoutedGeom::new(&self.0).unwrap();
         let budget = slots * geom.pool_stride();
-        lru_pool(geom, budget, BATCH)
+        pool_under(policy, geom, (budget, BATCH))
     }
 }
 
@@ -451,9 +459,7 @@ fn small_pools_give(all: &[Vec<f32>], rig: &mut Rig, disk: &Snapshot) {
             warm > 0 && mixed.iter().all(|&m| m > 0),
             "{slots}: {mixed:?}"
         );
-        for (i, (want, got)) in all.iter().zip(&got).enumerate() {
-            assert_bits(want, got, &format!("{slots} slots, pass {i}"));
-        }
+        all_bits(all, &got, &format!("{slots} slots"));
     }
 }
 
@@ -468,9 +474,7 @@ fn a_packed_copy_gives_the_raw_pools_bits() {
     let want = play_whole(&mut Rig::new(&world), &raw);
     let mut rig = Rig::over(&world, Held::Records);
     let got = play_whole(&mut rig, &packed);
-    for (i, (want, got)) in want.iter().zip(&got).enumerate() {
-        assert_bits(want, got, &format!("records, pass {i}"));
-    }
+    all_bits(&want, &got, "records");
     small_pools_give(&want, &mut rig, &packed);
 
     // Another expert's record in the favourite's place, table and tile alike.
@@ -486,6 +490,102 @@ fn a_packed_copy_gives_the_raw_pools_bits() {
     let disk = Snapshot::write(&stale, "glm53-moe-stale");
     let (bad, ..) = play(&mut Rig::new(&world), &disk, 2 * BATCH);
     leaves(&got, &bad, "a stale unpack slot", |rows| rows > 2);
+}
+
+/// What stands for a row when its layer is guessed, by the step.
+type Guess = fn(usize, Range<usize>) -> (usize, Range<usize>);
+
+/// Rounds over the rows of both layers, `width` a step, each step after `guess`'s reads and at once,
+/// so they are in flight. Returns the outputs.
+fn play_ahead(
+    rig: &mut Rig,
+    pool: &mut RoutedPool,
+    (width, guess): (usize, Option<Guess>),
+) -> Vec<Vec<f32>> {
+    let mut outs = Vec::new();
+    for step in 0..120 {
+        let (layer, at) = (step % LAYERS, step * 7 % (ROWS - width));
+        let rows = at..at + width;
+        if let Some(guess) = guess {
+            let (layer, rows) = guess(layer, rows.clone());
+            let r = Rows {
+                x: rig.x.ptr().cast::<f32>().wrapping_add(rows.start * HIDDEN),
+                n: rows.len(),
+                out: std::ptr::null_mut(),
+            };
+            let n = r.n;
+            // SAFETY: live rows, and the pass before has joined the device.
+            unsafe { rig.scratch.score(&rig.pin, r) }.unwrap();
+            rig.scratch.read_ahead((&rig.pin, layer), pool, n).unwrap();
+        }
+        outs.push(rig.mixture(pool, layer, rows));
+    }
+    outs
+}
+
+/// A guess moves reads and nothing else. Of a right one every read is used and is still one miss;
+/// of a wrong one the slots stay the reads' own while the pass admits its experts around them; a
+/// tile's batches find reads of another width in flight; and a pool of one batch, which has no room
+/// to guess in, reads nothing.
+#[test]
+fn a_guess_does_not_change_the_bits() {
+    let world = World::draw_packable();
+    let narrow: &[(&str, usize, Guess)] = &[
+        ("right", 3 * BATCH, |l, rows| (l, rows)),
+        ("another row", 3 * BATCH, |l, r| {
+            (l, ROWS - r.end..ROWS - r.start)
+        }),
+        ("another layer", 2 * BATCH + 8, |l, rows| (1 - l, rows)),
+        ("no room", BATCH, |l, rows| (l, rows)),
+    ];
+    let tile: &[(&str, usize, Guess)] = &[("part of a tile", 3 * BATCH, |l, r| {
+        (l, r.start..r.start + 2)
+    })];
+    let mut moved = 0;
+    for held in [Held::Raw, Held::Records] {
+        let disk = Snapshot::write_as(&world, "glm53-moe-ahead", held);
+        let mut rig = Rig::over(&world, held);
+        for (width, guesses) in [(1, narrow), (2, narrow), (24, tile)] {
+            let mut stock = disk.pool(LAYERS * EXPERTS);
+            let want = play_ahead(&mut rig, &mut stock, (width, None));
+            assert_eq!(stock.read_ahead_counts(), [0, 0]);
+            for &(name, slots, guess) in guesses {
+                // The shipped default, which may evict a slot admitted moments ago.
+                let mut pool = disk.pool_under("2q", slots);
+                let got = play_ahead(&mut rig, &mut pool, (width, Some(guess)));
+                let what = format!("{held:?}, {width} rows, {name}");
+                all_bits(&want, &got, &what);
+                moved += counted(&pool, name, &what);
+            }
+        }
+    }
+    // How many depends on when the reads land.
+    assert!(moved > 0, "no slot moved with its read in flight");
+}
+
+/// The pool's counts after [`play_ahead`] under the guess `name`. Returns the slots moved in flight.
+fn counted(pool: &RoutedPool, name: &str, what: &str) -> u64 {
+    let ([started, used], moved) = (pool.read_ahead_counts(), pool.moved_in_flight());
+    println!("{what}: {started} read ahead, {used} used, {moved} moved in flight");
+    assert!(pool.misses() >= used, "{what}: a used read is a miss");
+    match name {
+        "right" => assert!(
+            started > 0 && used == started,
+            "{what}: {used} of {started}"
+        ),
+        "no room" => assert_eq!(started, 0, "{what}"),
+        "part of a tile" => assert!(used > 0, "{what}: {used} of {started}"),
+        _ => assert!(started > used, "{what}: {used} of {started}"),
+    }
+    moved
+}
+
+/// Every pass of `got` has the bits of `want`'s.
+fn all_bits(want: &[Vec<f32>], got: &[Vec<f32>], what: &str) {
+    assert_eq!(want.len(), got.len(), "{what}: passes");
+    for (i, (want, got)) in want.iter().zip(got).enumerate() {
+        assert_bits(want, got, &format!("{what}, pass {i}"));
+    }
 }
 
 /// The planted run `bad` must differ from `good` in every pass whose row count `sees` the defect.

@@ -357,6 +357,16 @@ impl AsyncFetch {
         self.slot_stalls
     }
 
+    /// The staging slots, which bound the reads in flight.
+    pub fn ring(&self) -> usize {
+        self.slot_next.len()
+    }
+
+    /// Has `t`'s data landed? A host poll that waits for nothing.
+    pub fn landed(&self, t: Ticket) -> bool {
+        self.slot_tl[usize::from(t.slot)].completed() >= t.value
+    }
+
     /// Take a staging slot whose previous read's bounce copy has retired.
     ///
     /// This is the reuse gate the old per-batch `queued = 0` reset skipped: an integer
@@ -714,6 +724,11 @@ mod tests {
     /// `scan_free` is pure round-robin over the miss sequence. `AsyncFetch::slot_stalls()` is
     /// the observable that falsifies that precondition: non-zero means it did not hold and a
     /// determinism comparison over that run is unsound.
+    ///
+    /// CORRECTED 2026-12-26: a GLM-5.3-Flash decode also reads device progress when it retires a
+    /// guessed read (`RoutedPool::settle_ahead`), and may submit with guessed copies in flight. Which
+    /// slots are pinned, hence evicted, can then differ between two runs. The ids may not:
+    /// `glm53_moe.rs` holds the bits under every residency, `tests/determinism-glm53.sh` the ids.
     ///
     /// What the assertions below have teeth against is the contrapositive — that an un-landed
     /// slot is never issued and does change the hand-out. Red-proofed 2026-08-17 by making

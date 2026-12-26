@@ -66,8 +66,11 @@ impl RoutedPool {
         // A resident expert's data is already there, so it carries the RESIDENT ticket
         // (value 0, satisfied on arrival) — unless a compressed hit's decode replaces it.
         // Every expert therefore has a ticket and the caller has one code path — there is no
-        // residency bool for anyone to branch on.
-        out.tickets.resize(sel.experts.len(), Ticket::RESIDENT);
+        // residency bool for anyone to branch on. An expert read ahead is a hit whose bytes may
+        // still be on their way: it carries its read's ticket.
+        let keys = sel.experts.iter().map(|&e| expert_key(sel.layer, e));
+        let on_hand = keys.map(|k| self.ahead.ticket(k).unwrap_or(Ticket::RESIDENT));
+        out.tickets.extend(on_hand);
         for (i, &e) in sel.experts.iter().enumerate() {
             let hit_ticket = is_hit[i].then_some(&mut out.tickets[i]);
             let t = self.resolve_one(&sel, i, hit_ticket)?;

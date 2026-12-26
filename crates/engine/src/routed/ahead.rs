@@ -20,9 +20,16 @@
 //! Both are safe only at the point the prefill loop calls them: batch `i`'s reads have landed
 //! (joined) and no kernel is in flight, so the relocation copy races nothing and batch
 //! `i`'s misses can be marked loaded.
+//!
+//! **Before the router.** [`RoutedPool::read_ahead`] starts reads for experts a caller only
+//! guesses its next selection will hold. It moves reads earlier and decides nothing else: the
+//! selection is submitted as ever, and an expert of it that was read ahead comes back behind its
+//! read's own ticket. [`ReadAhead`](rivoli_core::read_ahead::ReadAhead) keeps the reads that have
+//! not landed.
 
-use super::{ExpertSlot, ResolvedBatch, RoutedPool, Selection, expert_key, slot_at};
+use super::{ExpertSlot, MAX_BATCH, ResolvedBatch, RoutedPool, Selection, expert_key, slot_at};
 use anyhow::{Context, Result, ensure};
+use rivoli_backend::{NULL_STREAM, device_sync};
 
 impl RoutedPool {
     /// [`Self::submit_holding`] holding nothing: the one-batch-at-a-time protocol.
@@ -56,6 +63,89 @@ impl RoutedPool {
     /// admitted needs two, and with one the admission would find nothing it may evict.
     pub fn holds_two(&self, batch: usize) -> bool {
         self.scratch.is_none() && self.arena.budget() >= 2 * batch * self.geom.pool_stride()
+    }
+
+    /// Start reads for those of `guess`, distinct experts of `layer` in the order they matter, that
+    /// are not resident. The ones that are stay through these admissions and are not counted as
+    /// used. Reads as many as leave room for the selection to come, in the arena and in the fetch
+    /// ring; a pool of one batch reads nothing.
+    ///
+    /// As at a submit, no launch may still read a slot.
+    pub fn read_ahead(&mut self, layer: usize, guess: &[usize]) -> Result<()> {
+        ensure!(
+            self.scratch.is_none() && guess.len() <= MAX_BATCH,
+            "read_ahead of {} experts, of {MAX_BATCH} at most, over raw slots or records",
+            guess.len()
+        );
+        for &e in guess {
+            self.geom.addressable(layer, e)?;
+        }
+        self.settle_ahead((layer, &[]), 0)?;
+        self.open_batch()?;
+        let resident = |&e: &usize| self.resident(layer, e);
+        let (held, mut due): (Vec<usize>, Vec<usize>) = guess.iter().partition(|e| resident(e));
+        for &e in &held {
+            self.policy.pin(expert_key(layer, e));
+        }
+        due.truncate(self.room_ahead(held.len()));
+        let keys: Vec<u32> = due.iter().map(|&e| expert_key(layer, e)).collect();
+        self.admit_misses(&keys)?;
+        let sel = Selection {
+            layer,
+            experts: &due,
+            fold: crate::fetch::asyncfetch::FetchFolds::OFF,
+        };
+        let mut reads = ResolvedBatch::default();
+        self.resolve(sel, &[false; MAX_BATCH], &mut reads)?;
+        // They are `ahead`'s to mark loaded: the next batch opens before they land.
+        self.pending_loaded.clear();
+        self.ahead.start(keys.into_iter().zip(reads.tickets));
+        Ok(())
+    }
+
+    /// The experts [`Self::read_ahead`] may read beside `held` pinned ones, the reads still in
+    /// flight and a whole batch of misses.
+    fn room_ahead(&self, held: usize) -> usize {
+        let taken = self.max_batch + self.ahead.len();
+        let slots = self.arena.budget() / self.geom.pool_stride();
+        let reads = self.fetch.ring() / self.geom.reads().0.max(1);
+        slots
+            .saturating_sub(taken + held)
+            .min(reads.saturating_sub(taken))
+    }
+
+    /// Retire the guessed reads that have landed, except those `sel` is about to claim; and wait
+    /// for all of them where their pinned slots, `sel` and `held` more would overfill the pool.
+    pub(super) fn settle_ahead(
+        &mut self,
+        (layer, experts): (usize, &[usize]),
+        held: usize,
+    ) -> Result<()> {
+        if self.ahead.is_empty() {
+            return Ok(());
+        }
+        let selected = |k| experts.iter().any(|&e| expert_key(layer, e) == k);
+        let mut landed = self.ahead.retire(selected, |t| self.fetch.landed(t));
+        let pinned = self.ahead.len() + experts.len() + held;
+        if pinned * self.geom.pool_stride() > self.arena.budget() {
+            for t in self.ahead.tickets() {
+                self.fetch.wait(t, NULL_STREAM)?;
+            }
+            device_sync()?;
+            landed.extend(self.ahead.retire(|_| false, |_| true));
+        }
+        landed.into_iter().for_each(|k| self.mark_loaded(k));
+        Ok(())
+    }
+
+    /// `[started, claimed]`: the experts read ahead, and those of them a selection then used.
+    pub fn read_ahead_counts(&self) -> [u64; 2] {
+        self.ahead.counts()
+    }
+
+    /// Slots moved while the read into them was in flight.
+    pub fn moved_in_flight(&self) -> u64 {
+        self.moved_in_flight
     }
 
     /// The current slots of resident `experts` of `layer`, into `out` (cleared first).

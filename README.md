@@ -31,6 +31,7 @@ hot local NVMe under `/var/run/sys-gpu.lock` with an empty KFD contention witnes
 | **Kimi-K3** | 2.8T / 104B | 896+2 (16) | 69 KDA linear + 24 gated MLA | native MXFP4 (`.f4`) | — (first 16-tok decode verified) | **decode-ready** (KDA 2.3e-7 vs reference) |
 | **Qwen3.8-Flash-Next** | 180B / 6B | 512+1 (10) | 36 GDN linear + 12 sparse | FP8 | **7.7** (100 GiB, mean of 10 arms, 6.9 to 7.9) · **4.83** (40 GiB, mean of 3, measured before the 2026-12-24 tuning), 64 tok | **decoding + serving** (first-party paired-dNLL PASS @ 6,120 tok; 1M-token prefill) |
 | **Qwen4-35B-A3B** | 35B / 3B | 256 (8) | 30 GDN linear + 10 sparse | FP8 | **33.8** (`--mtp`) · **24.5** plain (100 GiB, all experts resident, 64 tok, mean of 3 arms each) · **13.8** plain (20 GiB streaming, mean of 2) | **decoding + serving** (first-party paired-dNLL PASS @ 10,200 tok; 1M-token prefill; `smoke-qwen4-moe.sh` 21/21; `--mtp` ids identical to plain on 5 prompts) |
+| **GLM-5.3-Flash** | not published | 288+1 (8) | 34 KDA linear + 11 sparse latent | FP8 | **5.1** (`--mtp`) · **4.4** plain (100 GiB, losslessly packed experts, 160 tok, mean of 3 arms each) | **decoding + serving** (first-party paired-dNLL in band @ 9,787 tok; one of 2,048 reply positions outside the registered margin; 32k-token prefill; `--mtp` ids identical to plain on 5 prompts) |
 
 See [docs/investigations/inkling2-port.md](docs/investigations/inkling2-port.md) and
 [docs/00-orientation/INDEX.md](docs/00-orientation/INDEX.md) for full paired-dNLL quality

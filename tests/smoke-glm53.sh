@@ -41,12 +41,16 @@ smoke_models_list
 ASK='"messages":[{"role":"user","content":"What is 17 times 3?"}],"max_tokens":2048'
 SPLIT="
 r, c = msg.get('reasoning_content'), msg.get('content') or ''
-assert '51' in c, f'17 times 3 is 51, got {msg!r}'
 assert '<think>' not in (r or '') + c and '</think>' not in (r or '') + c, f'think markup leaked: {msg!r}'"
-smoke_chat chat-think "{$ASK,\"reasoning_effort\":\"low\"}" "$SPLIT
-assert r, f'expected reasoning beside the answer, got {msg!r}'" "reasoning returned apart from the right answer"
+RIGHT="$SPLIT
+assert '51' in c, f'17 times 3 is 51, got {msg!r}'"
+# The prompt of the end-of-reply cell, which the model thinks about. The sum it answers at once at any
+# effort, its think block empty (8 tokens, 2026-12-26).
+smoke_chat chat-think '{"messages":[{"role":"user","content":"Reply with the single word: hi"}],"max_tokens":2048}' "$SPLIT
+assert r and c.strip(' .!').lower() == 'hi', f'expected reasoning beside the word asked for, got {msg!r}'" \
+    "reasoning returned apart from the right answer"
 # Thinking cannot be turned off: the request gets the lowest effort, and may still carry reasoning.
-smoke_chat chat-nothink "{$ASK,\"enable_thinking\":false}" "$SPLIT" \
+smoke_chat chat-nothink "{$ASK,\"enable_thinking\":false}" "$RIGHT" \
     "enable_thinking=false answers, its thought kept out of content"
 smoke_stream_ordered "{$ASK,\"reasoning_effort\":\"low\",\"stream\":true}"
 smoke_bad_effort extreme "is not one GLM-5.3-Flash takes"

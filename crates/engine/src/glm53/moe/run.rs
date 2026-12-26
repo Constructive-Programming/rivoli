@@ -15,11 +15,14 @@
 //! matrices, so each expert's record is first unpacked into the one scratch slot. The schedule and
 //! the bits are the same.
 //!
+//! **Before the router.** [`MoeScratch::score`] and [`MoeScratch::read_ahead`] are the first half of
+//! a pass over rows that only stand for its input. They start reads and publish nothing.
+//!
 //! **Why no slot is evicted under a launch.** The launches that read a pool slot are the table's,
 //! a tile's over a raw slot, and the unpack of a record, which stands for all the launches of its
 //! tile. The pool overwrites a slot only for a submit, and at every submit here all earlier
 //! launches that read an evictable slot have retired:
-//! - the first submit of a pass follows [`RouterTap::wait`]. The tap's signal is on the null
+//! - the first submit of a pass, and the reads ahead of it, follow [`RouterTap::wait`]. The tap's signal is on the null
 //!   stream behind the previous pass's fold, and that fold waited for the missing picks' stream;
 //! - a later batch of a tile is submitted either after a join of the whole device, or while the
 //!   current batch is held. A held expert may still MOVE. Its reads have landed by then (joined),
@@ -192,15 +195,13 @@ impl MoeScratch {
             pool.is_fused_rans() == self.unpacked.is_some(),
             "the pool and the scratch disagree on whether a slot holds a record"
         );
-        let (n, logits) = (rows.n, self.logits.ptr_mut());
+        let n = rows.n;
         let mut src = Source { pool, layer };
         // SAFETY: the caller's contract, and buffers of `d.rows >= n` rows (`quantise` checks). The
         // router reads `x` itself; what the experts read is a copy.
         unsafe {
             self.quantise(rows)?;
-            bproj_rows(rows.x.cast(), pin.router, logits, n)?;
-            let read = n * self.d.moe.experts * size_of::<f32>();
-            self.tap.fetch(logits.cast_const(), read)?;
+            self.score(pin, rows)?;
             let shared = self.shared.ptr_mut().cast();
             self.mlp(pin.shared, n, shared)?;
         }
@@ -226,6 +227,37 @@ impl MoeScratch {
             };
             fold.launch(n, (self.d.hidden, self.d.moe.top_k))
         }
+    }
+
+    /// Queue the router over `rows.x` and the copy of its logits to the host.
+    ///
+    /// # Safety
+    /// `rows.x` heads `rows.n <= d.rows` live rows and the router is resident, until the null
+    /// stream has run this; the logits before have been read.
+    pub unsafe fn score(&mut self, pin: &MoePin, rows: Rows) -> Result<()> {
+        let logits = self.logits.ptr_mut();
+        let read = rows.n * self.d.moe.experts * size_of::<f32>();
+        // SAFETY: the caller's contract; `logits` holds `d.rows` rows.
+        unsafe {
+            bproj_rows(rows.x.cast(), pin.router, logits, rows.n)?;
+            self.tap.fetch(logits.cast_const(), read)
+        }
+    }
+
+    /// Start reads for the experts that lead the `n` rows last [scored](Self::score) and are not
+    /// resident.
+    pub fn read_ahead(
+        &mut self,
+        (pin, layer): (&MoePin, usize),
+        pool: &mut RoutedPool,
+        n: usize,
+    ) -> Result<()> {
+        let row = self.d.moe.experts * size_of::<f32>();
+        let mut guess = Vec::with_capacity(TABLE_PICKS);
+        for logits in self.tap.wait()?.chunks_exact(row).take(n) {
+            extend_union(&mut guess, self.routes.lead(logits, &pin.bias)?);
+        }
+        pool.read_ahead(layer, &guess)
     }
 
     /// `xq`, the rows every fp8 matrix reads: a copy of `x`, rounded to bf16 and quantised.

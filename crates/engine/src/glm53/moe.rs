@@ -9,7 +9,7 @@ use crate::seam::ExpertSource;
 use anyhow::Result;
 use rivoli_artifact::format::RoutedFmt;
 use rivoli_core::num::Scoring;
-use rivoli_core::routing::{RoutePolicy, RouteScale, RowRouter};
+use rivoli_core::routing::{RoutePolicy, RouteScale, RowRouter, topk_into};
 
 rocm_mods!(run);
 
@@ -20,6 +20,12 @@ pub const MLP_ROWS: usize = 256;
 
 /// The most `(row, rank)` picks one table launch carries: a step of four rows.
 pub const TABLE_PICKS: usize = 32;
+
+/// Experts a row's guess names, best first, for the reads ahead of its layer. Measured at a
+/// 90 GiB budget, 160 greedy tokens, against no reads ahead: 4 decodes 7% faster (6% with drafts),
+/// 6 decodes 5% faster (1% with drafts), 8 no faster. Of 4's reads 15% were for nothing, of the two
+/// more at 6 another 36%, of the two after that 55%.
+pub const GUESSED: usize = 4;
 
 /// What the pool's slots hold, which is all the feed-forward half needs to know of the source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +129,15 @@ impl Routes {
             self.weights.push(weight);
         }
         Ok(())
+    }
+
+    /// The [`GUESSED`] experts a row's logits put first. Drops the routes held.
+    pub fn lead(&mut self, logits: &[u8], bias: &[f32]) -> Result<Vec<usize>> {
+        self.clear();
+        self.push(logits, bias)?;
+        let mut lead = Vec::new();
+        topk_into(self.choice(), GUESSED, &mut lead);
+        Ok(lead)
     }
 
     /// The last row's scores with the bias added, what the pool's trace records.
